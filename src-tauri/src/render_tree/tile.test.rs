@@ -152,3 +152,23 @@ fn render_instance_feeds_snapshot_and_events()
     assert!(!text.contains("待决 0"), "宿主时间应注入而不是零：{text}");
     assert_eq!(frame.actions.len(), 1, "命中区仍随帧产出");
 }
+
+/// 批量装配：单个实例失败只记录原因，其他实例照常出帧。
+#[test]
+fn render_frames_isolates_failures()
+{
+    use crate::contracts::ComponentCapability;
+    let fixture = Fixture::new("batch");
+    let session = fixture.open(&[("tile/main.js", BUTTON_TILE)], MANIFEST);
+    let instances = [
+        super::tile::TileInstance { instance_id: "ok", tile_type: "dsh", session: &session, capabilities: &[ComponentCapability::ReadHostTime], bounds: Rect::new(0.0, 0.0, 396.0, 300.0) },
+        // 零宽内容盒必须失败关闭，且不影响前一个实例。
+        super::tile::TileInstance { instance_id: "broken", tile_type: "dsh", session: &session, capabilities: &[], bounds: Rect::new(0.0, 0.0, 0.0, 300.0) },
+    ];
+    let batch = super::tile::render_frames(&instances, &TokenPalette::dark());
+    assert_eq!(batch.tiles.len(), 1, "成功实例应出帧");
+    assert!(batch.tiles.get("ok").is_some(), "帧键应是实例标识");
+    assert_eq!(batch.failures.len(), 1, "失败实例应被记录");
+    assert_eq!(batch.failures[0].0, "broken");
+    assert!(batch.failures[0].1.contains("尺寸无效"), "失败原因应可读：{}", batch.failures[0].1);
+}

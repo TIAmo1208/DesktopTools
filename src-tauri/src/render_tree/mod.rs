@@ -29,7 +29,7 @@ pub use error::RenderTreeError;
 pub use host::{DEFAULT_ENTRY, TileRender, TileRequest, render_tile};
 pub use layout::{TextMetrics, layout, layout_in};
 pub use loader::PluginSession;
-pub use tile::{PluginTiles, TileFrame, render_tile_frame, render_tile_instance, snapshot_for};
+pub use tile::{FrameBatch, PluginTiles, TileFrame, TileInstance, render_frames, render_tile_frame, render_tile_instance, snapshot_for};
 pub use manifest::{Entries, ManifestError, ManifestMode, ManifestWarning, PluginManifest};
 pub use node::{Align, Dimension, FlexWeight, FontWeight, Justify, LimitReason, MAX_DEPTH, MAX_NODES, Node, NodeKind, ParsedTree, Style, TextSize, TreeStats, fallback_node, parse_tree};
 pub use palette::TokenPalette;

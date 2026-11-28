@@ -94,6 +94,46 @@ pub fn render_tile_instance(
     render_tile_frame(session, &request, bounds, palette)
 }
 
+/// 一个待渲染的插件格子实例（由装配方准备）。
+pub struct TileInstance<'a>
+{
+    /// 实例标识（帧集合的键）。
+    pub instance_id: &'a str,
+    /// 格子类型（插件自定义，宿主透传）。
+    pub tile_type: &'a str,
+    /// 已打开的插件会话。
+    pub session: &'a PluginSession,
+    /// 清单声明的能力（决定注入哪些快照）。
+    pub capabilities: &'a [crate::contracts::ComponentCapability],
+    /// 内容盒（DIP）。
+    pub bounds: Rect,
+}
+
+/// 一批实例的渲染结果：单个实例失败只记录原因，不影响其他实例。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FrameBatch
+{
+    /// 成功渲染的帧。
+    pub tiles: PluginTiles,
+    /// 失败实例与原因（按输入顺序）。
+    pub failures: Vec<(String, String)>,
+}
+
+/// 为一批实例渲染帧：每个实例独立失败，不相互牵连。
+pub fn render_frames(instances: &[TileInstance<'_>], palette: &TokenPalette) -> FrameBatch
+{
+    let mut batch = FrameBatch::default(); // 逐实例累计，不因单个失败中断整批。
+    for instance in instances
+    {
+        match render_tile_instance(instance.session, instance.capabilities, instance.instance_id, instance.tile_type, &[], instance.bounds, palette)
+        {
+            Ok(frame) => batch.tiles.insert(instance.instance_id, frame),
+            Err(error) => batch.failures.push((instance.instance_id.to_string(), error.to_string())),
+        }
+    }
+    batch
+}
+
 /// 渲染一帧：加载结果 → 树（超限用兜底）→ 布局 → 绘制命令 + 命中区。
 ///
 /// 尺寸无效直接失败关闭：不拿零尺寸或 NaN 去布局，也不返回空帧冒充成功。
