@@ -141,7 +141,9 @@ fn assemble_plugin_frames(s: &WorkspaceSnapshot, p: &ApplicationPreferences) -> 
     {
         return by_monitor;
     };
-    let Ok(root) = crate::preferences::resolve_plugin_directory(&p.plugin_directory, &dir)
+    // 诊断入口允许显式指定插件根（不改变正式偏好的语义）：优先环境变量，其次偏好。
+    let override_root = std::env::var_os("DESKTOP_TOOLS_PLUGIN_DIR").map(std::path::PathBuf::from).filter(|path| path.is_dir());
+    let Ok(root) = override_root.map(Ok).unwrap_or_else(|| crate::preferences::resolve_plugin_directory(&p.plugin_directory, &dir))
     else
     {
         crate::log_warn!("原生插件装配：插件目录不可用，跳过插件内容");
