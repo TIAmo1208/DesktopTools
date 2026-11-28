@@ -146,9 +146,10 @@ fn assemble_plugin_frames(s: &WorkspaceSnapshot, p: &ApplicationPreferences) -> 
     let Ok(root) = override_root.map(Ok).unwrap_or_else(|| crate::preferences::resolve_plugin_directory(&p.plugin_directory, &dir))
     else
     {
-        crate::log_warn!("原生插件装配：插件目录不可用，跳过插件内容");
+        eprintln!("原生插件装配：插件目录不可用（偏好={:?}，配置目录={}）", p.plugin_directory, dir.display());
         return by_monitor;
     };
+    eprintln!("原生插件装配：插件根={}", root.display());
     let mut sessions: Vec<PluginSession> = Vec::new(); // 已打开的插件会话。
     for entry in std::fs::read_dir(&root).into_iter().flatten().flatten()
     {
@@ -165,17 +166,19 @@ fn assemble_plugin_frames(s: &WorkspaceSnapshot, p: &ApplicationPreferences) -> 
         let Ok(manifest) = PluginManifest::parse(&text)
         else
         {
-            crate::log_warn!("原生插件装配：清单不合法，目录={}", folder.display());
+            eprintln!("原生插件装配：清单不合法，目录={}", folder.display());
             continue;
         };
-        if manifest.plugin_id.is_none()
+        let Some(plugin_id) = manifest.plugin_id.clone()
+        else
         {
+            eprintln!("原生插件装配：清单缺少 id，目录={}", folder.display());
             continue;
-        }
+        };
         match PluginSession::open(&folder, "manifest.ini", &text)
         {
             Ok(session) => sessions.push(session),
-            Err(error) => crate::log_warn!("原生插件装配：会话打开失败，目录={}，原因={error}", folder.display()),
+            Err(error) => eprintln!("原生插件装配：会话打开失败，插件={plugin_id}，原因={error}"),
         }
     }
     if sessions.is_empty()
@@ -197,11 +200,13 @@ fn assemble_plugin_frames(s: &WorkspaceSnapshot, p: &ApplicationPreferences) -> 
             let Some(session) = sessions.iter().find(|session| session.manifest().plugin_id.as_deref() == Some(component.component_id.as_str()))
             else
             {
+                eprintln!("原生插件装配：未找到会话，实例={}，组件={}", component.instance_id, component.component_id);
                 continue; // 内置组件或未安装的插件。
             };
             let Some(bounds) = component_content_box(s, p, &monitor.id, geometry, &component.instance_id)
             else
             {
+                eprintln!("原生插件装配：无内容盒，实例={}，屏={}", component.instance_id, monitor.id);
                 continue;
             };
             instances.push(TileInstance { instance_id: &component.instance_id, tile_type: "tile", session, capabilities: &session.manifest().required_capabilities, bounds: crate::render_tree::draw::Rect::new(bounds.x, bounds.y, bounds.width, bounds.height) });
