@@ -172,3 +172,22 @@ fn render_frames_isolates_failures()
     assert_eq!(batch.failures[0].0, "broken");
     assert!(batch.failures[0].1.contains("尺寸无效"), "失败原因应可读：{}", batch.failures[0].1);
 }
+
+/// 真实插件（仓库里的 DSH 接入）的 tiles/main.js 能渲成一帧：证明迁移产物符合原生契约。
+#[test]
+fn real_dsh_plugin_tile_renders_a_native_frame()
+{
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugin/DSH 接入");
+    let manifest = "[plugin]\nid = plugin.dsh-status\n\n[entries]\ntile = tiles/main.js\n";
+    let session = PluginSession::open(&root, "manifest.ini", manifest).expect("会话应打开");
+    let frame = render_tile_frame(&session, &TileRequest::new("tile-1", "dsh"), Rect::new(0.0, 0.0, 360.0, 280.0), &TokenPalette::dark()).expect("应渲染成功");
+    assert!(!frame.is_rejected(), "真实插件树不应超限");
+    assert!(frame.stats.nodes >= 5, "应解析出完整节点树：{}", frame.stats.nodes);
+    let texts: Vec<&str> = frame.draw.commands().iter().filter_map(|command| match command {
+        crate::render::draw::DrawCommand::Text { text, .. } => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    assert!(texts.iter().any(|text| *text == "DSH 接入"), "应画出标题：{texts:?}");
+    assert!(texts.iter().any(|text| text.contains("等待状态注入")), "未接线时应画明确的等待态：{texts:?}");
+    assert!(texts.iter().any(|text| *text == "tile-1"), "应带实例标识：{texts:?}");
+}
