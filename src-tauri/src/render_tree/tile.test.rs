@@ -119,3 +119,18 @@ fn missing_palette_token_fails_with_path()
         other => panic!("错误类型不符：{other:?}"),
     }
 }
+
+/// 快照只按清单声明的能力生成：未声明保持空，宿主时间与能力通道同源。
+#[test]
+fn snapshot_follows_declared_capabilities()
+{
+    use crate::contracts::ComponentCapability;
+    let empty = super::tile::snapshot_for(&[]);
+    assert!(empty.host_time_unix_millis.is_none() && empty.media.is_none(), "未声明能力不应生成任何快照");
+    let clock = super::tile::snapshot_for(&[ComponentCapability::ReadHostTime]);
+    let millis = clock.host_time_unix_millis.expect("声明 read-host-time 应给宿主时间");
+    assert!(millis > 1_600_000_000_000, "宿主时间应是毫秒时间戳：{millis}");
+    assert!(clock.media.is_none(), "未声明 read-current-media 不应给媒体");
+    let other = super::tile::snapshot_for(&[ComponentCapability::LoopbackChannel]);
+    assert!(other.host_time_unix_millis.is_none() && other.media.is_none(), "其它能力不产生只读快照");
+}

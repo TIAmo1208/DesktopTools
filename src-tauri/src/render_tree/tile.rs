@@ -8,7 +8,7 @@ use crate::render::draw::DrawList as CommandList;
 use crate::render_tree::adapter::convert;
 use crate::render_tree::draw::Rect;
 use crate::render_tree::error::RenderTreeError;
-use crate::render_tree::host::{TileRender, TileRequest};
+use crate::render_tree::host::{TileRender, TileRequest, TileSnapshot};
 use crate::render_tree::layout::{ActionHit, TextMetrics, layout_detailed};
 use crate::render_tree::loader::PluginSession;
 use crate::render_tree::node::{LimitReason, TreeStats};
@@ -33,6 +33,24 @@ impl TileFrame
 {
     /// 是否画的是兜底句。
     pub fn is_rejected(&self) -> bool { self.rejection.is_some() }
+}
+
+/// 按清单声明的能力生成本轮只读快照：数据取自能力通道的同一份来源，不另开读取路径。
+///
+/// 未声明的能力保持 `None`（入口里就是 `undefined`）；媒体读取失败时本轮不给媒体，不编造空对象。
+pub fn snapshot_for(capabilities: &[crate::contracts::ComponentCapability]) -> TileSnapshot
+{
+    use crate::contracts::ComponentCapability;
+    let mut snapshot = TileSnapshot::default();
+    if capabilities.contains(&ComponentCapability::ReadHostTime)
+    {
+        snapshot.host_time_unix_millis = Some(crate::tools::time::host_unix_millis());
+    }
+    if capabilities.contains(&ComponentCapability::ReadCurrentMedia)
+    {
+        snapshot.media = crate::platform::windows::music::snapshot().ok(); // 读取失败保持 None，不注入假快照。
+    }
+    snapshot
 }
 
 /// 渲染一帧：加载结果 → 树（超限用兜底）→ 布局 → 绘制命令 + 命中区。
