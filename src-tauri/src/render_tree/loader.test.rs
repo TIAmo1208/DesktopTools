@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use super::error::RenderTreeError;
-use super::host::{TileRender, TileRequest};
+use super::host::{TileEvent, TileRender, TileRequest, TileSnapshot};
 use super::loader::PluginSession;
 use super::slot::DisplaySlot;
 
@@ -307,4 +307,17 @@ fn reports_missing_plugin_root()
         }
         other => panic!("错误类型不符：{other:?}"),
     }
+}
+
+/// 文件加载路径与内联宿主共用同一份入参构造：事件与能力快照都要送达。
+#[test]
+fn render_passes_events_and_snapshot()
+{
+    let fixture = Fixture::new("snapshot");
+    fixture.write("tile/main.js", "export default function render(input) { return { type: 'text', text: (input.hostTime ?? 'none') + '|' + (input.events ?? []).map((event) => event.action).join(',') }; }\n");
+    let session = fixture.open(TILE_ONLY).expect("清单应通过");
+    let request = TileRequest::new("tile-1", "status").with_events(vec![TileEvent::new("refresh")]).with_snapshot(TileSnapshot { host_time: Some("09:00".to_string()), media: None });
+    assert_eq!(text_of(&session.render(DisplaySlot::Tile, &request).expect("渲染应成功")), "09:00|refresh");
+    let plain = TileRequest::new("tile-1", "status");
+    assert_eq!(text_of(&session.render(DisplaySlot::Tile, &plain).expect("渲染应成功")), "none|");
 }

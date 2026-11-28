@@ -17,7 +17,7 @@ use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::{Context, Ctx, Function, Module, Object, Runtime, Value, module::Declared};
 
 use crate::render_tree::error::RenderTreeError;
-use crate::render_tree::host::{DEFAULT_ENTRY, TileRender, TileRequest, complete_tile_render};
+use crate::render_tree::host::{DEFAULT_ENTRY, TileRender, TileRequest, complete_tile_render, entry_input};
 use crate::render_tree::manifest::{ManifestMode, ManifestWarning, PluginManifest};
 use crate::render_tree::slot::DisplaySlot;
 
@@ -105,9 +105,7 @@ impl PluginSession
         let outcome = self.context.with(|ctx| -> Result<TileRender, RenderTreeError> {
             let namespace = self.import(&ctx, slot, entry)?;
             let function: Function = namespace.get(DEFAULT_ENTRY).map_err(|_| RenderTreeError::EntryExport { slot, file: entry.to_string(), entry: DEFAULT_ENTRY.to_string() })?;
-            let input = Object::new(ctx.clone()).map_err(|error| self.entry_error(&ctx, slot, entry, error))?;
-            input.set("instanceId", request.instance_id.as_str()).map_err(|error| self.entry_error(&ctx, slot, entry, error))?;
-            input.set("tileType", request.tile_type.as_str()).map_err(|error| self.entry_error(&ctx, slot, entry, error))?;
+            let input = entry_input(&ctx, request).map_err(|error| RenderTreeError::EntryValue { slot, file: entry.to_string(), detail: error.to_string() })?;
             let value: Value = function.call((input,)).map_err(|error| self.entry_error(&ctx, slot, entry, error))?;
             complete_tile_render(&ctx, value, entry, &request.instance_id).map_err(|error| RenderTreeError::EntryValue { slot, file: entry.to_string(), detail: error.to_string() })
         })?;

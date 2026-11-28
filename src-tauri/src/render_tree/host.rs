@@ -36,8 +36,20 @@ impl TileEvent
     pub fn new(action: impl Into<String>) -> Self { Self { action: action.into() } }
 }
 
+/// 本轮只读能力快照：调用方按清单 `required_capabilities` 填入，未声明的留空。
+///
+/// 未声明的能力**不建字段**（入口入参里就是 `undefined`），不做「空值降级」。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TileSnapshot
+{
+    /// `read-host-time`：本轮宿主时间（格式由调用方决定，宿主只透传）。
+    pub host_time: Option<String>,
+    /// `read-current-media`：本轮媒体快照（形状按插件运行时既有返回值裁剪）。
+    pub media: Option<serde_json::Value>,
+}
+
 /// 调用入口函数时传给插件的实例信息。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TileRequest
 {
     /// 插件实例标识。
@@ -46,15 +58,20 @@ pub struct TileRequest
     pub tile_type: String,
     /// 本次渲染前宿主收到、尚未消费的交互事件；插件据此在同一棵树里表达状态变化。
     pub events: Vec<TileEvent>,
+    /// 本轮只读能力快照。
+    pub snapshot: TileSnapshot,
 }
 
 impl TileRequest
 {
-    /// 构造实例信息（无待处理事件）。
-    pub fn new(instance_id: impl Into<String>, tile_type: impl Into<String>) -> Self { Self { instance_id: instance_id.into(), tile_type: tile_type.into(), events: Vec::new() } }
+    /// 构造实例信息（无待处理事件、无能力快照）。
+    pub fn new(instance_id: impl Into<String>, tile_type: impl Into<String>) -> Self { Self { instance_id: instance_id.into(), tile_type: tile_type.into(), events: Vec::new(), snapshot: TileSnapshot::default() } }
 
     /// 带上待处理的交互事件。
     pub fn with_events(mut self, events: Vec<TileEvent>) -> Self { self.events = events; self }
+
+    /// 带上本轮只读能力快照。
+    pub fn with_snapshot(mut self, snapshot: TileSnapshot) -> Self { self.snapshot = snapshot; self }
 }
 
 /// 一次渲染的结果。
@@ -92,6 +109,16 @@ fn render_in_context<'js>(ctx: &Ctx<'js>, module_source: &str, module_name: &str
     let namespace = module.namespace().map_err(|error| describe_js_error(ctx, error))?;
     let function: Function = namespace.get(entry).map_err(|_| RenderTreeError::MissingEntry { entry: entry.to_string() })?;
 
+    let input = entry_input(ctx, request)?;
+    let value: Value<'js> = function.call((input,)).map_err(|error| describe_js_error(ctx, error))?;
+    complete_tile_render(ctx, value, module_name, &request.instance_id)
+}
+
+/// 构造入口入参：实例信息、待处理交互事件与已声明能力的只读快照。
+///
+/// 内联宿主与文件加载共用这一份，避免两条路径对「插件能看到什么」各自漂移。
+pub(crate) fn entry_input<'js>(ctx: &Ctx<'js>, request: &TileRequest) -> Result<Object<'js>, RenderTreeError>
+{
     let input = Object::new(ctx.clone()).map_err(|error| describe_js_error(ctx, error))?;
     input.set("instanceId", request.instance_id.as_str()).map_err(|error| describe_js_error(ctx, error))?;
     input.set("tileType", request.tile_type.as_str()).map_err(|error| describe_js_error(ctx, error))?;
@@ -104,8 +131,47 @@ fn render_in_context<'js>(ctx: &Ctx<'js>, module_source: &str, module_name: &str
         events.set(index, item).map_err(|error| describe_js_error(ctx, error))?;
     }
     input.set("events", events).map_err(|error| describe_js_error(ctx, error))?;
-    let value: Value<'js> = function.call((input,)).map_err(|error| describe_js_error(ctx, error))?;
-    complete_tile_render(ctx, value, module_name, &request.instance_id)
+    // 只读能力快照：未声明就不建字段（插件侧是 undefined），不注入空值。
+    if let Some(host_time) = &request.snapshot.host_time
+    {
+        input.set("hostTime", host_time.as_str()).map_err(|error| describe_js_error(ctx, error))?;
+    }
+    if let Some(media) = &request.snapshot.media
+    {
+        input.set("media", json_value(ctx, media)?).map_err(|error| describe_js_error(ctx, error))?;
+    }
+    Ok(input)
+}
+
+/// 把 JSON 值写成 JS 值：对象与数组递归，数字统一按双精度。
+fn json_value<'js>(ctx: &Ctx<'js>, value: &serde_json::Value) -> Result<Value<'js>, RenderTreeError>
+{
+    let fail = |detail: String| RenderTreeError::Script { detail }; // 快照写入失败属宿主侧错误。
+    match value
+    {
+        serde_json::Value::Null => Ok(Value::new_null(ctx.clone())),
+        serde_json::Value::Bool(flag) => Ok(Value::new_bool(ctx.clone(), *flag)),
+        serde_json::Value::Number(number) => Ok(Value::new_float(ctx.clone(), number.as_f64().unwrap_or(0.0))),
+        serde_json::Value::String(text) => Ok(rquickjs::String::from_str(ctx.clone(), text.as_str()).map_err(|error| fail(format!("快照字符串创建失败：{error}")))?.into_value()),
+        serde_json::Value::Array(items) =>
+        {
+            let array = Array::new(ctx.clone()).map_err(|error| fail(format!("快照数组创建失败：{error}")))?;
+            for (index, item) in items.iter().enumerate()
+            {
+                array.set(index, json_value(ctx, item)?).map_err(|error| fail(format!("快照数组写入失败：{error}")))?;
+            }
+            Ok(array.into_value())
+        }
+        serde_json::Value::Object(map) =>
+        {
+            let object = Object::new(ctx.clone()).map_err(|error| fail(format!("快照对象创建失败：{error}")))?;
+            for (key, item) in map
+            {
+                object.set(key.as_str(), json_value(ctx, item)?).map_err(|error| fail(format!("快照字段写入失败：{error}")))?;
+            }
+            Ok(object.into_value())
+        }
+    }
 }
 
 /// 把入口返回值走完「JS→JSON → 契约校验 → 上限判定」，供内联源码路径与文件加载路径共用。

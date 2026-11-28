@@ -1,7 +1,7 @@
 //! `render_tree::host` 单测：内联 ESM 插件、浏览器能力隔离、上限拒绝与错误传播。
 
 use super::error::RenderTreeError;
-use super::host::{DEFAULT_ENTRY, TileEvent, TileRender, TileRequest, render_tile};
+use super::host::{DEFAULT_ENTRY, TileEvent, TileRender, TileRequest, TileSnapshot, render_tile};
 use super::node::LimitReason;
 
 /// 一个只读状态格子的最小 ESM 插件。
@@ -237,4 +237,31 @@ export default function render(input) {
     match quiet { TileRender::Tree { tree, .. } => assert_eq!(tree.text.as_deref(), Some("none")), other => panic!("应渲染：{other:?}") }
     let clicked = render_tile(ECHO, "echo.js", DEFAULT_ENTRY, &TileRequest::new("tile-1", "echo").with_events(vec![TileEvent::new("refresh"), TileEvent::new("open")])).expect("应成功");
     match clicked { TileRender::Tree { tree, .. } => assert_eq!(tree.text.as_deref(), Some("refresh,open"), "事件顺序必须保留"), other => panic!("应渲染：{other:?}") }
+}
+
+/// 只读能力快照按调用方填入注入：声明了才有字段，未声明时是 undefined（不是空值）。
+#[test]
+fn injects_declared_capability_snapshot()
+{
+    const SNAPSHOT: &str = r#"
+export default function render(input) {
+    const media = input.media ? input.media.title + "/" + String(input.media.playing) : "none";
+    const clock = input.hostTime ?? "no-time";
+    return { type: "text", text: clock + "|" + media, tone: "--fence-text" };
+}
+"#;
+    let plain = render_tile(SNAPSHOT, "snap.js", DEFAULT_ENTRY, &TileRequest::new("tile-1", "snap")).expect("应成功");
+    match &plain
+    {
+        TileRender::Tree { tree, .. } => assert_eq!(tree.text.as_deref(), Some("no-time|none"), "未声明能力不得注入字段"),
+        other => panic!("应渲染：{other:?}"),
+    }
+    let snapshot = TileSnapshot { host_time: Some("12:34:56".to_string()), media: Some(serde_json::json!({ "title": "歌名", "playing": true })) };
+    let request = TileRequest::new("tile-1", "snap").with_snapshot(snapshot);
+    let declared = render_tile(SNAPSHOT, "snap.js", DEFAULT_ENTRY, &request).expect("应成功");
+    match &declared
+    {
+        TileRender::Tree { tree, .. } => assert_eq!(tree.text.as_deref(), Some("12:34:56|歌名/true"), "快照应可被插件读取"),
+        other => panic!("应渲染：{other:?}"),
+    }
 }
