@@ -116,6 +116,11 @@ pub enum RenderTreeError
     {
         path: String, detail: String
     },
+    /// 插件格子的容器尺寸无效（非有限值或非正数）：失败关闭，不拿零尺寸布局。
+    InvalidBounds
+    {
+        size: String
+    },
 }
 
 impl fmt::Display for RenderTreeError
@@ -146,6 +151,7 @@ impl fmt::Display for RenderTreeError
             Self::SlotNotDeclared { slot } => write!(formatter, "插件清单没有声明显示位 {slot}"),
             Self::PaletteMiss { path, token } => write!(formatter, "颜色表缺少令牌：{path} 引用了 {token}，请先向令牌表注入该令牌的颜色"),
             Self::UnsupportedPrimitive { path, detail } => write!(formatter, "渲染树适配层不支持该图元：{path}（{detail}）"),
+            Self::InvalidBounds { size } => write!(formatter, "插件格子尺寸无效：{size}，拒绝布局"),
         }
     }
 }

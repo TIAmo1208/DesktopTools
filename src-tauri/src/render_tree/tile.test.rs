@@ -1,0 +1,121 @@
+//! `render_tree::tile` 单测：一帧运行时的绘制、命中区与失败关闭。
+//!
+//! 用临时目录里的 fixture 插件，不触碰仓库 `plugin/` 下的真实插件。
+
+use std::path::PathBuf;
+
+use super::draw::Rect;
+use super::error::RenderTreeError;
+use super::host::TileRequest;
+use super::loader::PluginSession;
+use super::palette::TokenPalette;
+use super::tile::render_tile_frame;
+
+/// 临时插件目录：用完即删。
+struct Fixture
+{
+    root: PathBuf,
+}
+
+impl Fixture
+{
+    /// 创建独占的临时目录（并行测试用名字区分）。
+    fn new(name: &str) -> Self
+    {
+        let root = std::env::temp_dir().join(format!("desktop-tools-tile-frame-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("创建临时插件目录失败");
+        Self { root }
+    }
+
+    /// 写文件并打开会话。
+    fn open(&self, files: &[(&str, &str)], manifest: &str) -> PluginSession
+    {
+        std::fs::write(self.root.join("manifest.ini"), manifest).expect("写清单失败");
+        for (name, content) in files
+        {
+            let path = self.root.join(name);
+            if let Some(parent) = path.parent()
+            {
+                std::fs::create_dir_all(parent).expect("创建目录失败");
+            }
+            std::fs::write(path, content).expect("写脚本失败");
+        }
+        PluginSession::open(&self.root, "manifest.ini", manifest).expect("会话应打开")
+    }
+}
+
+impl Drop for Fixture
+{
+    /// 清理临时目录。
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.root); }
+}
+
+const MANIFEST: &str = "[plugin]\nid = plugin.demo\nrequired_capabilities = read-host-time\n\n[entries]\ntile = tile/main.js\n";
+
+/// 带一个交互按钮的格子脚本。
+const BUTTON_TILE: &str = r#"
+export default function render(input) {
+    return {
+        type: "column",
+        gap: 6,
+        padding: 8,
+        background: "--fence-surface",
+        children: [
+            { type: "text", text: "待决 " + (input.hostTime ? input.hostTime.unixMillis : 0), tone: "--fence-text" },
+            { type: "row", action: "approve", gap: 4, children: [
+                { type: "text", text: "批准", tone: "--fence-active" }
+            ]}
+        ]
+    };
+}
+"#;
+
+/// 一帧同时产出绘制命令与命中区：命中矩形与绘制来自同一次布局，快照按清单注入。
+#[test]
+fn frame_carries_draw_and_shared_geometry_actions()
+{
+    let fixture = Fixture::new("frame");
+    let session = fixture.open(&[("tile/main.js", BUTTON_TILE)], MANIFEST);
+    let request = TileRequest::new("tile-1", "dsh").with_snapshot(super::host::TileSnapshot { host_time_unix_millis: Some(1_700_000_000_000), media: None });
+    let frame = render_tile_frame(&session, &request, Rect::new(0.0, 0.0, 396.0, 300.0), &TokenPalette::dark()).expect("应渲染成功");
+    assert!(!frame.is_rejected(), "普通树不应被拒绝");
+    assert!(frame.draw.len() > 0, "应产出绘制命令");
+    assert_eq!(frame.actions.len(), 1, "只应有一个命中区");
+    let hit = &frame.actions[0];
+    assert_eq!(hit.action, "approve");
+    assert_eq!(hit.path, "$.children[1]", "命中区带节点路径");
+    assert!(hit.rect.width > 0.0 && hit.rect.height > 0.0, "命中区必须有尺寸");
+    // 命中矩形落在容器内容盒内。
+    assert!(hit.rect.x >= 0.0 && hit.rect.right() <= 396.0 && hit.rect.y >= 0.0 && hit.rect.bottom() <= 300.0, "命中区越界：{:?}", hit.rect);
+    assert_eq!(frame.stats.nodes, 4, "统计与解析层一致");
+}
+
+/// 尺寸无效直接失败关闭：不拿零尺寸/NaN 布局，也不返回空帧。
+#[test]
+fn invalid_bounds_fail_closed()
+{
+    let fixture = Fixture::new("bounds");
+    let session = fixture.open(&[("tile/main.js", BUTTON_TILE)], MANIFEST);
+    let request = TileRequest::new("tile-1", "dsh");
+    for bounds in [Rect::new(0.0, 0.0, 0.0, 300.0), Rect::new(0.0, 0.0, f32::NAN, 300.0), Rect::new(0.0, 0.0, 396.0, -1.0)]
+    {
+        let error = render_tile_frame(&session, &request, bounds, &TokenPalette::dark()).expect_err("无效尺寸必须拒绝");
+        assert!(matches!(error, RenderTreeError::InvalidBounds { .. }), "错误类型不符：{error:?}");
+    }
+}
+
+/// 令牌缺失不猜颜色：适配层报错并带节点路径。
+#[test]
+fn missing_palette_token_fails_with_path()
+{
+    let fixture = Fixture::new("palette");
+    let session = fixture.open(&[("tile/main.js", BUTTON_TILE)], MANIFEST);
+    let request = TileRequest::new("tile-1", "dsh");
+    let error = render_tile_frame(&session, &request, Rect::new(0.0, 0.0, 396.0, 300.0), &TokenPalette::empty()).expect_err("空颜色表应报错");
+    match error
+    {
+        RenderTreeError::PaletteMiss { token, .. } => assert!(token.starts_with("--fence-"), "应报出具体令牌：{token}"),
+        other => panic!("错误类型不符：{other:?}"),
+    }
+}
