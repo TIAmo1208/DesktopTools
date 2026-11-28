@@ -626,7 +626,7 @@ fn svg_document_prefix(bytes: &[u8]) -> bool
 }
 
 /// 解析 ini 的 required_capabilities：逗号分隔的能力名，非法值或重复值让插件加载失败。
-fn plugin_capabilities(raw: Option<&str>) -> Result<Vec<ComponentCapability>, String>
+pub(crate) fn plugin_capabilities(raw: Option<&str>) -> Result<Vec<ComponentCapability>, String>
 {
     let mut capabilities = Vec::new(); // 按声明顺序保留的能力。
     for name in raw.unwrap_or("").split(',').map(str::trim).filter(|name| !name.is_empty())

@@ -57,6 +57,9 @@ const THREE_SLOTS: &str = "[plugin]\nid = plugin.demo\n\n[entries]\ntile = tile/
 /// 只有格子的清单。
 const TILE_ONLY: &str = "[plugin]\nid = plugin.demo\n\n[entries]\ntile = tile/main.js\n";
 
+/// 声明了宿主时间与媒体读能力的清单。
+const TILE_WITH_CAPS: &str = "[plugin]\nid = plugin.demo\nrequired_capabilities = read-host-time, read-current-media\n\n[entries]\ntile = tile/main.js\n";
+
 /// 渲染请求。
 fn request() -> TileRequest { TileRequest::new("tile-1", "status") }
 
@@ -314,10 +317,13 @@ fn reports_missing_plugin_root()
 fn render_passes_events_and_snapshot()
 {
     let fixture = Fixture::new("snapshot");
-    fixture.write("tile/main.js", "export default function render(input) { return { type: 'text', text: (input.hostTime ?? 'none') + '|' + (input.events ?? []).map((event) => event.action).join(',') }; }\n");
-    let session = fixture.open(TILE_ONLY).expect("清单应通过");
-    let request = TileRequest::new("tile-1", "status").with_events(vec![TileEvent::new("refresh")]).with_snapshot(TileSnapshot { host_time: Some("09:00".to_string()), media: None });
-    assert_eq!(text_of(&session.render(DisplaySlot::Tile, &request).expect("渲染应成功")), "09:00|refresh");
-    let plain = TileRequest::new("tile-1", "status");
-    assert_eq!(text_of(&session.render(DisplaySlot::Tile, &plain).expect("渲染应成功")), "none|");
+    fixture.write("tile/main.js", "export default function render(input) { const clock = input.hostTime ? String(input.hostTime.unixMillis) : 'none'; const media = input.media ? 'media' : 'no-media'; const actions = (input.events ?? []).map((event) => event.action).join(','); return { type: 'text', text: clock + '|' + media + '|' + actions }; }\n");
+    let snapshot = TileSnapshot { host_time_unix_millis: Some(1_700_000_000_000), media: Some(serde_json::json!({ "title": "歌名" })) };
+    let request = TileRequest::new("tile-1", "status").with_events(vec![TileEvent::new("refresh")]).with_snapshot(snapshot.clone());
+    // 声明了能力：快照与事件都送达。
+    let declared = fixture.open(TILE_WITH_CAPS).expect("清单应通过");
+    assert_eq!(text_of(&declared.render(DisplaySlot::Tile, &request).expect("渲染应成功")), "1700000000000|media|refresh");
+    // 没声明能力：调用方填了快照也不注入，只有事件照常送达。
+    let plain = fixture.open(TILE_ONLY).expect("清单应通过");
+    assert_eq!(text_of(&plain.render(DisplaySlot::Tile, &request).expect("渲染应成功")), "none|no-media|refresh");
 }

@@ -8,6 +8,7 @@
 use std::fmt;
 use std::path::{Component, Path};
 
+use crate::contracts::ComponentCapability;
 use crate::render_tree::slot::DisplaySlot;
 
 /// 清单解析错误：带行号，便于插件作者定位。
@@ -129,6 +130,8 @@ pub struct PluginManifest
     pub mode: ManifestMode,
     /// 兼容警告，调用方负责写日志。
     pub warnings: Vec<ManifestWarning>,
+    /// 清单声明的只读/写入能力（`required_capabilities`），与页面路径同一份解析规则。
+    pub required_capabilities: Vec<ComponentCapability>,
 }
 
 impl PluginManifest
@@ -138,6 +141,11 @@ impl PluginManifest
     {
         let lines = raw_lines(text)?; // 先切成「节 + 键 + 值 + 行号」。
         let plugin_id = lines.iter().find(|line| line.section == "plugin" && line.key == "id").map(|line| line.value.clone());
+        let required_capabilities = match lines.iter().find(|line| line.section == "plugin" && line.key == "required_capabilities")
+        {
+            Some(line) => crate::component_runtime::plugin_capabilities(Some(&line.value)).map_err(|detail| ManifestError::new(line.line, detail))?,
+            None => Vec::new(), // 缺省不声明任何能力。
+        };
         let legacy = lines.iter().find(|line| line.section == "plugin" && line.key == "entry").cloned();
 
         // [entries] 节：键必须是三个显示位之一，值必须指向插件根内的脚本。
@@ -174,7 +182,7 @@ impl PluginManifest
             {
                 warnings.push(ManifestWarning::IgnoredLegacyEntry { entry: legacy.value.clone() });
             }
-            return Ok(Self { plugin_id, mode: ManifestMode::Entries(entries), warnings });
+            return Ok(Self { plugin_id, mode: ManifestMode::Entries(entries), warnings, required_capabilities });
         }
 
         // 没有 [entries] 时退回旧单入口；两者都没有则视为清单不完整。
@@ -189,7 +197,7 @@ impl PluginManifest
         }
         validate_entry_path(DisplaySlot::Tile, &legacy.value, legacy.line)?;
         let warning = ManifestWarning::LegacyEntry { entry: legacy.value.clone() };
-        Ok(Self { plugin_id, mode: ManifestMode::Legacy { entry: legacy.value }, warnings: vec![warning] })
+        Ok(Self { plugin_id, mode: ManifestMode::Legacy { entry: legacy.value }, warnings: vec![warning], required_capabilities })
     }
 
     /// 取某个显示位的入口文件；未声明返回 `None`（该插件没有这个显示）。

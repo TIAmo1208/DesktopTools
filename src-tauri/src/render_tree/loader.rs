@@ -16,6 +16,7 @@ use std::rc::Rc;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::{Context, Ctx, Function, Module, Object, Runtime, Value, module::Declared};
 
+use crate::contracts::ComponentCapability;
 use crate::render_tree::error::RenderTreeError;
 use crate::render_tree::host::{DEFAULT_ENTRY, TileRender, TileRequest, complete_tile_render, entry_input};
 use crate::render_tree::manifest::{ManifestMode, ManifestWarning, PluginManifest};
@@ -105,7 +106,17 @@ impl PluginSession
         let outcome = self.context.with(|ctx| -> Result<TileRender, RenderTreeError> {
             let namespace = self.import(&ctx, slot, entry)?;
             let function: Function = namespace.get(DEFAULT_ENTRY).map_err(|_| RenderTreeError::EntryExport { slot, file: entry.to_string(), entry: DEFAULT_ENTRY.to_string() })?;
-            let input = entry_input(&ctx, request).map_err(|error| RenderTreeError::EntryValue { slot, file: entry.to_string(), detail: error.to_string() })?;
+            // 未在清单声明的能力不注入：调用方填了也不给，插件侧保持 undefined。
+            let mut effective = request.clone();
+            if !self.manifest.required_capabilities.contains(&ComponentCapability::ReadHostTime)
+            {
+                effective.snapshot.host_time_unix_millis = None;
+            }
+            if !self.manifest.required_capabilities.contains(&ComponentCapability::ReadCurrentMedia)
+            {
+                effective.snapshot.media = None;
+            }
+            let input = entry_input(&ctx, &effective).map_err(|error| RenderTreeError::EntryValue { slot, file: entry.to_string(), detail: error.to_string() })?;
             let value: Value = function.call((input,)).map_err(|error| self.entry_error(&ctx, slot, entry, error))?;
             complete_tile_render(&ctx, value, entry, &request.instance_id).map_err(|error| RenderTreeError::EntryValue { slot, file: entry.to_string(), detail: error.to_string() })
         })?;

@@ -246,7 +246,7 @@ fn injects_declared_capability_snapshot()
     const SNAPSHOT: &str = r#"
 export default function render(input) {
     const media = input.media ? input.media.title + "/" + String(input.media.playing) : "none";
-    const clock = input.hostTime ?? "no-time";
+    const clock = input.hostTime ? String(input.hostTime.unixMillis) : "no-time";
     return { type: "text", text: clock + "|" + media, tone: "--fence-text" };
 }
 "#;
@@ -256,12 +256,12 @@ export default function render(input) {
         TileRender::Tree { tree, .. } => assert_eq!(tree.text.as_deref(), Some("no-time|none"), "未声明能力不得注入字段"),
         other => panic!("应渲染：{other:?}"),
     }
-    let snapshot = TileSnapshot { host_time: Some("12:34:56".to_string()), media: Some(serde_json::json!({ "title": "歌名", "playing": true })) };
+    let snapshot = TileSnapshot { host_time_unix_millis: Some(1_700_000_000_000), media: Some(serde_json::json!({ "title": "歌名", "playing": true })) };
     let request = TileRequest::new("tile-1", "snap").with_snapshot(snapshot);
     let declared = render_tile(SNAPSHOT, "snap.js", DEFAULT_ENTRY, &request).expect("应成功");
     match &declared
     {
-        TileRender::Tree { tree, .. } => assert_eq!(tree.text.as_deref(), Some("12:34:56|歌名/true"), "快照应可被插件读取"),
+        TileRender::Tree { tree, .. } => assert_eq!(tree.text.as_deref(), Some("1700000000000|歌名/true"), "快照应可被插件读取"),
         other => panic!("应渲染：{other:?}"),
     }
 }

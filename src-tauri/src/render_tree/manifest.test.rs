@@ -1,5 +1,6 @@
 //! `render_tree::manifest` 单测：三显示位声明、旧入口兼容、路径越界与非法声明。
 
+use crate::contracts::ComponentCapability;
 use super::manifest::{ManifestMode, ManifestWarning, PluginManifest};
 use super::slot::DisplaySlot;
 
@@ -143,4 +144,19 @@ fn accepts_bom_and_dot_prefix()
 {
     let manifest = PluginManifest::parse("\u{feff}[plugin]\nentry = ./index.js\n").expect("应解析成功");
     assert_eq!(manifest.entry_for(DisplaySlot::Tile), Some("./index.js"));
+}
+
+/// 能力声明与页面路径同一份解析规则：合法名字进集合，未知与重复让整份清单失败并带行号。
+#[test]
+fn parses_required_capabilities_with_page_path_rules()
+{
+    let declared = PluginManifest::parse("[plugin]\nid = plugin.demo\nrequired_capabilities = read-host-time, read-current-media\n\n[entries]\ntile = tile/main.js\n").expect("应通过");
+    assert_eq!(declared.required_capabilities, vec![ComponentCapability::ReadHostTime, ComponentCapability::ReadCurrentMedia], "按声明顺序保留");
+    let none = PluginManifest::parse("[plugin]\nid = plugin.demo\n\n[entries]\ntile = tile/main.js\n").expect("缺省应通过");
+    assert!(none.required_capabilities.is_empty(), "未声明能力时为空集合");
+    let unknown = PluginManifest::parse("[plugin]\nid = plugin.demo\nrequired_capabilities = fly-to-moon\n\n[entries]\ntile = tile/main.js\n").expect_err("未知能力必须拒绝");
+    assert_eq!(unknown.line, 3, "错误要指向声明那一行");
+    assert!(unknown.detail.contains("fly-to-moon"), "错误要带能力名：{unknown}");
+    let duplicate = PluginManifest::parse("[plugin]\nid = plugin.demo\nrequired_capabilities = read-host-time, read-host-time\n\n[entries]\ntile = tile/main.js\n").expect_err("重复能力必须拒绝");
+    assert!(duplicate.detail.contains("重复"), "{duplicate}");
 }

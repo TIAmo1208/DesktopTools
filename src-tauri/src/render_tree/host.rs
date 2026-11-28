@@ -42,8 +42,8 @@ impl TileEvent
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TileSnapshot
 {
-    /// `read-host-time`：本轮宿主时间（格式由调用方决定，宿主只透传）。
-    pub host_time: Option<String>,
+    /// `read-host-time`：本轮宿主时间，形状与能力通道一致（`{ unixMillis }`）。
+    pub host_time_unix_millis: Option<i64>,
     /// `read-current-media`：本轮媒体快照（形状按插件运行时既有返回值裁剪）。
     pub media: Option<serde_json::Value>,
 }
@@ -132,9 +132,10 @@ pub(crate) fn entry_input<'js>(ctx: &Ctx<'js>, request: &TileRequest) -> Result<
     }
     input.set("events", events).map_err(|error| describe_js_error(ctx, error))?;
     // 只读能力快照：未声明就不建字段（插件侧是 undefined），不注入空值。
-    if let Some(host_time) = &request.snapshot.host_time
+    if let Some(unix_millis) = request.snapshot.host_time_unix_millis
     {
-        input.set("hostTime", host_time.as_str()).map_err(|error| describe_js_error(ctx, error))?;
+        // 与页面能力（`read-host-time`）同一形状：对象只有 `unixMillis`。
+        input.set("hostTime", json_value(ctx, &serde_json::json!({ "unixMillis": unix_millis }))?).map_err(|error| describe_js_error(ctx, error))?;
     }
     if let Some(media) = &request.snapshot.media
     {
