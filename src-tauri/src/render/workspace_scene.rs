@@ -156,6 +156,18 @@ fn local_rect(bounds: WorkspaceRect, geometry: HostGeometry, collapsed: Option<f
 }
 
 /// 同一位置上的多个格子按持久层级绘制。组件无持久层级，使用快照顺序。
+/// 格子内容盒：外壳内边距 10、标题轨道下 6、底部 6（绘制与插件帧装配共用）。
+pub(super) fn content_area(r: Rect, header: f32) -> Rect { Rect::new(r.x + 10., r.y + header + 6., (r.width - 20.).max(0.), (r.height - header - 12.).max(0.)) }
+
+/// 组件实例的内容盒：与 [`scene_blocks`] 用同一套外壳几何，供装配插件帧用。
+pub(super) fn component_content_box(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, instance_id: &str) -> Option<Rect>
+{
+    let c = s.components.iter().find(|c| c.instance_id == instance_id && c.projection_monitor_id.as_deref().unwrap_or(&c.monitor_id) == id)?;
+    let a = s.tile_appearances.get(&format!("component:{}", c.instance_id));
+    let (r, header) = shell_rects(c.projection_monitor_id.as_ref().and(c.projection_bounds).unwrap_or(c.bounds), g, a, a.is_some_and(|a| a.collapsed), if c.component_id == "official.collect-box" { 56. } else { HEADER });
+    Some(content_area(r, header))
+}
+
 /// 组件标题与可见性：绘制与命中共用一份规则，避免两处漂移。
 fn component_view(p: &ApplicationPreferences, component_id: &str) -> Option<(String, bool)>
 {
@@ -179,6 +191,12 @@ fn shell_rects(bounds: WorkspaceRect, g: HostGeometry, appearance: Option<&TileA
 }
 
 pub(super) fn draw_snapshot(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry) -> DrawList { draw_with_content(s, p, id, g, None, None) }
+/// 带插件帧的绘制：帧集合由装配方准备，绘制只读。
+pub(super) fn draw_snapshot_with_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>) -> DrawList
+{
+    draw_with_content_with_plugins(s, p, id, g, None, thumbs, plugins)
+}
+
 /// 带取图来源的绘制：真实项目图标/缩略图由 [`Thumbs`] 只读缓存提供，未就绪先画占位。
 pub(super) fn draw_snapshot_with(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, thumbs: &Thumbs) -> DrawList { draw_with_content(s, p, id, g, None, Some(thumbs)) }
 /// 绘制与命中共用的块：`order` 只在 [`scene_blocks`] 里算一次，绘制顺序与命中优先级都来自它。
@@ -302,7 +320,7 @@ pub(super) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
         // 插件格子优先：已经渲染好的帧按内容盒平移进格子；没有帧才回落到内置内容。
         if let Some(frame) = plugins.and_then(|tiles| tiles.get(&c.instance_id))
         {
-            let area = Rect::new(r.x + 10., r.y + header + 6., (r.width - 20.).max(0.), (r.height - header - 12.).max(0.));
+            let area = content_area(r, header);
             if area.width > 0. && area.height > 0.
             {
                 l.push(DrawCommand::PushClip { rect: area });
@@ -348,7 +366,13 @@ pub(super) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
 /// 普通绘制（无焦点态）：把块按绘制顺序拼成一条指令列表。
 pub(super) fn draw_with_content(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&super::content::Content>, thumbs: Option<&Thumbs>) -> DrawList
 {
-    join(scene_blocks(s, p, id, g, content, thumbs, None, None))
+    draw_with_content_with_plugins(s, p, id, g, content, thumbs, None)
+}
+
+/// 内容 + 图标 + 插件帧三者的公共出口。
+pub(super) fn draw_with_content_with_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&super::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>) -> DrawList
+{
+    join(scene_blocks(s, p, id, g, content, thumbs, plugins, None))
 }
 
 /// 把块的指令按顺序拼起来。
@@ -579,6 +603,22 @@ mod tests
         }).expect("列表名称");
         assert!((name.x - (icon.right() + 8.0)).abs() < 0.001, "名称在图标右侧 8 DIP：{name:?}");
         assert_eq!(list.commands().iter().filter(|command| matches!(command, DrawCommand::Text { .. })).count(), 1, "列表不画阴影");
+    }
+
+    /// 装配插件帧用的内容盒与绘制用的内容盒是同一套几何。
+    #[test]
+    fn component_content_box_matches_drawn_area()
+    {
+        let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [],
+            "components": [{ "instanceId": "c1", "componentId": "plugin.demo", "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 200.0, "height": 120.0 }, "stateVersion": 1, "state": {} }]
+        })).unwrap();
+        let p = ApplicationPreferences::default();
+        let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
+        let box1 = component_content_box(&scene, &p, "A", g, "c1").expect("应有内容盒");
+        assert_eq!(box1, Rect::new(10.0, 34.0, 180.0, 80.0), "内容盒 = 内边距 10 / 标题 28 + 6 / 底部 6");
+        assert!(component_content_box(&scene, &p, "B", g, "c1").is_none(), "其它屏不应给出内容盒");
+        assert!(component_content_box(&scene, &p, "A", g, "missing").is_none(), "未知实例不应给出内容盒");
     }
 
     /// 插件格子：已渲染帧按内容盒平移进格子，优先于内置内容。
