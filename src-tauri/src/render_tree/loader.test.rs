@@ -318,7 +318,7 @@ fn render_passes_events_and_snapshot()
 {
     let fixture = Fixture::new("snapshot");
     fixture.write("tile/main.js", "export default function render(input) { const clock = input.hostTime ? String(input.hostTime.unixMillis) : 'none'; const media = input.media ? 'media' : 'no-media'; const actions = (input.events ?? []).map((event) => event.action).join(','); return { type: 'text', text: clock + '|' + media + '|' + actions }; }\n");
-    let snapshot = TileSnapshot { host_time_unix_millis: Some(1_700_000_000_000), media: Some(serde_json::json!({ "title": "歌名" })) };
+    let snapshot = TileSnapshot { host_time_unix_millis: Some(1_700_000_000_000), media: Some(serde_json::json!({ "title": "歌名" })), plugin: None };
     let request = TileRequest::new("tile-1", "status").with_events(vec![TileEvent::new("refresh")]).with_snapshot(snapshot.clone());
     // 声明了能力：快照与事件都送达。
     let declared = fixture.open(TILE_WITH_CAPS).expect("清单应通过");
