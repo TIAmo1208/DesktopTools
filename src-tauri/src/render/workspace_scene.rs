@@ -129,6 +129,98 @@ pub(super) fn read_scene_from(dir: &Path) -> Result<(WorkspaceSnapshot, Applicat
     Ok((scene, settings))
 }
 
+/// 装配全部显示器的插件帧：插件根 → 会话 → 按内容盒渲染。
+///
+/// 任何一步失败只记日志，不中断诊断：插件目录不存在、清单不合法、会话打开失败、单个实例渲染失败都各自降级。
+fn assemble_plugin_frames(s: &WorkspaceSnapshot, p: &ApplicationPreferences) -> std::collections::HashMap<String, crate::render_tree::PluginTiles>
+{
+    use crate::render_tree::{PluginManifest, PluginSession, PluginTiles, TileInstance, TokenPalette, render_frames};
+    let mut by_monitor: std::collections::HashMap<String, PluginTiles> = std::collections::HashMap::new();
+    let Ok(dir) = config_dir()
+    else
+    {
+        return by_monitor;
+    };
+    let Ok(root) = crate::preferences::resolve_plugin_directory(&p.plugin_directory, &dir)
+    else
+    {
+        crate::log_warn!("原生插件装配：插件目录不可用，跳过插件内容");
+        return by_monitor;
+    };
+    let mut sessions: Vec<PluginSession> = Vec::new(); // 已打开的插件会话。
+    for entry in std::fs::read_dir(&root).into_iter().flatten().flatten()
+    {
+        let folder = entry.path();
+        if !folder.is_dir()
+        {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(folder.join("manifest.ini"))
+        else
+        {
+            continue; // 没有清单的目录不是插件。
+        };
+        let Ok(manifest) = PluginManifest::parse(&text)
+        else
+        {
+            crate::log_warn!("原生插件装配：清单不合法，目录={}", folder.display());
+            continue;
+        };
+        if manifest.plugin_id.is_none()
+        {
+            continue;
+        }
+        match PluginSession::open(&folder, "manifest.ini", &text)
+        {
+            Ok(session) => sessions.push(session),
+            Err(error) => crate::log_warn!("原生插件装配：会话打开失败，目录={}，原因={error}", folder.display()),
+        }
+    }
+    if sessions.is_empty()
+    {
+        return by_monitor;
+    }
+    let palette = if p.desktop_appearance.theme == ApplicationTheme::Light { TokenPalette::light() } else { TokenPalette::dark() };
+    let Ok(monitors) = crate::platform::windows::enumerate_desktop_monitors()
+    else
+    {
+        return by_monitor;
+    };
+    for monitor in &monitors
+    {
+        let geometry = monitor_geometry(monitor);
+        let mut instances: Vec<TileInstance<'_>> = Vec::new(); // 本屏待渲染实例。
+        for component in &s.components
+        {
+            let Some(session) = sessions.iter().find(|session| session.manifest().plugin_id.as_deref() == Some(component.component_id.as_str()))
+            else
+            {
+                continue; // 内置组件或未安装的插件。
+            };
+            let Some(bounds) = component_content_box(s, p, &monitor.id, geometry, &component.instance_id)
+            else
+            {
+                continue;
+            };
+            instances.push(TileInstance { instance_id: &component.instance_id, tile_type: "tile", session, capabilities: &session.manifest().required_capabilities, bounds: crate::render_tree::draw::Rect::new(bounds.x, bounds.y, bounds.width, bounds.height) });
+        }
+        if instances.is_empty()
+        {
+            continue;
+        }
+        let batch = render_frames(&instances, &palette);
+        for (instance, reason) in &batch.failures
+        {
+            crate::log_warn!("原生插件装配：实例渲染失败，实例={instance}，原因={reason}");
+        }
+        if !batch.tiles.is_empty()
+        {
+            by_monitor.insert(monitor.id.clone(), batch.tiles);
+        }
+    }
+    by_monitor
+}
+
 /// 限时诊断与常驻原生宿主使用同一只读快照投影。
 pub fn run_workspace() -> Result<DemoReport>
 {
@@ -140,10 +232,25 @@ pub fn run_workspace() -> Result<DemoReport>
     };
     // 取图在既有 Shell 图像 STA 上完成：首帧先画占位，结果落定后由宿主等事件重绘（不轮询）。
     let thumbs = Thumbs::start(facts).map_err(fail)?;
-    let report = run_scene(Duration::from_secs(8), |geometry, monitor, _, _| draw_snapshot_with(&scene, &settings, &monitor.id, geometry, &thumbs), Some(&thumbs));
+    // 插件帧在进绘制前装配一次；绘制只读，不在帧里重复求值插件。
+    let frames = assemble_plugin_frames(&scene, &settings);
+    let plugin_instances: usize = frames.values().map(|tiles| tiles.len()).sum();
+    let report = run_scene(
+        Duration::from_secs(8),
+        |geometry, monitor, _, _| draw_snapshot_with_plugins(&scene, &settings, &monitor.id, geometry, Some(&thumbs), frames.get(&monitor.id)),
+        Some(&thumbs),
+    );
+    eprintln!("原生工作区插件帧：屏数={} 实例数={plugin_instances}", frames.len());
     let stats = thumbs.stats();
     eprintln!("原生工作区取图：命中={} 未命中={} 排队={} 落定={}", stats.hits, stats.misses, stats.requested, stats.settled);
     report
+}
+
+/// 显示器工作区几何（与 [`crate::render::host::run_scene`] 同一套换算）。
+fn monitor_geometry(monitor: &crate::contracts::DesktopHostMonitor) -> HostGeometry
+{
+    let work = super::geometry::PixelRect::new(monitor.work_x, monitor.work_y, monitor.work_x + monitor.work_width as i32, monitor.work_y + monitor.work_height as i32);
+    HostGeometry::for_work_area(work, super::geometry::DpiScale::new(monitor.dpi))
 }
 
 /// 源矩形是工作区局部 DIP，不加全局显示器偏移；超宽高先缩到工作区，再将边缘移回。
