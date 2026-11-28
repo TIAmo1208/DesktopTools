@@ -149,6 +149,8 @@ pub struct PaintOutcome
 pub struct HostReport
 {
     pub monitor: String,
+    /// 显示器稳定设备接口路径（序号之外的身份来源，用于 #17 迁移评估）。
+    pub device: String,
     pub primary: bool,
     pub work_area: String,
     pub surface: String,
@@ -604,7 +606,7 @@ pub(super) fn run_scene(hold: Duration, scene: impl Fn(HostGeometry, &crate::con
         host.publish(geometry, surface, &devices)?;
         let paint_ms = paint_started.elapsed().as_secs_f64() * 1000.0;
         let (width, height) = geometry.surface_size();
-        reports.push(HostReport { monitor: monitor.name.clone(), primary: monitor.primary, work_area: format!("{}x{}+{}+{}", work_area.width(), work_area.height(), work_area.left, work_area.top), surface: format!("{width}x{height}"), dpi: monitor.dpi, scale: monitor.scale_factor, create_ms, paint_ms, surface_path: "BeginDraw(IDXGISurface)+CreateBitmapFromDxgiSurface".to_string(), first_offset: format!("({},{})", outcome.offset.x, outcome.offset.y), first_full_update: outcome.full });
+        reports.push(HostReport { monitor: monitor.name.clone(), device: crate::platform::windows::monitor_stable_id(&monitor.id), primary: monitor.primary, work_area: format!("{}x{}+{}+{}", work_area.width(), work_area.height(), work_area.left, work_area.top), surface: format!("{width}x{height}"), dpi: monitor.dpi, scale: monitor.scale_factor, create_ms, paint_ms, surface_path: "BeginDraw(IDXGISurface)+CreateBitmapFromDxgiSurface".to_string(), first_offset: format!("({},{})", outcome.offset.x, outcome.offset.y), first_full_update: outcome.full });
         hosts.push(host);
     }
     let create_total_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -739,7 +741,7 @@ pub(super) fn run_scene_steps(mut frame: impl FnMut(usize, HostGeometry, &crate:
         host.publish(geometry, surface, &devices)?;
         let paint_ms = paint_started.elapsed().as_secs_f64() * 1000.0;
         let (width, height) = geometry.surface_size();
-        reports.push(HostReport { monitor: monitor.name.clone(), primary: monitor.primary, work_area: format!("{}x{}+{}+{}", work_area.width(), work_area.height(), work_area.left, work_area.top), surface: format!("{width}x{height}"), dpi: monitor.dpi, scale: monitor.scale_factor, create_ms, paint_ms, surface_path: "BeginDraw(IDXGISurface)+CreateBitmapFromDxgiSurface".to_string(), first_offset: format!("({},{})", outcome.offset.x, outcome.offset.y), first_full_update: outcome.full });
+        reports.push(HostReport { monitor: monitor.name.clone(), device: crate::platform::windows::monitor_stable_id(&monitor.id), primary: monitor.primary, work_area: format!("{}x{}+{}+{}", work_area.width(), work_area.height(), work_area.left, work_area.top), surface: format!("{width}x{height}"), dpi: monitor.dpi, scale: monitor.scale_factor, create_ms, paint_ms, surface_path: "BeginDraw(IDXGISurface)+CreateBitmapFromDxgiSurface".to_string(), first_offset: format!("({},{})", outcome.offset.x, outcome.offset.y), first_full_update: outcome.full });
         hosts.push(host);
     }
     let create_total_ms = started.elapsed().as_secs_f64() * 1000.0;

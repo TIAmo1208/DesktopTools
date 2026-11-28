@@ -66,3 +66,47 @@ fn plugin_message_event_uses_the_true_delivery_path()
     assert!(!script.contains(r#"always = eventName === "island-plugin-message""#), "插件消息不应绕过暂停策略");
     assert!(!script.contains("dsh_get_status"), "原生 DSH 事件已随领域删除");
 }
+
+/// 稳定身份的优先级：设备接口路径优先，其次 EDID 厂商/型号 + 连接器；两者都没有时不编造。
+#[test]
+fn stable_monitor_id_prefers_device_path_then_edid()
+{
+    let path = r"\\?\DISPLAY#DELA1B2#5&2b3c4d5e&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+    let from_path = super::stable_monitor_id(path, 0x674d, 0x2725, 4).expect("有设备路径时应有身份");
+    assert_eq!(from_path, format!("dev:{path}"), "设备接口路径优先于 EDID");
+    let from_edid = super::stable_monitor_id("", 0x674d, 0x2725, 4).expect("只有 EDID 时也应有身份");
+    assert_eq!(from_edid, "edid:674d:2725:4", "EDID 身份带厂商、型号与连接器");
+    assert!(super::stable_monitor_id("", 0, 0, 4).is_none(), "既无设备路径也无 EDID 时必须返回 None");
+    // 同型号两台屏靠连接器区分。
+    assert_ne!(super::stable_monitor_id("", 0x674d, 0x2725, 4), super::stable_monitor_id("", 0x674d, 0x2725, 9));
+}
+
+/// 设备接口路径必须是 `\\?\` 前缀 + 分段 + 接口类 GUID；序号与截断值一律拒绝。
+#[test]
+fn device_interface_path_is_validated()
+{
+    let stable = r"\\?\DISPLAY#DELA1B2#5&2b3c4d5e&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+    assert_eq!(super::normalize_device_interface(stable).as_deref(), Some(stable), "合法设备接口路径应原样保留");
+    for value in [r"\\.\DISPLAY1", "", r"\\?\DISPLAY#DELA1B2#5&2b3c4d5e&0&UID4352", r"\\?\DISPLAY#DELA1B2#5&2b3c4d5e&0&UID4352#{e6f07b5f"]
+    {
+        assert!(super::normalize_device_interface(value).is_none(), "应拒绝：{value}");
+    }
+}
+
+/// 真实活动路径：每台显示器要么有稳定身份，要么明确为空（认不出），且身份互不重复。
+#[test]
+fn enumerated_monitors_expose_unique_stable_ids()
+{
+    let monitors = super::enumerate_desktop_monitors().expect("本机应能枚举显示器");
+    let mut seen = std::collections::HashSet::new();
+    for monitor in &monitors
+    {
+        let stable = super::monitor_stable_id(&monitor.id);
+        if stable.is_empty()
+        {
+            continue; // 没有 EDID 的虚拟屏可能认不出，不强行编造身份。
+        }
+        assert!(stable.starts_with("dev:") || stable.starts_with("edid:"), "身份格式不对：{stable}");
+        assert!(seen.insert(stable.clone()), "两台显示器拿到同一个稳定身份：{stable}");
+    }
+}

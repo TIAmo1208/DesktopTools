@@ -1003,6 +1003,100 @@ pub fn enumerate_desktop_monitors() -> Result<Vec<DesktopHostMonitor>, String>
     Ok(monitors)
 }
 
+/// 显示器稳定身份：优先设备接口路径，其次 EDID 厂商/型号 + 连接器序号。
+///
+/// 序号（`\\.\DISPLAY1`）会随拔插、缩放、换口变化；本函数读当前活动显示路径（`QueryDisplayConfig`）
+/// 给出的身份：同一块屏接同一个口时保持不变。**已知上限**：换到另一个口会变（连接器序号进身份），
+/// 需要跨口认领时再补 EDID 序列号。
+pub fn monitor_stable_id(display: &str) -> String { monitor_stable_ids().get(display).cloned().unwrap_or_default() }
+
+/// 当前全部活动显示路径的稳定身份表：GDI 设备名（`\\.\DISPLAYn`）→ 稳定身份。
+pub fn monitor_stable_ids() -> HashMap<String, String>
+{
+    use windows::Win32::Devices::Display::{
+        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+        DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+    };
+    let mut ids = HashMap::new(); // 只读查询结果。
+    let mut path_count = 0u32; // 活动路径数量。
+    let mut mode_count = 0u32; // 模式数组数量（本函数不使用）。
+    if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count) }.0 != 0 || path_count == 0
+    {
+        return ids;
+    }
+    let mut paths = vec![unsafe { std::mem::zeroed::<windows::Win32::Devices::Display::DISPLAYCONFIG_PATH_INFO>() }; path_count as usize]; // 活动路径。
+    let mut modes = vec![unsafe { std::mem::zeroed::<windows::Win32::Devices::Display::DISPLAYCONFIG_MODE_INFO>() }; mode_count.max(1) as usize]; // 模式数组占位。
+    if unsafe { QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut path_count, paths.as_mut_ptr(), &mut mode_count, modes.as_mut_ptr(), None) }.0 != 0
+    {
+        return ids;
+    }
+    for path in paths.iter().take(path_count as usize)
+    {
+        let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default(); // 路径的 GDI 设备名。
+        source.header = DISPLAYCONFIG_DEVICE_INFO_HEADER { r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32, adapterId: path.sourceInfo.adapterId, id: path.sourceInfo.id };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } != 0
+        {
+            continue;
+        }
+        let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME::default(); // 路径的显示器身份（EDID 与设备路径）。
+        target.header = DISPLAYCONFIG_DEVICE_INFO_HEADER { r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, size: std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32, adapterId: path.targetInfo.adapterId, id: path.targetInfo.id };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut target.header) } != 0
+        {
+            continue;
+        }
+        let device_path = utf16_string(&target.monitorDevicePath); // 有 EDID 的显示器才会给出设备接口路径。
+        let Some(stable) = stable_monitor_id(&device_path, target.edidManufactureId, target.edidProductCodeId, target.connectorInstance)
+        else
+        {
+            continue; // 既没有设备路径也没有 EDID：不编造身份，保持失败关闭。
+        };
+        ids.insert(utf16_string(&source.viewGdiDeviceName), stable);
+    }
+    ids
+}
+
+/// 校验并规范化设备接口路径：必须是 `\\?\` 前缀、含 `#` 分段、以 `{GUID}` 结尾。
+///
+/// 序号形式（`\\.\DISPLAY1`）、空串与截断值一律拒绝，避免把不稳定的序号当稳定身份。
+pub fn normalize_device_interface(raw: &str) -> Option<String>
+{
+    let value = raw.trim();
+    if !value.starts_with(r"\\?\") || !value.ends_with('}') || value.matches('#').count() < 3
+    {
+        return None;
+    }
+    // 末段必须是 `{...}` 形式的接口类 GUID。
+    let class = value.rsplit('#').next().unwrap_or_default();
+    if !class.starts_with('{') || class.len() < 8
+    {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+/// 稳定身份的优先级：设备接口路径（含实例路径）> EDID 厂商/型号 + 连接器序号。
+///
+/// 同型号两台屏靠连接器序号区分；两者都拿不到时返回 `None`，调用方按「认不出」处理。
+pub fn stable_monitor_id(device_path: &str, manufacturer: u16, product: u16, connector: u32) -> Option<String>
+{
+    if let Some(path) = normalize_device_interface(device_path)
+    {
+        return Some(format!("dev:{path}"));
+    }
+    if manufacturer != 0 || product != 0
+    {
+        return Some(format!("edid:{manufacturer:04x}:{product:04x}:{connector}"));
+    }
+    None
+}
+
+/// 定长 UTF-16 缓冲区转字符串（截到第一个 0）。
+fn utf16_string(buffer: &[u16]) -> String
+{
+    let length = buffer.iter().position(|value| *value == 0).unwrap_or(buffer.len());
+    String::from_utf16_lossy(&buffer[..length])
+}
+
 /// 返回包含指定虚拟桌面物理坐标的显示器稳定身份。
 fn monitor_id_at_point(monitors: &[DesktopHostMonitor], point: POINT) -> Option<&str>
 {
