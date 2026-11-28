@@ -150,6 +150,7 @@ fn assemble_plugin_frames(s: &WorkspaceSnapshot, p: &ApplicationPreferences) -> 
         return by_monitor;
     };
     eprintln!("原生插件装配：插件根={}", root.display());
+    eprintln!("原生插件装配：场景组件数={}", s.components.len());
     let mut sessions: Vec<PluginSession> = Vec::new(); // 已打开的插件会话。
     for entry in std::fs::read_dir(&root).into_iter().flatten().flatten()
     {
@@ -218,7 +219,7 @@ fn assemble_plugin_frames(s: &WorkspaceSnapshot, p: &ApplicationPreferences) -> 
         let batch = render_frames(&instances, &palette);
         for (instance, reason) in &batch.failures
         {
-            crate::log_warn!("原生插件装配：实例渲染失败，实例={instance}，原因={reason}");
+            eprintln!("原生插件装配：实例渲染失败，实例={instance}，原因={reason}");
         }
         if !batch.tiles.is_empty()
         {
