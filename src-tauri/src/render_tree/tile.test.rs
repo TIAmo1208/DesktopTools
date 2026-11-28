@@ -134,3 +134,21 @@ fn snapshot_follows_declared_capabilities()
     let other = super::tile::snapshot_for(&[ComponentCapability::LoopbackChannel]);
     assert!(other.host_time_unix_millis.is_none() && other.media.is_none(), "其它能力不产生只读快照");
 }
+
+/// 一步到位：按能力生成快照、注入事件，再渲染成帧（插件读到真实宿主时间）。
+#[test]
+fn render_instance_feeds_snapshot_and_events()
+{
+    use crate::contracts::ComponentCapability;
+    let fixture = Fixture::new("instance");
+    let session = fixture.open(&[("tile/main.js", BUTTON_TILE)], MANIFEST);
+    let frame = super::tile::render_tile_instance(&session, &[ComponentCapability::ReadHostTime], "tile-1", "dsh", &[], Rect::new(0.0, 0.0, 396.0, 300.0), &TokenPalette::dark()).expect("应渲染成功");
+    assert!(!frame.is_rejected());
+    let text = frame.draw.commands().iter().find_map(|command| match command {
+        crate::render::draw::DrawCommand::Text { text, .. } => Some(text.clone()),
+        _ => None,
+    }).unwrap_or_default();
+    assert!(text.contains("待决 "), "应画出待决行：{text}");
+    assert!(!text.contains("待决 0"), "宿主时间应注入而不是零：{text}");
+    assert_eq!(frame.actions.len(), 1, "命中区仍随帧产出");
+}

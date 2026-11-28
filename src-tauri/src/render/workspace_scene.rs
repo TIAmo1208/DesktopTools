@@ -5,6 +5,7 @@ use super::{
     host::{DemoReport, run_scene},
     thumbs::Thumbs,
 };
+use crate::render_tree::tile::PluginTiles;
 use crate::{
     contracts::{
         FenceLayoutMode, TileAppearance, TileTitleMode, WorkspaceRect, WorkspaceSnapshot,
@@ -202,7 +203,7 @@ const TILE_Z_BASE: i32 = 1000;
 /// 唯一排序点：`(z, priority)` 稳定升序。绘制按这个 Vec 顺序拼指令，命中按它的**逆序**查找，
 /// 所以「谁画在上面」与「谁先被点到」永远一致（同层门户在组件之后画 ⇒ 门户先命中）。
 /// 焦点块整体移到末尾：内容与边框一起上移，命中也随之最先命中焦点块。
-pub(super) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&super::content::Content>, thumbs: Option<&Thumbs>, focus: Option<&str>) -> Vec<Block>
+pub(super) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&super::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>) -> Vec<Block>
 {
     use super::input::TargetKind;
     let (fill, edge, text) = if p.desktop_appearance.theme == ApplicationTheme::Light
@@ -298,7 +299,21 @@ pub(super) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
         }
         let a = s.tile_appearances.get(&format!("component:{}", c.instance_id));
         let (mut l, r, header) = shell(c.projection_monitor_id.as_ref().and(c.projection_bounds).unwrap_or(c.bounds), &label, a, a.is_some_and(|a| a.collapsed), if c.component_id == "official.collect-box" { 56. } else { HEADER });
-        if let Some(content) = content
+        // 插件格子优先：已经渲染好的帧按内容盒平移进格子；没有帧才回落到内置内容。
+        if let Some(frame) = plugins.and_then(|tiles| tiles.get(&c.instance_id))
+        {
+            let area = Rect::new(r.x + 10., r.y + header + 6., (r.width - 20.).max(0.), (r.height - header - 12.).max(0.));
+            if area.width > 0. && area.height > 0.
+            {
+                l.push(DrawCommand::PushClip { rect: area });
+                for command in frame.draw.translated(area.x, area.y).commands()
+                {
+                    l.push(command.clone());
+                }
+                l.push(DrawCommand::PopClip);
+            }
+        }
+        else if let Some(content) = content
         {
             content.draw(&mut l, &c.component_id, &c.instance_id, r, header, text);
         }
@@ -333,7 +348,7 @@ pub(super) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
 /// 普通绘制（无焦点态）：把块按绘制顺序拼成一条指令列表。
 pub(super) fn draw_with_content(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&super::content::Content>, thumbs: Option<&Thumbs>) -> DrawList
 {
-    join(scene_blocks(s, p, id, g, content, thumbs, None))
+    join(scene_blocks(s, p, id, g, content, thumbs, None, None))
 }
 
 /// 把块的指令按顺序拼起来。
@@ -359,7 +374,7 @@ pub(super) fn scene_hits(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: 
     let mut entries: Vec<HitEntry> = Vec::new();
     // 背景：整块表面、最低优先级，对应前端 `workspace-background`（priority 1）。
     entries.push(HitEntry::new("workspace-background", TargetKind::Background, viewport, 0., Vec::new(), 1, i32::MIN, Some(viewport)));
-    for block in scene_blocks(s, p, id, g, None, None, focus)
+    for block in scene_blocks(s, p, id, g, None, None, None, focus)
     {
         // 成员与格子的命中范围都要和可见区域（内容框 / 视口）求交，不用未裁剪矩形。
         let members = block
@@ -393,7 +408,7 @@ pub(super) fn intersect(a: Rect, b: Rect) -> Option<Rect>
 /// 带焦点态的场景：同一个块的列表，焦点块已经整体排到最后（内容 + 边框一起上移）。
 pub(super) fn draw_with_focus(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>) -> DrawList
 {
-    let mut blocks = scene_blocks(s, p, id, g, None, None, focus);
+    let mut blocks = scene_blocks(s, p, id, g, None, None, None, focus);
     let accent = super::input::focus_border_color(&p.desktop_appearance.accent_color);
     let radius = p.corner_radius.min(8) as f32;
     if let Some(focus) = focus
@@ -477,7 +492,7 @@ mod tests
         let p = ApplicationPreferences::default();
         let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
 
-        let blocks = scene_blocks(&scene, &p, "A", g, None, None, None);
+        let blocks = scene_blocks(&scene, &p, "A", g, None, None, None, None);
         let block_ids: Vec<&str> = blocks.iter().map(|block| block.id.as_str()).collect();
         assert_eq!(block_ids, vec!["low", "high"]);
         let hits = scene_hits(&scene, &p, "A", g, None);
@@ -486,7 +501,7 @@ mod tests
         assert_eq!(HitScene::new(hits, None).hit(100.0, 100.0).unwrap().id, "high");
 
         // 焦点 low：块整体移到末尾，命中也是 low 最先，重叠区不再点到 high。
-        let focused_blocks = scene_blocks(&scene, &p, "A", g, None, None, Some("low"));
+        let focused_blocks = scene_blocks(&scene, &p, "A", g, None, None, None, Some("low"));
         assert_eq!(focused_blocks.last().map(|block| block.id.as_str()), Some("low"));
         let focused_hits = scene_hits(&scene, &p, "A", g, Some("low"));
         assert_eq!(focused_hits.last().map(|entry| entry.id.as_str()), Some("low"));
@@ -564,6 +579,32 @@ mod tests
         }).expect("列表名称");
         assert!((name.x - (icon.right() + 8.0)).abs() < 0.001, "名称在图标右侧 8 DIP：{name:?}");
         assert_eq!(list.commands().iter().filter(|command| matches!(command, DrawCommand::Text { .. })).count(), 1, "列表不画阴影");
+    }
+
+    /// 插件格子：已渲染帧按内容盒平移进格子，优先于内置内容。
+    #[test]
+    fn plugin_frame_takes_precedence_over_builtin_content()
+    {
+        let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [],
+            "components": [{ "instanceId": "c1", "componentId": "plugin.demo", "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 200.0, "height": 120.0 }, "stateVersion": 1, "state": {} }]
+        })).unwrap();
+        let p = ApplicationPreferences::default();
+        let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
+        let mut tiles = PluginTiles::new();
+        let mut draw = DrawList::new();
+        draw.push(DrawCommand::Text { rect: Rect::new(0., 0., 60., 20.), text: "插件内容".into(), size: 13., weight: 400, color: Color::TRANSPARENT, align: TextAlign::Start, max_lines: 1 });
+        tiles.insert("c1", crate::render_tree::tile::TileFrame { draw, actions: Vec::new(), stats: crate::render_tree::node::TreeStats::default(), rejection: None });
+        let blocks = scene_blocks(&scene, &p, "A", g, None, None, Some(&tiles), None);
+        let block = blocks.iter().find(|block| block.id == "c1").expect("应有组件块");
+        assert!(block.list.validate().is_ok(), "帧内裁剪栈必须配对");
+        let text = block.list.commands().iter().find_map(|command| match command {
+            DrawCommand::Text { rect, text, .. } if text == "插件内容" => Some(*rect),
+            _ => None,
+        }).expect("应平移插件帧内的文本");
+        // 内容盒 = 外壳内边距 10、标题轨道 28、上下 6：文本应落在 (10, 34) 起点。
+        assert!((text.x - 10.0).abs() < 0.01 && (text.y - 34.0).abs() < 0.01, "帧内容应按内容盒平移：{text:?}");
+        assert!(!block.list.commands().iter().any(|command| matches!(command, DrawCommand::Caption { .. })), "有插件帧时不应再画内置内容");
     }
 
     /// 真实缩略图落定后按外框等比绘制，不再画占位。

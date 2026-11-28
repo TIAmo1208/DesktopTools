@@ -4,6 +4,8 @@
 //! 布局只跑一次，绘制与命中同源（与原生工作区同一条规则）；不建窗口、不碰 Direct2D、不决定刷新时机，
 //! 这些由调用方（原生宿主）负责。
 
+use std::collections::HashMap;
+
 use crate::render::draw::DrawList as CommandList;
 use crate::render_tree::adapter::convert;
 use crate::render_tree::draw::Rect;
@@ -51,6 +53,45 @@ pub fn snapshot_for(capabilities: &[crate::contracts::ComponentCapability]) -> T
         snapshot.media = crate::platform::windows::music::snapshot().ok(); // 读取失败保持 None，不注入假快照。
     }
     snapshot
+}
+
+/// 已渲染的插件格子帧，按实例标识索引；宿主在绘制前准备好，绘制线程只读。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PluginTiles(HashMap<String, TileFrame>);
+
+impl PluginTiles
+{
+    /// 空集合。
+    pub fn new() -> Self { Self::default() }
+
+    /// 取某实例的帧。
+    pub fn get(&self, instance_id: &str) -> Option<&TileFrame> { self.0.get(instance_id) }
+
+    /// 记录某实例的帧（后写覆盖，同一实例只保留最新一帧）。
+    pub fn insert(&mut self, instance_id: impl Into<String>, frame: TileFrame) { self.0.insert(instance_id.into(), frame); }
+
+    /// 已渲染的实例数。
+    pub fn len(&self) -> usize { self.0.len() }
+
+    /// 是否为空。
+    pub fn is_empty(&self) -> bool { self.0.is_empty() }
+}
+
+/// 为一个插件实例渲染一帧：按清单能力生成快照 → 组装请求 → 渲染。
+///
+/// 调用方负责持有会话与判定刷新时机；本函数不读偏好、不写盘。
+pub fn render_tile_instance(
+    session: &PluginSession,
+    capabilities: &[crate::contracts::ComponentCapability],
+    instance_id: &str,
+    tile_type: &str,
+    events: &[crate::render_tree::host::TileEvent],
+    bounds: Rect,
+    palette: &TokenPalette,
+) -> Result<TileFrame, RenderTreeError>
+{
+    let request = TileRequest::new(instance_id, tile_type).with_events(events.to_vec()).with_snapshot(snapshot_for(capabilities));
+    render_tile_frame(session, &request, bounds, palette)
 }
 
 /// 渲染一帧：加载结果 → 树（超限用兜底）→ 布局 → 绘制命令 + 命中区。
