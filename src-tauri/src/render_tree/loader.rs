@@ -116,6 +116,10 @@ impl PluginSession
             {
                 effective.snapshot.media = None;
             }
+            if !self.manifest.required_capabilities.contains(&ComponentCapability::LoopbackChannel)
+            {
+                effective.snapshot.plugin = None;
+            }
             let input = entry_input(&ctx, &effective).map_err(|error| RenderTreeError::EntryValue { slot, file: entry.to_string(), detail: error.to_string() })?;
             let value: Value = function.call((input,)).map_err(|error| self.entry_error(&ctx, slot, entry, error))?;
             complete_tile_render(&ctx, value, entry, &request.instance_id).map_err(|error| RenderTreeError::EntryValue { slot, file: entry.to_string(), detail: error.to_string() })

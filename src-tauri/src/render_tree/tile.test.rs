@@ -198,7 +198,9 @@ fn plugin_snapshot_is_injected_as_input_snapshot()
 {
     let fixture = Fixture::new("plugin-snapshot");
     let script = "export default function render(input) { return { type: 'text', text: input.snapshot ? ('状态 ' + input.snapshot.status) : '无快照', tone: '--fence-text' }; }\n";
-    let session = fixture.open(&[("tile/main.js", script)], MANIFEST);
+    // 插件自有快照按 loopback-channel 声明门控，清单必须先声明该能力。
+    const LOOPBACK_MANIFEST: &str = "[plugin]\nid = plugin.demo\nrequired_capabilities = loopback-channel\n\n[entries]\ntile = tile/main.js\n";
+    let session = fixture.open(&[("tile/main.js", script)], LOOPBACK_MANIFEST);
     let request = TileRequest::new("tile-1", "dsh").with_snapshot(super::host::TileSnapshot { host_time_unix_millis: None, media: None, plugin: Some(serde_json::json!({ "status": "已连接" })) });
     let frame = render_tile_frame(&session, &request, Rect::new(0.0, 0.0, 360.0, 280.0), &TokenPalette::dark()).expect("应渲染成功");
     let texts: Vec<&str> = frame.draw.commands().iter().filter_map(|command| match command {
@@ -206,4 +208,21 @@ fn plugin_snapshot_is_injected_as_input_snapshot()
         _ => None,
     }).collect();
     assert!(texts.iter().any(|text| *text == "状态 已连接"), "插件应读到自有快照：{texts:?}");
+}
+
+/// 真实 DSH 树入口消费 \`input.snapshot\`：注入状态后不再显示等待态。
+#[test]
+fn real_dsh_tile_renders_injected_status()
+{
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugin/DSH 接入");
+    let manifest = "[plugin]\nid = plugin.dsh-status\nrequired_capabilities = loopback-channel\n\n[entries]\ntile = tiles/main.js\n";
+    let session = PluginSession::open(&root, "manifest.ini", manifest).expect("会话应打开");
+    let snapshot = super::host::TileSnapshot { host_time_unix_millis: None, media: None, plugin: Some(serde_json::json!({ "status": "已连接 · 3 待决" })) };
+    let frame = render_tile_frame(&session, &TileRequest::new("tile-1", "dsh").with_snapshot(snapshot), Rect::new(0.0, 0.0, 360.0, 280.0), &TokenPalette::dark()).expect("应渲染成功");
+    let texts: Vec<&str> = frame.draw.commands().iter().filter_map(|command| match command {
+        crate::render::draw::DrawCommand::Text { text, .. } => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    assert!(texts.iter().any(|text| *text == "已连接 · 3 待决"), "应画出注入状态：{texts:?}");
+    assert!(!texts.iter().any(|text| text.contains("等待状态注入")), "有快照时不应再显示等待态：{texts:?}");
 }
