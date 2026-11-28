@@ -46,6 +46,10 @@ pub struct TileSnapshot
     pub host_time_unix_millis: Option<i64>,
     /// `read-current-media`：本轮媒体快照（形状按插件运行时既有返回值裁剪）。
     pub media: Option<serde_json::Value>,
+    /// 插件自有的只读数据（如 loopback 拉取的状态），原样注入为 `input.snapshot`。
+    ///
+    /// 形状由插件与宿主装配方约定；未接线时保持 `None`，插件侧是 `undefined`，不得编造。
+    pub plugin: Option<serde_json::Value>,
 }
 
 /// 调用入口函数时传给插件的实例信息。
@@ -140,6 +144,10 @@ pub(crate) fn entry_input<'js>(ctx: &Ctx<'js>, request: &TileRequest) -> Result<
     if let Some(media) = &request.snapshot.media
     {
         input.set("media", json_value(ctx, media)?).map_err(|error| describe_js_error(ctx, error))?;
+    }
+    if let Some(plugin) = &request.snapshot.plugin
+    {
+        input.set("snapshot", json_value(ctx, plugin)?).map_err(|error| describe_js_error(ctx, error))?;
     }
     Ok(input)
 }

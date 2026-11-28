@@ -77,7 +77,7 @@ fn frame_carries_draw_and_shared_geometry_actions()
 {
     let fixture = Fixture::new("frame");
     let session = fixture.open(&[("tile/main.js", BUTTON_TILE)], MANIFEST);
-    let request = TileRequest::new("tile-1", "dsh").with_snapshot(super::host::TileSnapshot { host_time_unix_millis: Some(1_700_000_000_000), media: None });
+    let request = TileRequest::new("tile-1", "dsh").with_snapshot(super::host::TileSnapshot { host_time_unix_millis: Some(1_700_000_000_000), media: None, plugin: None });
     let frame = render_tile_frame(&session, &request, Rect::new(0.0, 0.0, 396.0, 300.0), &TokenPalette::dark()).expect("应渲染成功");
     assert!(!frame.is_rejected(), "普通树不应被拒绝");
     assert!(frame.draw.len() > 0, "应产出绘制命令");
@@ -190,4 +190,20 @@ fn real_dsh_plugin_tile_renders_a_native_frame()
     assert!(texts.iter().any(|text| *text == "DSH 接入"), "应画出标题：{texts:?}");
     assert!(texts.iter().any(|text| text.contains("等待状态注入")), "未接线时应画明确的等待态：{texts:?}");
     assert!(texts.iter().any(|text| *text == "tile-1"), "应带实例标识：{texts:?}");
+}
+
+/// 插件自有数据按 `input.snapshot` 注入；未接线时插件侧读到 undefined。
+#[test]
+fn plugin_snapshot_is_injected_as_input_snapshot()
+{
+    let fixture = Fixture::new("plugin-snapshot");
+    let script = "export default function render(input) { return { type: 'text', text: input.snapshot ? ('状态 ' + input.snapshot.status) : '无快照', tone: '--fence-text' }; }\n";
+    let session = fixture.open(&[("tile/main.js", script)], MANIFEST);
+    let request = TileRequest::new("tile-1", "dsh").with_snapshot(super::host::TileSnapshot { host_time_unix_millis: None, media: None, plugin: Some(serde_json::json!({ "status": "已连接" })) });
+    let frame = render_tile_frame(&session, &request, Rect::new(0.0, 0.0, 360.0, 280.0), &TokenPalette::dark()).expect("应渲染成功");
+    let texts: Vec<&str> = frame.draw.commands().iter().filter_map(|command| match command {
+        crate::render::draw::DrawCommand::Text { text, .. } => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    assert!(texts.iter().any(|text| *text == "状态 已连接"), "插件应读到自有快照：{texts:?}");
 }

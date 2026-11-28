@@ -256,7 +256,7 @@ export default function render(input) {
         TileRender::Tree { tree, .. } => assert_eq!(tree.text.as_deref(), Some("no-time|none"), "未声明能力不得注入字段"),
         other => panic!("应渲染：{other:?}"),
     }
-    let snapshot = TileSnapshot { host_time_unix_millis: Some(1_700_000_000_000), media: Some(serde_json::json!({ "title": "歌名", "playing": true })) };
+    let snapshot = TileSnapshot { host_time_unix_millis: Some(1_700_000_000_000), media: Some(serde_json::json!({ "title": "歌名", "playing": true })), plugin: None };
     let request = TileRequest::new("tile-1", "snap").with_snapshot(snapshot);
     let declared = render_tile(SNAPSHOT, "snap.js", DEFAULT_ENTRY, &request).expect("应成功");
     match &declared
