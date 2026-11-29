@@ -230,7 +230,8 @@ pub fn run_live(fixture: bool) -> Result<Value>
         return Err(fail("有效工作区不足"));
     }
     let crop = Rect::new(if fixture { 0. } else { dpi.px_to_dip(work.width() - w) }, 0., dpi.px_to_dip(w), dpi.px_to_dip(h));
-    let plugins = std::cell::RefCell::new(PluginStage::load(&s, &p, None)); // 插件根取自偏好；诊断不额外指定，失败只降级为空帧。
+    // 自包含模式不读配置定位与插件根（README 的验收边界）；持久布局模式才装配真实插件，失败只降级为空帧。
+    let plugins = std::cell::RefCell::new(if fixture { PluginStage::empty() } else { PluginStage::load(&s, &p, None) });
     let mut scene = Scene { s, p, id: if fixture { "fixture".into() } else { m.id.clone() }, desktop: if fixture { HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, w, h), dpi) } else { desktop }, crop, plugins };
     let mut focus = FocusState::default();
     let mut hits = scene.hits(None);
