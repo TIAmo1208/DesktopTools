@@ -1,0 +1,316 @@
+//! 常驻原生桌面运行器（阶段 5 骨架）。
+//!
+//! 与诊断入口的区别：窗口铺满主屏工作区、常驻消息循环（默认不自动退出）、不画调试底色。
+//! 当前只做「建窗 → 首帧 → 常驻循环」和最小交互（鼠标聚焦、Tab/方向键移动焦点、时钟按秒刷新）；
+//! 菜单、预览、浮岛、通知与真实打开/拖动动作在后续轮次接入，`--native-surface-resident` 不进入默认启动路径。
+//!
+//! 验证用环境变量：`DESKTOP_NATIVE_RESIDENT_MS=<毫秒>` 到期自动退出（缺省常驻，关闭窗口即退出）。
+
+use std::time::{Duration, Instant};
+
+use crate::contracts::settings::ApplicationPreferences;
+use crate::contracts::WorkspaceSnapshot;
+use windows::{
+    Win32::{
+        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
+        Graphics::Gdi::ValidateRect,
+        System::LibraryLoader::GetModuleHandleW,
+        UI::WindowsAndMessaging::*,
+    },
+    core::{Error, Result, w},
+};
+
+use super::{
+    content::Content,
+    geometry::{DpiScale, HostGeometry, PixelRect},
+    host::{Devices, SurfaceHost},
+    input::{FocusAction, FocusState, HitScene},
+    painter::Painter,
+    workspace_scene::{config_dir, draw_with_focus_content_and_plugins, read_scene, scene_hits, PluginStage},
+};
+
+/// 一轮循环最长等待时间：既保证时钟按秒刷新，也让指针移动及时响应。
+const PUMP_MS: u32 = 16;
+
+/// 常驻运行的状态：窗口、场景与统计数据。
+struct Resident
+{
+    hwnd: HWND,
+    s: WorkspaceSnapshot,
+    p: ApplicationPreferences,
+    monitor: String,
+    desktop: HostGeometry,
+    content: Option<Content>,
+    plugins: std::cell::RefCell<PluginStage>,
+    focus: FocusState,
+    hits: HitScene,
+    paints: u64,
+    focus_changes: u64,
+    hover_changes: u64,
+    hovered: Option<String>,
+}
+
+thread_local! {
+    /// 窗口过程只记录输入消息，由常驻循环统一处理（状态都归循环，避免跨线程借用）。
+    static QUEUE: std::cell::RefCell<std::collections::VecDeque<(u32, usize, isize)>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// 窗口过程：只做「记录输入、销毁窗口、校验重绘」，所有绘制与状态在常驻循环里。
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
+{
+    match msg
+    {
+        WM_PAINT =>
+        {
+            unsafe {
+                let _ = ValidateRect(Some(hwnd), None);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_KEYDOWN | WM_MOUSEWHEEL =>
+        {
+            QUEUE.with_borrow_mut(|queue| {
+                if queue.len() < 4096
+                {
+                    queue.push_back((msg, wp.0, lp.0));
+                }
+            });
+            LRESULT(0)
+        }
+        WM_CLOSE =>
+        {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY =>
+        {
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+/// 验证用自动退出时长；未设置（或非法）表示常驻。
+fn resident_limit() -> Option<Duration>
+{
+    std::env::var("DESKTOP_NATIVE_RESIDENT_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .map(Duration::from_millis)
+}
+
+/// 客户端坐标 → 工作区 DIP（窗口铺满工作区，客户区原点就是工作区左上角）。
+fn client_dip(lp: isize, dpi: DpiScale) -> (f32, f32)
+{
+    let x = (lp & 0xFFFF) as i16 as i32;
+    let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+    (dpi.px_to_dip(x), dpi.px_to_dip(y))
+}
+
+/// 常驻运行主屏工作区；返回退出原因与统计（诊断入口用）。
+pub fn run_resident() -> Result<serde_json::Value>
+{
+    let (s, p) = read_scene()?;
+    let monitors = crate::platform::windows::enumerate_desktop_monitors().map_err(|error| Error::new(windows::Win32::Foundation::E_FAIL, error))?;
+    let m = monitors.iter().find(|m| m.primary).cloned().or_else(|| monitors.into_iter().next()).ok_or_else(|| Error::new(windows::Win32::Foundation::E_FAIL, "没有可用显示器"))?;
+    let dpi = DpiScale::new(m.dpi);
+    let work = PixelRect::from_xywh(m.work_x, m.work_y, m.work_width as i32, m.work_height as i32);
+    let desktop = HostGeometry::for_work_area(work, dpi);
+    let plugins = std::cell::RefCell::new(PluginStage::load(&s, &p, None));
+    let content = config_dir().ok().map(|directory| Content::read(&directory, &s, &p));
+    let hits = HitScene::new(scene_hits(&s, &p, &m.id, desktop, None, plugins.borrow().frames_for(&m.id)), None);
+    if hits.focus_candidates().is_empty()
+    {
+        return Err(Error::new(windows::Win32::Foundation::E_FAIL, "主屏工作区没有可聚焦对象；不接管空桌面"));
+    }
+    let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }?.0);
+    let class = w!("DesktopToolsNativeResident");
+    let wc = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, hInstance: instance, lpszClassName: class, lpfnWndProc: Some(proc), hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }?, ..Default::default() };
+    if unsafe { RegisterClassExW(&wc) } == 0
+    {
+        return Err(Error::from_win32());
+    }
+    let devices = Devices::new()?;
+    let mut painter = Painter::new()?;
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+            class,
+            w!("Desktop Tools 原生桌面"),
+            WS_POPUP,
+            work.left,
+            work.top,
+            work.width(),
+            work.height(),
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+    }?;
+    let mut host = SurfaceHost::attach(hwnd, desktop, &devices.composition)?;
+    let mut runtime = Resident { hwnd, s, p, monitor: m.id.clone(), desktop, content, plugins, focus: FocusState::default(), hits, paints: 0, focus_changes: 0, hover_changes: 0, hovered: None };
+    let start = Instant::now();
+    let limit = resident_limit();
+    let mut last_clock = Instant::now();
+    let mut dirty = true;
+    let exit;
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+    }
+    loop
+    {
+        if let Some(limit) = limit
+            && start.elapsed() >= limit
+        {
+            exit = "limit";
+            break;
+        }
+        // 输入先按批处理，避免鼠标移动把重绘 flooding 成一帧一步。
+        let mut batch = Vec::new();
+        QUEUE.with_borrow_mut(|queue| batch.extend(queue.drain(..)));
+        for (msg, wp, lp) in batch
+        {
+            match msg
+            {
+                WM_MOUSEMOVE =>
+                {
+                    let (x, y) = client_dip(lp, dpi);
+                    let hovered = runtime.hits.hit(x, y).map(|hit| hit.id);
+                    if hovered != runtime.hovered
+                    {
+                        runtime.hovered = hovered;
+                        runtime.hover_changes += 1;
+                    }
+                }
+                WM_LBUTTONDOWN =>
+                {
+                    let (x, y) = client_dip(lp, dpi);
+                    let hit = runtime.hits.hit(x, y);
+                    if runtime.focus.apply(FocusAction::Click, &runtime.hits, hit.as_ref()).is_some()
+                    {
+                        runtime.focus_changes += 1;
+                        runtime.hits = HitScene::new(scene_hits(&runtime.s, &runtime.p, &runtime.monitor, runtime.desktop, runtime.focus.focused_id(), runtime.plugins.borrow().frames_for(&runtime.monitor)), runtime.focus.focused_id());
+                        dirty = true;
+                    }
+                }
+                WM_KEYDOWN =>
+                {
+                    let action = match wp as u16
+                    {
+                        0x09 => Some(FocusAction::Next),
+                        0x25 => Some(FocusAction::Left),
+                        0x26 => Some(FocusAction::Up),
+                        0x27 => Some(FocusAction::Right),
+                        0x28 => Some(FocusAction::Down),
+                        _ => None,
+                    };
+                    if let Some(action) = action
+                        && runtime.focus.apply(action, &runtime.hits, None).is_some()
+                    {
+                        runtime.focus_changes += 1;
+                        runtime.hits = HitScene::new(scene_hits(&runtime.s, &runtime.p, &runtime.monitor, runtime.desktop, runtime.focus.focused_id(), runtime.plugins.borrow().frames_for(&runtime.monitor)), runtime.focus.focused_id());
+                        dirty = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        // 时钟按秒刷新：文字变化才重绘，避免每秒空转全量绘制。
+        if last_clock.elapsed() >= Duration::from_secs(1)
+        {
+            last_clock = Instant::now();
+            if let Some(content) = runtime.content.as_ref()
+                && content.update_clock(&runtime.p)
+            {
+                runtime.hits = HitScene::new(scene_hits(&runtime.s, &runtime.p, &runtime.monitor, runtime.desktop, runtime.focus.focused_id(), runtime.plugins.borrow().frames_for(&runtime.monitor)), runtime.focus.focused_id());
+                dirty = true;
+            }
+        }
+        // 泵系统消息：WM_QUIT 由窗口过程在销毁后投递。
+        let mut message = MSG::default();
+        let mut quit = false;
+        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool()
+        {
+            if message.message == WM_QUIT
+            {
+                quit = true;
+                break;
+            }
+            unsafe {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        if quit
+        {
+            exit = "closed";
+            break;
+        }
+        if dirty
+        {
+            let plugins = runtime.plugins.borrow();
+            let list = draw_with_focus_content_and_plugins(&runtime.s, &runtime.p, &runtime.monitor, runtime.desktop, runtime.focus.focused_id(), runtime.content.as_ref(), plugins.frames_for(&runtime.monitor));
+            let (surface, _) = SurfaceHost::prepare(runtime.desktop, &mut painter, &devices, &list).map_err(Error::from)?;
+            host.publish(runtime.desktop, surface, &devices)?;
+            runtime.paints += 1;
+            dirty = false;
+            crate::log_info!("原生常驻：第 {} 帧，焦点={:?}", runtime.paints, runtime.focus.focused_id());
+        }
+        unsafe {
+            let _ = MsgWaitForMultipleObjectsEx(None, PUMP_MS, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        }
+    }
+    unsafe {
+        if IsWindow(Some(runtime.hwnd)).as_bool()
+        {
+            let _ = DestroyWindow(runtime.hwnd);
+        }
+    }
+    Ok(serde_json::json!({
+        "mode": "resident",
+        "monitor": runtime.monitor,
+        "hwnd": runtime.hwnd.0 as usize,
+        "size_px": [work.width(), work.height()],
+        "dpi": m.dpi,
+        "exit_reason": exit,
+        "duration_ms": start.elapsed().as_millis() as u64,
+        "paints": runtime.paints,
+        "focus_changes": runtime.focus_changes,
+        "hover_changes": runtime.hover_changes,
+        "focused": runtime.focus.focused_id(),
+    }))
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+
+    /// 自动退出时长只接受正整数；缺省与非法值都表示常驻。
+    #[test]
+    fn resident_limit_parses_positive_milliseconds()
+    {
+        unsafe { std::env::set_var("DESKTOP_NATIVE_RESIDENT_MS", "1500") };
+        assert_eq!(resident_limit(), Some(Duration::from_millis(1500)));
+        unsafe { std::env::set_var("DESKTOP_NATIVE_RESIDENT_MS", "0") };
+        assert_eq!(resident_limit(), None);
+        unsafe { std::env::set_var("DESKTOP_NATIVE_RESIDENT_MS", "abc") };
+        assert_eq!(resident_limit(), None);
+        unsafe { std::env::remove_var("DESKTOP_NATIVE_RESIDENT_MS") };
+        assert_eq!(resident_limit(), None);
+    }
+
+    /// 客户端坐标换算按 DPI 缩放到 DIP。
+    #[test]
+    fn client_point_scales_to_dip()
+    {
+        let dpi = DpiScale::new(144);
+        let (x, y) = client_dip((300isize) | (200isize << 16), dpi);
+        assert!((x - 200.0).abs() < 0.001 && (y - 133.33333).abs() < 0.001, "按 DPI 缩放：{x},{y}");
+    }
+}

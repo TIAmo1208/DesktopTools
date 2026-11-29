@@ -50,7 +50,6 @@ const MAX_BITMAPS: usize = 512;
 /// 单帧绘制器：持有 DirectWrite 工厂与按需缓存。
 pub struct Painter
 {
-    d2d: ID2D1Factory,                                   // 几何工厂（装饰多边形用），跨帧复用。
     write: IDWriteFactory,                               // 文本工厂，跨帧复用。
     family: String,                                      // 解析后的界面字体族。
     formats: HashMap<(u16, u32, u8), IDWriteTextFormat>, // (字重, 字号×10, 对齐) → 文本格式。
@@ -83,8 +82,7 @@ impl Painter
             }
             None => resolve_ui_family(&write)?,
         };
-        let d2d: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
-        Ok(Self { d2d, write, family, formats: HashMap::new(), brushes: HashMap::new(), bitmaps: HashMap::new(), layers: Vec::new(), tabular: None })
+        Ok(Self { write, family, formats: HashMap::new(), brushes: HashMap::new(), bitmaps: HashMap::new(), layers: Vec::new(), tabular: None })
     }
 
     /// 测量一段文本在给定宽度下按当前字体排版的自然高度（预览排版用；不改变绘制状态）。
@@ -163,6 +161,8 @@ impl Painter
     /// 逐条绘制；错误直接向上抛，收尾由 [`Painter::paint`] 统一负责。
     fn draw(&mut self, target: &ID2D1RenderTarget, list: &DrawList) -> Result<()>
     {
+        // 多边形几何必须创建自与 render target 相同的 D2D 工厂，否则 EndDraw 报 0x88990012。
+        let factory = unsafe { target.GetFactory()? };
         for command in list.commands()
         {
             match command
@@ -203,7 +203,7 @@ impl Painter
                     {
                         continue;
                     }
-                    let poly = polygon(&self.d2d, points)?;
+                    let poly = polygon(&factory, points)?;
                     let brush = self.brush(target, *color)?;
                     unsafe { target.FillGeometry(&poly, &brush, None) };
                 }
@@ -229,7 +229,7 @@ impl Painter
                     let stops = [D2D1_GRADIENT_STOP { position: 0., color: D2D1_COLOR_F { r: from[0], g: from[1], b: from[2], a: from[3] } }, D2D1_GRADIENT_STOP { position: 1., color: D2D1_COLOR_F { r: to[0], g: to[1], b: to[2], a: to[3] } }];
                     let collection = unsafe { target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)? };
                     let brush = unsafe { target.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: start, endPoint: end }, None, &collection)? };
-                    let poly = polygon(&self.d2d, points)?;
+                    let poly = polygon(&factory, points)?;
                     unsafe { target.FillGeometry(&poly, &brush, None) };
                 }
                 DrawCommand::StrokePolygon { points, width, color } =>
@@ -238,7 +238,7 @@ impl Painter
                     {
                         continue;
                     }
-                    let poly = polygon(&self.d2d, points)?;
+                    let poly = polygon(&factory, points)?;
                     let brush = self.brush(target, *color)?;
                     unsafe { target.DrawGeometry(&poly, &brush, *width, None) };
                 }

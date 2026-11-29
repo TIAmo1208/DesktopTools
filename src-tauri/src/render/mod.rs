@@ -9,7 +9,8 @@
 //!
 //! 诊断入口（都不进默认启动路径、跑完自行退出）：
 //! `--native-surface-demo`、`--native-surface-workspace`、`--native-surface-content`、
-//! `--native-content-overflow-example`、`--native-surface-input`（命中与焦点）。
+//! `--native-content-overflow-example`、`--native-surface-input`（命中与焦点）、
+//! `--native-surface-resident`（常驻原生桌面骨架，默认不自动退出）。
 
 mod content;
 pub mod draw;
@@ -18,6 +19,8 @@ pub mod host;
 pub mod input;
 mod live;
 pub use live::run_live;
+mod resident;
+pub use resident::run_resident;
 pub use preview_window::run_preview;
 pub mod island;
 pub mod music_tile;

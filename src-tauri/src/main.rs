@@ -6,10 +6,25 @@ fn main()
     // 诊断入口：只跑原生宿主演示，不进入 Tauri 启动路径；不加该参数时行为完全不变。
     // `--plugin-dir=<路径>` 给工作区诊断显式指定插件根（优先于环境变量与偏好，只影响诊断）。
     let plugin_dir = std::env::args_os().skip(1).find_map(|arg| arg.to_str().and_then(|value| value.strip_prefix("--plugin-dir=").map(std::path::PathBuf::from)));
-    if let Some(mode) = std::env::args_os().skip(1).find(|arg| arg == "--native-surface-demo" || arg == "--native-surface-workspace" || arg == "--native-surface-actions" || arg == "--native-surface-content" || arg == "--native-content-overflow-example" || arg == "--native-surface-input" || arg == "--native-surface-input-live" || arg == "--native-surface-input-fixture" || arg == "--native-surface-menu" || arg == "--native-surface-island" || arg == "--native-surface-music" || arg == "--native-surface-portal" || arg == "--native-surface-preview" || arg == "--native-surface-preview-image")
+    if let Some(mode) = std::env::args_os().skip(1).find(|arg| arg == "--native-surface-demo" || arg == "--native-surface-workspace" || arg == "--native-surface-actions" || arg == "--native-surface-content" || arg == "--native-content-overflow-example" || arg == "--native-surface-input" || arg == "--native-surface-input-live" || arg == "--native-surface-input-fixture" || arg == "--native-surface-menu" || arg == "--native-surface-island" || arg == "--native-surface-music" || arg == "--native-surface-portal" || arg == "--native-surface-preview" || arg == "--native-surface-preview-image" || arg == "--native-surface-resident")
     {
         // 原生窗口的文字用偏好里的界面字体（主题 fontFamily 经偏好生效）；读不到偏好就用系统默认。
         desktop_tools_lib::render::preload_ui_font();
+        // 常驻原生桌面骨架：铺满主屏工作区、常驻消息循环；`DESKTOP_NATIVE_RESIDENT_MS` 仅供验证时自动退出。
+        if mode == "--native-surface-resident"
+        {
+            match desktop_tools_lib::render::run_resident()
+            {
+                Ok(report) => println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default()),
+                Err(error) =>
+                {
+                    eprintln!("原生常驻桌面失败：{error}");
+                    std::process::exit(1);
+                }
+            }
+            std::process::exit(0);
+        }
+
         // 预览窗诊断：Markdown 块或图片首帧 → 独立置顶浮层（不接宿主悬停，只验证窗口与排版）。
         if mode == "--native-surface-preview" || mode == "--native-surface-preview-image"
         {

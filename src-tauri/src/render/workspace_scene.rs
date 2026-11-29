@@ -187,6 +187,11 @@ impl PluginStage
             {
                 continue; // 没有清单的目录不是插件。
             };
+            // 主题是纯数据插件（可以没有 entry/[entries]）：不参与原生渲染树装配，也不按清单不合法记录。
+            if crate::component_runtime::parse_plugin_ini(&text).is_ok_and(|values| values.get("role").is_some_and(|role| role.trim() == "theme"))
+            {
+                continue;
+            }
             let Ok(manifest) = PluginManifest::parse(&text)
             else
             {
