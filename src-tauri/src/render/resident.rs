@@ -91,6 +91,7 @@ struct Shared
     hover_changes: u64,
     opened: u64,
     reloads: u64,
+    app: Option<tauri::AppHandle>, // Tauri 应用句柄：打开收集项编辑窗等需要应用的窗口。
 }
 
 thread_local! {
@@ -377,26 +378,27 @@ pub fn spawn_native_desktop(app: tauri::AppHandle)
         {
             None
         };
-        match run_resident()
+        match run_resident_managed(Some(app.clone()))
         {
             Ok(report) => crate::log_info!("原生桌面：运行结束 {}", report),
             Err(error) => crate::log_warn!("原生桌面：运行失败：{error}"),
         }
         crate::platform::windows::uninitialize_shell_apartment();
-        // 后续编辑窗与命令层直接使用该句柄（目前常驻实现尚未用到）。
-        let _ = app;
     });
 }
 
+/// 诊断入口：不带 Tauri 上下文运行常驻桌面。
+pub fn run_resident() -> Result<serde_json::Value> { run_resident_managed(None) }
+
 /// 外层入口：显示器拓扑/DPI 变化时整组重建（上限 8 次，防止驱动反复抖动时无限重建）。
-pub fn run_resident() -> Result<serde_json::Value>
+fn run_resident_managed(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
 {
     let mut restarts = 0u32;
     loop
     {
         // 上一次实例销毁窗口会投递 WM_QUIT：重建前清掉残留消息，否则新实例一启动就退出。
         drain_thread_messages();
-        let report = run_resident_once()?;
+        let report = run_resident_once(app.clone())?;
         let reason = report.get("exit_reason").and_then(serde_json::Value::as_str).unwrap_or("");
         if reason != "display-change"
         {
@@ -429,7 +431,7 @@ fn drain_thread_messages()
 }
 
 /// 单次常驻运行：枚举显示器、建窗、跑常驻循环，直到退出条件成立。
-fn run_resident_once() -> Result<serde_json::Value>
+fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
 {
     let (s, p) = read_scene()?;
     let monitors = crate::platform::windows::enumerate_desktop_monitors().map_err(|error| Error::new(windows::Win32::Foundation::E_FAIL, error))?;
@@ -508,6 +510,7 @@ fn run_resident_once() -> Result<serde_json::Value>
         hover_changes: 0,
         opened: 0,
         reloads: 0,
+        app,
     };
     for screen in screens.iter_mut()
     {
@@ -813,8 +816,20 @@ fn run_resident_once() -> Result<serde_json::Value>
                 }
                 WM_LBUTTONDBLCLK =>
                 {
-                    // 双击桌面项目/围栏成员：走与页面一致的 Shell 默认动词打开；失败只记日志，不退出常驻。
+                    // 双击收集箱条目：打开编辑窗（需要 Tauri 上下文；诊断入口没有时退回 Shell 打开）。
                     let screen = &screens[index];
+                    if let Some(row) = shared.collect_row_under(screen, (x, y))
+                        && let Some(name) = shared.content.as_ref().and_then(|content| content.collect_name(row).map(str::to_string))
+                        && let Some(app) = shared.app.clone()
+                    {
+                        match crate::commands::collect::execute_open_collect_editor(app, name.clone())
+                        {
+                            Ok(()) => shared.opened += 1,
+                            Err(error) => crate::log_warn!("原生常驻：打开收集项编辑窗失败，条目={name}，原因={error}"),
+                        }
+                        continue;
+                    }
+                    // 双击桌面项目/围栏成员：走与页面一致的 Shell 默认动词打开；失败只记日志，不退出常驻。
                     if let Some(hit) = screen.hits.hit(x, y)
                         && let Some(reference) = open_reference(&hit)
                     {
