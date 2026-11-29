@@ -659,6 +659,42 @@ pub fn run_live(fixture: bool) -> Result<Value>
                 paint(focus.focused_id(), probe && activated_at.is_none())?;
             }
         }
+        if msg.message == WM_LBUTTONDOWN
+        {
+            // 单击任意位置先收起预览（与页面「点击关闭预览」一致）。
+            hover.hide();
+            if let Some(state) = preview.as_mut()
+            {
+                state.hide();
+            }
+            // 天气小时条的翻页按钮：点在可用按钮上翻一页并重绘（滚轮仍可翻页）。
+            if let (Some(point), Some(content)) = (workspace, scene.content.as_ref())
+            {
+                for component in scene.s.components.iter().filter(|component| component.component_id == "official.weather")
+                {
+                    let Some(area) = super::workspace_scene::component_content_box(&scene.s, &scene.p, &scene.id, scene.desktop, &component.instance_id)
+                    else
+                    {
+                        continue;
+                    };
+                    if !area.contains(point[0], point[1])
+                    {
+                        continue;
+                    }
+                    let mode = super::content::weather_mode(area.width, area.height);
+                    if matches!(mode, super::content::WeatherMode::Hourly | super::content::WeatherMode::Full)
+                    {
+                        if let Some(step) = content.weather_hourly_button_at(&component.instance_id, area, (point[0], point[1]))
+                        {
+                            content.step_weather_page(&component.instance_id, area.width, step);
+                            hits = scene.hits(focus.focused_id());
+                            paint(focus.focused_id(), probe && activated_at.is_none())?;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
         let mut plugin_action = None; // 本次点击落到插件声明动作区时回传的动作指针。
         if msg.message == WM_LBUTTONDOWN
         {

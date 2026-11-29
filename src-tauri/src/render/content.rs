@@ -252,6 +252,14 @@ pub(super) struct Content
     scrolls: std::cell::RefCell<HashMap<String, f32>>, // 实例 → 收集箱滚动偏移（DIP，不持久化）。
     weather_pages: std::cell::RefCell<HashMap<String, usize>>, // 实例 → 小时预报页码（不持久化）。
 }
+/// 小时预报标题行的翻页按钮（上一条、下一条）：贴内容盒右侧，各 24×18 DIP。
+pub(super) fn weather_hourly_buttons(area: Rect) -> (Rect, Rect)
+{
+    let next = Rect::new(area.right() - 24., area.y, 24., 18.);
+    let prev = Rect::new(next.x - 24., area.y, 24., 18.);
+    (prev, next)
+}
+
 /// 小时预报分页：可见格数 = (宽 + 8) / 64 取整、夹在 1–12，且不超过总数；页数向上取整。
 pub(super) fn hourly_paging(width: f32, hours: usize) -> (usize, usize)
 {
@@ -262,6 +270,28 @@ pub(super) fn hourly_paging(width: f32, hours: usize) -> (usize, usize)
 
 impl Content
 {
+    /// 小时翻页按钮命中：点在可用按钮上返回步长（-1/1），禁用态与按钮外返回 None。
+    pub(super) fn weather_hourly_button_at(&self, instance: &str, area: Rect, point: (f32, f32)) -> Option<isize>
+    {
+        let hours = self.weather.get(instance).map_or(0, |weather| weather.hours.len());
+        let (_, pages) = hourly_paging(area.width, hours);
+        if pages <= 1
+        {
+            return None;
+        }
+        let page = self.weather_page(instance, area.width);
+        let (prev, next) = weather_hourly_buttons(area);
+        if page + 1 < pages && next.contains(point.0, point.1)
+        {
+            return Some(1);
+        }
+        if page > 0 && prev.contains(point.0, point.1)
+        {
+            return Some(-1);
+        }
+        None
+    }
+
     /// 收集箱内容总高（含间距），用于滚动范围。
     pub(super) fn collect_total_height(&self, area: Rect) -> f32
     {
@@ -486,12 +516,15 @@ fn weather_current(list: &mut DrawList, area: Rect, w: &Weather, color: Color)
 /// 小时预报：每格不少于 56 DIP、间距 8、最多 12 格；只画第一页（原生暂无翻页）。
 fn weather_hourly(list: &mut DrawList, area: Rect, w: &Weather, color: Color, page: usize)
 {
-    // 标题行：左边模块名、右边页码（页面是翻页按钮，原生先用滚轮翻页并显示页码）。
+    // 标题行：左边模块名、右边翻页按钮（与页面同一组，禁用态用次要色）。
     let (visible, pages) = hourly_paging(area.width, w.hours.len());
-    list.push(DrawCommand::Caption { rect: Rect::new(area.x, area.y, area.width * 0.7, 14.), text: "小时预报".into(), size: 12., weight: 400, color, align: TextAlign::Start });
+    list.push(DrawCommand::Caption { rect: Rect::new(area.x, area.y, (area.width - 56.).max(0.), 14.), text: "小时预报".into(), size: 12., weight: 400, color, align: TextAlign::Start });
+    let (prev, next) = weather_hourly_buttons(area);
     if pages > 1
     {
-        list.push(DrawCommand::Caption { rect: Rect::new(area.right() - area.width * 0.3, area.y, area.width * 0.3, 14.), text: format!("{}/{}", page + 1, pages), size: 11., weight: 400, color, align: TextAlign::End });
+        let disabled = color.with_alpha(0.38);
+        list.push(DrawCommand::Caption { rect: prev, text: "‹".into(), size: 13., weight: 400, color: if page == 0 { disabled } else { color }, align: TextAlign::Center });
+        list.push(DrawCommand::Caption { rect: next, text: "›".into(), size: 13., weight: 400, color: if page + 1 >= pages { disabled } else { color }, align: TextAlign::Center });
     }
     let cells = Rect::new(area.x, area.y + 16., area.width, (area.height - 16.).max(0.));
     let cell_w = ((cells.width - 8. * (visible as f32 - 1.)) / visible as f32).max(0.);
@@ -902,7 +935,7 @@ mod tests
         }).collect();
         assert!(texts.contains(&"00:00") && texts.contains(&"05:00"), "第一页是前 6 格：{texts:?}");
         assert!(!texts.contains(&"06:00"), "第二页的小时不在第一页：{texts:?}");
-        assert!(texts.contains(&"1/2"), "多页时显示页码：{texts:?}");
+        assert!(texts.contains(&"‹") && texts.contains(&"›"), "多页时标题右侧有翻页按钮：{texts:?}");
         assert_eq!(content.step_weather_page("id", 384., 1), 1, "翻到第二页");
         let mut second = DrawList::new();
         content.draw(&mut second, "official.weather", "id", r, 28., Color::TRANSPARENT);
@@ -911,9 +944,18 @@ mod tests
             _ => None,
         }).collect();
         assert!(texts.contains(&"06:00") && texts.contains(&"11:00"), "第二页是后 6 格：{texts:?}");
-        assert!(texts.contains(&"2/2"), "页码跟着翻页：{texts:?}");
+        assert!(texts.contains(&"‹") && texts.contains(&"›"), "第二页仍有翻页按钮：{texts:?}");
         assert_eq!(content.step_weather_page("id", 384., 1), 1, "已在最后一页不再越界");
         assert_eq!(content.step_weather_page("id", 384., -5), 0, "向前越界钳到第一页");
+        // 按钮命中：最后一页只有「上一页」可用，第一页只有「下一页」可用。
+        let area = Rect::new(10., 34., 384., 120.);
+        let (prev, next) = weather_hourly_buttons(area);
+        assert_eq!(content.step_weather_page("id", 384., 5), 1, "回到最后一页");
+        assert_eq!(content.weather_hourly_button_at("id", area, (next.x + 1., next.y + 1.)), None, "最后一页的下一页禁用");
+        assert_eq!(content.weather_hourly_button_at("id", area, (prev.x + 1., prev.y + 1.)), Some(-1), "最后一页的上一页可用");
+        content.step_weather_page("id", 384., -1);
+        assert_eq!(content.weather_hourly_button_at("id", area, (prev.x + 1., prev.y + 1.)), None, "第一页的上一页禁用");
+        assert_eq!(content.weather_hourly_button_at("id", area, (next.x + 1., next.y + 1.)), Some(1), "第一页的下一页可用");
     }
 
     /// 逐模块错误：空列表用错误原因代替通用占位；没有错误时仍是通用占位。
