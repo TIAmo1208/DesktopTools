@@ -44,6 +44,7 @@ pub(crate) struct WorkspaceEnvironment<'a>
     pub items: &'a [crate::contracts::DesktopItem],                 // 同次 Shell 观察的引用与名称。
     pub assignments: &'a [(String, String)],                        // 初次导入可用的 Explorer 归属。
     pub renames: &'a [(String, String)],                            // Shell 确认的精确重命名。
+    pub identities: &'a HashMap<String, String>,                    // 本轮活动显示器的稳定身份（序号 → 身份，ADR-0055）。
 }
 
 /// 工作区命令读取的两个清单能力声明。
@@ -420,7 +421,7 @@ impl WorkspaceState
     }
 
     /// 保存还原前恢复点，再原子替换统一工作区。
-    pub(crate) fn restore_backup(&self, path: &Path, monitors: &[DesktopHostMonitor], item_ids: &[String]) -> Result<WorkspaceRestoreResult, WorkspaceError>
+    pub(crate) fn restore_backup(&self, path: &Path, monitors: &[DesktopHostMonitor], item_ids: &[String], identities: &HashMap<String, String>) -> Result<WorkspaceRestoreResult, WorkspaceError>
     {
         if monitors.is_empty()
         {
@@ -447,7 +448,7 @@ impl WorkspaceState
                 restored_ids.push(member.clone());
             }
         } // 备份成员身份不依赖未归类记录。
-        reconcile_layout_snapshot(&mut candidate, &grids, grid, monitors, &restored_ids, &[], &[], &primary.id)?;
+        reconcile_layout_snapshot(&mut candidate, &grids, grid, monitors, &restored_ids, &[], &[], &primary.id, identities)?;
         self.sort_fences(&mut candidate)?;
         let mut current = self.snapshot.lock().map_err(|_| WorkspaceError::state_unavailable())?; // 保存前保持现有布局。
         let mut imported = self.explorer_layout_imported.lock().map_err(|_| WorkspaceError::state_unavailable())?; // 共同提交的导入状态。
@@ -479,19 +480,19 @@ impl WorkspaceState
 
     /// 将全部显示器网格、项目归属、临时投射和 Shell 最终事实原子协调进 Workspace。
     #[cfg(test)]
-    pub fn reconcile_host_monitors(&self, monitors: &[DesktopHostMonitor], item_ids: &[String], assignments: &[(String, String)], renames: &[(String, String)]) -> Result<WorkspaceSnapshot, WorkspaceError> { self.reconcile_environment_state(monitors, item_ids, assignments, renames, None, false, &[]) }
+    pub fn reconcile_host_monitors(&self, monitors: &[DesktopHostMonitor], item_ids: &[String], assignments: &[(String, String)], renames: &[(String, String)]) -> Result<WorkspaceSnapshot, WorkspaceError> { self.reconcile_environment_state(monitors, item_ids, assignments, renames, None, false, &[], &HashMap::new()) }
 
     /// 将同次环境观察的名称与布局作为一次协调提交。
     pub(crate) fn reconcile_environment(&self, environment: WorkspaceEnvironment<'_>) -> Result<WorkspaceSnapshot, WorkspaceError>
     {
         let ids = environment.items.iter().map(|item| item.stable_reference.clone()).collect::<Vec<_>>(); // 完整项目引用。
         let names = environment.items.iter().map(|item| (item.stable_reference.clone(), item.display_name.to_lowercase())).collect(); // 本次排序事实。
-        self.reconcile_environment_state(environment.monitors, &ids, environment.assignments, environment.renames, Some(names), environment.transfer_assignments, environment.new_item_positions)
+        self.reconcile_environment_state(environment.monitors, &ids, environment.assignments, environment.renames, Some(names), environment.transfer_assignments, environment.new_item_positions, environment.identities)
     }
 
     /// 在既有锁顺序下协调布局，持久化成功后才更新名称缓存。
     #[allow(clippy::too_many_arguments)]
-    fn reconcile_environment_state(&self, monitors: &[DesktopHostMonitor], item_ids: &[String], assignments: &[(String, String)], renames: &[(String, String)], observed_names: Option<HashMap<String, String>>, transfer_assignments: bool, new_item_positions: &[(String, String, WorkspacePoint)]) -> Result<WorkspaceSnapshot, WorkspaceError>
+    fn reconcile_environment_state(&self, monitors: &[DesktopHostMonitor], item_ids: &[String], assignments: &[(String, String)], renames: &[(String, String)], observed_names: Option<HashMap<String, String>>, transfer_assignments: bool, new_item_positions: &[(String, String, WorkspacePoint)], identities: &HashMap<String, String>) -> Result<WorkspaceSnapshot, WorkspaceError>
     {
         if monitors.is_empty()
         {
@@ -512,7 +513,7 @@ impl WorkspaceState
         let mut next_histories = histories.clone(); // 保存失败时保持会话历史引用不变的候选副本。
         let new_assignments = new_item_positions.iter().map(|(id, monitor, _)| (id.clone(), monitor.clone())).collect::<Vec<_>>(); // 新项目直接在目标屏分配，避免先占用主屏容量。
         let current_assignments = if next_imported && !transfer_assignments { &new_assignments[..] } else { assignments }; // 已有持久归属不重新导入。
-        let mut changed = reconcile_layout_snapshot(&mut next, &monitor_grids, primary_grid, monitors, item_ids, current_assignments, renames, &primary_monitor_id)?; // 统一工作区的 Shell 与显示器协调结果。
+        let mut changed = reconcile_layout_snapshot(&mut next, &monitor_grids, primary_grid, monitors, item_ids, current_assignments, renames, &primary_monitor_id, identities)?; // 统一工作区的 Shell 与显示器协调结果。
         for (item_id, monitor_id, desired) in new_item_positions
         {
             if current.contains_item(item_id) || renames.iter().any(|(_, new_id)| new_id == item_id)
@@ -956,10 +957,116 @@ fn reflow_grid_items(layout: &mut WorkspaceSnapshot, grids: &[WorkspaceMonitorGr
 
 /// 将一次 Shell 与显示器环境变化协调到统一工作区布局。
 #[allow(clippy::too_many_arguments)]
-fn reconcile_layout_snapshot(layout: &mut WorkspaceSnapshot, monitor_grids: &[WorkspaceMonitorGrid], primary_grid: WorkspaceGrid, monitors: &[DesktopHostMonitor], item_ids: &[String], assignments: &[(String, String)], renames: &[(String, String)], primary_monitor_id: &str) -> Result<bool, WorkspaceError>
+/// 按稳定身份把持久归属改写到本轮运行时序号，并给旧存档补写身份（ADR-0055「旧数据迁移」）。
+///
+/// 只改写匹配得上的归属；匹配不上的保持原序号，交给既有投射逻辑处理，并记一条失败关闭日志
+/// （对象、原序号、原身份、当前活动屏、投射目标）。序号仍是运行时句柄，绘制按它选表面。
+fn remap_monitor_identities(layout: &mut WorkspaceSnapshot, monitors: &[DesktopHostMonitor], identities: &HashMap<String, String>, primary_monitor_id: &str)
+{
+    let active = monitors.iter().map(|monitor| monitor.id.as_str()).collect::<std::collections::HashSet<_>>(); // 本轮活动序号。
+    // 只认活动屏给出的身份：同一块屏换了序号时靠身份找回。
+    let by_identity = identities.iter().filter(|(id, identity)| active.contains(id.as_str()) && !identity.trim().is_empty()).map(|(id, identity)| (identity.as_str(), id.as_str())).collect::<HashMap<_, _>>();
+    let recorded = layout.monitor_identities.clone(); // 改写期间保持只读，避免与写入交错。
+    let active_list = monitors.iter().map(|monitor| monitor.id.clone()).collect::<Vec<_>>().join(","); // 日志用的活动屏集合。
+    let mut unresolved = Vec::new(); // 认不出的归属，改写完成后统一记日志。
+    for fence in &mut layout.fences
+    {
+        remap_owned_monitor("围栏", &fence.id, &mut fence.monitor_id, &active, &recorded, identities, &by_identity, &mut unresolved);
+        if let Some(projection) = fence.projection_monitor_id.as_mut()
+        {
+            remap_owned_monitor("围栏投射", &fence.id, projection, &active, &recorded, identities, &by_identity, &mut unresolved);
+        }
+    }
+    for item in &mut layout.unclassified_items
+    {
+        remap_owned_monitor("桌面项目", &item.stable_reference, &mut item.monitor_id, &active, &recorded, identities, &by_identity, &mut unresolved);
+        if let Some(projection) = item.projection_monitor_id.as_mut()
+        {
+            remap_owned_monitor("桌面项目投射", &item.stable_reference, projection, &active, &recorded, identities, &by_identity, &mut unresolved);
+        }
+    }
+    for component in &mut layout.components
+    {
+        remap_owned_monitor("组件", &component.instance_id, &mut component.monitor_id, &active, &recorded, identities, &by_identity, &mut unresolved);
+        if let Some(projection) = component.projection_monitor_id.as_mut()
+        {
+            remap_owned_monitor("组件投射", &component.instance_id, projection, &active, &recorded, identities, &by_identity, &mut unresolved);
+        }
+    }
+    for portal in &mut layout.folder_portals
+    {
+        remap_owned_monitor("门户", &portal.id, &mut portal.monitor_id, &active, &recorded, identities, &by_identity, &mut unresolved);
+    }
+    for grid in &mut layout.monitor_grids
+    {
+        if let Some(target) = resolve_remapped_monitor(&grid.monitor_id, &active, &recorded, identities, &by_identity)
+        {
+            grid.monitor_id = target;
+        }
+    }
+    let mut seen = std::collections::HashSet::new(); // 同一屏只保留一条网格。
+    layout.monitor_grids.retain(|entry| seen.insert(entry.monitor_id.clone()));
+    // 活动屏的当前身份写入映射：新存档顺手完成迁移，旧身份不覆盖当前硬件事实。
+    // 同一序号换了设备的那一次由 resolve 判为「认不出」并记日志，归属不被搬到别的序号；
+    // 此后该序号按当前身份继续匹配，避免每轮重复告警。
+    for monitor in monitors
+    {
+        if let Some(identity) = identities.get(&monitor.id).filter(|identity| !identity.trim().is_empty())
+        {
+            if let Some(previous) = layout.monitor_identities.get(&monitor.id).filter(|previous| *previous != identity)
+            {
+                crate::log_warn!("工作区：显示器序号的身份已变化，序号={}，原身份={previous}，当前身份={identity}；该序号上的归属本次按认不出处理，身份表更新为当前值", monitor.id);
+            }
+            layout.monitor_identities.insert(monitor.id.clone(), identity.clone());
+        }
+    }
+    for line in unresolved
+    {
+        crate::log_warn!("工作区：显示器归属匹配不上，{line}，活动屏=[{active_list}]，投射目标={primary_monitor_id}");
+    }
+}
+
+/// 一条归属的改写：能认出就改成当前序号，认不出就留给投射并登记日志。
+#[allow(clippy::too_many_arguments)]
+fn remap_owned_monitor(label: &str, object: &str, monitor_id: &mut String, active: &std::collections::HashSet<&str>, recorded: &std::collections::BTreeMap<String, String>, identities: &HashMap<String, String>, by_identity: &HashMap<&str, &str>, unresolved: &mut Vec<String>)
+{
+    match resolve_remapped_monitor(monitor_id, active, recorded, identities, by_identity)
+    {
+        Some(target) =>
+        {
+            if target != *monitor_id
+            {
+                crate::log_info!("工作区：显示器归属按稳定身份回到原屏，对象={label}:{object}，序号={monitor_id} → {target}");
+                *monitor_id = target;
+            }
+        }
+        None => unresolved.push(format!("对象={label}:{object}，原序号={monitor_id}，原身份={}", recorded.get(monitor_id.as_str()).map(String::as_str).unwrap_or("未记录"))),
+    }
+}
+
+/// 把一个持久序号解析成本轮序号：仍在活动集合里就用它，否则按记录的稳定身份找。
+///
+/// 同一序号上出现不同身份时按「认不出」处理，不改写归属（ADR-0055：不静默绑定到别的屏）。
+fn resolve_remapped_monitor(monitor_id: &str, active: &std::collections::HashSet<&str>, recorded: &std::collections::BTreeMap<String, String>, identities: &HashMap<String, String>, by_identity: &HashMap<&str, &str>) -> Option<String>
+{
+    let current = identities.get(monitor_id).map(String::as_str).filter(|value| !value.trim().is_empty()); // 该序号本轮报出的身份。
+    let recorded_identity = recorded.get(monitor_id); // 该序号上次记录的身份。
+    if let (Some(recorded_identity), Some(current)) = (recorded_identity, current)
+    {
+        return (recorded_identity == current).then(|| monitor_id.to_string()); // 同序号同身份才可靠；换了设备按认不出处理。
+    }
+    if active.contains(monitor_id)
+    {
+        return Some(monitor_id.to_string()); // 序号仍指向一块活动屏且没有可比对的旧身份。
+    }
+    recorded_identity.and_then(|identity| by_identity.get(identity.as_str())).map(|id| (*id).to_string()) // 同屏换了序号：按身份找回。
+}
+
+fn reconcile_layout_snapshot(layout: &mut WorkspaceSnapshot, monitor_grids: &[WorkspaceMonitorGrid], primary_grid: WorkspaceGrid, monitors: &[DesktopHostMonitor], item_ids: &[String], assignments: &[(String, String)], renames: &[(String, String)], primary_monitor_id: &str, identities: &HashMap<String, String>) -> Result<bool, WorkspaceError>
 {
     let previous = layout.clone(); // 本次协调前用于判断是否产生状态变化的布局。
     let interaction = layout.interaction.clone(); // 协调前当前桌面运行期选择与焦点。
+    remap_monitor_identities(layout, monitors, identities, primary_monitor_id); // 先按稳定身份认屏，再重排与投射。
     reflow_grid_items(layout, monitor_grids)?;
     layout.grid = primary_grid;
     layout.monitor_grids = monitor_grids.to_vec();
@@ -1113,7 +1220,7 @@ fn default_workspace_snapshot(default_components: &[ComponentInstanceSnapshot]) 
 impl Default for WorkspaceSnapshot
 {
     /// 创建当前版本的空工作区布局。
-    fn default() -> Self { Self { folder_portals: Vec::new(), tile_appearances: Default::default(), schema_version: WORKSPACE_SCHEMA_VERSION, revision: 0, grid: WorkspaceGrid::default(), monitor_grids: Vec::new(), fences: Vec::new(), unclassified_items: Vec::new(), components: Vec::new(), interaction: WorkspaceInteractionSnapshot::default() } }
+    fn default() -> Self { Self { folder_portals: Vec::new(), tile_appearances: Default::default(), schema_version: WORKSPACE_SCHEMA_VERSION, revision: 0, grid: WorkspaceGrid::default(), monitor_grids: Vec::new(), monitor_identities: Default::default(), fences: Vec::new(), unclassified_items: Vec::new(), components: Vec::new(), interaction: WorkspaceInteractionSnapshot::default() } }
 }
 
 /// 实现工作区快照内部的布局事务和完整性校验。
@@ -2038,6 +2145,15 @@ impl WorkspaceSnapshot
             }
         }
         grid_capacity(self.grid)?;
+        // 身份映射只描述匹配依据：键必须是显示器标识，值必须是可用的稳定身份。
+        for (monitor_id, identity) in &self.monitor_identities
+        {
+            validate_id(monitor_id, "显示器身份映射的显示器标识无效")?;
+            if identity.trim().is_empty() || identity.len() > 512 || identity.chars().any(char::is_control)
+            {
+                return Err(WorkspaceError::invalid_command("显示器稳定身份无效"));
+            }
+        }
         let mut monitor_ids = std::collections::HashSet::new(); // 当前逐屏网格中已经出现的显示器身份。
         for entry in &self.monitor_grids
         {

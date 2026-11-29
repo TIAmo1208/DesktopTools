@@ -42,14 +42,14 @@ fn shell_positions_only_place_new_items()
     let monitors = [DesktopHostMonitor { work_width: 78, work_height: 98, ..monitor("A", true, 0, 1.0) }, monitor("B", false, -1920, 1.25)]; // 主屏只有一个槽位，新项目必须直接分配到次屏。
     let initial = state.reconcile_host_monitors(&monitors, &["existing".into()], &[], &[]).unwrap(); // 已有布局不重新导入。
     let positions = [("existing".into(), "B".into(), WorkspacePoint { left: 500.0, top: 300.0 }), ("new".into(), "B".into(), WorkspacePoint { left: 156.0, top: 196.0 })]; // 同次读取的已有与新增坐标。
-    let next = state.reconcile_environment_state(&monitors, &["existing".into(), "new".into()], &[], &[], None, false, &positions).unwrap();
+    let next = state.reconcile_environment_state(&monitors, &["existing".into(), "new".into()], &[], &[], None, false, &positions, &std::collections::HashMap::new()).unwrap();
     assert_eq!(next.unclassified_items[0], initial.unclassified_items[0]);
     let new = next.unclassified_items.iter().find(|item| item.stable_reference == "new").unwrap(); // 新项目的最终权威位置。
     assert_eq!(new.monitor_id, "B");
     let grid = next.monitor_grids.iter().find(|entry| entry.monitor_id == "B").unwrap().grid; // 目标屏实际网格。
     assert!((new.position.left - 156.0).abs() <= grid.column_width / 2.0);
     assert!((new.position.top - 196.0).abs() <= grid.row_height / 2.0);
-    let repeated = state.reconcile_environment_state(&monitors, &["existing".into(), "new".into()], &[], &[], None, false, &positions).unwrap();
+    let repeated = state.reconcile_environment_state(&monitors, &["existing".into(), "new".into()], &[], &[], None, false, &positions, &std::collections::HashMap::new()).unwrap();
     assert_eq!(repeated, next);
     std::fs::remove_file(path).unwrap();
 }
@@ -180,11 +180,11 @@ fn unified_workspace_preserves_layout_interaction_and_history()
     let modified = state.snapshot().unwrap(); // 注入保存失败后应完整保留。
     let history_time = state.latest_layout_history_time(false).unwrap(); // 失败不能清空历史。
     state.persistence_path = path.join("blocked.json");
-    assert!(state.restore_backup(&backup, &monitors, &items).is_err());
+    assert!(state.restore_backup(&backup, &monitors, &items, &std::collections::HashMap::new()).is_err());
     assert_eq!(state.snapshot().unwrap(), modified);
     assert_eq!(state.latest_layout_history_time(false).unwrap(), history_time);
     state.persistence_path = path.clone();
-    assert_eq!(state.restore_backup(&backup, &monitors, &items).unwrap().snapshot.fences, before.fences);
+    assert_eq!(state.restore_backup(&backup, &monitors, &items, &std::collections::HashMap::new()).unwrap().snapshot.fences, before.fences);
     assert!(state.latest_layout_history_time(false).unwrap().is_none());
     drop(state);
     let reopened = WorkspaceState::load_with_components(path.clone(), &[], &[]).unwrap(); // 重启不依赖系统桌面身份。
@@ -203,7 +203,7 @@ fn environment_observation_rolls_back_names_with_layout()
     let mut state = workspace_state(path.clone()); // 可注入保存失败的工作区。
     let monitors = [monitor("DISPLAY1", true, 0, 1.0)]; // 当前宿主事实。
     let items = vec![crate::contracts::DesktopItem { stable_reference: "a".into(), display_name: "Before".into(), system_image: None, availability: crate::contracts::DesktopItemAvailability::Available }]; // 首次 Shell 观察。
-    state.reconcile_environment(super::WorkspaceEnvironment { new_item_positions: &[], transfer_assignments: false, monitors: &monitors, items: &items, assignments: &[], renames: &[] }).unwrap();
+    state.reconcile_environment(super::WorkspaceEnvironment { new_item_positions: &[], transfer_assignments: false, monitors: &monitors, items: &items, assignments: &[], renames: &[], identities: &std::collections::HashMap::new() }).unwrap();
     let before = state.snapshot().unwrap(); // 原始权威布局。
     let disk = std::fs::read(&path).unwrap(); // 已保存的原始快照。
     let mut next_items = items.clone(); // Shell 确认的重命名结果。
@@ -211,12 +211,12 @@ fn environment_observation_rolls_back_names_with_layout()
     next_items[0].display_name = "After".into();
     let renames = [("a".into(), "b".into())]; // 精确身份变化。
     state.persistence_path = path.join("blocked.json");
-    assert!(state.reconcile_environment(super::WorkspaceEnvironment { new_item_positions: &[], transfer_assignments: false, monitors: &monitors, items: &next_items, assignments: &[], renames: &renames }).is_err());
+    assert!(state.reconcile_environment(super::WorkspaceEnvironment { new_item_positions: &[], transfer_assignments: false, monitors: &monitors, items: &next_items, assignments: &[], renames: &renames, identities: &std::collections::HashMap::new() }).is_err());
     assert_eq!(state.snapshot().unwrap(), before);
     assert_eq!(state.item_names.lock().unwrap().get("a").unwrap(), "before");
     assert_eq!(std::fs::read(&path).unwrap(), disk);
     state.persistence_path = path.clone();
-    let result = state.reconcile_environment(super::WorkspaceEnvironment { new_item_positions: &[], transfer_assignments: false, monitors: &monitors, items: &next_items, assignments: &[], renames: &renames }).unwrap(); // 同一观察重试成功。
+    let result = state.reconcile_environment(super::WorkspaceEnvironment { new_item_positions: &[], transfer_assignments: false, monitors: &monitors, items: &next_items, assignments: &[], renames: &renames, identities: &std::collections::HashMap::new() }).unwrap(); // 同一观察重试成功。
     assert_eq!(result.unclassified_items[0].stable_reference, "b");
     assert_eq!(state.item_names.lock().unwrap().get("b").unwrap(), "after");
     drop(state);
@@ -594,7 +594,7 @@ fn backup_restore_does_not_validate_component_capabilities()
     drop(source);
 
     let target = WorkspaceState::load_with_components(target_path.clone(), &[], &declarations).unwrap();
-    let restored = target.restore_backup(&backup, &[monitor("DISPLAY1", true, 0, 1.0)], &[]).unwrap();
+    let restored = target.restore_backup(&backup, &[monitor("DISPLAY1", true, 0, 1.0)], &[], &std::collections::HashMap::new()).unwrap();
     assert!(restored.snapshot.components.iter().any(|component| component.instance_id == clock.instance_id), "还原不得因未声明能力丢弃已有实例");
     let create = target.apply_on_monitor(Some("DISPLAY1"), WorkspaceCommand::CreateComponent { component_id: clock.component_id.clone(), bounds: clock.bounds, state: serde_json::json!({}) });
     assert_eq!(create.expect_err("还原后的创建仍按未声明能力拒绝").message, "不支持创建该组件");
@@ -1207,7 +1207,7 @@ fn corrupted_restore_preserves_the_current_workspace()
     value["payload"]["layout"]["revision"] = serde_json::json!(77);
     std::fs::write(&backup_path, serde_json::to_vec_pretty(&value).expect("损坏备份应可序列化")).expect("损坏备份应可写入");
 
-    let result = state.restore_backup(&backup_path, &[monitor("DISPLAY1", true, 0, 1.0)], &["project".to_string()]);
+    let result = state.restore_backup(&backup_path, &[monitor("DISPLAY1", true, 0, 1.0)], &["project".to_string()], &std::collections::HashMap::new());
 
     assert_eq!(result.expect_err("损坏备份应被拒绝").code, "workspace-restore-failed");
     assert_eq!(state.snapshot().expect("失败后工作区应可读取"), before);
@@ -1280,4 +1280,111 @@ fn uninstall_removes_plugin_instances_without_layout_history()
     let restored = WorkspaceState::load_with_components(path.clone(), &[clock, primary, secondary], &declarations).unwrap(); // 重启不把已删除实例补回。
     assert!(restored.snapshot().unwrap().components.iter().all(|component| component.component_id != "plugin.clock"));
     std::fs::remove_file(path).unwrap();
+}
+
+/// 以显式显示器身份跑一次完整协调；其余环境（Shell 项目、归属、重命名）保持空。
+fn reconcile_with_identities(state: &WorkspaceState, monitors: &[DesktopHostMonitor], identities: &std::collections::HashMap<String, String>) -> WorkspaceSnapshot
+{
+    state.reconcile_environment(super::WorkspaceEnvironment { new_item_positions: &[], transfer_assignments: false, monitors, items: &[], assignments: &[], renames: &[], identities }).expect("协调应成功")
+}
+
+/// 一个待在测试里移动归属的官方格子实例。
+fn identity_test_component() -> ComponentInstanceSnapshot
+{
+    ComponentInstanceSnapshot { instance_id: "official.local-clock.default".to_string(), component_id: "official.local-clock".to_string(), monitor_id: String::new(), projection_monitor_id: None, projection_bounds: None, bounds: WorkspaceRect { left: 0.0, top: 0.0, width: 220.0, height: 116.0 }, state_version: 1, state: serde_json::json!({}) }
+}
+
+/// 同一块屏换了序号后，持久归属按稳定身份回到原屏（ADR-0055 匹配规则）。
+#[test]
+fn monitor_identity_remaps_layout_after_sequence_change()
+{
+    let path = snapshot_path("monitor-identity-remap"); // 独立测试工作区。
+    let snapshot_directory = path.with_extension("snapshots"); // 可能生成的自动快照目录。
+    let component = identity_test_component(); // 放在次屏上的官方格子。
+    let state = WorkspaceState::load_with_components(path.clone(), std::slice::from_ref(&component), &[]).unwrap();
+    let before = std::collections::HashMap::from([("DISPLAY1".to_string(), "edid:0001:0001:1".to_string()), ("DISPLAY2".to_string(), "edid:0002:0002:2".to_string())]); // 首次活动环境。
+    reconcile_with_identities(&state, &[monitor("DISPLAY1", true, 0, 1.0), monitor("DISPLAY2", false, 1920, 1.0)], &before);
+    state.apply_on_monitor(Some("DISPLAY2"), WorkspaceCommand::UpdateComponentBounds { instance_id: component.instance_id.clone(), bounds: WorkspaceRect { left: 140.0, top: 96.0, width: 240.0, height: 128.0 } }).unwrap();
+    // 拓扑变化后原序号不在了：剩下的屏换了序号，但身份仍是内容所在那块。
+    let after = std::collections::HashMap::from([("DISPLAY1".to_string(), "edid:0002:0002:2".to_string())]);
+    let remapped = reconcile_with_identities(&state, &[monitor("DISPLAY1", true, 0, 1.0)], &after);
+    assert_eq!(remapped.components[0].monitor_id, "DISPLAY1", "内容应跟屏走而不是跟序号走");
+    assert_eq!(remapped.components[0].projection_monitor_id, None);
+    assert_eq!(remapped.monitor_identities.get("DISPLAY1").map(String::as_str), Some("edid:0002:0002:2"), "身份映射按当前屏刷新");
+    drop(state);
+    std::fs::remove_file(path).expect("测试工作区应可清理");
+    if snapshot_directory.exists()
+    {
+        std::fs::remove_dir_all(snapshot_directory).expect("测试自动快照目录应可清理");
+    }
+}
+
+/// 旧存档只有序号：首次协调把当前序号的身份写进映射（ADR-0055 旧数据迁移）。
+#[test]
+fn legacy_sequence_identity_is_written_on_first_reconcile()
+{
+    let path = snapshot_path("monitor-identity-legacy"); // 独立测试工作区。
+    let snapshot_directory = path.with_extension("snapshots"); // 可能生成的自动快照目录。
+    let component = identity_test_component(); // 只有序号归属的旧布局。
+    let state = WorkspaceState::load_with_components(path.clone(), std::slice::from_ref(&component), &[]).unwrap();
+    state.reconcile_host_monitors(&[monitor("DISPLAY1", true, 0, 1.0)], &[], &[], &[]).unwrap(); // 旧口径协调：不写身份。
+    assert!(state.snapshot().unwrap().monitor_identities.is_empty(), "没有身份来源时不应编造");
+    let identities = std::collections::HashMap::from([("DISPLAY1".to_string(), "edid:0001:0001:1".to_string())]);
+    let migrated = reconcile_with_identities(&state, &[monitor("DISPLAY1", true, 0, 1.0)], &identities);
+    assert_eq!(migrated.monitor_identities.get("DISPLAY1").map(String::as_str), Some("edid:0001:0001:1"));
+    assert_eq!(migrated.components[0].monitor_id, "DISPLAY1", "迁移只补身份，不改归属");
+    drop(state);
+    std::fs::remove_file(path).expect("测试工作区应可清理");
+    if snapshot_directory.exists()
+    {
+        std::fs::remove_dir_all(snapshot_directory).expect("测试自动快照目录应可清理");
+    }
+}
+
+/// 归属屏缺席时保留原序号与身份，只按既有语义投射主屏；不写伪身份（ADR-0055 失败关闭）。
+#[test]
+fn unmatched_identity_keeps_ownership_and_projects()
+{
+    let path = snapshot_path("monitor-identity-absent"); // 独立测试工作区。
+    let snapshot_directory = path.with_extension("snapshots"); // 可能生成的自动快照目录。
+    let component = identity_test_component(); // 归属于次屏的格子。
+    let state = WorkspaceState::load_with_components(path.clone(), std::slice::from_ref(&component), &[]).unwrap();
+    let before = std::collections::HashMap::from([("DISPLAY1".to_string(), "edid:0001:0001:1".to_string()), ("DISPLAY2".to_string(), "edid:0002:0002:2".to_string())]);
+    reconcile_with_identities(&state, &[monitor("DISPLAY1", true, 0, 1.0), monitor("DISPLAY2", false, 1920, 1.0)], &before);
+    state.apply_on_monitor(Some("DISPLAY2"), WorkspaceCommand::UpdateComponentBounds { instance_id: component.instance_id.clone(), bounds: WorkspaceRect { left: 140.0, top: 96.0, width: 240.0, height: 128.0 } }).unwrap();
+    // 归属屏拔掉：只剩主屏，且主屏身份与它不同。
+    let remaining = std::collections::HashMap::from([("DISPLAY1".to_string(), "edid:0001:0001:1".to_string())]);
+    let projected = reconcile_with_identities(&state, &[monitor("DISPLAY1", true, 0, 1.0)], &remaining);
+    assert_eq!(projected.components[0].monitor_id, "DISPLAY2", "认不出时不得改写归属");
+    assert_eq!(projected.components[0].projection_monitor_id.as_deref(), Some("DISPLAY1"));
+    assert_eq!(projected.monitor_identities.get("DISPLAY2").map(String::as_str), Some("edid:0002:0002:2"), "缺席屏的身份保留，供回来时迁移");
+    drop(state);
+    std::fs::remove_file(path).expect("测试工作区应可清理");
+    if snapshot_directory.exists()
+    {
+        std::fs::remove_dir_all(snapshot_directory).expect("测试自动快照目录应可清理");
+    }
+}
+
+/// 同一序号换了设备时不静默绑定：保留原身份并记日志，归属不按新身份改写。
+#[test]
+fn reused_sequence_with_new_identity_is_not_rebound()
+{
+    let path = snapshot_path("monitor-identity-reused"); // 独立测试工作区。
+    let snapshot_directory = path.with_extension("snapshots"); // 可能生成的自动快照目录。
+    let component = identity_test_component(); // 归属于主屏的格子。
+    let state = WorkspaceState::load_with_components(path.clone(), std::slice::from_ref(&component), &[]).unwrap();
+    let original = std::collections::HashMap::from([("DISPLAY1".to_string(), "edid:0001:0001:1".to_string())]);
+    reconcile_with_identities(&state, &[monitor("DISPLAY1", true, 0, 1.0)], &original);
+    // 同一个序号换了另一块屏：身份不同。
+    let replaced = std::collections::HashMap::from([("DISPLAY1".to_string(), "edid:0009:0009:9".to_string())]);
+    let snapshot = reconcile_with_identities(&state, &[monitor("DISPLAY1", true, 0, 1.0)], &replaced);
+    assert_eq!(snapshot.components[0].monitor_id, "DISPLAY1", "认不出也不藏内容、不搬到别的序号");
+    assert_eq!(snapshot.monitor_identities.get("DISPLAY1").map(String::as_str), Some("edid:0009:0009:9"), "身份表更新为当前硬件事实，避免每轮重复告警");
+    drop(state);
+    std::fs::remove_file(path).expect("测试工作区应可清理");
+    if snapshot_directory.exists()
+    {
+        std::fs::remove_dir_all(snapshot_directory).expect("测试自动快照目录应可清理");
+    }
 }

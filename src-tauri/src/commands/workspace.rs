@@ -70,7 +70,8 @@ pub(crate) fn execute_restore_workspace_backup(app: &AppHandle, workspace: &Work
 {
     let monitors = runtime.snapshot().map_err(|error| WorkspaceError::restore_failed(&error.message))?.hosts.into_iter().map(|host| host.monitor).collect::<Vec<_>>(); // 当前逐屏环境。
     let item_ids = desktop_items.snapshot().map_err(|error| WorkspaceError::restore_failed(&error.message))?.items.into_iter().map(|item| item.stable_reference).collect::<Vec<_>>(); // 当前可解析的 Shell 引用。
-    let result = workspace.restore_backup(&PathBuf::from(path), &monitors, &item_ids)?; // 工作区原子替换完成。
+    let identities = crate::platform::windows::monitor_stable_ids(); // 还原时也按稳定身份认屏，与协调同一口径。
+    let result = workspace.restore_backup(&PathBuf::from(path), &monitors, &item_ids, &identities)?; // 工作区原子替换完成。
     desktop_items.clear_operation_history().map_err(|error| WorkspaceError::history_failed(&error.message))?;
     app.emit(WORKSPACE_SNAPSHOT_CHANGED_EVENT, &result.snapshot).map_err(|error| WorkspaceError::restore_failed(&error))?;
     Ok(result)
@@ -219,5 +220,7 @@ pub(crate) fn reconcile_workspace_environment(state: &WorkspaceState, runtime: &
         Vec::new()
     }; // 初始导入、拓扑或 Explorer 变化时使用的原始项目归属。
     let assignments = positions.iter().map(|(id, monitor, _)| (id.clone(), monitor.clone())).collect::<Vec<_>>(); // 首次导入仅使用显示器归属。
-    state.reconcile_environment(crate::workspace::WorkspaceEnvironment { new_item_positions: &positions, transfer_assignments: false, monitors: &monitors, items: &desktop_items.items, assignments: &assignments, renames })
+    // 本轮活动显示器的稳定身份：只用于把持久归属匹配回原屏，不参与绘制。
+    let identities = crate::platform::windows::monitor_stable_ids();
+    state.reconcile_environment(crate::workspace::WorkspaceEnvironment { new_item_positions: &positions, transfer_assignments: false, monitors: &monitors, items: &desktop_items.items, assignments: &assignments, renames, identities: &identities })
 }
