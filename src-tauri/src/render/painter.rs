@@ -50,6 +50,7 @@ const MAX_BITMAPS: usize = 512;
 /// 单帧绘制器：持有 DirectWrite 工厂与按需缓存。
 pub struct Painter
 {
+    d2d: ID2D1Factory,                                   // 几何工厂（装饰多边形用），跨帧复用。
     write: IDWriteFactory,                               // 文本工厂，跨帧复用。
     family: String,                                      // 解析后的界面字体族。
     formats: HashMap<(u16, u32, u8), IDWriteTextFormat>, // (字重, 字号×10, 对齐) → 文本格式。
@@ -82,7 +83,8 @@ impl Painter
             }
             None => resolve_ui_family(&write)?,
         };
-        Ok(Self { write, family, formats: HashMap::new(), brushes: HashMap::new(), bitmaps: HashMap::new(), layers: Vec::new(), tabular: None })
+        let d2d: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+        Ok(Self { d2d, write, family, formats: HashMap::new(), brushes: HashMap::new(), bitmaps: HashMap::new(), layers: Vec::new(), tabular: None })
     }
 
     /// 测量一段文本在给定宽度下按当前字体排版的自然高度（预览排版用；不改变绘制状态）。
@@ -170,6 +172,40 @@ impl Painter
                     let brush = self.brush(target, *color)?;
                     let rounded = rounded(rect, *radius);
                     unsafe { target.FillRoundedRectangle(&rounded, &brush) };
+                }
+                DrawCommand::FillLinearGradient { rect, radius, from, to, angle } =>
+                {
+                    if rect.width <= 0. || rect.height <= 0.
+                    {
+                        continue;
+                    }
+                    let radians = (angle.rem_euclid(360.) as f64).to_radians();
+                    let (sin, cos) = (radians.sin() as f32, radians.cos() as f32);
+                    let mut start = D2D1_ELLIPSE::default().point;
+                    let mut end = D2D1_ELLIPSE::default().point;
+                    let cx = rect.x + rect.width / 2.;
+                    let cy = rect.y + rect.height / 2.;
+                    start.X = cx - rect.width / 2. * cos;
+                    start.Y = cy - rect.height / 2. * sin;
+                    end.X = cx + rect.width / 2. * cos;
+                    end.Y = cy + rect.height / 2. * sin;
+                    let from = from.to_unit();
+                    let to = to.to_unit();
+                    let stops = [D2D1_GRADIENT_STOP { position: 0., color: D2D1_COLOR_F { r: from[0], g: from[1], b: from[2], a: from[3] } }, D2D1_GRADIENT_STOP { position: 1., color: D2D1_COLOR_F { r: to[0], g: to[1], b: to[2], a: to[3] } }];
+                    let collection = unsafe { target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)? };
+                    let brush = unsafe { target.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: start, endPoint: end }, None, &collection)? };
+                    let rounded = rounded(rect, *radius);
+                    unsafe { target.FillRoundedRectangle(&rounded, &brush) };
+                }
+                DrawCommand::FillPolygon { points, color } =>
+                {
+                    if points.len() < 3
+                    {
+                        continue;
+                    }
+                    let poly = polygon(&self.d2d, points)?;
+                    let brush = self.brush(target, *color)?;
+                    unsafe { target.FillGeometry(&poly, &brush, None) };
                 }
                 DrawCommand::StrokeRoundRect { rect, radius, width, color } =>
                 {
@@ -376,6 +412,29 @@ fn visible_height(layout: &IDWriteTextLayout, height: f32, limit: u16) -> Result
 pub fn round_tenth(size: f32) -> f32 { (size * 10.0).round() / 10.0 }
 
 /// DIP 矩形 → Direct2D 矩形。
+/// 由点序列建一条闭合多边形几何。
+fn polygon(factory: &ID2D1Factory, points: &[(f32, f32)]) -> Result<ID2D1PathGeometry>
+{
+    let geometry = unsafe { factory.CreatePathGeometry()? };
+    let sink = unsafe { geometry.Open()? };
+    let mut first = D2D1_ELLIPSE::default().point;
+    first.X = points[0].0;
+    first.Y = points[0].1;
+    unsafe {
+        sink.BeginFigure(first, D2D1_FIGURE_BEGIN_FILLED);
+        for point in &points[1..]
+        {
+            let mut next = D2D1_ELLIPSE::default().point;
+            next.X = point.0;
+            next.Y = point.1;
+            sink.AddLine(next);
+        }
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+    };
+    Ok(geometry)
+}
+
 fn to_d2d(rect: Rect) -> D2D_RECT_F { D2D_RECT_F { left: rect.x, top: rect.y, right: rect.right(), bottom: rect.bottom() } }
 
 /// 圆角矩形；半径先夹到半宽半高内，避免 Direct2D 拒绝非法半径。

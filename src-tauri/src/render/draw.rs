@@ -83,6 +83,17 @@ pub enum DrawCommand
     {
         rect: Rect, radius: f32, color: Color
     },
+    /// 线性渐变圆角矩形填充（主题装饰用）；`angle` 为 0–360 度，`0` 表示从左到右。
+    FillLinearGradient
+    {
+        rect: Rect, radius: f32, from: Color, to: Color, angle: f32
+    },
+    /// 任意多边形填充（主题切角等装饰用）；点为绝对坐标、按顺序连线。
+    FillPolygon
+    {
+        points: Vec<(f32, f32)>, color: Color
+    },
+
     /// 圆角矩形描边；描边以矩形边界为中线（与 Canvas `strokeRect` 一致）。
     StrokeRoundRect
     {
@@ -222,6 +233,8 @@ impl DrawList
             {
                 DrawCommand::FillRoundRect { rect, radius, color } => DrawCommand::FillRoundRect { rect: shift(rect), radius: *radius, color: *color },
                 DrawCommand::StrokeRoundRect { rect, radius, width, color } => DrawCommand::StrokeRoundRect { rect: shift(rect), radius: *radius, width: *width, color: *color },
+                DrawCommand::FillLinearGradient { rect, radius, from, to, angle } => DrawCommand::FillLinearGradient { rect: shift(rect), radius: *radius, from: *from, to: *to, angle: *angle },
+                DrawCommand::FillPolygon { points, color } => DrawCommand::FillPolygon { points: points.iter().map(|(x, y)| (x + dx, y + dy)).collect(), color: *color },
                 DrawCommand::Text { rect, text, size, weight, color, align, max_lines } => DrawCommand::Text { rect: shift(rect), text: text.clone(), size: *size, weight: *weight, color: *color, align: *align, max_lines: *max_lines },
                 DrawCommand::Caption { rect, text, size, weight, color, align } => DrawCommand::Caption { rect: shift(rect), text: text.clone(), size: *size, weight: *weight, color: *color, align: *align },
                 DrawCommand::TabularCaption { rect, text, size, weight, color, align } => DrawCommand::TabularCaption { rect: shift(rect), text: text.clone(), size: *size, weight: *weight, color: *color, align: *align },
@@ -384,5 +397,17 @@ mod stack_tests
         }
         // 零位移不复制结构（返回自身语义等价）。
         assert_eq!(list.translated(0.0, 0.0), list);
+    }
+
+    /// 装饰指令随整体平移：渐变矩形与多边形顶点都按同一偏移移动。
+    #[test]
+    fn translation_moves_decoration_commands()
+    {
+        let mut list = DrawList::new();
+        list.push(DrawCommand::FillLinearGradient { rect: Rect::new(10., 20., 100., 40.), radius: 6., from: Color::rgba(1, 2, 3, 4), to: Color::rgba(5, 6, 7, 8), angle: 45. });
+        list.push(DrawCommand::FillPolygon { points: vec![(10., 20.), (30., 20.), (10., 40.)], color: Color::rgba(9, 9, 9, 9) });
+        let moved = list.translated(5., -7.);
+        assert!(matches!(&moved.commands()[0], DrawCommand::FillLinearGradient { rect, .. } if rect.x == 15. && rect.y == 13. && rect.width == 100. && rect.height == 40.), "渐变矩形平移：{:?}", moved.commands()[0]);
+        assert!(matches!(&moved.commands()[1], DrawCommand::FillPolygon { points, .. } if points == &vec![(15., 13.), (35., 13.), (15., 33.)]), "多边形顶点平移：{:?}", moved.commands()[1]);
     }
 }
