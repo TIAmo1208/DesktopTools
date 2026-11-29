@@ -273,8 +273,10 @@ pub fn run()
             let native_desktop = std::env::var("DESKTOP_NATIVE_DESKTOP").is_ok_and(|value| value == "1");
             if native_desktop
             {
+                // 没有 WebView 宿主窗口，但仍管理一个兼容运行时：布局事务、偏好保存、快照可用。
+                app.manage(DesktopHostRuntime::headless()?);
                 crate::render::spawn_native_desktop(app.handle().clone());
-                crate::log_warn!("原生桌面路径：已启用（不启动 WebView 桌面宿主与 renderer/environment watchdog；岛与设置窗命令在宿主未管理时返回错误）");
+                crate::log_warn!("原生桌面路径：已启用（无 WebView 宿主与 renderer/environment watchdog；宿主运行时为原生兼容实现）");
             }
             else
             {

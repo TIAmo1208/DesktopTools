@@ -138,6 +138,8 @@ struct DesktopHostRuntimeData
     rebuild_in_progress: bool,
     /// 正常退出时唤醒宿主环境无限等待的事件句柄。
     environment_stop_event: isize,
+    /// 原生呈现路径的显示器列表：非空表示没有 WebView 宿主窗口，快照按系统枚举合成。
+    native_monitors: Vec<crate::contracts::DesktopHostMonitor>,
 }
 
 /// 持有单显示器透明宿主、接管门槛和 Explorer 恢复契约。
@@ -198,11 +200,32 @@ impl DesktopHostRuntime
         let mut coordinator = TakeoverCoordinator::new(shell.original_items_visible);
         coordinator.mark_guardian_ready();
         // 正式宿主共享运行时。
-        let runtime = Arc::new(Self { data: Mutex::new(DesktopHostRuntimeData { coordinator, hosts: hosts.into_iter().map(|host| DesktopHostContext { host, readiness: DesktopHostReadiness { guardian: true, ..Default::default() }, hit_regions: Vec::new(), input_drag_active: false, last_renderer_heartbeat: Instant::now(), renderer_reload_requested_at: None, renderer_wait_started: Instant::now(), renderer_reload_attempts: 0, renderer_failure_reported: false }).collect(), shell, guardian: Some(guardian), cleanup_complete: false, rebuild_in_progress: false, environment_stop_event: 0 }) });
+        let runtime = Arc::new(Self { data: Mutex::new(DesktopHostRuntimeData { coordinator, hosts: hosts.into_iter().map(|host| DesktopHostContext { host, readiness: DesktopHostReadiness { guardian: true, ..Default::default() }, hit_regions: Vec::new(), input_drag_active: false, last_renderer_heartbeat: Instant::now(), renderer_reload_requested_at: None, renderer_wait_started: Instant::now(), renderer_reload_attempts: 0, renderer_failure_reported: false }).collect(), shell, guardian: Some(guardian), cleanup_complete: false, rebuild_in_progress: false, environment_stop_event: 0, native_monitors: Vec::new() }) });
         runtime_slot.set(Arc::clone(&runtime)).map_err(|_| "正式宿主运行时重复初始化".to_string())?;
         load_desktop_hosts()?;
         crate::log_info!("宿主：等待全部逐屏页面、系统图像、像素和命中图门槛，宿主数量={}", monitors.len());
         Ok(runtime)
+    }
+
+    /// 原生呈现路径的兼容运行时：没有 WebView 宿主窗口，显示器来自系统枚举。
+    /// 布局事务、偏好保存等命令照常可用；窗口/命中图类命令显式失败。
+    pub fn headless() -> Result<std::sync::Arc<Self>, String>
+    {
+        let shell = crate::platform::windows::discover_shell_desktop()?;
+        let monitors = enumerate_desktop_monitors()?;
+        let coordinator = TakeoverCoordinator::new(shell.original_items_visible);
+        Ok(std::sync::Arc::new(Self {
+            data: Mutex::new(DesktopHostRuntimeData {
+                coordinator,
+                hosts: Vec::new(),
+                shell,
+                guardian: None,
+                cleanup_complete: true,
+                rebuild_in_progress: false,
+                environment_stop_event: 0,
+                native_monitors: monitors,
+            }),
+        }))
     }
 
     /// 返回当前正式宿主不可变快照。
@@ -249,6 +272,10 @@ impl DesktopHostRuntime
     pub fn validate_monitor_id(&self, monitor_id: &str) -> Result<(), DesktopHostError>
     {
         let data = self.data.lock().map_err(|_| DesktopHostError::state_unavailable())?;
+        if !data.native_monitors.is_empty()
+        {
+            return if data.native_monitors.iter().any(|monitor| monitor.id == monitor_id) { Ok(()) } else { Err(DesktopHostError::monitor_unavailable()) };
+        }
         host_context(&data, monitor_id).map(|_| ())
     }
 
@@ -832,7 +859,20 @@ impl DesktopHostRuntime
 }
 
 /// 从正式宿主运行状态生成不可变快照。
-fn snapshot_from(data: &DesktopHostRuntimeData) -> DesktopHostSnapshot { DesktopHostSnapshot { phase: data.coordinator.phase(), committed: data.coordinator.is_committed(), hosts: data.hosts.iter().map(|context| DesktopHostContextSnapshot { monitor: context.host.monitor.clone(), readiness: context.readiness }).collect() } }
+fn snapshot_from(data: &DesktopHostRuntimeData) -> DesktopHostSnapshot
+{
+    // 原生路径没有逐屏 WebView 宿主：用系统枚举的显示器合成快照，门槛视为全部就绪。
+    if !data.native_monitors.is_empty()
+    {
+        let readiness = crate::contracts::DesktopHostReadiness { guardian: true, page: true, system_images: true, pixels: true, input: true, hit_map: true };
+        return DesktopHostSnapshot {
+            phase: crate::contracts::TakeoverPhase::Committed,
+            committed: true,
+            hosts: data.native_monitors.iter().cloned().map(|monitor| DesktopHostContextSnapshot { monitor, readiness }).collect(),
+        };
+    }
+    DesktopHostSnapshot { phase: data.coordinator.phase(), committed: data.coordinator.is_committed(), hosts: data.hosts.iter().map(|context| DesktopHostContextSnapshot { monitor: context.host.monitor.clone(), readiness: context.readiness }).collect() }
+}
 
 /// 返回指定显示器的只读宿主上下文。
 fn host_context<'a>(data: &'a DesktopHostRuntimeData, monitor_id: &str) -> Result<&'a DesktopHostContext, DesktopHostError> { data.hosts.iter().find(|context| context.host.monitor.id == monitor_id).ok_or_else(|| DesktopHostError::invalid_readiness("显示器宿主不存在")) }

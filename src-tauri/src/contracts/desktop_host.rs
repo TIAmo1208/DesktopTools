@@ -175,6 +175,9 @@ impl DesktopHostError
     /// 创建宿主状态暂时不可用错误。
     pub fn state_unavailable() -> Self { Self { code: "desktop-host-state-unavailable".to_string(), message: "桌面宿主状态暂时不可用".to_string() } }
 
+    /// 创建显示器不可用错误（原生呈现路径按系统枚举校验显示器）。
+    pub fn monitor_unavailable() -> Self { Self { code: "desktop-host-monitor-unavailable".to_string(), message: "桌面宿主显示器不可用".to_string() } }
+
     /// 创建宿主输入参数错误。
     pub fn invalid_readiness(message: impl Into<String>) -> Self { Self { code: "invalid-desktop-host-readiness".to_string(), message: message.into() } }
 

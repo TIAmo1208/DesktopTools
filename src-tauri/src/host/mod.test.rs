@@ -1,8 +1,20 @@
-use super::{DesktopHostContext, DesktopHostRuntimeData, RENDERER_HEARTBEAT_TIMEOUT, RENDERER_NAVIGATION_LIMIT, RENDERER_READY_GRACE, RENDERER_RELOAD_BACKOFF_CAP, RENDERER_RELOAD_RETRY, RENDERER_STARTUP_RELOAD_LIMIT, TakeoverCoordinator, TakeoverPhase, all_hosts_ready, environment_failure_is_blocking, monitor_topology_changed, renderer_restart_due, renderer_startup_exhausted, renderer_startup_reload_delay, renderer_startup_reload_due};
+use super::{DesktopHostContext, DesktopHostRuntimeData, RENDERER_HEARTBEAT_TIMEOUT, RENDERER_NAVIGATION_LIMIT, RENDERER_READY_GRACE, RENDERER_RELOAD_BACKOFF_CAP, RENDERER_RELOAD_RETRY, RENDERER_STARTUP_RELOAD_LIMIT, TakeoverCoordinator, TakeoverPhase, all_hosts_ready, environment_failure_is_blocking, monitor_topology_changed, renderer_restart_due, snapshot_from, renderer_startup_exhausted, renderer_startup_reload_delay, renderer_startup_reload_due};
 use crate::contracts::{DesktopHostMonitor, DesktopHostReadiness};
 use crate::platform::windows::{NativeDesktopHost, ShellDesktopState, clear_page_load_finished, mark_page_load_finished};
 
 /// 验证 guardian 与全部逐屏门槛完成后才允许提交。
+/// 原生呈现路径没有逐屏 WebView 宿主：快照按系统枚举的显示器合成，门槛视为全部就绪。
+#[test]
+fn native_snapshot_uses_enumerated_monitors()
+{
+    let coordinator = TakeoverCoordinator::new(true);
+    let data = DesktopHostRuntimeData { coordinator, hosts: Vec::new(), shell: ShellDesktopState { def_view: 1, explorer_host: 1, list_view: 2, original_items_visible: true }, guardian: None, cleanup_complete: true, rebuild_in_progress: false, environment_stop_event: 0, native_monitors: vec![monitor("DISPLAY1", 1.0), monitor("DISPLAY2", 1.5)] };
+    let snapshot = snapshot_from(&data);
+    assert_eq!(snapshot.phase, TakeoverPhase::Committed, "原生路径的合成快照视为已提交");
+    assert!(snapshot.committed);
+    assert_eq!(snapshot.hosts.iter().map(|host| host.monitor.id.as_str()).collect::<Vec<_>>(), ["DISPLAY1", "DISPLAY2"]);
+    assert!(snapshot.hosts.iter().all(|host| host.readiness.guardian && host.readiness.page && host.readiness.hit_map), "门槛视为全部就绪");
+}
 #[test]
 fn takeover_waits_for_guardian_and_every_host()
 {
@@ -26,7 +38,7 @@ fn every_host_must_pass_every_automatic_gate()
     let mut coordinator = TakeoverCoordinator::new(true); // 当前全局接管协调器。
     coordinator.mark_guardian_ready();
     let ready = DesktopHostReadiness { guardian: true, page: true, system_images: true, pixels: true, input: true, hit_map: true }; // 当前完整逐屏门槛。
-    let mut data = DesktopHostRuntimeData { coordinator, hosts: [monitor("DISPLAY1", 1.0), monitor("DISPLAY2", 1.5)].into_iter().enumerate().map(|(index, monitor)| DesktopHostContext { host: NativeDesktopHost { hwnd: index as isize + 1, monitor }, readiness: ready, hit_regions: Vec::new(), input_drag_active: false, last_renderer_heartbeat: std::time::Instant::now(), renderer_reload_requested_at: None, renderer_wait_started: std::time::Instant::now(), renderer_reload_attempts: 0, renderer_failure_reported: false }).collect(), shell: ShellDesktopState { def_view: 1, explorer_host: 1, list_view: 2, original_items_visible: true }, guardian: None, cleanup_complete: false, rebuild_in_progress: false, environment_stop_event: 0 }; // 当前双屏宿主运行状态。
+    let mut data = DesktopHostRuntimeData { coordinator, hosts: [monitor("DISPLAY1", 1.0), monitor("DISPLAY2", 1.5)].into_iter().enumerate().map(|(index, monitor)| DesktopHostContext { host: NativeDesktopHost { hwnd: index as isize + 1, monitor }, readiness: ready, hit_regions: Vec::new(), input_drag_active: false, last_renderer_heartbeat: std::time::Instant::now(), renderer_reload_requested_at: None, renderer_wait_started: std::time::Instant::now(), renderer_reload_attempts: 0, renderer_failure_reported: false }).collect(), shell: ShellDesktopState { def_view: 1, explorer_host: 1, list_view: 2, original_items_visible: true }, guardian: None, cleanup_complete: false, rebuild_in_progress: false, environment_stop_event: 0, native_monitors: Vec::new() }; // 当前双屏宿主运行状态。
     data.hosts[1].readiness.hit_map = false;
     assert!(!all_hosts_ready(&data));
     data.hosts[1].readiness.hit_map = true;
