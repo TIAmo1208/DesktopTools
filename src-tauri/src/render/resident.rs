@@ -6,6 +6,7 @@
 //!
 //! 尚未接入：浮岛、原生通知、收集箱编辑窗与命令层（常驻入口还没有 Tauri 上下文）、显示器增减/DPI 变化重建。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::contracts::settings::ApplicationPreferences;
@@ -37,6 +38,20 @@ use super::{
 
 /// 一轮循环最长等待时间：既保证时钟按秒刷新，也让指针移动及时响应。
 const PUMP_MS: u32 = 16;
+
+/// 外部推送（Tauri 事件）请求一次重绘：只换画面，不重建场景。
+static REPAINT: AtomicBool = AtomicBool::new(false);
+/// 外部推送请求重建场景（工作区/插件/设置变化）。
+static RELOAD: AtomicBool = AtomicBool::new(false);
+
+/// 请求重绘（Tauri 事件回调调用，跨线程安全）。
+pub fn request_repaint() { REPAINT.store(true, Ordering::SeqCst); }
+
+/// 请求重建场景（工作区/插件/设置变化时调用）。
+pub fn request_reload() { RELOAD.store(true, Ordering::SeqCst); }
+
+/// 取出并清空两类推送请求，返回 (需要重建, 需要重绘)。
+fn take_pushes() -> (bool, bool) { (RELOAD.swap(false, Ordering::SeqCst), REPAINT.swap(false, Ordering::SeqCst)) }
 
 /// 一屏的运行状态：窗口、几何、焦点与命中。
 struct Screen
@@ -245,7 +260,7 @@ impl Shared
 }
 
 /// 外部修改布局/偏好后重建场景数据：读盘、重装插件、重读内容与命中；失败保持旧状态。
-fn reload_scene(shared: &mut Shared, screens: &mut [Screen], fingerprint: (String, String))
+fn reload_scene(shared: &mut Shared, screens: &mut [Screen], fingerprint: Option<(String, String)>)
 {
     let Ok((scene, preferences)) = read_scene()
     else
@@ -267,7 +282,7 @@ fn reload_scene(shared: &mut Shared, screens: &mut [Screen], fingerprint: (Strin
         shared.refresh_hits(screen);
         screen.dirty = true;
     }
-    shared.fingerprint = Some(fingerprint);
+    shared.fingerprint = fingerprint;
     shared.reloads += 1;
 }
 
@@ -329,6 +344,20 @@ pub fn spawn_native_desktop(app: tauri::AppHandle)
         if let Err(error) = crate::platform::windows::initialize_shell_apartment()
         {
             crate::log_warn!("原生桌面：Shell apartment 初始化失败：{error}");
+        }
+        // 把应用事件接到常驻循环：工作区/插件/设置变化重建场景，应用快照变化只重绘。
+        {
+            use tauri::Listener;
+            for event in [
+                crate::contracts::WORKSPACE_SNAPSHOT_CHANGED_EVENT,
+                crate::contracts::COMPONENT_RUNTIME_SNAPSHOT_CHANGED_EVENT,
+                crate::contracts::PLUGIN_SETTINGS_CHANGED_EVENT,
+                crate::contracts::DESKTOP_ITEM_SNAPSHOT_CHANGED_EVENT,
+            ]
+            {
+                let _ = app.listen(event, |_| request_reload());
+            }
+            let _ = app.listen(crate::contracts::APPLICATION_SNAPSHOT_CHANGED_EVENT, |_| request_repaint());
         }
         let takeover = std::env::var("DESKTOP_NATIVE_TAKEOVER").is_ok_and(|value| value == "1");
         // guardian 必须活到常驻循环结束：离开作用域时恢复 Explorer 桌面层。
@@ -502,6 +531,7 @@ fn run_resident_once() -> Result<serde_json::Value>
     let start = Instant::now();
     let limit = resident_limit();
     let mut last_clock = Instant::now();
+    let mut last_content = Instant::now();
     let mut topology_changed = false;
     let exit;
     loop
@@ -859,14 +889,40 @@ fn run_resident_once() -> Result<serde_json::Value>
                 _ => {}
             }
         }
+        // Tauri 事件推送：工作区/插件/设置变化重建场景，应用快照变化只重绘。
+        let (push_reload, push_repaint) = take_pushes();
+        if push_reload
+        {
+            reload_scene(&mut shared, &mut screens, layout_fingerprint().ok());
+        }
+        if push_reload || push_repaint
+        {
+            for screen in screens.iter_mut()
+            {
+                screen.dirty = true;
+            }
+        }
         // 外部修改布局/偏好：每秒比对字节指纹，变了就重建场景（不动窗口几何）。
         if last_clock.elapsed() >= Duration::from_secs(1)
         {
             if let Ok(fingerprint) = layout_fingerprint()
                 && shared.fingerprint.as_ref() != Some(&fingerprint)
             {
-                reload_scene(&mut shared, &mut screens, fingerprint);
+                reload_scene(&mut shared, &mut screens, Some(fingerprint));
                 crate::log_info!("原生常驻：场景已热重载，第 {} 次", shared.reloads);
+            }
+        }
+        // 内容（收集箱/天气缓存）不在布局指纹里：每分钟重读一次。
+        if last_content.elapsed() >= Duration::from_secs(60)
+            && shared.content.is_some()
+            && let Some(directory) = config_dir().ok()
+        {
+            last_content = Instant::now();
+            shared.content = Some(Content::read(&directory, &shared.s, &shared.p));
+            for screen in screens.iter_mut()
+            {
+                shared.refresh_hits(screen);
+                screen.dirty = true;
             }
         }
         // 时钟按秒刷新：文字变化才重绘，避免每秒空转全量绘制。
@@ -968,6 +1024,18 @@ mod tests
         assert_eq!(resident_limit(), None);
         unsafe { std::env::remove_var("DESKTOP_NATIVE_RESIDENT_MS") };
         assert_eq!(resident_limit(), None);
+    }
+
+    /// 推送请求一次只消费一次：取走后标志复位。
+    #[test]
+    fn push_flags_are_consumed_once()
+    {
+        let _ = take_pushes(); // 清除其他用例可能留下的标志。
+        request_reload();
+        assert_eq!(take_pushes(), (true, false));
+        assert_eq!(take_pushes(), (false, false), "取走后复位");
+        request_repaint();
+        assert_eq!(take_pushes(), (false, true));
     }
 
     /// 拓扑事件只认显示器变化与 DPI 变化，鼠标/键盘不算。
