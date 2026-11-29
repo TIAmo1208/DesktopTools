@@ -6,5 +6,26 @@
         "fontFamily": "宋律宋体",
         "fontSize": 14
     },
-    "fonts": [{ "family": "宋律宋体", "file": "fonts/songti.woff2", "weight": 400, "style": "normal" }]
+    "fenceTokens": {
+        "light": {
+            "border": "#9a6b5042",
+            "surface": "#f7f5ef9e",
+            "text": "#26221cff",
+            "itemTextShadow": "none"
+        },
+        "dark": {
+            "border": "#7fb4c457",
+            "surface": "#161c239e",
+            "text": "#e8e3d6ff",
+            "itemTextShadow": "default"
+        }
+    },
+    "fonts": [
+        {
+            "family": "宋律宋体",
+            "file": "fonts/songti.woff2",
+            "weight": 400,
+            "style": "normal"
+        }
+    ]
 }

@@ -836,6 +836,8 @@ fn read_theme_data(folder: &std::path::Path, folder_name: &str) -> Result<(Theme
         boot: Option<ThemeBoot>, // 启动覆盖层时长，缺省用内置时长。
         #[serde(default)]
         fonts: Vec<ThemeFontDocument>, // 字体声明，缺省没有自带字体。
+        #[serde(default, rename = "fenceTokens")]
+        fence_tokens: Option<crate::contracts::ThemeFenceTokens>, // 原生呈现用的围栏令牌，缺省沿用内置值。
     }
     confirm_plugin_asset(folder, "theme.json", "json", false)?;
     let mut bytes = Vec::new(); // 64 KiB 加溢出哨兵，与清单读取上限一致。
@@ -869,6 +871,10 @@ fn read_theme_data(folder: &std::path::Path, folder_name: &str) -> Result<(Theme
     if appearance.font_family.as_deref().is_some_and(|value| !APPLICATION_FONTS.contains(&value) && !fonts.iter().any(|font| font.family == value))
     {
         return Err("主题字体必须是系统字体或本主题声明的字体".to_string());
+    }
+    if let Some(tokens) = &document.fence_tokens
+    {
+        validate_fence_tokens(tokens)?;
     }
     let notification = document.notification; // 缺省整套落回内置调色板。
     if let Some(colors) = &notification
@@ -904,6 +910,59 @@ fn read_theme_data(folder: &std::path::Path, folder_name: &str) -> Result<(Theme
 
 /// 主题配色只接受 `#` 加六位十六进制。
 fn is_theme_color(value: &str) -> bool { value.len() == 7 && value.starts_with('#') && value.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit) }
+
+/// 围栏令牌颜色：`#` 加 6 或 8 位十六进制（8 位带透明度）。
+fn is_theme_rgba(value: &str) -> bool
+{
+    let Some(text) = value.strip_prefix('#')
+    else
+    {
+        return false;
+    };
+    matches!(text.len(), 6 | 8) && text.as_bytes().iter().all(u8::is_ascii_hexdigit)
+}
+
+/// 校验主题声明的围栏令牌：未知键由 serde 拒绝，颜色格式单独检查，越界让整份主题注册失败。
+fn validate_fence_tokens(tokens: &crate::contracts::ThemeFenceTokens) -> Result<(), String>
+{
+    for (mode, set) in [("light", &tokens.light), ("dark", &tokens.dark)]
+    {
+        let Some(set) = set
+        else
+        {
+            continue;
+        };
+        for (name, color) in [("border", &set.border), ("surface", &set.surface), ("text", &set.text), ("active", &set.active), ("warning", &set.warning), ("error", &set.error), ("muted", &set.muted)]
+        {
+            if let Some(color) = color.as_deref().filter(|value| !is_theme_rgba(value))
+            {
+                return Err(format!("主题围栏令牌 {mode}.{name} 无效：{color}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 读取主题的围栏令牌覆盖（原生呈现用）。文件缺失、超限、字段或颜色非法都返回原因。
+pub(crate) fn read_theme_fence_tokens(folder: &std::path::Path) -> Result<crate::contracts::ThemeFenceTokens, String>
+{
+    use std::io::Read;
+    confirm_plugin_asset(folder, "theme.json", "json", false)?;
+    let mut bytes = Vec::new(); // 64 KiB 加溢出哨兵，与注册校验同一上限。
+    std::fs::File::open(folder.join("theme.json")).and_then(|file| file.take(65537).read_to_end(&mut bytes)).map_err(|error| format!("读取主题数据失败：{error}"))?;
+    if bytes.len() > 65536
+    {
+        return Err("主题数据超过 64 KiB".to_string());
+    }
+    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| format!("主题数据无效：{error}"))?;
+    let tokens = match value.get("fenceTokens")
+    {
+        Some(value) => serde_json::from_value::<crate::contracts::ThemeFenceTokens>(value.clone()).map_err(|error| format!("主题围栏令牌无效：{error}"))?,
+        None => crate::contracts::ThemeFenceTokens::default(),
+    };
+    validate_fence_tokens(&tokens)?;
+    Ok(tokens)
+}
 
 /// 校验字体声明并转成插件根相对路径。文件必须存在，数量、体积和扩展名都有上限。
 fn read_theme_fonts(folder: &std::path::Path, folder_name: &str, declarations: Vec<ThemeFontDocument>) -> Result<Vec<ThemeFont>, String>

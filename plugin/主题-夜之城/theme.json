@@ -6,6 +6,20 @@
         "fontFamily": "Microsoft YaHei UI",
         "fontSize": 13
     },
+    "fenceTokens": {
+        "light": {
+            "border": "#0b12203d",
+            "surface": "#e9edf49e",
+            "text": "#0b1220ff",
+            "itemTextShadow": "none"
+        },
+        "dark": {
+            "border": "#00f0ff4d",
+            "surface": "#05070d94",
+            "text": "#e8f1ffff",
+            "itemTextShadow": "default"
+        }
+    },
     "notification": {
         "surface": "#0d1322",
         "border": "#1f2c47",

@@ -148,6 +148,42 @@ pub enum ComponentRole
     Theme,
 }
 
+/// 主题声明的桌面围栏令牌覆盖（浅/深各一套）；缺省字段沿用内置值。
+///
+/// 原生呈现只读这份数据，不加载主题样式表（ADR-0053 阶段 4）。页面路径仍吃同一份主题的 CSS，
+/// 两边的值由主题作者各写一份，`docs/design/主题变量契约.md` 说明对齐要求。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThemeFenceTokens
+{
+    pub light: Option<FenceTokens>, // 浅色模式覆盖。
+    pub dark: Option<FenceTokens>,  // 深色模式覆盖。
+}
+
+/// 一套围栏令牌：只包含允许主题覆盖的颜色项与桌面项目名称阴影开关。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FenceTokens
+{
+    pub border: Option<String>,           // `--fence-border`
+    pub surface: Option<String>,          // `--fence-surface`
+    pub text: Option<String>,             // `--fence-text`
+    pub active: Option<String>,           // `--fence-active`
+    pub warning: Option<String>,          // `--fence-warning`
+    pub error: Option<String>,            // `--fence-error`
+    pub muted: Option<String>,            // `--fence-muted`
+    pub item_text_shadow: Option<FenceItemTextShadow>, // `--fence-item-text-shadow` 的开关形态。
+}
+
+/// 桌面项目名称阴影：`none` 或内置默认阴影（不能自定义阴影参数）。
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FenceItemTextShadow
+{
+    None,
+    Default,
+}
+
 /// 主题经偏好写入的外观覆盖，缺省项不覆盖用户值。
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

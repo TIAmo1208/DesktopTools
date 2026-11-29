@@ -5,5 +5,19 @@
         "cornerRadius": 8,
         "fontFamily": "Microsoft YaHei UI",
         "fontSize": 14
+    },
+    "fenceTokens": {
+        "light": {
+            "border": "#5a483047",
+            "surface": "#d6c4a894",
+            "text": "#2a241cff",
+            "itemTextShadow": "none"
+        },
+        "dark": {
+            "border": "#baa88c6b",
+            "surface": "#302a2294",
+            "text": "#f3ecdfff",
+            "itemTextShadow": "default"
+        }
     }
 }

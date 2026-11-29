@@ -30,6 +30,7 @@ pub use island::run_island;
 pub use music_tile::run_music;
 pub use portal_tile::run_portal;
 pub use menu::run_menu;
+mod theme;
 mod workspace_scene;
 pub use workspace_scene::{run_actions, run_workspace};
 

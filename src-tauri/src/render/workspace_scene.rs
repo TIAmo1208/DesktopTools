@@ -156,7 +156,7 @@ impl PluginStage
     pub(super) fn load(s: &WorkspaceSnapshot, p: &ApplicationPreferences, explicit: Option<&std::path::Path>) -> Self
     {
         use crate::render_tree::{PluginManifest, PluginSession, TokenPalette};
-        let mut stage = Self { sessions: Vec::new(), palette: if p.desktop_appearance.theme == ApplicationTheme::Light { TokenPalette::light() } else { TokenPalette::dark() }, snapshots: std::collections::HashMap::new(), frames: std::collections::HashMap::new(), slots: std::collections::HashMap::new() };
+        let mut stage = Self { sessions: Vec::new(), palette: super::theme::resolve(p).palette, snapshots: std::collections::HashMap::new(), frames: std::collections::HashMap::new(), slots: std::collections::HashMap::new() };
         let Ok(dir) = config_dir()
         else
         {
@@ -517,14 +517,12 @@ const TILE_Z_BASE: i32 = 1000;
 pub(super) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&super::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>) -> Vec<Block>
 {
     use super::input::TargetKind;
-    let (fill, edge, text) = if p.desktop_appearance.theme == ApplicationTheme::Light
-    {
-        (Color(0xb9b9b994), Color(0x37424538), Color(0x202526ff))
-    }
-    else
-    {
-        (Color(0x20262894), Color(0xd2e0e361), Color(0xe8eff0ff))
-    };
+    // 原生主题：外壳三色与项目名称阴影都取自主题数据（主题令牌覆盖内置值，焦点色跟随桌面强调色）。
+    let theme = super::theme::resolve(p);
+    let fill = theme.palette.resolve_name("--fence-surface").unwrap_or(Color(0x20262894));
+    let edge = theme.palette.resolve_name("--fence-border").unwrap_or(Color(0xd2e0e361));
+    let text = theme.palette.resolve_name("--fence-text").unwrap_or(Color(0xe8eff0ff));
+    let item_shadow = theme.item_text_shadow;
     let radius = p.corner_radius.min(8) as f32;
     let mut blocks: Vec<Block> = Vec::new();
     let shell = |bounds: WorkspaceRect, title: &str, appearance: Option<&TileAppearance>, collapsed: bool, closed_h: f32| -> (DrawList, Rect, f32) {
@@ -551,7 +549,7 @@ pub(super) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
         let rect = local_rect(WorkspaceRect { left: pt.left, top: pt.top, width: p.desktop_grid.width.into(), height: p.desktop_grid.height.into() }, g, None);
         let mut l = DrawList::new();
         // 未归类项目直接落在壁纸上：图像 + 带阴影的名称（规范要求阴影保证可读性）。
-        draw_item(&mut l, &item.stable_reference, rect, false, text, true, thumbs);
+        draw_item(&mut l, &item.stable_reference, rect, false, text, item_shadow, thumbs);
         // 未归类桌面项在前端是 `desktop-item`，优先级 70（比围栏/门户/组件本体都高）。
         blocks.push(Block { id: item.stable_reference.clone(), kind: TargetKind::Item, rect, header: 0., members: Vec::new(), actions: Vec::new(), content_clip: None, priority: 70, z: item.z_index as i32, list: l });
     }
