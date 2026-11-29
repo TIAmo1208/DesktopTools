@@ -6,8 +6,37 @@ fn main()
     // 诊断入口：只跑原生宿主演示，不进入 Tauri 启动路径；不加该参数时行为完全不变。
     // `--plugin-dir=<路径>` 给工作区诊断显式指定插件根（优先于环境变量与偏好，只影响诊断）。
     let plugin_dir = std::env::args_os().skip(1).find_map(|arg| arg.to_str().and_then(|value| value.strip_prefix("--plugin-dir=").map(std::path::PathBuf::from)));
-    if let Some(mode) = std::env::args_os().skip(1).find(|arg| arg == "--native-surface-demo" || arg == "--native-surface-workspace" || arg == "--native-surface-content" || arg == "--native-content-overflow-example" || arg == "--native-surface-input" || arg == "--native-surface-input-live" || arg == "--native-surface-input-fixture" || arg == "--native-surface-menu" || arg == "--native-surface-island" || arg == "--native-surface-music" || arg == "--native-surface-portal")
+    if let Some(mode) = std::env::args_os().skip(1).find(|arg| arg == "--native-surface-demo" || arg == "--native-surface-workspace" || arg == "--native-surface-actions" || arg == "--native-surface-content" || arg == "--native-content-overflow-example" || arg == "--native-surface-input" || arg == "--native-surface-input-live" || arg == "--native-surface-input-fixture" || arg == "--native-surface-menu" || arg == "--native-surface-island" || arg == "--native-surface-music" || arg == "--native-surface-portal")
     {
+        // 动作区诊断：真实插件帧 → 原生命中 → `input.events` 重渲染，不建窗。
+        if mode == "--native-surface-actions"
+        {
+            match desktop_tools_lib::render::run_actions(plugin_dir.as_deref())
+            {
+                Ok(report) =>
+                {
+                    let json = serde_json::to_string_pretty(&report).unwrap_or_else(|error| {
+                        eprintln!("原生动作诊断报告序列化失败：{error}");
+                        std::process::exit(1)
+                    });
+                    if let Some(path) = std::env::var_os("DESKTOP_NATIVE_SURFACE_REPORT")
+                    {
+                        if let Err(error) = std::fs::write(&path, &json)
+                        {
+                            eprintln!("原生动作诊断报告写入失败（{}）：{error}", std::path::Path::new(&path).display());
+                            std::process::exit(1);
+                        }
+                    }
+                    println!("{json}");
+                    std::process::exit(0);
+                }
+                Err(error) =>
+                {
+                    eprintln!("原生动作诊断失败：HRESULT=0x{:08X} {error}", error.code().0 as u32);
+                    std::process::exit(1);
+                }
+            }
+        }
         // 门户诊断：自包含数据 → 外壳/面包屑/网格 + 一次更新一次绘制，不建窗。
         if mode == "--native-surface-portal"
         {

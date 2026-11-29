@@ -90,7 +90,7 @@ struct Scene
 }
 impl Scene
 {
-    fn hits(&self, f: Option<&str>) -> HitScene { clipped(scene_hits(&self.s, &self.p, &self.id, self.desktop, f), self.crop, f) }
+    fn hits(&self, f: Option<&str>) -> HitScene { clipped(scene_hits(&self.s, &self.p, &self.id, self.desktop, f, None), self.crop, f) }
     fn frame(&self, f: Option<&str>) -> DrawList
     {
         let mut l = DrawList::new();

@@ -129,118 +129,166 @@ pub(super) fn read_scene_from(dir: &Path) -> Result<(WorkspaceSnapshot, Applicat
     Ok((scene, settings))
 }
 
-/// 装配全部显示器的插件帧：插件根 → 会话 → 按内容盒渲染。
+/// 一次装配的插件集合：会话、颜色表、本轮只读状态与逐实例内容盒。
 ///
-/// 任何一步失败只记日志，不中断诊断：插件目录不存在、清单不合法、会话打开失败、单个实例渲染失败都各自降级。
-fn assemble_plugin_frames(s: &WorkspaceSnapshot, p: &ApplicationPreferences, explicit: Option<&std::path::Path>) -> std::collections::HashMap<String, crate::render_tree::PluginTiles>
+/// 装配一次后绘制与命中读同一批帧；点击动作区时用同一实例、同一内容盒重渲染（`input.events`）。
+/// 任何一步失败只记日志、跳过该插件：插件目录不存在、清单不合法、会话打开失败、单个实例渲染失败都各自降级。
+pub(super) struct PluginStage
 {
-    use crate::render_tree::{PluginManifest, PluginSession, PluginTiles, TileInstance, TokenPalette, render_frames};
-    let mut by_monitor: std::collections::HashMap<String, PluginTiles> = std::collections::HashMap::new();
-    let Ok(dir) = config_dir()
-    else
+    sessions: Vec<crate::render_tree::PluginSession>, // 已打开的插件会话。
+    palette: crate::render_tree::TokenPalette,        // 本次外观对应的颜色表。
+    snapshots: std::collections::HashMap<String, serde_json::Value>, // 插件 id → 本轮 [state] 数据。
+    frames: std::collections::HashMap<String, crate::render_tree::PluginTiles>, // 屏 id → 该屏插件帧。
+    slots: std::collections::HashMap<String, StageSlot>, // 实例 → 装配信息（动作回传用）。
+}
+
+/// 一个待渲染实例的装配信息。
+struct StageSlot
+{
+    plugin_id: String,
+    capabilities: Vec<crate::contracts::ComponentCapability>,
+    bounds: crate::render_tree::draw::Rect,
+}
+
+impl PluginStage
+{
+    /// 解析插件根、打开会话、拉一轮状态，并为本轮布局装配好各屏插件帧。
+    pub(super) fn load(s: &WorkspaceSnapshot, p: &ApplicationPreferences, explicit: Option<&std::path::Path>) -> Self
     {
-        return by_monitor;
-    };
-    // 诊断入口允许显式指定插件根（不改变正式偏好的语义）：命令行参数 > 环境变量 > 偏好。
-    let override_root = explicit
-        .filter(|path| path.is_dir())
-        .map(std::path::Path::to_path_buf)
-        .or_else(|| std::env::var_os("DESKTOP_TOOLS_PLUGIN_DIR").map(std::path::PathBuf::from).filter(|path| path.is_dir()));
-    let Ok(root) = override_root.map(Ok).unwrap_or_else(|| crate::preferences::resolve_plugin_directory(&p.plugin_directory, &dir))
-    else
-    {
-        eprintln!("原生插件装配：插件目录不可用（偏好={:?}，配置目录={}）", p.plugin_directory, dir.display());
-        return by_monitor;
-    };
-    eprintln!("原生插件装配：插件根={}", root.display());
-    eprintln!("原生插件装配：场景组件数={}", s.components.len());
-    let mut sessions: Vec<PluginSession> = Vec::new(); // 已打开的插件会话。
-    let mut state_sources: std::collections::HashMap<String, (String, crate::render_tree::StateSource)> = std::collections::HashMap::new(); // 插件 id → (作者, [state] 声明)。
-    for entry in std::fs::read_dir(&root).into_iter().flatten().flatten()
-    {
-        let folder = entry.path();
-        if !folder.is_dir()
-        {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(folder.join("manifest.ini"))
+        use crate::render_tree::{PluginManifest, PluginSession, TokenPalette};
+        let mut stage = Self { sessions: Vec::new(), palette: if p.desktop_appearance.theme == ApplicationTheme::Light { TokenPalette::light() } else { TokenPalette::dark() }, snapshots: std::collections::HashMap::new(), frames: std::collections::HashMap::new(), slots: std::collections::HashMap::new() };
+        let Ok(dir) = config_dir()
         else
         {
-            continue; // 没有清单的目录不是插件。
+            return stage;
         };
-        let Ok(manifest) = PluginManifest::parse(&text)
+        // 诊断入口允许显式指定插件根（不改变正式偏好的语义）：命令行参数 > 环境变量 > 偏好。
+        let override_root = explicit.filter(|path| path.is_dir()).map(std::path::Path::to_path_buf).or_else(|| std::env::var_os("DESKTOP_TOOLS_PLUGIN_DIR").map(std::path::PathBuf::from).filter(|path| path.is_dir()));
+        let Ok(root) = override_root.map(Ok).unwrap_or_else(|| crate::preferences::resolve_plugin_directory(&p.plugin_directory, &dir))
         else
         {
-            eprintln!("原生插件装配：清单不合法，目录={}", folder.display());
-            continue;
+            eprintln!("原生插件装配：插件目录不可用（偏好={:?}，配置目录={}）", p.plugin_directory, dir.display());
+            return stage;
         };
-        let Some(plugin_id) = manifest.plugin_id.clone()
-        else
+        eprintln!("原生插件装配：插件根={}", root.display());
+        eprintln!("原生插件装配：场景组件数={}", s.components.len());
+        let mut state_sources: std::collections::HashMap<String, (String, crate::render_tree::StateSource)> = std::collections::HashMap::new(); // 插件 id → (作者, [state] 声明)。
+        for entry in std::fs::read_dir(&root).into_iter().flatten().flatten()
         {
-            eprintln!("原生插件装配：清单缺少 id，目录={}", folder.display());
-            continue;
-        };
-        match PluginSession::open(&folder, "manifest.ini", &text)
-        {
-            Ok(session) =>
+            let folder = entry.path();
+            if !folder.is_dir()
             {
-                // 声明了 [state] 的插件按作者 + 插件 id 定位自己的设置，供下面拉取只读状态。
-                if let (Some(state), Some(plugin_id)) = (manifest.state.clone(), manifest.plugin_id.clone())
-                {
-                    state_sources.insert(plugin_id, (manifest.author.clone().unwrap_or_default(), state));
-                }
-                sessions.push(session);
+                continue;
             }
-            Err(error) => eprintln!("原生插件装配：会话打开失败，插件={plugin_id}，原因={error}"),
-        }
-    }
-    if sessions.is_empty()
-    {
-        return by_monitor;
-    }
-    // 插件自有状态在装配期各拉一次：绘制只读，同一插件不按屏或按实例重复请求。
-    let plugin_state = pull_plugin_state(&state_sources, s, &dir);
-    let palette = if p.desktop_appearance.theme == ApplicationTheme::Light { TokenPalette::light() } else { TokenPalette::dark() };
-    let Ok(monitors) = crate::platform::windows::enumerate_desktop_monitors()
-    else
-    {
-        return by_monitor;
-    };
-    for monitor in &monitors
-    {
-        let geometry = monitor_geometry(monitor);
-        let mut instances: Vec<TileInstance<'_>> = Vec::new(); // 本屏待渲染实例。
-        for component in &s.components
-        {
-            let Some(session) = sessions.iter().find(|session| session.manifest().plugin_id.as_deref() == Some(component.component_id.as_str()))
+            let Ok(text) = std::fs::read_to_string(folder.join("manifest.ini"))
             else
             {
-                eprintln!("原生插件装配：未找到会话，实例={}，组件={}", component.instance_id, component.component_id);
-                continue; // 内置组件或未安装的插件。
+                continue; // 没有清单的目录不是插件。
             };
-            let Some(bounds) = component_content_box(s, p, &monitor.id, geometry, &component.instance_id)
+            let Ok(manifest) = PluginManifest::parse(&text)
             else
             {
-                eprintln!("原生插件装配：无内容盒，实例={}，屏={}", component.instance_id, monitor.id);
+                eprintln!("原生插件装配：清单不合法，目录={}", folder.display());
                 continue;
             };
-            instances.push(TileInstance { instance_id: &component.instance_id, tile_type: "tile", session, capabilities: &session.manifest().required_capabilities, plugin_snapshot: plugin_state.get(&component.component_id), bounds: crate::render_tree::draw::Rect::new(bounds.x, bounds.y, bounds.width, bounds.height) });
+            let Some(plugin_id) = manifest.plugin_id.clone()
+            else
+            {
+                eprintln!("原生插件装配：清单缺少 id，目录={}", folder.display());
+                continue;
+            };
+            match PluginSession::open(&folder, "manifest.ini", &text)
+            {
+                Ok(session) =>
+                {
+                    // 声明了 [state] 的插件按作者 + 插件 id 定位自己的设置，供下面拉取只读状态。
+                    if let (Some(state), Some(plugin_id)) = (manifest.state.clone(), manifest.plugin_id.clone())
+                    {
+                        state_sources.insert(plugin_id, (manifest.author.clone().unwrap_or_default(), state));
+                    }
+                    stage.sessions.push(session);
+                }
+                Err(error) => eprintln!("原生插件装配：会话打开失败，插件={plugin_id}，原因={error}"),
+            }
         }
-        if instances.is_empty()
+        if stage.sessions.is_empty()
         {
-            continue;
+            return stage;
         }
-        let batch = render_frames(&instances, &palette);
-        for (instance, reason) in &batch.failures
+        // 插件自有状态在装配期各拉一次：绘制只读，同一插件不按屏或按实例重复请求。
+        stage.snapshots = pull_plugin_state(&state_sources, s, &dir);
+        let Ok(monitors) = crate::platform::windows::enumerate_desktop_monitors()
+        else
         {
-            eprintln!("原生插件装配：实例渲染失败，实例={instance}，原因={reason}");
+            return stage;
+        };
+        for monitor in &monitors
+        {
+            let geometry = monitor_geometry(monitor);
+            let mut instances: Vec<crate::render_tree::TileInstance<'_>> = Vec::new(); // 本屏待渲染实例。
+            for component in &s.components
+            {
+                let Some(session) = stage.sessions.iter().find(|session| session.manifest().plugin_id.as_deref() == Some(component.component_id.as_str()))
+                else
+                {
+                    eprintln!("原生插件装配：未找到会话，实例={}，组件={}", component.instance_id, component.component_id);
+                    continue; // 内置组件或未安装的插件。
+                };
+                let Some(bounds) = component_content_box(s, p, &monitor.id, geometry, &component.instance_id)
+                else
+                {
+                    eprintln!("原生插件装配：无内容盒，实例={}，屏={}", component.instance_id, monitor.id);
+                    continue;
+                };
+                let bounds = crate::render_tree::draw::Rect::new(bounds.x, bounds.y, bounds.width, bounds.height);
+                // 动作回传按实例找会话与内容盒：同一实例只属于一块屏。
+                stage.slots.insert(component.instance_id.clone(), StageSlot { plugin_id: component.component_id.clone(), capabilities: session.manifest().required_capabilities.clone(), bounds });
+                instances.push(crate::render_tree::TileInstance { instance_id: &component.instance_id, tile_type: "tile", session, capabilities: &session.manifest().required_capabilities, plugin_snapshot: stage.snapshots.get(&component.component_id), bounds });
+            }
+            if instances.is_empty()
+            {
+                continue;
+            }
+            let batch = crate::render_tree::render_frames(&instances, &stage.palette);
+            for (instance, reason) in &batch.failures
+            {
+                eprintln!("原生插件装配：实例渲染失败，实例={instance}，原因={reason}");
+            }
+            if !batch.tiles.is_empty()
+            {
+                stage.frames.insert(monitor.id.clone(), batch.tiles);
+            }
         }
-        if !batch.tiles.is_empty()
+        stage
+    }
+
+    /// 全部显示器的插件帧（绘制与命中共用这一份）。
+    pub(super) fn frames(&self) -> std::collections::HashMap<String, crate::render_tree::PluginTiles> { self.frames.clone() }
+
+    /// 某屏的插件帧。
+    pub(super) fn frames_for(&self, monitor_id: &str) -> Option<&crate::render_tree::PluginTiles> { self.frames.get(monitor_id) }
+
+    /// 点击一个动作区：用 `input.events` 重渲染同一实例；失败只记 stderr 并返回 None。
+    pub(super) fn dispatch(&self, instance_id: &str, action: &str) -> Option<crate::render_tree::TileFrame>
+    {
+        self.render_with_events(instance_id, &[crate::render_tree::host::TileEvent::new(action)])
+    }
+
+    /// 用给定事件重渲染一个实例；空事件就是本轮首帧。
+    pub(super) fn render_with_events(&self, instance_id: &str, events: &[crate::render_tree::host::TileEvent]) -> Option<crate::render_tree::TileFrame>
+    {
+        let slot = self.slots.get(instance_id)?;
+        let session = self.sessions.iter().find(|session| session.manifest().plugin_id.as_deref() == Some(slot.plugin_id.as_str()))?;
+        match crate::render_tree::render_tile_instance(session, &slot.capabilities, self.snapshots.get(&slot.plugin_id), instance_id, "tile", events, slot.bounds, &self.palette)
         {
-            by_monitor.insert(monitor.id.clone(), batch.tiles);
+            Ok(frame) => Some(frame),
+            Err(error) =>
+            {
+                eprintln!("原生插件动作：重渲染失败，实例={instance_id}，动作数={}，原因={error}", events.len());
+                None
+            }
         }
     }
-    by_monitor
 }
 
 /// 为声明了 `[state]` 的插件各拉一次只读状态：整批共用一份，绘制期不再发请求。
@@ -290,7 +338,8 @@ pub fn run_workspace(plugin_dir: Option<&std::path::Path>) -> Result<DemoReport>
     // 取图在既有 Shell 图像 STA 上完成：首帧先画占位，结果落定后由宿主等事件重绘（不轮询）。
     let thumbs = Thumbs::start(facts).map_err(fail)?;
     // 插件帧在进绘制前装配一次；绘制只读，不在帧里重复求值插件。
-    let frames = assemble_plugin_frames(&scene, &settings, plugin_dir);
+    let stage = PluginStage::load(&scene, &settings, plugin_dir);
+    let frames = stage.frames();
     let plugin_instances: usize = frames.values().map(|tiles| tiles.len()).sum();
     let report = run_scene(
         Duration::from_secs(8),
@@ -301,6 +350,85 @@ pub fn run_workspace(plugin_dir: Option<&std::path::Path>) -> Result<DemoReport>
     let stats = thumbs.stats();
     eprintln!("原生工作区取图：命中={} 未命中={} 排队={} 落定={}", stats.hits, stats.misses, stats.requested, stats.settled);
     report
+}
+
+/// 动作区诊断：把插件声明的每个动作区当作一次点击，走真实命中 → `input.events` → 重渲染。
+///
+/// 只回放动作、不打开窗口、不模拟鼠标；用于证明「声明的动作区可被原生命中，点击能改成新的一帧」。
+/// 失效即失败关闭：声明的动作区点不中、或重渲染失败都让退出码非零，而不是只写日志。
+pub fn run_actions(plugin_dir: Option<&std::path::Path>) -> Result<serde_json::Value>
+{
+    let (scene, settings) = read_scene()?;
+    let stage = PluginStage::load(&scene, &settings, plugin_dir);
+    let monitors = crate::platform::windows::enumerate_desktop_monitors().map_err(|error| fail(&error))?;
+    let mut declared = 0usize; // 声明过的动作区总数。
+    let mut hit = 0usize; // 原生命中判定为动作区的次数。
+    let mut rerendered = 0usize; // 成功重渲染的次数。
+    let mut changed = 0usize; // 重渲染后绘制指令变化的次数。
+    let mut findings: Vec<String> = Vec::new(); // 失败关闭的读数。
+    for monitor in &monitors
+    {
+        let geometry = monitor_geometry(monitor);
+        let frames = stage.frames_for(&monitor.id);
+        let hits = super::input::HitScene::new(scene_hits(&scene, &settings, &monitor.id, geometry, None, frames), None);
+        let Some(tiles) = frames
+        else
+        {
+            continue;
+        };
+        for entry in hits.entries()
+        {
+            // 动作区与绘制来自同一次布局：命中场景里的动作矩形就是可点的那些。
+            for (action, rect) in entry.actions.clone()
+            {
+                declared += 1;
+                let center = (rect.x + rect.width / 2., rect.y + rect.height / 2.);
+                match hits.hit(center.0, center.1).map(|hit| (hit.region, hit.id))
+                {
+                    Some((super::input::HitRegion::Action(found), instance)) if found == action =>
+                    {
+                        hit += 1;
+                        let Some(previous) = tiles.get(&instance) else
+                        {
+                            findings.push(format!("动作区命中的实例没有帧：屏={}，实例={instance}，动作={action}", monitor.id));
+                            continue;
+                        };
+                        match stage.dispatch(&instance, &action)
+                        {
+                            Some(frame) =>
+                            {
+                                rerendered += 1;
+                                if frame.draw.commands() != previous.draw.commands()
+                                {
+                                    changed += 1;
+                                }
+                            }
+                            None => findings.push(format!("动作重渲染失败：屏={}，实例={instance}，动作={action}", monitor.id)),
+                        }
+                    }
+                    other => findings.push(format!("动作区未被原生命中：屏={}，实例={}，动作={action}，实际={other:?}", monitor.id, entry.id)),
+                }
+            }
+        }
+    }
+    let report = serde_json::json!({
+        "monitors": monitors.len(),
+        "declared_actions": declared,
+        "hit_actions": hit,
+        "rerendered": rerendered,
+        "changed_frames": changed,
+        "findings": findings,
+    });
+    println!("{report}");
+    if declared == 0
+    {
+        return Err(fail("当前布局里的插件没有声明动作区，无法验证动作命中"));
+    }
+    if !report["findings"].as_array().is_some_and(Vec::is_empty)
+    {
+        return Err(fail("动作区诊断发现未命中的声明动作"));
+    }
+    Ok(report)
 }
 
 /// 显示器工作区几何（与 [`crate::render::host::run_scene`] 同一套换算）。
@@ -371,6 +499,7 @@ pub(super) struct Block
     pub rect: Rect,                          // 绘制矩形（未裁剪）。
     pub header: f32,                         // 标题轨道高度，0 表示没有标题轨道。
     pub members: Vec<(String, Rect)>,        // 成员绘制矩形（未裁剪）。
+    pub actions: Vec<(String, Rect)>,        // 插件声明的动作区（已按内容盒平移并裁剪，未裁到视口）。
     pub content_clip: Option<Rect>,          // 围栏内容框；命中用它裁成员。
     pub priority: i32,                       // 与前端 `data-hit-priority` 一致的优先级。
     pub z: i32,                              // 与前端计算的 z-index 一致的层级。
@@ -424,7 +553,7 @@ pub(super) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
         // 未归类项目直接落在壁纸上：图像 + 带阴影的名称（规范要求阴影保证可读性）。
         draw_item(&mut l, &item.stable_reference, rect, false, text, true, thumbs);
         // 未归类桌面项在前端是 `desktop-item`，优先级 70（比围栏/门户/组件本体都高）。
-        blocks.push(Block { id: item.stable_reference.clone(), kind: TargetKind::Item, rect, header: 0., members: Vec::new(), content_clip: None, priority: 70, z: item.z_index as i32, list: l });
+        blocks.push(Block { id: item.stable_reference.clone(), kind: TargetKind::Item, rect, header: 0., members: Vec::new(), actions: Vec::new(), content_clip: None, priority: 70, z: item.z_index as i32, list: l });
     }
     for f in &s.fences
     {
@@ -466,7 +595,7 @@ pub(super) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
             l.push(DrawCommand::PopClip);
         }
         // 围栏本体：`1000 + 持久 z`、优先级 50。
-        blocks.push(Block { id: f.id.clone(), kind: TargetKind::Fence, rect: r, header, members, content_clip, priority: 50, z: TILE_Z_BASE + f.z_index as i32, list: l });
+        blocks.push(Block { id: f.id.clone(), kind: TargetKind::Fence, rect: r, header, members, actions: Vec::new(), content_clip, priority: 50, z: TILE_Z_BASE + f.z_index as i32, list: l });
     }
     for c in &s.components
     {
@@ -482,6 +611,8 @@ pub(super) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
         let a = s.tile_appearances.get(&format!("component:{}", c.instance_id));
         let (mut l, r, header) = shell(c.projection_monitor_id.as_ref().and(c.projection_bounds).unwrap_or(c.bounds), &label, a, a.is_some_and(|a| a.collapsed), if c.component_id == "official.collect-box" { 56. } else { HEADER });
         // 插件格子优先：已经渲染好的帧按内容盒平移进格子；没有帧才回落到内置内容。
+        let mut actions: Vec<(String, Rect)> = Vec::new(); // 本次绘制的动作区，与帧同一次布局产出。
+        let mut content_clip = None; // 有插件帧时把内容盒当可见区，命中按它裁剪。
         if let Some(frame) = plugins.and_then(|tiles| tiles.get(&c.instance_id))
         {
             let area = content_area(r, header);
@@ -493,6 +624,9 @@ pub(super) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
                     l.push(command.clone());
                 }
                 l.push(DrawCommand::PopClip);
+                content_clip = Some(area);
+                // 动作区与绘制同一份几何：平移进内容盒后裁到内容盒，和 PushClip 的效果一致。
+                actions = frame.actions.iter().filter_map(|hit| intersect(Rect::new(hit.rect.x + area.x, hit.rect.y + area.y, hit.rect.width, hit.rect.height), area).map(|rect| (hit.action.clone(), rect))).collect();
             }
         }
         else if let Some(content) = content
@@ -500,7 +634,7 @@ pub(super) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
             content.draw(&mut l, &c.component_id, &c.instance_id, r, header, text);
         }
         // 组件本体是 `data-hit-kind="component"`、优先级 60；顶层组件没有自己的 z-index，按 0 计。
-        blocks.push(Block { id: c.instance_id.clone(), kind: TargetKind::Component, rect: r, header, members: Vec::new(), content_clip: None, priority: 60, z: 0, list: l });
+        blocks.push(Block { id: c.instance_id.clone(), kind: TargetKind::Component, rect: r, header, members: Vec::new(), actions, content_clip, priority: 60, z: 0, list: l });
     }
     for portal in &s.folder_portals
     {
@@ -509,7 +643,7 @@ pub(super) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
             let label = Path::new(&portal.root_path).file_name().and_then(|v| v.to_str()).unwrap_or("文件夹门户");
             let (l, r, header) = shell(portal.bounds, label, Some(&portal.appearance), portal.appearance.collapsed, HEADER);
             // 门户同样是 `1000 + 持久 z`、优先级 60（与组件同优先级，靠插入顺序决定先后：门户在后）。
-            blocks.push(Block { id: portal.id.clone(), kind: TargetKind::Portal, rect: r, header, members: Vec::new(), content_clip: None, priority: 60, z: TILE_Z_BASE + portal.z_index as i32, list: l });
+            blocks.push(Block { id: portal.id.clone(), kind: TargetKind::Portal, rect: r, header, members: Vec::new(), actions: Vec::new(), content_clip: None, priority: 60, z: TILE_Z_BASE + portal.z_index as i32, list: l });
         }
     }
 
@@ -554,7 +688,7 @@ fn join(blocks: Vec<Block>) -> DrawList
 }
 
 /// 命中场景：直接由 [`scene_blocks`] 的**同一个顺序**生成，不再单独排序。
-pub(super) fn scene_hits(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>) -> Vec<super::input::HitEntry>
+pub(super) fn scene_hits(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, plugins: Option<&PluginTiles>) -> Vec<super::input::HitEntry>
 {
     use super::input::{HitEntry, TargetKind};
     let (width, height) = g.dip_size();
@@ -562,7 +696,7 @@ pub(super) fn scene_hits(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: 
     let mut entries: Vec<HitEntry> = Vec::new();
     // 背景：整块表面、最低优先级，对应前端 `workspace-background`（priority 1）。
     entries.push(HitEntry::new("workspace-background", TargetKind::Background, viewport, 0., Vec::new(), 1, i32::MIN, Some(viewport)));
-    for block in scene_blocks(s, p, id, g, None, None, None, focus)
+    for block in scene_blocks(s, p, id, g, None, None, plugins, focus)
     {
         // 成员与格子的命中范围都要和可见区域（内容框 / 视口）求交，不用未裁剪矩形。
         let members = block
@@ -578,7 +712,9 @@ pub(super) fn scene_hits(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: 
                 intersect(rect, clip).map(|visible| (id, visible))
             })
             .collect();
-        entries.push(HitEntry::new(block.id, block.kind, block.rect, block.header, members, block.priority, block.z, Some(viewport)));
+        // 动作区在生成时已按内容盒裁剪，这里只需再和视口求交。
+        let actions = block.actions.into_iter().filter_map(|(action, rect)| intersect(rect, viewport).map(|visible| (action, visible))).collect();
+        entries.push(HitEntry::new(block.id, block.kind, block.rect, block.header, members, block.priority, block.z, Some(viewport)).with_actions(actions));
     }
     entries
 }
@@ -683,7 +819,7 @@ mod tests
         let blocks = scene_blocks(&scene, &p, "A", g, None, None, None, None);
         let block_ids: Vec<&str> = blocks.iter().map(|block| block.id.as_str()).collect();
         assert_eq!(block_ids, vec!["low", "high"]);
-        let hits = scene_hits(&scene, &p, "A", g, None);
+        let hits = scene_hits(&scene, &p, "A", g, None, None);
         let hit_ids: Vec<&str> = hits.iter().skip(1).map(|entry| entry.id.as_str()).collect();
         assert_eq!(hit_ids, block_ids, "命中条目顺序必须与绘制顺序一致（除背景外）");
         assert_eq!(HitScene::new(hits, None).hit(100.0, 100.0).unwrap().id, "high");
@@ -691,7 +827,7 @@ mod tests
         // 焦点 low：块整体移到末尾，命中也是 low 最先，重叠区不再点到 high。
         let focused_blocks = scene_blocks(&scene, &p, "A", g, None, None, None, Some("low"));
         assert_eq!(focused_blocks.last().map(|block| block.id.as_str()), Some("low"));
-        let focused_hits = scene_hits(&scene, &p, "A", g, Some("low"));
+        let focused_hits = scene_hits(&scene, &p, "A", g, Some("low"), None);
         assert_eq!(focused_hits.last().map(|entry| entry.id.as_str()), Some("low"));
         assert_eq!(HitScene::new(focused_hits, Some("low")).hit(100.0, 100.0).unwrap().id, "low", "焦点格置顶后应吃掉重叠区命中");
 
@@ -714,7 +850,7 @@ mod tests
         })).unwrap();
         let p = ApplicationPreferences::default();
         let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
-        let entries = scene_hits(&scene, &p, "A", g, None);
+        let entries = scene_hits(&scene, &p, "A", g, None, None);
         let fence = entries.iter().find(|entry| entry.id == "f").expect("围栏条目");
         assert!(!fence.members.is_empty(), "至少应有可见成员");
         // 内容框按**实际绘制矩形**（已钳进工作区）推出，而不是按快照里的原始 bounds。
@@ -809,6 +945,104 @@ mod tests
         // 内容盒 = 外壳内边距 10、标题轨道 28、上下 6：文本应落在 (10, 34) 起点。
         assert!((text.x - 10.0).abs() < 0.01 && (text.y - 34.0).abs() < 0.01, "帧内容应按内容盒平移：{text:?}");
         assert!(!block.list.commands().iter().any(|command| matches!(command, DrawCommand::Caption { .. })), "有插件帧时不应再画内置内容");
+    }
+
+    /// 插件动作区：与绘制同一内容盒平移，超出内容盒的片段不能被点中。
+    #[test]
+    fn plugin_actions_are_hittable_inside_the_content_box()
+    {
+        use super::super::input::HitScene;
+        let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [],
+            "components": [{ "instanceId": "c1", "componentId": "plugin.demo", "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 200.0, "height": 120.0 }, "stateVersion": 1, "state": {} }]
+        })).unwrap();
+        let p = ApplicationPreferences::default();
+        let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
+        let mut tiles = PluginTiles::new();
+        let actions = vec![
+            crate::render_tree::layout::ActionHit { action: "refresh".into(), rect: crate::render_tree::draw::Rect::new(4.0, 4.0, 40.0, 24.0), path: "$[0]".into() }, // 完全在内容盒内。
+            crate::render_tree::layout::ActionHit { action: "overflow".into(), rect: crate::render_tree::draw::Rect::new(170.0, 70.0, 40.0, 30.0), path: "$[1]".into() }, // 右下超出内容盒。
+        ];
+        tiles.insert("c1", crate::render_tree::tile::TileFrame { draw: DrawList::new(), actions, stats: crate::render_tree::node::TreeStats::default(), rejection: None });
+        let hits = scene_hits(&scene, &p, "A", g, None, Some(&tiles));
+        let hit_scene = HitScene::new(hits, None);
+        // 内容盒 = (10, 34, 180, 80)：动作 (4,4) 落到 (14,38)，中心 (34,50)。
+        assert_eq!(hit_scene.hit(34.0, 50.0).unwrap().region.as_str(), "action:refresh");
+        // 两个片段相接处不能被内容区抢先：动作区仍优先。
+        assert_eq!(hit_scene.hit(185.0, 109.0).unwrap().region.as_str(), "action:overflow", "裁剪后剩余部分仍可点");
+        // 超出内容盒的右侧部分只剩内容区（内容盒右边界 190、下边界 114）。
+        assert_eq!(hit_scene.hit(196.0, 118.0).unwrap().region.as_str(), "content");
+    }
+
+    /// 动作回传：点击动作区后用 `input.events` 重渲染同一实例，插件看到本次动作。
+    #[test]
+    fn stage_dispatch_rerenders_with_the_clicked_action()
+    {
+        let directory = std::env::temp_dir().join(format!("desktop-tools-stage-dispatch-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or_default())); // 本测试独占目录。
+        let folder = directory.join("演示");
+        std::fs::create_dir_all(folder.join("tile")).unwrap();
+        std::fs::write(folder.join("tile/main.js"), "export default function render(input) { const clicked = (input.events || []).map((event) => event.action).join(','); return { type: 'column', gap: 4, children: [{ type: 'text', text: clicked ? ('点了 ' + clicked) : '未点', action: 'refresh', tone: '--fence-text' }] }; }\n").unwrap();
+        std::fs::write(folder.join("index.js"), "export default 0;\n").unwrap();
+        std::fs::write(folder.join("manifest.ini"), "[plugin]\nid = plugin.demo\nname = 演示\nversion = 1.0.0\n\n[entries]\ntile = tile/main.js\nsettings = index.js\n").unwrap();
+        let manifest = std::fs::read_to_string(folder.join("manifest.ini")).unwrap();
+        let session = crate::render_tree::PluginSession::open(&folder, "manifest.ini", &manifest).expect("会话应打开");
+        let stage = PluginStage {
+            sessions: vec![session],
+            palette: crate::render_tree::TokenPalette::dark(),
+            snapshots: std::collections::HashMap::new(),
+            frames: std::collections::HashMap::new(),
+            slots: std::collections::HashMap::from([("c1".to_string(), StageSlot { plugin_id: "plugin.demo".into(), capabilities: Vec::new(), bounds: crate::render_tree::draw::Rect::new(0.0, 0.0, 180.0, 80.0) })]),
+        };
+        let frame = stage.dispatch("c1", "refresh").expect("应重渲染出帧");
+        let texts: Vec<&str> = frame.draw.commands().iter().filter_map(|command| match command {
+            DrawCommand::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert!(texts.iter().any(|text| *text == "点了 refresh"), "插件应收到本次动作：{texts:?}");
+        assert!(frame.actions.iter().any(|hit| hit.action == "refresh"), "重渲染后仍声明同一动作区");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// 端到端：真实插件帧 → 原生命中动作区 → input.events 重渲染成新的一帧。
+    #[test]
+    fn click_on_plugin_action_rerenders_the_instance()
+    {
+        use super::super::input::HitScene;
+        let directory = std::env::temp_dir().join(format!("desktop-tools-action-chain-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or_default())); // 本测试独占目录。
+        let folder = directory.join("演示");
+        std::fs::create_dir_all(folder.join("tile")).unwrap();
+        std::fs::write(folder.join("tile/main.js"), "export default function render(input) { const clicked = (input.events || []).map((event) => event.action).join(','); return { type: 'column', gap: 4, children: [{ type: 'text', text: clicked ? ('点了 ' + clicked) : '未点', action: 'refresh', tone: '--fence-text' }] }; }\n").unwrap();
+        std::fs::write(folder.join("index.js"), "export default 0;\n").unwrap();
+        std::fs::write(folder.join("manifest.ini"), "[plugin]\nid = plugin.demo\nname = 演示\nversion = 1.0.0\n\n[entries]\ntile = tile/main.js\nsettings = index.js\n").unwrap();
+        let manifest = std::fs::read_to_string(folder.join("manifest.ini")).unwrap();
+        let session = crate::render_tree::PluginSession::open(&folder, "manifest.ini", &manifest).expect("会话应打开");
+        let stage = PluginStage {
+            sessions: vec![session],
+            palette: crate::render_tree::TokenPalette::dark(),
+            snapshots: std::collections::HashMap::new(),
+            frames: std::collections::HashMap::new(),
+            slots: std::collections::HashMap::from([("c1".to_string(), StageSlot { plugin_id: "plugin.demo".into(), capabilities: Vec::new(), bounds: crate::render_tree::draw::Rect::new(10.0, 34.0, 180.0, 80.0) })]),
+        };
+        let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [],
+            "components": [{ "instanceId": "c1", "componentId": "plugin.demo", "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 200.0, "height": 120.0 }, "stateVersion": 1, "state": {} }]
+        })).unwrap();
+        let p = ApplicationPreferences::default();
+        let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
+        let mut tiles = PluginTiles::new();
+        tiles.insert("c1", stage.render_with_events("c1", &[]).expect("首帧应渲染成功"));
+        let hits = HitScene::new(scene_hits(&scene, &p, "A", g, None, Some(&tiles)), None);
+        let action_rect = tiles.get("c1").expect("应有帧").actions.first().cloned().expect("应声明动作区");
+        // 内容盒与 slots 使用同一矩形：命中中心后应判定为动作区，而不是内容区。
+        let hit = hits.hit(10.0 + action_rect.rect.x + action_rect.rect.width / 2.0, 34.0 + action_rect.rect.y + action_rect.rect.height / 2.0).expect("应命中插件格子");
+        assert_eq!((hit.id.as_str(), hit.region.as_str()), ("c1", "action:refresh".to_string()));
+        let clicked = stage.dispatch("c1", "refresh").expect("点击后应重渲染成功");
+        let texts: Vec<&str> = clicked.draw.commands().iter().filter_map(|command| match command {
+            DrawCommand::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert!(texts.iter().any(|text| *text == "点了 refresh"), "重渲染后应看到本次动作：{texts:?}");
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     /// 真实缩略图落定后按外框等比绘制，不再画占位。

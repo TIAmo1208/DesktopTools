@@ -31,7 +31,7 @@ pub use music_tile::run_music;
 pub use portal_tile::run_portal;
 pub use menu::run_menu;
 mod workspace_scene;
-pub use workspace_scene::run_workspace;
+pub use workspace_scene::{run_actions, run_workspace};
 
 pub use draw::{Color, DrawCommand, DrawList, TextAlign};
 pub use geometry::{DpiScale, PixelRect, dip_rect_to_pixels};

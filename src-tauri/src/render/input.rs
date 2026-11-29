@@ -66,6 +66,8 @@ pub enum HitRegion
     Content,
     /// 内容区里的一个成员（围栏成员或门户条目），带成员稳定身份。
     Member(String),
+    /// 插件渲染树里声明的交互动作区（`action` 标识原样回传给插件）。
+    Action(String),
     /// 工作区背景（点它等于点空白）。
     Background,
 }
@@ -80,6 +82,7 @@ impl HitRegion
             Self::Header => "header".to_string(),
             Self::Content => "content".to_string(),
             Self::Member(id) => format!("member:{id}"),
+            Self::Action(action) => format!("action:{action}"),
             Self::Background => "background".to_string(),
         }
     }
@@ -97,6 +100,8 @@ pub struct HitEntry
     pub header: f32,
     /// 内容区里的成员矩形（工作区局部 DIP），按绘制顺序。
     pub members: Vec<(String, Rect)>,
+    /// 插件声明的动作区（动作标识, 工作区局部 DIP），与插件绘制来自同一次布局并按同一内容盒平移。
+    pub actions: Vec<(String, Rect)>,
     pub z: i32,
     /// 同一层级内的命中优先级：与前端 `data-hit-priority` 一致
     /// （workspace-background 1 < fence 50 < portal = component 60 < desktop-item = 标题工具 70）。
@@ -110,7 +115,14 @@ impl HitEntry
     /// 直接给出全部命中所需字段；`clip` 是该格子可见区域（视口与内容框的交集）。
     pub fn new(id: impl Into<String>, kind: TargetKind, rect: Rect, header: f32, members: Vec<(String, Rect)>, priority: i32, z: i32, clip: Option<Rect>) -> Self
     {
-        Self { id: id.into(), kind, rect, header, members, z, priority, clip: clip.unwrap_or(rect) }
+        Self { id: id.into(), kind, rect, header, members, actions: Vec::new(), z, priority, clip: clip.unwrap_or(rect) }
+    }
+
+    /// 带上插件声明的动作区；矩形必须已经按内容盒平移并裁剪到可见部分。
+    pub fn with_actions(mut self, actions: Vec<(String, Rect)>) -> Self
+    {
+        self.actions = actions;
+        self
     }
 
     /// 命中范围 = 绘制矩形 ∩ 可见区域；完全不可见时返回 None（不会被点到）。
@@ -248,6 +260,14 @@ fn region_at(entry: &HitEntry, x: f32, y: f32) -> HitRegion
             if rect.contains(x, y)
             {
                 return HitRegion::Member(id.clone());
+            }
+        }
+        // 插件动作区在内容里再往里一层：命中它就是「点了这个插件声明的交互」。
+        for (action, rect) in &entry.actions
+        {
+            if rect.contains(x, y)
+            {
+                return HitRegion::Action(action.clone());
             }
         }
     }
@@ -431,6 +451,7 @@ mod tests
             rect: Rect::new(x, y, w, h),
             header,
             members: members.iter().map(|(id, rect)| (id.to_string(), *rect)).collect(),
+            actions: Vec::new(),
             z,
             priority: 50,
             clip: Rect::new(x, y, w, h),
@@ -541,6 +562,19 @@ mod tests
         assert_eq!(scene.hit_physical(-1770, 190, origin, dpi).unwrap().id, "a");
         assert_eq!(scene.hit_physical(-1769, 191, origin, dpi).unwrap().id, "a");
         assert!(scene.hit_physical(-1771, 190, origin, dpi).is_none());
+    }
+
+    /// 插件动作区在内容里最优先：命中它才算「点了插件声明的交互」，标题与内容其余部分不变。
+    #[test]
+    fn action_regions_win_inside_content()
+    {
+        let mut box_entry = entry("c", 0.0, 0.0, 200.0, 120.0, HEADER, 0, &[]);
+        box_entry.actions = vec![("refresh".to_string(), Rect::new(20.0, 40.0, 30.0, 20.0))]; // 内容盒局部 DIP 平移后的位置。
+        let scene = HitScene::new(vec![box_entry], None);
+        assert_eq!(scene.hit(35.0, 50.0).unwrap().region.as_str(), "action:refresh");
+        assert_eq!(scene.hit(5.0, 10.0).unwrap().region.as_str(), "header", "标题轨道仍是标题");
+        assert_eq!(scene.hit(60.0, 50.0).unwrap().region.as_str(), "content", "动作区外仍是内容区");
+        assert_eq!(scene.hit(35.0, 20.0).unwrap().region.as_str(), "header", "动作区不越出内容区");
     }
 
     /// F3：只有背景时，点击/Tab/方向键都不能把背景变成焦点。
@@ -1119,7 +1153,7 @@ pub fn identity_scene(s: &crate::contracts::WorkspaceSnapshot) -> crate::contrac
 /// 返回 0 表示「过滤后只剩背景」，该屏不可验、不绘制。
 pub fn screen_target_count(scene: &crate::contracts::WorkspaceSnapshot, prefs: &crate::contracts::settings::ApplicationPreferences, monitor_id: &str, geometry: crate::render::geometry::HostGeometry) -> usize
 {
-    crate::render::workspace_scene::scene_hits(scene, prefs, monitor_id, geometry, None).iter().filter(|entry| entry.kind != super::input::TargetKind::Background).count()
+    crate::render::workspace_scene::scene_hits(scene, prefs, monitor_id, geometry, None, None).iter().filter(|entry| entry.kind != super::input::TargetKind::Background).count()
 }
 
 /// 可验结论只由「确认状态」正向导出：默认 false，只有全部条件成立才为 true。
@@ -1272,7 +1306,7 @@ pub fn run_input() -> Result<InputReport>
                 return DrawList::new();
             };
             // 绘制键恒等：按运行屏 id 取条目（身份场景里没有投射，不会串屏）。
-            let entries = scene_hits(effective, &prefs, &monitor_id, geometry, focus.focused_id());
+            let entries = scene_hits(effective, &prefs, &monitor_id, geometry, focus.focused_id(), None);
             if entries.iter().filter(|entry| entry.kind != TargetKind::Background).count() == 0
             {
                 frame_failed.set(true);
