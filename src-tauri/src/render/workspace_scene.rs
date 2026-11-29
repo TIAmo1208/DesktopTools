@@ -147,6 +147,7 @@ struct StageSlot
 {
     plugin_id: String,
     capabilities: Vec<crate::contracts::ComponentCapability>,
+    monitor_id: String,
     bounds: crate::render_tree::draw::Rect,
 }
 
@@ -242,7 +243,7 @@ impl PluginStage
                 };
                 let bounds = crate::render_tree::draw::Rect::new(bounds.x, bounds.y, bounds.width, bounds.height);
                 // 动作回传按实例找会话与内容盒：同一实例只属于一块屏。
-                stage.slots.insert(component.instance_id.clone(), StageSlot { plugin_id: component.component_id.clone(), capabilities: session.manifest().required_capabilities.clone(), bounds });
+                stage.slots.insert(component.instance_id.clone(), StageSlot { plugin_id: component.component_id.clone(), capabilities: session.manifest().required_capabilities.clone(), monitor_id: monitor.id.clone(), bounds });
                 instances.push(crate::render_tree::TileInstance { instance_id: &component.instance_id, tile_type: "tile", session, capabilities: &session.manifest().required_capabilities, plugin_snapshot: stage.snapshots.get(&component.component_id), bounds });
             }
             if instances.is_empty()
@@ -260,6 +261,37 @@ impl PluginStage
             }
         }
         stage
+    }
+
+    /// 空装配：没有插件根的宿主与测试用，绘制与命中的插件帧为空。
+    pub(super) fn empty() -> Self
+    {
+        Self { sessions: Vec::new(), palette: crate::render_tree::TokenPalette::dark(), snapshots: std::collections::HashMap::new(), frames: std::collections::HashMap::new(), slots: std::collections::HashMap::new() }
+    }
+
+    /// 常驻宿主用：点击一个动作区后重渲染并写回该屏帧；失败保持旧帧并返回 false。
+    pub(super) fn dispatch_persist(&mut self, instance_id: &str, action: &str) -> bool
+    {
+        let Some(slot) = self.slots.get(instance_id)
+        else
+        {
+            return false;
+        };
+        let monitor = slot.monitor_id.clone();
+        let Some(frame) = self.dispatch(instance_id, action)
+        else
+        {
+            return false;
+        };
+        match self.frames.get_mut(&monitor)
+        {
+            Some(tiles) =>
+            {
+                tiles.insert(instance_id.to_string(), frame);
+                true
+            }
+            None => false,
+        }
     }
 
     /// 全部显示器的插件帧（绘制与命中共用这一份）。
@@ -728,9 +760,20 @@ pub(super) fn intersect(a: Rect, b: Rect) -> Option<Rect>
 }
 
 /// 带焦点态的场景：同一个块的列表，焦点块已经整体排到最后（内容 + 边框一起上移）。
+pub(super) fn draw_with_focus_and_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, plugins: Option<&PluginTiles>) -> DrawList
+{
+    draw_with_focus_inner(s, p, id, g, focus, plugins)
+}
+
+/// 带焦点的绘制：插件帧可选，焦点外框与无插件时同一套几何。
 pub(super) fn draw_with_focus(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>) -> DrawList
 {
-    let mut blocks = scene_blocks(s, p, id, g, None, None, None, focus);
+    draw_with_focus_inner(s, p, id, g, focus, None)
+}
+
+fn draw_with_focus_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, plugins: Option<&PluginTiles>) -> DrawList
+{
+    let mut blocks = scene_blocks(s, p, id, g, None, None, plugins, focus);
     let accent = super::input::focus_border_color(&p.desktop_appearance.accent_color);
     let radius = p.corner_radius.min(8) as f32;
     if let Some(focus) = focus
@@ -984,12 +1027,12 @@ mod tests
         std::fs::write(folder.join("manifest.ini"), "[plugin]\nid = plugin.demo\nname = 演示\nversion = 1.0.0\n\n[entries]\ntile = tile/main.js\nsettings = index.js\n").unwrap();
         let manifest = std::fs::read_to_string(folder.join("manifest.ini")).unwrap();
         let session = crate::render_tree::PluginSession::open(&folder, "manifest.ini", &manifest).expect("会话应打开");
-        let stage = PluginStage {
+        let mut stage = PluginStage {
             sessions: vec![session],
             palette: crate::render_tree::TokenPalette::dark(),
             snapshots: std::collections::HashMap::new(),
             frames: std::collections::HashMap::new(),
-            slots: std::collections::HashMap::from([("c1".to_string(), StageSlot { plugin_id: "plugin.demo".into(), capabilities: Vec::new(), bounds: crate::render_tree::draw::Rect::new(0.0, 0.0, 180.0, 80.0) })]),
+            slots: std::collections::HashMap::from([("c1".to_string(), StageSlot { plugin_id: "plugin.demo".into(), capabilities: Vec::new(), monitor_id: "A".into(), bounds: crate::render_tree::draw::Rect::new(0.0, 0.0, 180.0, 80.0) })]),
         };
         let frame = stage.dispatch("c1", "refresh").expect("应重渲染出帧");
         let texts: Vec<&str> = frame.draw.commands().iter().filter_map(|command| match command {
@@ -998,6 +1041,16 @@ mod tests
         }).collect();
         assert!(texts.iter().any(|text| *text == "点了 refresh"), "插件应收到本次动作：{texts:?}");
         assert!(frame.actions.iter().any(|hit| hit.action == "refresh"), "重渲染后仍声明同一动作区");
+        // 常驻宿主路径：写回该屏帧后，绘制与命中的下一轮都读新帧。
+        stage.frames.insert("A".to_string(), PluginTiles::new());
+        assert!(stage.dispatch_persist("c1", "refresh"), "应把重渲染结果写回该屏");
+        let stored = stage.frames_for("A").and_then(|tiles| tiles.get("c1")).expect("该屏应存新帧");
+        let stored_texts: Vec<&str> = stored.draw.commands().iter().filter_map(|command| match command {
+            DrawCommand::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert!(stored_texts.iter().any(|text| *text == "点了 refresh"), "写回的帧应是点击后的新帧：{stored_texts:?}");
+        assert!(!stage.dispatch_persist("missing", "refresh"), "未知实例不写回");
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -1019,7 +1072,7 @@ mod tests
             palette: crate::render_tree::TokenPalette::dark(),
             snapshots: std::collections::HashMap::new(),
             frames: std::collections::HashMap::new(),
-            slots: std::collections::HashMap::from([("c1".to_string(), StageSlot { plugin_id: "plugin.demo".into(), capabilities: Vec::new(), bounds: crate::render_tree::draw::Rect::new(10.0, 34.0, 180.0, 80.0) })]),
+            slots: std::collections::HashMap::from([("c1".to_string(), StageSlot { plugin_id: "plugin.demo".into(), capabilities: Vec::new(), monitor_id: "A".into(), bounds: crate::render_tree::draw::Rect::new(10.0, 34.0, 180.0, 80.0) })]),
         };
         let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
             "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [],

@@ -3,9 +3,9 @@ use super::{
     draw::{Color, DrawCommand, DrawList, Rect},
     geometry::{DpiScale, HostGeometry, PixelRect},
     host::{ComApartment, DemoWindows, Devices, SurfaceHost},
-    input::{FocusAction, FocusState, HitEntry, HitScene, identity_scene},
+    input::{FocusAction, FocusState, HitEntry, HitRegion, HitScene, identity_scene},
     painter::Painter,
-    workspace_scene::{draw_with_focus, intersect, layout_fingerprint, read_scene, scene_hits},
+    workspace_scene::{draw_with_focus_and_plugins, intersect, layout_fingerprint, read_scene, scene_hits, PluginStage},
 };
 use crate::contracts::{WorkspaceSnapshot, settings::ApplicationPreferences};
 use serde_json::{Value, json};
@@ -87,17 +87,23 @@ struct Scene
     id: String,
     desktop: HostGeometry,
     crop: Rect,
+    plugins: std::cell::RefCell<PluginStage>, // 插件装配：绘制、命中与动作回传读同一份帧（动作会写回新帧）。
 }
 impl Scene
 {
-    fn hits(&self, f: Option<&str>) -> HitScene { clipped(scene_hits(&self.s, &self.p, &self.id, self.desktop, f, None), self.crop, f) }
+    fn hits(&self, f: Option<&str>) -> HitScene
+    {
+        let plugins = self.plugins.borrow();
+        clipped(scene_hits(&self.s, &self.p, &self.id, self.desktop, f, plugins.frames_for(&self.id)), self.crop, f)
+    }
     fn frame(&self, f: Option<&str>) -> DrawList
     {
         let mut l = DrawList::new();
         let size = Rect::new(0., 0., self.crop.width, self.crop.height);
         // 窗口有自己的底色，明确区别于透明桌面；工作区空白仍可命中。
         l.push(DrawCommand::FillRoundRect { rect: size, radius: 0., color: Color(0x283236ff) });
-        let contents = draw_with_focus(&self.s, &self.p, &self.id, self.desktop, f).translated(-self.crop.x, -self.crop.y);
+        let plugins = self.plugins.borrow();
+        let contents = draw_with_focus_and_plugins(&self.s, &self.p, &self.id, self.desktop, f, plugins.frames_for(&self.id)).translated(-self.crop.x, -self.crop.y);
         for c in contents.commands()
         {
             l.push(c.clone());
@@ -224,7 +230,8 @@ pub fn run_live(fixture: bool) -> Result<Value>
         return Err(fail("有效工作区不足"));
     }
     let crop = Rect::new(if fixture { 0. } else { dpi.px_to_dip(work.width() - w) }, 0., dpi.px_to_dip(w), dpi.px_to_dip(h));
-    let scene = Scene { s, p, id: if fixture { "fixture".into() } else { m.id.clone() }, desktop: if fixture { HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, w, h), dpi) } else { desktop }, crop };
+    let plugins = std::cell::RefCell::new(PluginStage::load(&s, &p, None)); // 插件根取自偏好；诊断不额外指定，失败只降级为空帧。
+    let mut scene = Scene { s, p, id: if fixture { "fixture".into() } else { m.id.clone() }, desktop: if fixture { HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, w, h), dpi) } else { desktop }, crop, plugins };
     let mut focus = FocusState::default();
     let mut hits = scene.hits(None);
     if hits.focus_candidates().is_empty()
@@ -498,6 +505,23 @@ pub fn run_live(fixture: bool) -> Result<Value>
                 paint(focus.focused_id(), probe && activated_at.is_none())?;
             }
         }
+        let mut plugin_action = None; // 本次点击落到插件声明动作区时回传的动作指针。
+        if msg.message == WM_LBUTTONDOWN
+        {
+            if let Some(hit_entry) = hit.as_ref()
+            {
+                // 命中场景已按几何解析出动作区：这里只把动作标识交回插件并重绘。
+                if let HitRegion::Action(declared) = &hit_entry.region
+                {
+                    if scene.plugins.borrow_mut().dispatch_persist(&hit_entry.id, declared)
+                    {
+                        plugin_action = Some(declared.clone());
+                        hits = scene.hits(focus.focused_id());
+                        paint(focus.focused_id(), probe && activated_at.is_none())?;
+                    }
+                }
+            }
+        }
         let name = match msg.message
         {
             WM_MOUSEMOVE => "WM_MOUSEMOVE",
@@ -506,7 +530,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
             WM_KEYDOWN => "WM_KEYDOWN",
             _ => "WM_KEYUP",
         };
-        let entry = json!({"seq":events.len()+dropped+1,"source":source,"message":name,"vk":key.then_some(vk),"time":msg.time,"screen_px":screen,"client_px":client,"workspace_dip":workspace,"hit":hit.map(|h|json!({"id":h.id,"region":h.region.as_str()})),"action":action.map(|a|a.as_str()),"before":prior,"after":focus.focused_id()});
+        let entry = json!({"seq":events.len()+dropped+1,"source":source,"message":name,"vk":key.then_some(vk),"time":msg.time,"screen_px":screen,"client_px":client,"workspace_dip":workspace,"hit":hit.map(|h|json!({"id":h.id,"region":h.region.as_str()})),"action":action.map(|a|a.as_str()),"plugin_action":plugin_action,"before":prior,"after":focus.focused_id()});
         if events.len() < 8000
         {
             events.push(entry);
@@ -539,7 +563,7 @@ mod tests
     fn fixture_routes_three_production_blocks()
     {
         let g = HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, 900, 560), DpiScale::new(96));
-        let scene = Scene { s: fixture_scene(), p: ApplicationPreferences { clock_enabled: true, folder_portal_enabled: true, ..Default::default() }, id: "fixture".into(), desktop: g, crop: Rect::new(0., 0., 900., 560.) };
+        let scene = Scene { plugins: std::cell::RefCell::new(PluginStage::empty()), s: fixture_scene(), p: ApplicationPreferences { clock_enabled: true, folder_portal_enabled: true, ..Default::default() }, id: "fixture".into(), desktop: g, crop: Rect::new(0., 0., 900., 560.) };
         let h = scene.hits(None);
         assert_eq!(h.focus_candidates().len(), 3);
         for (x, y, id, region) in [(42., 82., "fixture-fence", "header"), (42., 120., "fixture-fence", "content"), (2., 2., "workspace-background", "background")]
