@@ -32,7 +32,7 @@ use super::{
     painter::Painter,
     preview_hover::{HoverAction, HoverPreview},
     preview_window::{PreviewContent, PreviewState},
-    workspace_scene::{component_content_box, config_dir, draw_with_focus_content_and_plugins, read_scene, scene_hits, PluginStage},
+    workspace_scene::{component_content_box, config_dir, draw_with_focus_content_and_plugins, layout_fingerprint, read_scene, scene_hits, PluginStage},
 };
 
 /// 一轮循环最长等待时间：既保证时钟按秒刷新，也让指针移动及时响应。
@@ -64,6 +64,8 @@ struct Resident
     opened: u64,                    // 双击/回车打开过的项目数（诊断统计）。
     menu: Option<MenuState>,        // 右键菜单：同一窗口内的覆盖层（宿主铺满工作区，不另建弹层）。
     menu_reference: Option<String>, // 菜单作用的项目/成员引用（键盘激活与点击共用）。
+    fingerprint: Option<(String, String)>, // 布局与偏好的字节指纹，用于外部修改后的热重载。
+    reloads: u64,                   // 热重载次数（诊断统计）。
 }
 
 thread_local! {
@@ -173,6 +175,38 @@ fn open_reference(hit: &Hit) -> Option<&str>
     }
 }
 
+/// 焦点对象在新场景里是否还存在（组件、围栏、未归类项目、门户任一）。
+fn focus_survives(scene: &WorkspaceSnapshot, id: &str) -> bool
+{
+    scene.components.iter().any(|component| component.instance_id == id)
+        || scene.fences.iter().any(|fence| fence.id == id)
+        || scene.unclassified_items.iter().any(|item| item.stable_reference == id)
+        || scene.folder_portals.iter().any(|portal| portal.id == id)
+}
+
+/// 外部修改布局/偏好后重建场景数据：读盘、重装插件、重读内容与命中；失败保持旧状态。
+fn reload_scene(runtime: &mut Resident, fingerprint: (String, String))
+{
+    let Ok((scene, preferences)) = read_scene()
+    else
+    {
+        return;
+    };
+    runtime.s = scene;
+    runtime.p = preferences;
+    runtime.content = config_dir().ok().map(|directory| Content::read(&directory, &runtime.s, &runtime.p));
+    runtime.plugins = std::cell::RefCell::new(PluginStage::load(&runtime.s, &runtime.p, None));
+    // 焦点保留在原 id 上；对象已消失时清掉。
+    if let Some(id) = runtime.focus.focused_id().map(str::to_string)
+        && !focus_survives(&runtime.s, &id)
+    {
+        runtime.focus.set(None);
+    }
+    refresh_hits(runtime);
+    runtime.fingerprint = Some(fingerprint);
+    runtime.reloads += 1;
+}
+
 /// 重算命中场景：焦点与插件帧变化后调用，绘制与命中继续同源。
 fn refresh_hits(runtime: &mut Resident)
 {
@@ -248,7 +282,7 @@ pub fn run_resident() -> Result<serde_json::Value>
     }?;
     let mut host = SurfaceHost::attach(hwnd, desktop, &devices.composition)?;
     let (work_width_dip, work_height_dip) = desktop.dip_size();
-    let mut runtime = Resident { hwnd, s, p, monitor: m.id.clone(), desktop, content, plugins, focus: FocusState::default(), hits, paints: 0, focus_changes: 0, hover_changes: 0, hovered: None, hover: HoverPreview::new(), preview: None, work_dip: super::draw::Rect::new(0., 0., work_width_dip, work_height_dip), work_offset: (work.left, work.top), hovered_control: None, pressed_control: None, scroll_drag: None, opened: 0, menu: None, menu_reference: None };
+    let mut runtime = Resident { hwnd, s, p, monitor: m.id.clone(), desktop, content, plugins, focus: FocusState::default(), hits, paints: 0, focus_changes: 0, hover_changes: 0, hovered: None, hover: HoverPreview::new(), preview: None, work_dip: super::draw::Rect::new(0., 0., work_width_dip, work_height_dip), work_offset: (work.left, work.top), hovered_control: None, pressed_control: None, scroll_drag: None, opened: 0, menu: None, menu_reference: None, fingerprint: layout_fingerprint().ok(), reloads: 0 };
     let start = Instant::now();
     let limit = resident_limit();
     let mut last_clock = Instant::now();
@@ -622,6 +656,17 @@ pub fn run_resident() -> Result<serde_json::Value>
                 state.hide();
             }
         }
+        // 外部修改布局/偏好：每秒比对字节指纹，变了就重建场景（不动窗口几何）。
+        if last_clock.elapsed() >= Duration::from_secs(1)
+        {
+            if let Ok(fingerprint) = layout_fingerprint()
+                && runtime.fingerprint.as_ref() != Some(&fingerprint)
+            {
+                reload_scene(&mut runtime, fingerprint);
+                dirty = true;
+                crate::log_info!("原生常驻：场景已热重载，第 {} 次", runtime.reloads);
+            }
+        }
         // 时钟按秒刷新：文字变化才重绘，避免每秒空转全量绘制。
         if last_clock.elapsed() >= Duration::from_secs(1)
         {
@@ -695,6 +740,7 @@ pub fn run_resident() -> Result<serde_json::Value>
         "focus_changes": runtime.focus_changes,
         "hover_changes": runtime.hover_changes,
         "opened": runtime.opened,
+        "reloads": runtime.reloads,
         "focused": runtime.focus.focused_id(),
     }))
 }
@@ -727,6 +773,18 @@ mod tests
         assert_eq!(open_reference(&hit(TargetKind::Fence, HitRegion::Member("pidl:member".into()))), Some("pidl:member"));
         assert_eq!(open_reference(&hit(TargetKind::Fence, HitRegion::Header)), None, "标题轨道不开项目");
         assert_eq!(open_reference(&hit(TargetKind::Component, HitRegion::Content)), None, "格子内容不开项目");
+    }
+
+    /// 热重载后的焦点保留：对象还在就保留，消失就清掉。
+    #[test]
+    fn focus_survives_only_when_object_still_exists()
+    {
+        let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "revision": 1, "unclassifiedItems": [],
+            "fences": [{ "id": "f", "title": "资料", "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 200, "height": 120 }, "members": [], "layoutMode": "tile", "scrollTop": 0, "collapsed": false, "lastExpandedHeight": 120, "zIndex": 1 }]
+        })).unwrap();
+        assert!(focus_survives(&scene, "f"), "围栏还在");
+        assert!(!focus_survives(&scene, "gone"), "对象已消失");
     }
 
     /// 右键菜单本轮只有「打开」一项，避免在没有命令层上下文时暴露删除/重命名。
