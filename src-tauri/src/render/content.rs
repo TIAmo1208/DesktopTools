@@ -68,6 +68,20 @@ pub(super) struct WeatherDay
 /// 天气图形代码：只接受数字串，其余当没有图形（不猜天气）。
 fn condition_code(value: Option<&Value>) -> Option<String> { value.and_then(Value::as_str).map(str::trim).filter(|code| !code.is_empty() && code.chars().all(|character| character.is_ascii_digit())).map(str::to_string) }
 
+/// 拖动/点击滚动条时的偏移换算：指针相对滑块顶部的抓取偏移 `grab`，结果钳在 `0..max`。
+pub(super) fn collect_scroll_from_pointer(area: Rect, scroll_max: f32, pointer_y: f32, grab: f32) -> f32
+{
+    let total = (area.height + scroll_max).max(1.); // 内容总高 = 内容盒高 + 可滚动范围。
+    let thumb_h = (area.height * area.height / total).max(16.).min(area.height);
+    let travel = (area.height - thumb_h).max(0.);
+    if travel <= 0. || scroll_max <= 0.
+    {
+        return 0.;
+    }
+    let progress = ((pointer_y - area.y - grab) / travel).clamp(0., 1.);
+    progress * scroll_max
+}
+
 /// 天气图形：太阳（圆 + 四向射线）与 code ≥ 300 时的云。圆用整圆角矩形近似（半径为半边长）。
 fn weather_glyph(list: &mut DrawList, rect: Rect, code: Option<&str>, color: Color)
 {
@@ -270,6 +284,21 @@ pub(super) fn hourly_paging(width: f32, hours: usize) -> (usize, usize)
 
 impl Content
 {
+    /// 收集箱滚动条几何：轨道（右侧 4 DIP 整列）与滑块；不可滚动时返回 None。
+    pub(super) fn collect_scrollbar(&self, area: Rect, instance: &str) -> Option<(Rect, Rect)>
+    {
+        let scroll_max = self.collect_scroll_max(area);
+        if scroll_max <= 0.
+        {
+            return None;
+        }
+        let total = self.collect_total_height(area).max(1.);
+        let thumb_h = (area.height * area.height / total).max(16.).min(area.height);
+        let travel = (area.height - thumb_h).max(0.);
+        let progress = (self.collect_scroll(instance) / scroll_max).clamp(0., 1.);
+        Some((Rect::new(area.right() - 4., area.y, 4., area.height), Rect::new(area.right() - 4., area.y + travel * progress, 4., thumb_h)))
+    }
+
     /// 小时翻页按钮命中：点在可用按钮上返回步长（-1/1），禁用态与按钮外返回 None。
     pub(super) fn weather_hourly_button_at(&self, instance: &str, area: Rect, point: (f32, f32)) -> Option<isize>
     {
@@ -461,14 +490,8 @@ impl Content
                         }
                     }
                     // 滚动条：只画 4 DIP 覆盖式滑块（页面是系统滚动条，原生先给可滚动提示，不占行宽）。
-                    let scroll_max = self.collect_scroll_max(area);
-                    if scroll_max > 0.
+                    if let Some((_, thumb)) = self.collect_scrollbar(area, id)
                     {
-                        let total = self.collect_total_height(area).max(1.);
-                        let thumb_h = (area.height * area.height / total).max(16.).min(area.height);
-                        let travel = (area.height - thumb_h).max(0.);
-                        let progress = (self.collect_scroll(id) / scroll_max).clamp(0., 1.);
-                        let thumb = Rect::new(area.right() - 4., area.y + travel * progress, 4., thumb_h);
                         list.push(DrawCommand::FillRoundRect { rect: thumb, radius: 2., color: color.with_alpha(0.45) });
                     }
                 }
@@ -790,6 +813,15 @@ mod tests
         assert!((bottom[0].bottom() - area.bottom()).abs() < 0.01, "滚到底时滑块贴底：{:?}", bottom[0]);
         let single = Content { clock: String::new(), weather: HashMap::new(), collect: vec![CollectRow { title: "只有一条".into(), summary: String::new(), source: CollectSource::Markdown(String::new()) }], collect_note: None, scrolls: Default::default(), weather_pages: Default::default() };
         assert!(bars(&single).is_empty(), "内容不超出时不画滑块");
+        // 拖动换算：顶部给 0、底部给满偏移，中间按比例。
+        let scroll_max = content.collect_scroll_max(area);
+        let (track, thumb) = content.collect_scrollbar(area, "c1").expect("可滚动时应有滑块");
+        assert_eq!(track.height, area.height, "轨道占满内容盒高");
+        assert_eq!(collect_scroll_from_pointer(area, scroll_max, area.y + thumb.height / 2., thumb.height / 2.), 0., "拖到顶部为 0");
+        let bottom = collect_scroll_from_pointer(area, scroll_max, area.bottom(), thumb.height / 2.);
+        assert!((bottom - scroll_max).abs() < 0.01, "拖到底部为满偏移：{bottom}");
+        let middle = collect_scroll_from_pointer(area, scroll_max, area.y + (area.height + thumb.height) / 2., thumb.height / 2.);
+        assert!(middle > 0. && middle < scroll_max, "中间按比例：{middle}");
     }
 
     /// 滚动：偏移改变可见行与命中；滚出内容盒的行不再命中，滚动范围到内容总高为止。

@@ -278,6 +278,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
     let content = if fixture { None } else { super::workspace_scene::config_dir().ok().map(|directory| Content::read(&directory, &scene.s, &scene.p)) };
     let mut hover = HoverPreview::new();
     let mut preview: Option<PreviewState> = None;
+    let mut scroll_drag: Option<(String, f32)> = None; // 收集箱滚动条拖动：实例 + 抓取偏移。
     let mut hits = scene.hits(None);
     if hits.focus_candidates().is_empty()
     {
@@ -555,6 +556,31 @@ pub fn run_live(fixture: bool) -> Result<Value>
                 hit = hits.hit(xy[0], xy[1]);
             }
         }
+        if msg.message == WM_MOUSEMOVE
+        {
+            if let (Some((instance, grab)), Some(point), Some(content)) = (scroll_drag.as_ref(), workspace, scene.content.as_ref())
+            {
+                if msg.wParam.0 & 0x0001 != 0
+                {
+                    // 左键仍按下：指针位置 → 滚动偏移（与滑块几何同一换算）。
+                    for component in scene.s.components.iter().filter(|component| component.instance_id == *instance)
+                    {
+                        let Some(area) = super::workspace_scene::component_content_box(&scene.s, &scene.p, &scene.id, scene.desktop, &component.instance_id)
+                        else
+                        {
+                            continue;
+                        };
+                        let max = content.collect_scroll_max(area);
+                        content.set_collect_scroll(instance, super::content::collect_scroll_from_pointer(area, max, point[1], *grab));
+                        paint(focus.focused_id(), probe && activated_at.is_none())?;
+                    }
+                }
+            }
+        }
+        if msg.message == WM_LBUTTONUP
+        {
+            scroll_drag = None; // 松开左键结束拖动。
+        }
         // 悬停预览：指针停在收集箱某一条上满 500ms，显示该条的预览；行几何与绘制同源。
         let mut hover_row = None; // 本次鼠标位置命中的收集项下标。
         let mut hover_target = None; // 计时状态机的目标标识（实例 + 行号）。
@@ -666,6 +692,38 @@ pub fn run_live(fixture: bool) -> Result<Value>
             if let Some(state) = preview.as_mut()
             {
                 state.hide();
+            }
+            // 收集箱滚动条：点在滑块上开始拖动；点在轨道上直接跳到该位置并继续拖动。
+            if let (Some(point), Some(content)) = (workspace, scene.content.as_ref())
+            {
+                for component in scene.s.components.iter().filter(|component| component.component_id == "official.collect-box")
+                {
+                    let Some(area) = super::workspace_scene::component_content_box(&scene.s, &scene.p, &scene.id, scene.desktop, &component.instance_id)
+                    else
+                    {
+                        continue;
+                    };
+                    if !area.contains(point[0], point[1])
+                    {
+                        continue;
+                    }
+                    if let Some((track, thumb)) = content.collect_scrollbar(area, &component.instance_id)
+                    {
+                        if thumb.contains(point[0], point[1])
+                        {
+                            scroll_drag = Some((component.instance_id.clone(), point[1] - thumb.y));
+                        }
+                        else if track.contains(point[0], point[1])
+                        {
+                            let grab = thumb.height / 2.;
+                            let max = content.collect_scroll_max(area);
+                            content.set_collect_scroll(&component.instance_id, super::content::collect_scroll_from_pointer(area, max, point[1], grab));
+                            scroll_drag = Some((component.instance_id.clone(), grab));
+                            paint(focus.focused_id(), probe && activated_at.is_none())?;
+                        }
+                    }
+                    break;
+                }
             }
             // 天气小时条的翻页按钮：点在可用按钮上翻一页并重绘（滚轮仍可翻页）。
             if let (Some(point), Some(content)) = (workspace, scene.content.as_ref())
