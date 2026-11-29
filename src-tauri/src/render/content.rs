@@ -272,7 +272,7 @@ fn collect_row(item: &crate::collect::CollectItem) -> CollectRow
     {
         match item.kind
         {
-            crate::collect::CollectKind::Text => compact_summary(&item.content),
+            crate::collect::CollectKind::Text => compact_summary(&collect_excerpt(&item.content)),
             crate::collect::CollectKind::Image => "图片".to_string(),
             crate::collect::CollectKind::File => item.path.clone().unwrap_or_else(|| item.display_name.clone()),
         }
@@ -315,6 +315,45 @@ fn collect_row_height(item: &CollectRow, image_width: f32) -> f32
         height = height.max(image_width * 2. / 3.);
     }
     height
+}
+
+/// Markdown 摊平成纯文本摘要（页面 `collectExcerpt` 同口径）：行内强调/链接只取文字，图片转「[图片：说明]」，
+/// 代码块、列表项与段落之间保留换行；不做渲染，不执行任何脚本。
+fn collect_excerpt(markdown: &str) -> String
+{
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    let mut out = String::new();
+    let mut image_alt = String::new();
+    let mut in_image = false;
+    for event in Parser::new(markdown)
+    {
+        match event
+        {
+            Event::Start(Tag::Image { .. }) => in_image = true,
+            Event::End(TagEnd::Image) =>
+            {
+                in_image = false;
+                out.push_str(&format!("[图片：{}]", image_alt.trim()));
+                image_alt.clear();
+            }
+            Event::Text(text) | Event::Code(text) =>
+            {
+                if in_image
+                {
+                    image_alt.push_str(&text);
+                }
+                else
+                {
+                    out.push_str(&text);
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => out.push('\n'),
+            Event::End(TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::CodeBlock) => out.push('\n'),
+            _ =>
+            {}
+        }
+    }
+    out
 }
 
 /// 收集项摘要：去掉无意义空行与行首缩进，最多保留三行（视觉规范的展开态上限）。
@@ -1091,7 +1130,7 @@ mod tests
         let item = |name: &str, kind: crate::collect::CollectKind, display: &str, path: Option<&str>, content: &str, available: bool| crate::collect::CollectItem { name: name.into(), kind, display_name: display.into(), path: path.map(str::to_string), content: content.into(), created_unix_ms: 0, pinned: false, available };
         let text_row = collect_row(&item("note.md", crate::collect::CollectKind::Text, "note", None, "# 标题\n正文第一行\n正文第二行", true));
         assert_eq!(text_row.title, "标题", "文本标题取首个 Markdown 标题");
-        assert_eq!(text_row.summary, "# 标题\n正文第一行\n正文第二行", "摘要压缩空行后保留三行原文");
+        assert_eq!(text_row.summary, "标题\n正文第一行\n正文第二行", "摘要摊平 Markdown、压缩空行后保留三行");
         let image_row = collect_row(&item("img1", crate::collect::CollectKind::Image, "风景.png", None, "", true));
         assert_eq!((image_row.title.as_str(), image_row.summary.as_str()), ("风景.png", "图片"), "图片条目标题用显示名、摘要「图片」");
         let file_row = collect_row(&item("file1", crate::collect::CollectKind::File, "报告.pdf", Some("C:/x/报告.pdf"), "", true));
@@ -1100,6 +1139,19 @@ mod tests
         assert_eq!(missing.title, "旧图.png（不可用）");
         assert_eq!(missing.summary, "源路径无法访问");
         assert!(missing.image.is_none(), "失效条目不解码缩略图");
+    }
+
+    /// Markdown 摊平：行内强调/链接只留文字、图片转「[图片：说明]」、代码与列表保留换行（页面 collectExcerpt 口径）。
+    #[test]
+    fn collect_excerpt_flattens_markdown_like_the_page()
+    {
+        let source = "# 标题\n正文 **强调** [链接](https://example.com)\n\n```ts\nconst value = 1;\n```\n\n![说明](image.png)\n\n- 第一项\n- 第二项";
+        let summary = collect_excerpt(source);
+        assert!(summary.contains("正文 强调 链接"), "行内强调与链接摊平成文字：{summary}");
+        assert!(summary.contains("const value = 1;"), "代码块内容保留：{summary}");
+        assert!(summary.contains("[图片：说明]"), "图片转文字占位：{summary}");
+        assert!(summary.contains("第一项\n第二项"), "列表项各占一行：{summary}");
+        assert!(!summary.contains("**") && !summary.contains("链接](") && !summary.contains("]("), "不残留 Markdown 语法：{summary}");
     }
 
     /// 摘要压缩去掉空行与行首缩进，最多三行。
