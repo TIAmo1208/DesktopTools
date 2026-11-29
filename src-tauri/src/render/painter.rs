@@ -20,7 +20,7 @@ use windows::{
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
         },
     },
-    core::{Error, HSTRING, Result, w},
+    core::{Error, HSTRING, Interface, Result, w},
 };
 
 use super::draw::{Color, DrawCommand, DrawList, Rect, TextAlign};
@@ -53,6 +53,7 @@ pub struct Painter
     write: IDWriteFactory,                               // 文本工厂，跨帧复用。
     family: String,                                      // 解析后的界面字体族。
     formats: HashMap<(u16, u32, u8), IDWriteTextFormat>, // (字重, 字号×10, 对齐) → 文本格式。
+    tabular: Option<IDWriteTypography>,                 // 表格数字排版特性（时钟用），懒创建。
     brushes: HashMap<u32, ID2D1SolidColorBrush>,         // 颜色 → 画刷（每帧清空）。
     bitmaps: HashMap<usize, ID2D1Bitmap>,                // 图像身份 → 位图（跨帧复用，有上界）。
     layers: Vec<Option<ID2D1Layer>>,                     // 本帧实际压入的栈（None 是裁剪）。
@@ -81,7 +82,7 @@ impl Painter
             }
             None => resolve_ui_family(&write)?,
         };
-        Ok(Self { write, family, formats: HashMap::new(), brushes: HashMap::new(), bitmaps: HashMap::new(), layers: Vec::new() })
+        Ok(Self { write, family, formats: HashMap::new(), brushes: HashMap::new(), bitmaps: HashMap::new(), layers: Vec::new(), tabular: None })
     }
 
     /// 测量一段文本在给定宽度下按当前字体排版的自然高度（预览排版用；不改变绘制状态）。
@@ -104,6 +105,19 @@ impl Painter
 
     /// 当前缓存的文本格式数量（诊断与单测用，验证有上界）。
     pub fn cached_formats(&self) -> usize { self.formats.len() }
+
+    /// 懒创建表格数字排版特性（DirectWrite 没有字面量可用，只能 AddFontFeature）。
+    fn tabular_typography(&mut self) -> Result<IDWriteTypography>
+    {
+        if let Some(typography) = &self.tabular
+        {
+            return Ok(typography.clone());
+        }
+        let typography = unsafe { self.write.CreateTypography()? };
+        unsafe { typography.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, parameter: 1 })? };
+        self.tabular = Some(typography.clone());
+        Ok(typography)
+    }
 
     /// 按指令序列绘制一帧。
     ///
@@ -175,6 +189,27 @@ impl Painter
                     unsafe {
                         target.DrawText(&utf16, &format, &to_d2d(*rect), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                     }
+                }
+                DrawCommand::TabularCaption { rect, text, size, weight, color, align } =>
+                {
+                    if text.is_empty() || rect.width <= 0.0 || rect.height <= 0.0
+                    {
+                        continue;
+                    }
+                    let format = self.format_mode(*size, *weight, *align, true)?;
+                    let utf16: Vec<u16> = text.encode_utf16().collect();
+                    let layout = unsafe { self.write.CreateTextLayout(&utf16, &format, rect.width, rect.height)? };
+                    let typography = self.tabular_typography()?;
+                    if let Ok(layout1) = layout.cast::<IDWriteTextLayout1>()
+                    {
+                        unsafe { layout1.SetTypography(&typography, DWRITE_TEXT_RANGE { startPosition: 0, length: u32::MAX }) };
+                    }
+                    let brush = self.brush(target, *color)?;
+                    // 借用现有 Windows Vector2 类型（D2D1_ELLIPSE.point），不引入新依赖。
+                    let mut origin = D2D1_ELLIPSE::default().point;
+                    origin.X = rect.x;
+                    origin.Y = rect.y;
+                    unsafe { target.DrawTextLayout(origin, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP) };
                 }
                 DrawCommand::Text { rect, text, size, weight, color, align, max_lines } =>
                 {

@@ -98,6 +98,11 @@ pub enum DrawCommand
     {
         rect: Rect, text: String, size: f32, weight: u16, color: Color, align: TextAlign
     },
+    /// 单行等宽数字文本（时钟）：启用表格数字特性，走秒时字宽不跳。
+    TabularCaption
+    {
+        rect: Rect, text: String, size: f32, weight: u16, color: Color, align: TextAlign
+    },
     /// 入栈轴对齐裁剪，必须与 [`DrawCommand::PopClip`] 配对。
     PushClip
     {
@@ -219,6 +224,7 @@ impl DrawList
                 DrawCommand::StrokeRoundRect { rect, radius, width, color } => DrawCommand::StrokeRoundRect { rect: shift(rect), radius: *radius, width: *width, color: *color },
                 DrawCommand::Text { rect, text, size, weight, color, align, max_lines } => DrawCommand::Text { rect: shift(rect), text: text.clone(), size: *size, weight: *weight, color: *color, align: *align, max_lines: *max_lines },
                 DrawCommand::Caption { rect, text, size, weight, color, align } => DrawCommand::Caption { rect: shift(rect), text: text.clone(), size: *size, weight: *weight, color: *color, align: *align },
+                DrawCommand::TabularCaption { rect, text, size, weight, color, align } => DrawCommand::TabularCaption { rect: shift(rect), text: text.clone(), size: *size, weight: *weight, color: *color, align: *align },
                 DrawCommand::PushClip { rect } => DrawCommand::PushClip { rect: shift(rect) },
                 DrawCommand::PopClip => DrawCommand::PopClip,
                 DrawCommand::PushOpacity { opacity } => DrawCommand::PushOpacity { opacity: *opacity },

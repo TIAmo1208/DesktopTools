@@ -982,9 +982,9 @@ mod tests
         std::fs::create_dir_all(&directory).unwrap();
         let content = super::super::content::Content::read(&directory, &scene, &p);
         let with = draw_with_focus_content_and_plugins(&scene, &p, "A", g, None, Some(&content), None);
-        assert!(with.commands().iter().any(|command| matches!(command, DrawCommand::Caption { .. })), "传入内容时应画时钟文字");
+        assert!(with.commands().iter().any(|command| matches!(command, DrawCommand::TabularCaption { .. })), "传入内容时应画时钟文字（等宽数字指令）");
         let without = draw_with_focus_and_plugins(&scene, &p, "A", g, None, None);
-        assert!(!without.commands().iter().any(|command| matches!(command, DrawCommand::Caption { .. })), "不传内容时只画外壳");
+        assert!(!without.commands().iter().any(|command| matches!(command, DrawCommand::Caption { .. } | DrawCommand::TabularCaption { .. })), "不传内容时只画外壳");
         std::fs::remove_dir_all(&directory).unwrap();
     }
 

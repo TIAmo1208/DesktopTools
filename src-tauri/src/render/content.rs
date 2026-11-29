@@ -524,7 +524,13 @@ impl Content
             "official.local-clock" =>
             {
                 let clock = self.clock.borrow().clone();
-                row(&clock, ((area.height - 30.) / 2.).max(0.), 20., 400, TextAlign::Center);
+                // 时钟用等宽数字：走秒时字宽不跳（页面 font-variant-numeric: tabular-nums）。
+                let y = ((area.height - 30.) / 2.).max(0.);
+                let h = (area.height - y).min(20. * 1.5);
+                if h > 0.
+                {
+                    list.push(DrawCommand::TabularCaption { rect: Rect::new(area.x, area.y + y, area.width, h), text: clock, size: 20., weight: 400, color, align: TextAlign::Center });
+                }
             }
             "official.collect-box" =>
             {
@@ -840,14 +846,14 @@ mod tests
             assert_eq!(clock_text(c.ms, &zone, c.hour12, c.seconds), c.expected, "{}", c.name);
         }
     }
-    /// 时钟：绘制读当前文本（20px、居中），刷新接口按偏好重算并在文本变化时回报。
+    /// 时钟：绘制读当前文本（20px、居中、等宽数字指令），刷新接口按偏好重算并在文本变化时回报。
     #[test]
     fn clock_draws_current_text_and_refreshes()
     {
         let content = Content { clock: "10:00".to_string().into(), weather: HashMap::new(), collect: Vec::new(), collect_note: None, scrolls: Default::default(), weather_pages: Default::default(), hovers: Default::default(), presses: Default::default() };
         let mut list = DrawList::new();
         content.draw(&mut list, "official.local-clock", "id", Rect::new(0., 0., 200., 120.), 28., Color::TRANSPARENT);
-        let shown = list.commands().iter().any(|command| matches!(command, DrawCommand::Caption { text, size, .. } if text == "10:00" && (*size - 20.).abs() < 0.01));
+        let shown = list.commands().iter().any(|command| matches!(command, DrawCommand::TabularCaption { text, size, .. } if text == "10:00" && (*size - 20.).abs() < 0.01));
         assert!(shown, "应画出当前时钟文本且字号 20：{:?}", list.commands());
         assert!(content.update_clock(&ApplicationPreferences::default()), "真实时间与测试文本不同，刷新应回报变化");
     }
