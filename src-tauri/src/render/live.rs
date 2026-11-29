@@ -116,6 +116,23 @@ impl Scene
     }
 }
 
+/// 松开左键是否触发控件：只有按下与松开在同一实例的同一控件上才触发；翻页按钮给步长。
+fn release_step(pressed: Option<(&str, &str)>, over: Option<(&str, &str)>) -> Option<isize>
+{
+    let (pressed_instance, pressed_control) = pressed?;
+    let (over_instance, over_control) = over?;
+    if pressed_instance != over_instance || pressed_control != over_control
+    {
+        return None;
+    }
+    match over_control
+    {
+        "page-prev" => Some(-1),
+        "page-next" => Some(1),
+        _ => None, // 滚动条在按下时就开始拖动，松开不再动作。
+    }
+}
+
 /// 指针落在哪个可交互控件上：收集箱滚动条滑块、天气翻页按钮（只返回可用控件）。
 fn control_at(scene: &Scene, content: &Content, point: (f32, f32)) -> Option<(String, String)>
 {
@@ -626,6 +643,34 @@ pub fn run_live(fixture: bool) -> Result<Value>
                 }
             }
         }
+        if msg.message == WM_LBUTTONUP
+        {
+            // 与页面一致：按下与松开在同一控件上才触发；翻页按钮在松开时生效。
+            if let (Some(point), Some(content), Some((pressed_instance, pressed_control))) = (workspace, scene.content.as_ref(), pressed_control.as_ref())
+            {
+                let over = control_at(&scene, content, (point[0], point[1]));
+                let step = release_step(Some((pressed_instance.as_str(), pressed_control.as_str())), over.as_ref().map(|(instance, control)| (instance.as_str(), control.as_str())));
+                if let Some(step) = step
+                {
+                    if let Some(component) = scene.s.components.iter().find(|component| component.instance_id == *pressed_instance)
+                    {
+                        if let Some(area) = super::workspace_scene::component_content_box(&scene.s, &scene.p, &scene.id, scene.desktop, &component.instance_id)
+                        {
+                            content.step_weather_page(&component.instance_id, area.width, step);
+                            hits = scene.hits(focus.focused_id());
+                            paint(focus.focused_id(), probe && activated_at.is_none())?;
+                        }
+                    }
+                }
+            }
+            scroll_drag = None; // 松开左键结束拖动。
+            if let (Some((instance, _)), Some(content)) = (pressed_control.take(), scene.content.as_ref())
+            {
+                content.set_pressed(&instance, None);
+                paint(focus.focused_id(), probe && activated_at.is_none())?;
+            }
+            let _ = unsafe { ReleaseCapture() };
+        }
         if msg.message == WM_MOUSEMOVE
         {
             if let (Some((instance, grab)), Some(point), Some(content)) = (scroll_drag.as_ref(), workspace, scene.content.as_ref())
@@ -647,16 +692,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
                 }
             }
         }
-        if msg.message == WM_LBUTTONUP
-        {
-            scroll_drag = None; // 松开左键结束拖动。
-            if let (Some((instance, _)), Some(content)) = (pressed_control.take(), scene.content.as_ref())
-            {
-                content.set_pressed(&instance, None);
-                paint(focus.focused_id(), probe && activated_at.is_none())?;
-            }
-            let _ = unsafe { ReleaseCapture() };
-        }
+
         // 悬停预览：指针停在收集箱某一条上满 500ms，显示该条的预览；行几何与绘制同源。
         let mut hover_row = None; // 本次鼠标位置命中的收集项下标。
         let mut hover_target = None; // 计时状态机的目标标识（实例 + 行号）。
@@ -812,33 +848,6 @@ pub fn run_live(fixture: bool) -> Result<Value>
                     break;
                 }
             }
-            // 天气小时条的翻页按钮：点在可用按钮上翻一页并重绘（滚轮仍可翻页）。
-            if let (Some(point), Some(content)) = (workspace, scene.content.as_ref())
-            {
-                for component in scene.s.components.iter().filter(|component| component.component_id == "official.weather")
-                {
-                    let Some(area) = super::workspace_scene::component_content_box(&scene.s, &scene.p, &scene.id, scene.desktop, &component.instance_id)
-                    else
-                    {
-                        continue;
-                    };
-                    if !area.contains(point[0], point[1])
-                    {
-                        continue;
-                    }
-                    let mode = super::content::weather_mode(area.width, area.height);
-                    if matches!(mode, super::content::WeatherMode::Hourly | super::content::WeatherMode::Full)
-                    {
-                        if let Some(step) = content.weather_hourly_button_at(&component.instance_id, area, (point[0], point[1]))
-                        {
-                            content.step_weather_page(&component.instance_id, area.width, step);
-                            hits = scene.hits(focus.focused_id());
-                            paint(focus.focused_id(), probe && activated_at.is_none())?;
-                        }
-                    }
-                    break;
-                }
-            }
         }
         let mut plugin_action = None; // 本次点击落到插件声明动作区时回传的动作指针。
         if msg.message == WM_LBUTTONDOWN
@@ -899,6 +908,18 @@ mod tests
 {
     use super::super::input::TargetKind;
     use super::*;
+    /// 松开左键只在按下与松开同一实例的同一控件上触发；翻页按钮给步长，滚动条不重复触发。
+    #[test]
+    fn release_triggers_only_when_press_and_release_share_the_control()
+    {
+        assert_eq!(release_step(Some(("w", "page-next")), Some(("w", "page-next"))), Some(1));
+        assert_eq!(release_step(Some(("w", "page-prev")), Some(("w", "page-prev"))), Some(-1));
+        assert_eq!(release_step(Some(("w", "page-next")), Some(("w", "page-prev"))), None, "松开时已在另一个按钮上");
+        assert_eq!(release_step(Some(("w", "page-next")), Some(("c", "page-next"))), None, "换了实例");
+        assert_eq!(release_step(Some(("c", "scrollbar")), Some(("c", "scrollbar"))), None, "滚动条按下即拖动，松开不重复触发");
+        assert_eq!(release_step(None, Some(("w", "page-next"))), None, "没按下过");
+    }
+
     #[test]
     fn fixture_routes_three_production_blocks()
     {
