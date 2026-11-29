@@ -480,14 +480,35 @@ fn plugin_manifest_from_ini(folder_name: &str, folder: &std::path::Path, text: &
         "theme" => ComponentRole::Theme,
         _ => return Err("插件角色无效".to_string()),
     }; // 未声明角色继续按格子处理。
-    let entry = values.get("entry").map(|value| value.trim().to_string()).filter(|value| !value.is_empty()).ok_or_else(|| "插件清单缺少 entry；没有 entry 时必须在 [entries] 声明 settings（页面路径加载的 DOM 入口）".to_string())?;    confirm_plugin_entry(folder, &entry)?;
+    // 主题可以只有数据（没有入口脚本）；其它插件仍必须有 entry（或 [entries] 的 settings）。
+    let entry = values.get("entry").map(|value| value.trim().to_string()).filter(|value| !value.is_empty()).unwrap_or_default();
+    if entry.is_empty()
+    {
+        if role != ComponentRole::Theme
+        {
+            return Err("插件清单缺少 entry；没有 entry 时必须在 [entries] 声明 settings（页面路径加载的 DOM 入口）".to_string());
+        }
+    }
+    else
+    {
+        confirm_plugin_entry(folder, &entry)?;
+    }
     let (stylesheet, stylesheet_cache_key, theme_appearance, theme_fonts, theme_notification, theme_boot, theme_ui_tokens) = if role == ComponentRole::Theme
     {
-        let stylesheet = required_ini(&values, "stylesheet")?; // 主题资产必须存在并通过相同路径规则。
-        confirm_plugin_asset(folder, &stylesheet, "css", false)?;
-        let cache_key = stylesheet_cache_key(&version, &folder.join(&stylesheet)); // 仅读元数据，不为缓存失效读取整份 CSS。
+        // 样式表可缺省：主题数据化后只靠 theme.json 也能成主题。
+        let stylesheet = values.get("stylesheet").map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
+        let (stylesheet, cache_key) = match stylesheet
+        {
+            Some(stylesheet) =>
+            {
+                confirm_plugin_asset(folder, &stylesheet, "css", false)?;
+                let cache_key = stylesheet_cache_key(&version, &folder.join(&stylesheet)); // 仅读元数据，不为缓存失效读取整份 CSS。
+                (format!("{folder_name}/{stylesheet}"), cache_key)
+            }
+            None => (String::new(), String::new()),
+        };
         let (appearance, fonts, notification, boot, ui_tokens) = read_theme_data(folder, folder_name)?;
-        (format!("{folder_name}/{stylesheet}"), cache_key, Some(appearance), fonts, notification, boot, ui_tokens)
+        (stylesheet, cache_key, Some(appearance), fonts, notification, boot, ui_tokens)
     }
     else
     {
@@ -508,7 +529,7 @@ fn plugin_manifest_from_ini(folder_name: &str, folder: &std::path::Path, text: &
             return Err(format!("插件不支持当前程序版本，最高 {}，当前 {}", values["maxAppVersion"], env!("CARGO_PKG_VERSION")));
         }
     }
-    let script = format!("{folder_name}/{}", entry.replace('\\', "/")); // 插件根相对路径，用正斜杠交给前端。
+    let script = if entry.is_empty() { String::new() } else { format!("{folder_name}/{}", entry.replace('\\', "/")) }; // 插件根相对路径，用正斜杠交给前端；纯数据主题没有脚本。
     let max_tiles = plugin_max_tiles(&id, values.get("maxTiles").map(String::as_str)); // 缺省和 0 都不限。
     let creatable = plugin_flag(&id, "creatable", values.get("creatable").map(String::as_str), false); // 缺省不能添加到桌面。
     let removable = plugin_flag(&id, "removable", values.get("removable").map(String::as_str), true); // 缺省允许用户移除格子。

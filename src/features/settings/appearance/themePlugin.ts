@@ -41,6 +41,7 @@ export const resolveTheme = (
     if (!manifest) return { stylesheet: null, reason: "removed" };
     if (manifest.role === "theme" && manifest.stylesheet)
         return { stylesheet: { stylesheet: manifest.stylesheet, version: manifest.version || "0", stylesheetCacheKey: manifest.stylesheetCacheKey || manifest.version || "0" }, reason: null };
+    if (manifest.role === "theme") return { stylesheet: null, reason: null }; // 纯数据主题：没有样式表也是合法状态。
     return { stylesheet: null, reason: "unavailable" };
 };
 

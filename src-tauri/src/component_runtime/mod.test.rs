@@ -177,11 +177,20 @@ fn theme_manifest_validates_assets_and_appearance()
         assert_eq!(manifest.max_tiles, 5);
         assert!(manifest.stylesheet.is_empty() && manifest.theme_appearance.is_none());
     }
-    for suffix in ["role=unknown\n", "role=theme\n", "role=theme\nstylesheet=../theme.css\n", "role=theme\nstylesheet=/theme.css\n", "role=theme\nstylesheet=C:/theme.css\n", "role=theme\nstylesheet=sub\\theme.css\n", "role=theme\nstylesheet=main.js\n", "role=theme\nstylesheet=missing.css\n"]
+    for suffix in ["role=unknown\n", "role=theme\nstylesheet=../theme.css\n", "role=theme\nstylesheet=/theme.css\n", "role=theme\nstylesheet=C:/theme.css\n", "role=theme\nstylesheet=sub\\theme.css\n", "role=theme\nstylesheet=main.js\n", "role=theme\nstylesheet=missing.css\n"]
     {
         std::fs::write(folder.join("manifest.ini"), format!("{base}{suffix}")).unwrap();
         assert_eq!(ComponentRuntimeState::new(&directory).catalog().failures.len(), 1, "{suffix}");
     }
+    // 纯数据主题：只声明主题身份，没有入口脚本与样式表。
+    std::fs::write(folder.join("manifest.ini"), "[plugin]\nid=plugin.theme\nname=theme\nversion=1.0.0\nrole=theme\n").unwrap();
+    let runtime = ComponentRuntimeState::new(&directory);
+    assert!(runtime.catalog().failures.is_empty(), "纯数据主题应注册：{:?}", runtime.catalog().failures);
+    let manifest = runtime.catalog().manifests["plugin.theme"].clone();
+    assert!(manifest.script.is_empty() && manifest.stylesheet.is_empty(), "没有入口脚本与样式表：{manifest:?}");
+    assert!(!manifest.creatable, "没有入口脚本的主题不能创建格子");
+    std::fs::write(folder.join("manifest.ini"), &theme).unwrap();
+
     std::fs::write(folder.join("manifest.ini"), theme.replace("entry=main.js", "entry=../main.js")).unwrap();
     assert_eq!(ComponentRuntimeState::new(&directory).catalog().failures.len(), 1);
     std::fs::write(folder.join("manifest.ini"), &theme).unwrap();
@@ -267,7 +276,9 @@ fn repo_preset_plugins_register()
     assert!(catalog.failures.is_empty(), "{:?}", catalog.failures);
     let theme = catalog.manifests.get("plugin.theme-songlv").unwrap(); // 主题预设必须注册为主题角色。
     assert_eq!(theme.role, crate::contracts::ComponentRole::Theme);
-    assert_eq!(theme.stylesheet, "主题-宋律/theme.css");
+    // 宋律/青笺已迁移为纯数据主题：没有样式表与入口脚本，界面令牌走 uiTokens。
+    assert!(theme.stylesheet.is_empty() && theme.script.is_empty(), "纯数据主题没有样式表与脚本：{theme:?}");
+    assert!(theme.theme_ui_tokens.is_some(), "纯数据主题应声明界面令牌");
     assert!(catalog.manifests.contains_key("plugin.theme-qingjian"));
     assert!(catalog.manifests.contains_key("plugin.astrbot-status"));
     let night_city = catalog.manifests.get("plugin.theme-nightcity").unwrap(); // 换肤和自带格子放在同一个插件里。

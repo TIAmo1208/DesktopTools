@@ -19,7 +19,6 @@ test("三类失效各提交一次并还原五项，广播无主题后不形成�
         ["disabled", valid, { ...selected, disabledPlugins: ["plugin.theme"] }, "主题已停用"],
         ["removed", { manifests: [] }, selected, "主题已移除"],
         ["unavailable", { manifests: [{ id: "plugin.theme", role: "tile" }] }, selected, "主题不可用"],
-        ["unavailable", { manifests: [{ id: "plugin.theme", role: "theme" }] }, selected, "主题不可用"],
     ] as const) {
         let calls = 0;
         const state = { key: "" }; // 每份文档自己的去重记录。
@@ -44,6 +43,14 @@ test("三类失效各提交一次并还原五项，广播无主题后不形成�
         await recoverUnavailableTheme(state, snapshot, preferences, save);
         assert.equal(calls, 2);
     }
+});
+
+test("纯数据主题（没有样式表）是合法状态，不触发失效回退", () => {
+    const selected = parsePreferences({ theme: "light", doubleClickToOpen: true, themePluginId: "plugin.theme" });
+    const snapshot = { manifests: [{ id: "plugin.theme", role: "theme" }] };
+    assert.deepEqual(resolveTheme(snapshot, selected), { stylesheet: null, reason: null });
+    assert.equal(activeThemeStylesheet(snapshot, selected), null);
+    assert.equal(activeThemeScript(snapshot, selected), undefined);
 });
 
 test("回退保存失败不乐观更新也不无限重试，未知快照不认作移除", async () => {
@@ -167,9 +174,9 @@ test("主题入口脚本只取已选中的主题角色", () => {
 
 test("主题样式挂在偏好变量副作用之后", () => {
     const source = readFileSync(new URL("../../../app/preferences/PreferencesProvider.tsx", import.meta.url), "utf8"); // 顺序以源码中的 effect 声明为准。
-    const variables = source.indexOf('setProperty("--color-focus"');
+    const variables = source.indexOf("applyAppearanceToDocument(");
     const theme = source.indexOf("applyThemeStylesheet(");
-    assert.ok(variables > 0 && theme > variables);
+    assert.ok(variables > 0 && theme > variables, "先写偏好变量，再挂主题样式表");
     assert.match(source.slice(variables, theme), /useEffect\(/);
     assert.match(source, /activeThemeStylesheet\(/);
     assert.match(source, /getComponentRuntimeSnapshot/);

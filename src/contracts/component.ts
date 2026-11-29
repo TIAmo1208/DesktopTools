@@ -364,7 +364,7 @@ export const parseComponentRuntimeSnapshot = (value: unknown): ComponentRuntimeS
         const role = item.role ?? "tile"; // 缺省保持格子角色。
         if (role !== "tile" && role !== "theme") throw new ComponentContractError();
         const stylesheet = item.stylesheet ?? ""; // 非主题没有样式表。
-        if (typeof stylesheet !== "string" || (role === "theme" && !stylesheet)) throw new ComponentContractError();
+        if (typeof stylesheet !== "string") throw new ComponentContractError(); // 主题可以没有样式表（纯数据主题）。
         return {
             role,
             stylesheet,

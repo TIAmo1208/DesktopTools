@@ -1,7 +1,7 @@
 // 浮岛令牌与主题表现层的契约回归：令牌集合必须跟着桌面围栏走，主题装饰必须避开浮岛。
 // 证据层为 L0（静态文本断言）；浮岛页面上的实际取值与表现层隔离由 islandTheme.browser.html 覆盖。
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -40,9 +40,11 @@ test("直接加载工作区布局的断言页同时加载围栏令牌", () => {
 
 test("主题表现层必须排除浮岛", () => {
     const 插件目录 = fileURLToPath(new URL("../../../plugin/", import.meta.url));
+    // 主题数据化后允许纯数据主题（没有 theme.css）：只检查仍存在的主题样式表。
     const 主题目录 = readdirSync(插件目录, { withFileTypes: true })
         .filter((条目) => 条目.isDirectory() && 条目.name.startsWith("主题-"))
-        .map((条目) => `../../../plugin/${条目.name}/theme.css`);
+        .map((条目) => `../../../plugin/${条目.name}/theme.css`)
+        .filter((路径) => existsSync(fileURLToPath(new URL(路径, import.meta.url))));
     assert.ok(主题目录.length > 0, "应能在 plugin/ 下找到主题插件");
     // 控件元素按标签名匹配，避免把 data-selected 之类的属性值当成 select 元素；标题同属装饰性排版。
     const 控件元素 = /(^|[\s>+~])(button|input|select|textarea|h1)(?=$|[\s,:.\[{>+~])/;
