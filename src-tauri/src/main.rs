@@ -4,6 +4,8 @@
 fn main()
 {
     // 诊断入口：只跑原生宿主演示，不进入 Tauri 启动路径；不加该参数时行为完全不变。
+    // `--plugin-dir=<路径>` 给工作区诊断显式指定插件根（优先于环境变量与偏好，只影响诊断）。
+    let plugin_dir = std::env::args_os().skip(1).find_map(|arg| arg.to_str().and_then(|value| value.strip_prefix("--plugin-dir=").map(std::path::PathBuf::from)));
     if let Some(mode) = std::env::args_os().skip(1).find(|arg| arg == "--native-surface-demo" || arg == "--native-surface-workspace" || arg == "--native-surface-content" || arg == "--native-content-overflow-example" || arg == "--native-surface-input" || arg == "--native-surface-input-live" || arg == "--native-surface-input-fixture" || arg == "--native-surface-menu" || arg == "--native-surface-island" || arg == "--native-surface-music" || arg == "--native-surface-portal")
     {
         // 门户诊断：自包含数据 → 外壳/面包屑/网格 + 一次更新一次绘制，不建窗。
@@ -128,7 +130,7 @@ fn main()
         }
         else if mode == "--native-surface-workspace"
         {
-            desktop_tools_lib::render::run_workspace()
+            desktop_tools_lib::render::run_workspace(plugin_dir.as_deref())
         }
         else
         {

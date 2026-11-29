@@ -132,7 +132,7 @@ pub(super) fn read_scene_from(dir: &Path) -> Result<(WorkspaceSnapshot, Applicat
 /// 装配全部显示器的插件帧：插件根 → 会话 → 按内容盒渲染。
 ///
 /// 任何一步失败只记日志，不中断诊断：插件目录不存在、清单不合法、会话打开失败、单个实例渲染失败都各自降级。
-fn assemble_plugin_frames(s: &WorkspaceSnapshot, p: &ApplicationPreferences) -> std::collections::HashMap<String, crate::render_tree::PluginTiles>
+fn assemble_plugin_frames(s: &WorkspaceSnapshot, p: &ApplicationPreferences, explicit: Option<&std::path::Path>) -> std::collections::HashMap<String, crate::render_tree::PluginTiles>
 {
     use crate::render_tree::{PluginManifest, PluginSession, PluginTiles, TileInstance, TokenPalette, render_frames};
     let mut by_monitor: std::collections::HashMap<String, PluginTiles> = std::collections::HashMap::new();
@@ -141,8 +141,11 @@ fn assemble_plugin_frames(s: &WorkspaceSnapshot, p: &ApplicationPreferences) -> 
     {
         return by_monitor;
     };
-    // 诊断入口允许显式指定插件根（不改变正式偏好的语义）：优先环境变量，其次偏好。
-    let override_root = std::env::var_os("DESKTOP_TOOLS_PLUGIN_DIR").map(std::path::PathBuf::from).filter(|path| path.is_dir());
+    // 诊断入口允许显式指定插件根（不改变正式偏好的语义）：命令行参数 > 环境变量 > 偏好。
+    let override_root = explicit
+        .filter(|path| path.is_dir())
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| std::env::var_os("DESKTOP_TOOLS_PLUGIN_DIR").map(std::path::PathBuf::from).filter(|path| path.is_dir()));
     let Ok(root) = override_root.map(Ok).unwrap_or_else(|| crate::preferences::resolve_plugin_directory(&p.plugin_directory, &dir))
     else
     {
@@ -230,7 +233,7 @@ fn assemble_plugin_frames(s: &WorkspaceSnapshot, p: &ApplicationPreferences) -> 
 }
 
 /// 限时诊断与常驻原生宿主使用同一只读快照投影。
-pub fn run_workspace() -> Result<DemoReport>
+pub fn run_workspace(plugin_dir: Option<&std::path::Path>) -> Result<DemoReport>
 {
     let (scene, settings) = read_scene()?;
     // 系统图标与显示名读既有 Shell 枚举结果（列表图标需要 STA）；失败只画占位，不虚构图标。
@@ -241,7 +244,7 @@ pub fn run_workspace() -> Result<DemoReport>
     // 取图在既有 Shell 图像 STA 上完成：首帧先画占位，结果落定后由宿主等事件重绘（不轮询）。
     let thumbs = Thumbs::start(facts).map_err(fail)?;
     // 插件帧在进绘制前装配一次；绘制只读，不在帧里重复求值插件。
-    let frames = assemble_plugin_frames(&scene, &settings);
+    let frames = assemble_plugin_frames(&scene, &settings, plugin_dir);
     let plugin_instances: usize = frames.values().map(|tiles| tiles.len()).sum();
     let report = run_scene(
         Duration::from_secs(8),
