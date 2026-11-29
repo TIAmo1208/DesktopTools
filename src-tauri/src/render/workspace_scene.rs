@@ -762,18 +762,24 @@ pub(super) fn intersect(a: Rect, b: Rect) -> Option<Rect>
 /// 带焦点态的场景：同一个块的列表，焦点块已经整体排到最后（内容 + 边框一起上移）。
 pub(super) fn draw_with_focus_and_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, plugins: Option<&PluginTiles>) -> DrawList
 {
-    draw_with_focus_inner(s, p, id, g, focus, plugins)
+    draw_with_focus_inner(s, p, id, g, focus, None, plugins)
+}
+
+/// 带焦点、内置内容与插件帧的绘制：输入原型窗口用同一条绘制路径，内容与桌面一致。
+pub(super) fn draw_with_focus_content_and_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, content: Option<&super::content::Content>, plugins: Option<&PluginTiles>) -> DrawList
+{
+    draw_with_focus_inner(s, p, id, g, focus, content, plugins)
 }
 
 /// 带焦点的绘制：插件帧可选，焦点外框与无插件时同一套几何。
 pub(super) fn draw_with_focus(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>) -> DrawList
 {
-    draw_with_focus_inner(s, p, id, g, focus, None)
+    draw_with_focus_inner(s, p, id, g, focus, None, None)
 }
 
-fn draw_with_focus_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, plugins: Option<&PluginTiles>) -> DrawList
+fn draw_with_focus_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, content: Option<&super::content::Content>, plugins: Option<&PluginTiles>) -> DrawList
 {
-    let mut blocks = scene_blocks(s, p, id, g, None, None, plugins, focus);
+    let mut blocks = scene_blocks(s, p, id, g, content, None, plugins, focus);
     let accent = super::input::focus_border_color(&p.desktop_appearance.accent_color);
     let radius = p.corner_radius.min(8) as f32;
     if let Some(focus) = focus
@@ -960,6 +966,26 @@ mod tests
         assert_eq!(box1, Rect::new(10.0, 34.0, 180.0, 80.0), "内容盒 = 内边距 10 / 标题 28 + 6 / 底部 6");
         assert!(component_content_box(&scene, &p, "B", g, "c1").is_none(), "其它屏不应给出内容盒");
         assert!(component_content_box(&scene, &p, "A", g, "missing").is_none(), "未知实例不应给出内容盒");
+    }
+
+    /// 输入原型用同一条绘制入口：传入内置内容时会画出时钟文字，不传内容时不画。
+    #[test]
+    fn focus_draw_includes_builtin_content_only_when_provided()
+    {
+        let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [],
+            "components": [{ "instanceId": "c1", "componentId": "official.local-clock", "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 220, "height": 120 }, "stateVersion": 1, "state": {} }]
+        })).unwrap();
+        let p = ApplicationPreferences::default();
+        let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
+        let directory = std::env::temp_dir().join(format!("desktop-tools-live-content-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let content = super::super::content::Content::read(&directory, &scene, &p);
+        let with = draw_with_focus_content_and_plugins(&scene, &p, "A", g, None, Some(&content), None);
+        assert!(with.commands().iter().any(|command| matches!(command, DrawCommand::Caption { .. })), "传入内容时应画时钟文字");
+        let without = draw_with_focus_and_plugins(&scene, &p, "A", g, None, None);
+        assert!(!without.commands().iter().any(|command| matches!(command, DrawCommand::Caption { .. })), "不传内容时只画外壳");
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     /// 插件格子：已渲染帧按内容盒平移进格子，优先于内置内容。

@@ -8,7 +8,7 @@ use super::{
     content::{CollectSource, Content},
     preview_hover::{HoverAction, HoverPreview},
     preview_window::{PreviewContent, PreviewWindow},
-    workspace_scene::{draw_with_focus_and_plugins, intersect, layout_fingerprint, read_scene, scene_hits, PluginStage},
+    workspace_scene::{draw_with_focus_content_and_plugins, intersect, layout_fingerprint, read_scene, scene_hits, PluginStage},
 };
 use crate::contracts::{WorkspaceSnapshot, settings::ApplicationPreferences};
 use serde_json::{Value, json};
@@ -90,6 +90,7 @@ struct Scene
     id: String,
     desktop: HostGeometry,
     crop: Rect,
+    content: Option<Content>, // 内置内容（时钟/收集箱/天气）：绘制、命中与悬停预览读同一份。
     plugins: std::cell::RefCell<PluginStage>, // 插件装配：绘制、命中与动作回传读同一份帧（动作会写回新帧）。
 }
 impl Scene
@@ -106,7 +107,7 @@ impl Scene
         // 窗口有自己的底色，明确区别于透明桌面；工作区空白仍可命中。
         l.push(DrawCommand::FillRoundRect { rect: size, radius: 0., color: Color(0x283236ff) });
         let plugins = self.plugins.borrow();
-        let contents = draw_with_focus_and_plugins(&self.s, &self.p, &self.id, self.desktop, f, plugins.frames_for(&self.id)).translated(-self.crop.x, -self.crop.y);
+        let contents = draw_with_focus_content_and_plugins(&self.s, &self.p, &self.id, self.desktop, f, self.content.as_ref(), plugins.frames_for(&self.id)).translated(-self.crop.x, -self.crop.y);
         for c in contents.commands()
         {
             l.push(c.clone());
@@ -268,7 +269,9 @@ pub fn run_live(fixture: bool) -> Result<Value>
     let crop = Rect::new(if fixture { 0. } else { dpi.px_to_dip(work.width() - w) }, 0., dpi.px_to_dip(w), dpi.px_to_dip(h));
     // 自包含模式不读配置定位与插件根（README 的验收边界）；持久布局模式才装配真实插件，失败只降级为空帧。
     let plugins = std::cell::RefCell::new(if fixture { PluginStage::empty() } else { PluginStage::load(&s, &p, None) });
-    let mut scene = Scene { s, p, id: if fixture { "fixture".into() } else { m.id.clone() }, desktop: if fixture { HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, w, h), dpi) } else { desktop }, crop, plugins };
+    // 内置内容：自包含模式不读盘；持久模式读真实收集箱/天气，绘制与悬停预览共用。
+    let content = if fixture { None } else { super::workspace_scene::config_dir().ok().map(|directory| Content::read(&directory, &s, &p)) };
+    let mut scene = Scene { s, p, id: if fixture { "fixture".into() } else { m.id.clone() }, desktop: if fixture { HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, w, h), dpi) } else { desktop }, crop, content, plugins };
     let mut focus = FocusState::default();
     let work_dip = Rect::new(0., 0., dpi.px_to_dip(work.width()), dpi.px_to_dip(work.height())); // 全工作区 DIP，用于预览定位。
     // 收集箱内容：行布局与悬停预览都读这一份（不重复读盘）。
@@ -507,7 +510,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
         // 悬停预览：指针停在收集箱某一条上满 500ms，显示该条的预览；行几何与绘制同源。
         let mut hover_row = None; // 本次鼠标位置命中的收集项下标。
         let mut hover_target = None; // 计时状态机的目标标识（实例 + 行号）。
-        if let (Some(content), Some(point)) = (content.as_ref(), workspace.as_ref())
+        if let (Some(content), Some(point)) = (scene.content.as_ref(), workspace.as_ref())
         {
             let collect_instance = hit
                 .as_ref()
@@ -530,7 +533,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
             {
                 HoverAction::Show =>
                 {
-                    if let (Some(point), Some(content), Some(index)) = (workspace, content.as_ref(), hover_row)
+                    if let (Some(point), Some(content), Some(index)) = (workspace, scene.content.as_ref(), hover_row)
                     {
                         if preview.is_none()
                         {
@@ -671,7 +674,7 @@ mod tests
     fn fixture_routes_three_production_blocks()
     {
         let g = HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, 900, 560), DpiScale::new(96));
-        let scene = Scene { plugins: std::cell::RefCell::new(PluginStage::empty()), s: fixture_scene(), p: ApplicationPreferences { clock_enabled: true, folder_portal_enabled: true, ..Default::default() }, id: "fixture".into(), desktop: g, crop: Rect::new(0., 0., 900., 560.) };
+        let scene = Scene { plugins: std::cell::RefCell::new(PluginStage::empty()), content: None, s: fixture_scene(), p: ApplicationPreferences { clock_enabled: true, folder_portal_enabled: true, ..Default::default() }, id: "fixture".into(), desktop: g, crop: Rect::new(0., 0., 900., 560.) };
         let h = scene.hits(None);
         assert_eq!(h.focus_candidates().len(), 3);
         for (x, y, id, region) in [(42., 82., "fixture-fence", "header"), (42., 120., "fixture-fence", "content"), (2., 2., "workspace-background", "background")]
