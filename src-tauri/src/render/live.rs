@@ -133,6 +133,12 @@ fn release_step(pressed: Option<(&str, &str)>, over: Option<(&str, &str)>) -> Op
     }
 }
 
+/// 预览窗空闲存活上限：60 秒（issue #19 的 30–60 秒区间上限；可配尚未数据化）。
+const PREVIEW_IDLE: Duration = Duration::from_secs(60);
+
+/// 空闲销毁判定：距显示时刻达到上限即过期（纯函数，便于单测边界）。
+fn preview_idle_expired(shown_at: Instant, now: Instant) -> bool { now.duration_since(shown_at) >= PREVIEW_IDLE }
+
 /// 离开检测定时器的 id（200ms 轮询指针是否还在窗口内）。
 const TIMER_LEAVE: usize = 1;
 
@@ -185,12 +191,13 @@ struct PreviewState
     painter: Painter,
     palette: crate::render_tree::TokenPalette,
     window: Option<PreviewWindow>,
+    shown_at: Instant, // 最近一次显示时刻，用于空闲销毁。
 }
 impl PreviewState
 {
     fn new(preferences: &ApplicationPreferences) -> Result<Self>
     {
-        Ok(Self { devices: Devices::new()?, painter: Painter::new()?, palette: super::theme::resolve(preferences).palette, window: None })
+        Ok(Self { devices: Devices::new()?, painter: Painter::new()?, palette: super::theme::resolve(preferences).palette, window: None, shown_at: Instant::now() })
     }
 
     /// 显示一张预览卡；已有预览先关，单实例。
@@ -198,14 +205,15 @@ impl PreviewState
     {
         self.hide();
         self.window = Some(PreviewWindow::show(content, work, pointer, dpi, offset_px, &self.palette, &self.devices, &mut self.painter)?);
+        self.shown_at = Instant::now();
         Ok(())
     }
 
-    /// 指针是否落在预览窗上（预览窗是独立顶层窗口，主窗口收不到它的移动消息）。
-    fn is_over(&self, point: windows::Win32::Foundation::POINT) -> bool
-    {
-        self.window.as_ref().map(|window| window.is_over(point)).unwrap_or(false)
-    }
+    /// 指针是否落在预览窗上（透明窗按屏幕矩形判断）。
+    fn is_over_cursor(&self) -> bool { self.window.as_ref().map(|window| window.is_over_cursor()).unwrap_or(false) }
+
+    /// 空闲是否超过预览窗存活上限。
+    fn idle_expired(&self) -> bool { self.window.is_some() && preview_idle_expired(self.shown_at, Instant::now()) }
     /// 关闭并销毁预览窗。
     fn hide(&mut self)
     {
@@ -719,12 +727,21 @@ pub fn run_live(fixture: bool) -> Result<Value>
         if msg.message == WM_TIMER
         {
             // 这个 windows 绑定没有 TrackMouseEvent：用 200ms 定时器轮询指针是否还在窗口内。
+            if let Some(state) = preview.as_mut()
+            {
+                if state.idle_expired()
+                {
+                    // 空闲 60 秒销毁预览窗（不改变悬停内容：再停留会重新计时显示）。
+                    state.hide();
+                    paint(focus.focused_id(), probe && activated_at.is_none())?;
+                }
+            }
             if scroll_drag.is_none() && (hovered_control.is_some() || preview.is_some())
             {
                 let mut cursor = POINT::default();
                 let over_main = unsafe { GetCursorPos(&mut cursor) }.is_ok() && (unsafe { WindowFromPoint(cursor) }) == hwnd;
                 // 指针停在预览窗上也算没离开：预览是独立窗口，主窗口收不到它的移动消息。
-                let over_preview = preview.as_ref().map(|state| state.is_over(cursor)).unwrap_or(false);
+                let over_preview = preview.as_ref().map(|state| state.is_over_cursor()).unwrap_or(false);
                 let inside = over_main || over_preview;
                 if !inside
                 {
@@ -959,6 +976,15 @@ mod tests
     use super::super::input::TargetKind;
     use super::*;
     /// 松开左键只在按下与松开同一实例的同一控件上触发；翻页按钮给步长，滚动条不重复触发。
+    /// 预览空闲销毁：差 1 秒不过期，满 60 秒过期。
+    #[test]
+    fn preview_idle_expires_after_sixty_seconds()
+    {
+        let shown = Instant::now();
+        assert!(!preview_idle_expired(shown, shown + Duration::from_secs(59)));
+        assert!(preview_idle_expired(shown, shown + Duration::from_secs(60)));
+    }
+
     #[test]
     fn release_triggers_only_when_press_and_release_share_the_control()
     {

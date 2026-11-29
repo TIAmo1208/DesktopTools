@@ -18,7 +18,7 @@ use super::preview_hover::HoverPreview;
 use super::preview_markdown::{PreviewBlock, blocks};
 use windows::{
     Win32::{
-        Foundation::{E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
+        Foundation::{E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         System::LibraryLoader::GetModuleHandleW,
         UI::{HiDpi::*, WindowsAndMessaging::*},
     },
@@ -255,7 +255,7 @@ impl PreviewWindow
         let height_px = dpi.dip_to_px(rect.height).max(1);
         let x_px = offset_px.0 + dpi.dip_to_px(rect.x);
         let y_px = offset_px.1 + dpi.dip_to_px(rect.y);
-        let hwnd = unsafe { CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST, class, w!("预览"), WS_POPUP, x_px, y_px, width_px, height_px, None, None, Some(instance), None) }?;
+        let hwnd = unsafe { CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TRANSPARENT, class, w!("预览"), WS_POPUP, x_px, y_px, width_px, height_px, None, None, Some(instance), None) }?;
         unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), x_px, y_px, width_px, height_px, SWP_NOACTIVATE)? };
         let geometry = HostGeometry::for_work_area(PixelRect::from_xywh(x_px, y_px, width_px, height_px), dpi);
         let mut host = SurfaceHost::attach(hwnd, geometry, &devices.composition)?;
@@ -266,10 +266,16 @@ impl PreviewWindow
         Ok(Self { hwnd, host, geometry })
     }
 
-    /// 指针是否落在这张预览窗上（用于「离开主窗口但停在预览上不要收起」）。
-    pub(super) fn is_over(&self, point: windows::Win32::Foundation::POINT) -> bool
+    /// 指针是否落在这张预览窗上（透明窗不参与命中测试，按屏幕矩形判断）。
+    pub(super) fn is_over_cursor(&self) -> bool
     {
-        (unsafe { WindowFromPoint(point) }) == self.hwnd
+        let mut cursor = POINT::default();
+        let mut rect = RECT::default();
+        if unsafe { GetCursorPos(&mut cursor) }.is_err() || unsafe { GetWindowRect(self.hwnd, &mut rect) }.is_err()
+        {
+            return false;
+        }
+        cursor.x >= rect.left && cursor.x < rect.right && cursor.y >= rect.top && cursor.y < rect.bottom
     }
     /// 关闭并销毁窗口。
     pub(super) fn close(self)
