@@ -12,7 +12,7 @@ use crate::contracts::settings::ApplicationPreferences;
 use crate::contracts::WorkspaceSnapshot;
 use windows::{
     Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
+        Foundation::{ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
         Graphics::Gdi::{ScreenToClient, ValidateRect},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
@@ -95,7 +95,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             LRESULT(0)
         }
-        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONUP | WM_KEYDOWN | WM_KILLFOCUS =>
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONUP | WM_KEYDOWN | WM_KILLFOCUS | WM_DISPLAYCHANGE | WM_DPICHANGED =>
         {
             QUEUE.with_borrow_mut(|queue| {
                 if queue.len() < 4096
@@ -147,6 +147,9 @@ fn resident_limit() -> Option<Duration>
         .filter(|value| *value > 0)
         .map(Duration::from_millis)
 }
+
+/// 显示器拓扑/DPI 变化：整组窗口需要重建（本轮退出当前实例、由外层重新枚举）。
+fn is_topology_event(message: u32) -> bool { matches!(message, WM_DISPLAYCHANGE | WM_DPICHANGED) }
 
 /// 客户端坐标 → 工作区 DIP（窗口铺满工作区，客户区原点就是工作区左上角）。
 fn client_dip(lp: isize, dpi: DpiScale) -> (f32, f32)
@@ -316,8 +319,48 @@ fn deactivate(shared: &mut Shared, screen: &mut Screen)
     screen.dirty = true;
 }
 
-/// 常驻运行所有显示器的工作区；返回退出原因与统计（诊断入口用）。
+/// 外层入口：显示器拓扑/DPI 变化时整组重建（上限 8 次，防止驱动反复抖动时无限重建）。
 pub fn run_resident() -> Result<serde_json::Value>
+{
+    let mut restarts = 0u32;
+    loop
+    {
+        // 上一次实例销毁窗口会投递 WM_QUIT：重建前清掉残留消息，否则新实例一启动就退出。
+        drain_thread_messages();
+        let report = run_resident_once()?;
+        let reason = report.get("exit_reason").and_then(serde_json::Value::as_str).unwrap_or("");
+        if reason != "display-change"
+        {
+            return Ok(report);
+        }
+        restarts += 1;
+        if restarts > 8
+        {
+            return Err(Error::new(windows::Win32::Foundation::E_FAIL, "显示器拓扑持续变化，重建超过 8 次"));
+        }
+        crate::log_info!("原生常驻：显示器拓扑变化，重建窗口组（第 {} 次）", restarts);
+    }
+}
+
+/// 丢弃线程消息队列里的残留消息（重建前清 WM_QUIT，其余消息照常分发）。
+fn drain_thread_messages()
+{
+    let mut message = MSG::default();
+    while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool()
+    {
+        if message.message == WM_QUIT
+        {
+            continue;
+        }
+        unsafe {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+}
+
+/// 单次常驻运行：枚举显示器、建窗、跑常驻循环，直到退出条件成立。
+fn run_resident_once() -> Result<serde_json::Value>
 {
     let (s, p) = read_scene()?;
     let monitors = crate::platform::windows::enumerate_desktop_monitors().map_err(|error| Error::new(windows::Win32::Foundation::E_FAIL, error))?;
@@ -331,7 +374,8 @@ pub fn run_resident() -> Result<serde_json::Value>
     let class = w!("DesktopToolsNativeResident");
     // CS_DBLCLKS：系统才会为同一位置的两连击投递 WM_LBUTTONDBLCLK。
     let wc = WNDCLASSEXW { style: CS_DBLCLKS, cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, hInstance: instance, lpszClassName: class, lpfnWndProc: Some(proc), hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }?, ..Default::default() };
-    if unsafe { RegisterClassExW(&wc) } == 0
+    // 拓扑重建会再次注册同一个类：类已存在视为成功。
+    if unsafe { RegisterClassExW(&wc) } == 0 && unsafe { GetLastError() } != ERROR_CLASS_ALREADY_EXISTS
     {
         return Err(Error::from_win32());
     }
@@ -418,6 +462,7 @@ pub fn run_resident() -> Result<serde_json::Value>
     let start = Instant::now();
     let limit = resident_limit();
     let mut last_clock = Instant::now();
+    let mut topology_changed = false;
     let exit;
     loop
     {
@@ -425,6 +470,11 @@ pub fn run_resident() -> Result<serde_json::Value>
             && start.elapsed() >= limit
         {
             exit = "limit";
+            break;
+        }
+        if topology_changed
+        {
+            exit = "display-change";
             break;
         }
         // 输入先按批处理，避免鼠标移动把重绘 flooding 成一帧一步。
@@ -437,6 +487,13 @@ pub fn run_resident() -> Result<serde_json::Value>
             {
                 continue;
             };
+            if is_topology_event(msg)
+            {
+                // 窗口几何与 DPI 已经变化：关闭瞬态后退出本次实例，外层重新枚举显示器并重建。
+                shared.dismiss_transients();
+                topology_changed = true;
+                break;
+            }
             let dpi = screens[index].dpi;
             let (x, y) = client_dip(lp, dpi);
             let menu_here = shared.menu_screen == Some(index);
@@ -844,6 +901,7 @@ pub fn run_resident() -> Result<serde_json::Value>
         "mode": "resident",
         "monitors": monitor_report,
         "exit_reason": exit,
+        "topology_changed": topology_changed,
         "duration_ms": elapsed,
         "paints": shared.paints,
         "focus_changes": shared.focus_changes,
@@ -870,6 +928,16 @@ mod tests
         assert_eq!(resident_limit(), None);
         unsafe { std::env::remove_var("DESKTOP_NATIVE_RESIDENT_MS") };
         assert_eq!(resident_limit(), None);
+    }
+
+    /// 拓扑事件只认显示器变化与 DPI 变化，鼠标/键盘不算。
+    #[test]
+    fn only_display_and_dpi_messages_rebuild_windows()
+    {
+        assert!(is_topology_event(WM_DISPLAYCHANGE));
+        assert!(is_topology_event(WM_DPICHANGED));
+        assert!(!is_topology_event(WM_MOUSEMOVE));
+        assert!(!is_topology_event(WM_KEYDOWN));
     }
 
     /// 客户端坐标换算按 DPI 缩放到 DIP。
