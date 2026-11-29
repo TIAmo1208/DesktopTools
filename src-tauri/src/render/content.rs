@@ -250,7 +250,16 @@ pub(super) struct Content
     collect: Vec<CollectRow>,
     collect_note: Option<String>,
     scrolls: std::cell::RefCell<HashMap<String, f32>>, // 实例 → 收集箱滚动偏移（DIP，不持久化）。
+    weather_pages: std::cell::RefCell<HashMap<String, usize>>, // 实例 → 小时预报页码（不持久化）。
 }
+/// 小时预报分页：可见格数 = (宽 + 8) / 64 取整、夹在 1–12，且不超过总数；页数向上取整。
+pub(super) fn hourly_paging(width: f32, hours: usize) -> (usize, usize)
+{
+    let visible = (((width + 8.) / 64.).floor() as usize).clamp(1, 12).min(hours.max(1));
+    let pages = (hours.max(1) + visible - 1) / visible;
+    (visible, pages)
+}
+
 impl Content
 {
     /// 收集箱内容总高（含间距），用于滚动范围。
@@ -275,6 +284,26 @@ impl Content
     /// 读取/写入某实例的滚动偏移；到边界钳位。
     pub(super) fn collect_scroll(&self, instance: &str) -> f32 { self.scrolls.borrow().get(instance).copied().unwrap_or(0.) }
     pub(super) fn set_collect_scroll(&self, instance: &str, value: f32) { self.scrolls.borrow_mut().insert(instance.to_string(), value.max(0.)); }
+
+
+    /// 某实例当前小时预报页（越界时按页数收束）。
+    pub(super) fn weather_page(&self, instance: &str, width: f32) -> usize
+    {
+        let hours = self.weather.get(instance).map_or(0, |weather| weather.hours.len());
+        let (_, pages) = hourly_paging(width, hours);
+        self.weather_pages.borrow().get(instance).copied().unwrap_or(0).min(pages.saturating_sub(1))
+    }
+
+    /// 翻页：`step` 正负决定方向，越界钳位后返回新页。
+    pub(super) fn step_weather_page(&self, instance: &str, width: f32, step: isize) -> usize
+    {
+        let hours = self.weather.get(instance).map_or(0, |weather| weather.hours.len());
+        let (_, pages) = hourly_paging(width, hours);
+        let current = self.weather_page(instance, width) as isize;
+        let next = (current + step).clamp(0, pages.saturating_sub(1) as isize) as usize;
+        self.weather_pages.borrow_mut().insert(instance.to_string(), next);
+        next
+    }
 
     /// 收集箱行布局（含滚动）：每条 = 标题 18 + 摘要（≤3 行，12×1.5×3）+ 间距 8；只保留与内容盒相交的行。
     pub(super) fn collect_layout_for(&self, area: Rect, instance: &str) -> Vec<(usize, Rect)>
@@ -357,7 +386,7 @@ impl Content
                 .collect(), None),
             Err(_) => (Vec::new(), Some("收集项暂不可用".to_string())),
         };
-        Self { clock: clock_text(Some(crate::tools::time::host_unix_millis()), &Local, p.clock_hour12, p.clock_show_seconds), weather, collect, collect_note, scrolls: Default::default() }
+        Self { clock: clock_text(Some(crate::tools::time::host_unix_millis()), &Local, p.clock_hour12, p.clock_show_seconds), weather, collect, collect_note, scrolls: Default::default(), weather_pages: Default::default() }
     }
     /// 每条行框受格子内容内边距与剩余高度双重限制；收集箱按行模型绘制，超出内容盒的行不画（原生暂无滚动）。
     pub(super) fn draw(&self, list: &mut DrawList, component: &str, id: &str, r: Rect, header: f32, color: Color)
@@ -421,9 +450,9 @@ impl Content
                     match weather_mode(area.width, area.height)
                     {
                         WeatherMode::Summary => weather_current(list, area, w, color),
-                        WeatherMode::Hourly => weather_hourly(list, area, w, color),
+                        WeatherMode::Hourly => weather_hourly(list, area, w, color, self.weather_page(id, area.width)),
                         WeatherMode::Daily => weather_daily(list, area, w, color),
-                        WeatherMode::Full => weather_full(list, area, w, color),
+                        WeatherMode::Full => weather_full(list, area, w, color, self.weather_page(id, area.width)),
                     }
                 }
             }            _ =>
@@ -455,28 +484,35 @@ fn weather_current(list: &mut DrawList, area: Rect, w: &Weather, color: Color)
 }
 
 /// 小时预报：每格不少于 56 DIP、间距 8、最多 12 格；只画第一页（原生暂无翻页）。
-fn weather_hourly(list: &mut DrawList, area: Rect, w: &Weather, color: Color)
+fn weather_hourly(list: &mut DrawList, area: Rect, w: &Weather, color: Color, page: usize)
 {
-    let count = (((area.width + 8.) / (56. + 8.)).floor() as usize).clamp(1, 12).min(w.hours.len().max(1));
-    let cell_w = ((area.width - 8. * (count as f32 - 1.)) / count as f32).max(0.);
-    for (index, hour) in w.hours.iter().take(count).enumerate()
+    // 标题行：左边模块名、右边页码（页面是翻页按钮，原生先用滚轮翻页并显示页码）。
+    let (visible, pages) = hourly_paging(area.width, w.hours.len());
+    list.push(DrawCommand::Caption { rect: Rect::new(area.x, area.y, area.width * 0.7, 14.), text: "小时预报".into(), size: 12., weight: 400, color, align: TextAlign::Start });
+    if pages > 1
     {
-        let x = area.x + index as f32 * (cell_w + 8.);
-        list.push(DrawCommand::Caption { rect: Rect::new(x, area.y, cell_w, 14.), text: hour.time.clone(), size: 11., weight: 400, color, align: TextAlign::Center });
+        list.push(DrawCommand::Caption { rect: Rect::new(area.right() - area.width * 0.3, area.y, area.width * 0.3, 14.), text: format!("{}/{}", page + 1, pages), size: 11., weight: 400, color, align: TextAlign::End });
+    }
+    let cells = Rect::new(area.x, area.y + 16., area.width, (area.height - 16.).max(0.));
+    let cell_w = ((cells.width - 8. * (visible as f32 - 1.)) / visible as f32).max(0.);
+    let start = page * visible;
+    for (index, hour) in w.hours.iter().skip(start).take(visible).enumerate()
+    {
+        let x = cells.x + index as f32 * (cell_w + 8.);
+        list.push(DrawCommand::Caption { rect: Rect::new(x, cells.y, cell_w, 14.), text: hour.time.clone(), size: 11., weight: 400, color, align: TextAlign::Center });
         let icon = 16f32.min(cell_w).min(18.);
-        weather_glyph(list, Rect::new(x + (cell_w - icon) / 2., area.y + 15., icon, icon), hour.code.as_deref(), color);
-        list.push(DrawCommand::Caption { rect: Rect::new(x, area.y + 34., cell_w, 18.), text: hour.temperature.clone(), size: 13., weight: 400, color, align: TextAlign::Center });
+        weather_glyph(list, Rect::new(x + (cell_w - icon) / 2., cells.y + 15., icon, icon), hour.code.as_deref(), color);
+        list.push(DrawCommand::Caption { rect: Rect::new(x, cells.y + 34., cell_w, 18.), text: hour.temperature.clone(), size: 13., weight: 400, color, align: TextAlign::Center });
     }
     if w.hours.is_empty()
     {
         let notice = w.hourly_error.clone().unwrap_or_else(|| "小时预报暂不可用".to_string());
-        list.push(DrawCommand::Caption { rect: Rect::new(area.x, area.y, area.width, 14.), text: notice, size: 12., weight: 400, color, align: TextAlign::Start });
+        list.push(DrawCommand::Caption { rect: Rect::new(area.x, area.y + 16., area.width, 14.), text: notice, size: 12., weight: 400, color, align: TextAlign::Start });
     }
     else if let Some(notice) = &w.hourly_error
     {
-        // 有数据但模块报错：与页面一样在列表下补一条原因，放不下就不画。
         let y = area.bottom() - 12.;
-        if y >= area.y + 34.
+        if y >= area.y + 50.
         {
             list.push(DrawCommand::Caption { rect: Rect::new(area.x, y, area.width, 12.), text: notice.clone(), size: 11., weight: 400, color, align: TextAlign::Start });
         }
@@ -518,7 +554,7 @@ fn weather_daily(list: &mut DrawList, area: Rect, w: &Weather, color: Color)
 }
 
 /// 完整预报：当前天气在上，小时条在中，日预报占剩余高度。
-fn weather_full(list: &mut DrawList, area: Rect, w: &Weather, color: Color)
+fn weather_full(list: &mut DrawList, area: Rect, w: &Weather, color: Color, page: usize)
 {
     let current_h = area.height.min(66.);
     weather_current(list, Rect::new(area.x, area.y, area.width, current_h), w, color);
@@ -526,8 +562,7 @@ fn weather_full(list: &mut DrawList, area: Rect, w: &Weather, color: Color)
     let hourly_top = area.y + current_h + 6.;
     if hourly_top + 18. + 44. <= area.bottom()
     {
-        list.push(DrawCommand::Caption { rect: Rect::new(area.x, hourly_top, area.width, 18.), text: "小时预报".into(), size: 12., weight: 400, color, align: TextAlign::Start });
-        weather_hourly(list, Rect::new(area.x, hourly_top + 18., area.width, 44.), w, color);
+        weather_hourly(list, Rect::new(area.x, hourly_top, area.width, 18. + 44.), w, color, page);
     }
     let daily_top = hourly_top + 18. + 44. + 8.;
     if daily_top + 18. < area.bottom()
@@ -669,7 +704,7 @@ mod tests
             CollectRow { title: "第一条".into(), summary: compact_summary("第一行\n\n第二行"), source: CollectSource::Markdown("第一行正文".into()) },
             CollectRow { title: "第二条".into(), summary: "只在够高时出现".into(), source: CollectSource::Markdown("第二段".into()) },
         ];
-        let content = Content { clock: String::new(), weather: HashMap::new(), collect: rows, collect_note: None, scrolls: Default::default() };
+        let content = Content { clock: String::new(), weather: HashMap::new(), collect: rows, collect_note: None, scrolls: Default::default(), weather_pages: Default::default() };
         let r = Rect::new(0., 0., 320., 200.);
         let mut list = DrawList::new();
         content.draw(&mut list, "official.collect-box", "id", r, 28., Color::TRANSPARENT);
@@ -687,11 +722,11 @@ mod tests
         }).collect();
         assert_eq!(short_texts, vec!["第一条"], "放不下的条目与摘要不画：{short_texts:?}");
         // 列表失败不伪装成空列表；空列表给「暂无收集项」。
-        let failed = Content { clock: String::new(), weather: HashMap::new(), collect: Vec::new(), collect_note: Some("收集项暂不可用".into()), scrolls: Default::default() };
+        let failed = Content { clock: String::new(), weather: HashMap::new(), collect: Vec::new(), collect_note: Some("收集项暂不可用".into()), scrolls: Default::default(), weather_pages: Default::default() };
         let mut failure = DrawList::new();
         failed.draw(&mut failure, "official.collect-box", "id", r, 28., Color::TRANSPARENT);
         assert!(failure.commands().iter().any(|command| matches!(command, DrawCommand::Caption { text, .. } if text == "收集项暂不可用")));
-        let empty = Content { clock: String::new(), weather: HashMap::new(), collect: Vec::new(), collect_note: None, scrolls: Default::default() };
+        let empty = Content { clock: String::new(), weather: HashMap::new(), collect: Vec::new(), collect_note: None, scrolls: Default::default(), weather_pages: Default::default() };
         let mut blank = DrawList::new();
         empty.draw(&mut blank, "official.collect-box", "id", r, 28., Color::TRANSPARENT);
         assert!(blank.commands().iter().any(|command| matches!(command, DrawCommand::Caption { text, .. } if text == "暂无收集项")));
@@ -702,7 +737,7 @@ mod tests
     fn collect_scrollbar_appears_only_when_content_overflows()
     {
         let rows = (0..10).map(|index| CollectRow { title: format!("第{index}条"), summary: String::new(), source: CollectSource::Markdown(String::new()) }).collect::<Vec<_>>();
-        let content = Content { clock: String::new(), weather: HashMap::new(), collect: rows, collect_note: None, scrolls: Default::default() };
+        let content = Content { clock: String::new(), weather: HashMap::new(), collect: rows, collect_note: None, scrolls: Default::default(), weather_pages: Default::default() };
         let outer = Rect::new(0., 0., 200., 100.); // 组件外框。
         let area = Rect::new(10., 34., 180., 60.); // 绘制时内容盒：10 内边距、28 标题、底部 6：宽 200−20、高 100−28−12。
         let bars = |content: &Content| {
@@ -720,7 +755,7 @@ mod tests
         content.set_collect_scroll("c1", content.collect_scroll_max(area));
         let bottom = bars(&content);
         assert!((bottom[0].bottom() - area.bottom()).abs() < 0.01, "滚到底时滑块贴底：{:?}", bottom[0]);
-        let single = Content { clock: String::new(), weather: HashMap::new(), collect: vec![CollectRow { title: "只有一条".into(), summary: String::new(), source: CollectSource::Markdown(String::new()) }], collect_note: None, scrolls: Default::default() };
+        let single = Content { clock: String::new(), weather: HashMap::new(), collect: vec![CollectRow { title: "只有一条".into(), summary: String::new(), source: CollectSource::Markdown(String::new()) }], collect_note: None, scrolls: Default::default(), weather_pages: Default::default() };
         assert!(bars(&single).is_empty(), "内容不超出时不画滑块");
     }
 
@@ -729,7 +764,7 @@ mod tests
     fn collect_scroll_moves_rows_and_clamps()
     {
         let rows = (0..6).map(|index| CollectRow { title: format!("第{index}条"), summary: String::new(), source: CollectSource::Markdown(String::new()) }).collect::<Vec<_>>();
-        let content = Content { clock: String::new(), weather: HashMap::new(), collect: rows, collect_note: None, scrolls: Default::default() };
+        let content = Content { clock: String::new(), weather: HashMap::new(), collect: rows, collect_note: None, scrolls: Default::default(), weather_pages: Default::default() };
         let area = Rect::new(0., 0., 300., 100.);
         let total = content.collect_total_height(area);
         assert_eq!(total, 6. * (18. + 8.), "每条标题 18 加间距 8");
@@ -751,7 +786,7 @@ mod tests
             CollectRow { title: "第一条".into(), summary: "摘要一".into(), source: CollectSource::Markdown("正文一".into()) },
             CollectRow { title: "第二条".into(), summary: "摘要二".into(), source: CollectSource::Image(std::path::PathBuf::from("C:/tmp/pic.png")) },
         ];
-        let content = Content { clock: String::new(), weather: HashMap::new(), collect: rows, collect_note: None, scrolls: Default::default() };
+        let content = Content { clock: String::new(), weather: HashMap::new(), collect: rows, collect_note: None, scrolls: Default::default(), weather_pages: Default::default() };
         let area = Rect::new(10., 40., 300., 200.);
         let layout = content.collect_layout(area);
         assert_eq!(layout.len(), 2);
@@ -780,7 +815,7 @@ mod tests
         for width in [164., 649.]
         {
             let weather = Weather { temperature: "23°".into(), condition: "仅供测试的长天气描述".into(), code: Some("100".to_string()), today_range: Some("今天 10° – 20°".into()), hours: Vec::new(), days: Vec::new(), hourly_error: None, daily_error: None };
-            let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, scrolls: Default::default(), weather: HashMap::from([("id".to_string(), weather)]) };
+            let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, scrolls: Default::default(), weather_pages: Default::default(), weather: HashMap::from([("id".to_string(), weather)]) };
             let r = Rect::new(0., 0., width, 96.);
             let mut l = DrawList::new();
             content.draw(&mut l, "official.weather", "id", r, 28., Color::TRANSPARENT);
@@ -847,12 +882,46 @@ mod tests
         }
     }
 
+    /// 小时分页：可见格数与页数按宽度取整；滚轮翻页后画第二页并显示页码。
+    #[test]
+    fn hourly_paging_shows_second_page_and_indicator()
+    {
+        assert_eq!(hourly_paging(380., 24), (6, 4), "380 宽可见 6 格、24 小时 4 页");
+        assert_eq!(hourly_paging(100., 5), (1, 5), "窄盒只放 1 格");
+        assert_eq!(hourly_paging(2000., 24), (12, 2), "最多 12 格");
+        assert_eq!(hourly_paging(380., 0), (1, 1), "没有小时时按 1 格 1 页");
+        let hours = (0..12).map(|index| WeatherHour { time: format!("{index:02}:00"), code: None, temperature: "20°".into() }).collect::<Vec<_>>();
+        let weather = Weather { temperature: "23°".into(), condition: "多云".into(), code: None, today_range: None, hours, days: Vec::new(), hourly_error: None, daily_error: None };
+        let content = Content { clock: String::new(), weather: HashMap::from([("id".to_string(), weather)]), collect: Vec::new(), collect_note: None, scrolls: Default::default(), weather_pages: Default::default() };
+        let r = Rect::new(0., 0., 404., 160.); // 内容盒 384×120：小时档。
+        let mut first = DrawList::new();
+        content.draw(&mut first, "official.weather", "id", r, 28., Color::TRANSPARENT);
+        let texts: Vec<&str> = first.commands().iter().filter_map(|command| match command {
+            DrawCommand::Caption { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert!(texts.contains(&"00:00") && texts.contains(&"05:00"), "第一页是前 6 格：{texts:?}");
+        assert!(!texts.contains(&"06:00"), "第二页的小时不在第一页：{texts:?}");
+        assert!(texts.contains(&"1/2"), "多页时显示页码：{texts:?}");
+        assert_eq!(content.step_weather_page("id", 384., 1), 1, "翻到第二页");
+        let mut second = DrawList::new();
+        content.draw(&mut second, "official.weather", "id", r, 28., Color::TRANSPARENT);
+        let texts: Vec<&str> = second.commands().iter().filter_map(|command| match command {
+            DrawCommand::Caption { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert!(texts.contains(&"06:00") && texts.contains(&"11:00"), "第二页是后 6 格：{texts:?}");
+        assert!(texts.contains(&"2/2"), "页码跟着翻页：{texts:?}");
+        assert_eq!(content.step_weather_page("id", 384., 1), 1, "已在最后一页不再越界");
+        assert_eq!(content.step_weather_page("id", 384., -5), 0, "向前越界钳到第一页");
+    }
+
     /// 逐模块错误：空列表用错误原因代替通用占位；没有错误时仍是通用占位。
     #[test]
     fn weather_module_errors_replace_generic_placeholders()
     {
         let weather = Weather { temperature: "--".into(), condition: "当前天气暂不可用".into(), code: None, today_range: None, hours: Vec::new(), days: Vec::new(), hourly_error: Some("小时接口限流".into()), daily_error: Some("日预报暂缺".into()) };
-        let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, scrolls: Default::default(), weather: HashMap::from([("id".to_string(), weather)]) };
+        let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, scrolls: Default::default(), weather_pages: Default::default(), weather: HashMap::from([("id".to_string(), weather)]) };
         let captions = |area: Rect| {
             let mut list = DrawList::new();
             content.draw(&mut list, "official.weather", "id", area, 28., Color::TRANSPARENT);
@@ -869,7 +938,7 @@ mod tests
         assert!(!daily.contains(&"日预报暂不可用".to_string()), "有原因时不再显示通用占位");
         // 没有错误原因时仍是通用占位。
         let plain = Weather { hourly_error: None, daily_error: None, ..weather_fields() };
-        let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, scrolls: Default::default(), weather: HashMap::from([("id".to_string(), plain)]) };
+        let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, scrolls: Default::default(), weather_pages: Default::default(), weather: HashMap::from([("id".to_string(), plain)]) };
         let mut list = DrawList::new();
         content.draw(&mut list, "official.weather", "id", Rect::new(0., 0., 404., 172.), 28., Color::TRANSPARENT);
         assert!(list.commands().iter().any(|command| matches!(command, DrawCommand::Caption { text, .. } if text == "小时预报暂不可用")));
@@ -886,7 +955,7 @@ mod tests
     fn weather_daily_marks_today_and_full_has_module_titles()
     {
         let weather = Weather { temperature: "23°".into(), condition: "多云".into(), code: Some("100".into()), today_range: Some("今天 10° – 21°".into()), hours: vec![WeatherHour { time: "14:00".into(), code: Some("100".into()), temperature: "25°".into() }], days: vec![WeatherDay { weekday: "周三".into(), is_today: true, code: Some("100".into()), range: "10° – 21°".into() }, WeatherDay { weekday: "周四".into(), is_today: false, code: Some("101".into()), range: "9° – 19°".into() }], hourly_error: None, daily_error: None };
-        let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, scrolls: Default::default(), weather: HashMap::from([("id".to_string(), weather)]) };
+        let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, scrolls: Default::default(), weather_pages: Default::default(), weather: HashMap::from([("id".to_string(), weather)]) };
         let mut daily = DrawList::new();
         content.draw(&mut daily, "official.weather", "id", Rect::new(0., 0., 224., 360.), 28., Color::TRANSPARENT);
         let daily_texts: Vec<&str> = daily.commands().iter().filter_map(|command| match command {

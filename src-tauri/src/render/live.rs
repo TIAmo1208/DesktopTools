@@ -449,14 +449,14 @@ pub fn run_live(fixture: bool) -> Result<Value>
         }
         if msg.message == WM_MOUSEWHEEL
         {
-            // 滚轮坐标是屏幕坐标；换算到工作区 DIP 后判断是否落在收集箱内容盒上。
+            // 滚轮坐标是屏幕坐标；换算到工作区 DIP 后按落点分派：收集箱滚动、天气小时条翻页。
             let mut point = POINT { x: msg.lParam.0 as i16 as i32, y: (msg.lParam.0 >> 16) as i16 as i32 };
             if unsafe { ScreenToClient(hwnd, &mut point) }.as_bool()
             {
                 let xy = (crop.x + dpi.px_to_dip(point.x), crop.y + dpi.px_to_dip(point.y));
                 if let Some(content) = scene.content.as_ref()
                 {
-                    for component in scene.s.components.iter().filter(|component| component.component_id == "official.collect-box")
+                    for component in scene.s.components.iter()
                     {
                         let Some(area) = super::workspace_scene::component_content_box(&scene.s, &scene.p, &scene.id, scene.desktop, &component.instance_id)
                         else
@@ -467,12 +467,28 @@ pub fn run_live(fixture: bool) -> Result<Value>
                         {
                             continue;
                         }
-                        let step = (msg.wParam.0 >> 16) as i16 as f32 / 120.0 * 48.0; // 每格 48 DIP。
-                        let max = content.collect_scroll_max(area);
-                        let next = (content.collect_scroll(&component.instance_id) - step).clamp(0., max);
-                        content.set_collect_scroll(&component.instance_id, next);
-                        paint(focus.focused_id(), probe && activated_at.is_none())?;
-                        break;
+                        if component.component_id == "official.collect-box"
+                        {
+                            let step = (msg.wParam.0 >> 16) as i16 as f32 / 120.0 * 48.0; // 每格 48 DIP。
+                            let max = content.collect_scroll_max(area);
+                            let next = (content.collect_scroll(&component.instance_id) - step).clamp(0., max);
+                            content.set_collect_scroll(&component.instance_id, next);
+                            paint(focus.focused_id(), probe && activated_at.is_none())?;
+                            break;
+                        }
+                        if component.component_id == "official.weather"
+                        {
+                            // 天气小时条：向下下一页、向上上一页；页码在标题右侧显示。
+                            let mode = super::content::weather_mode(area.width, area.height);
+                            if matches!(mode, super::content::WeatherMode::Hourly | super::content::WeatherMode::Full)
+                            {
+                                let delta = (msg.wParam.0 >> 16) as i16;
+                                let step = if delta < 0 { 1 } else { -1 };
+                                content.step_weather_page(&component.instance_id, area.width, step);
+                                paint(focus.focused_id(), probe && activated_at.is_none())?;
+                            }
+                            break;
+                        }
                     }
                 }
             }
