@@ -238,27 +238,59 @@ impl PluginManifest
     }
 }
 
-/// `[state]` 声明的只读状态来源：宿主按它拉取数据，作为 `input.snapshot` 交给插件。
+/// `[state]` 声明的只读状态来源：宿主按它取数据，作为 `input.snapshot` 交给插件。
 ///
 /// 只描述「怎么取」：数据形状由插件与装配方约定（ADR-0054）。声明 `[state]` 的插件必须同时声明
 /// `loopback-channel` 能力，否则清单解析失败，避免出现「没有能力却拿到数据」的路径。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StateSource
 {
-    /// 插件设置里保存端点基址的字段名。
-    pub url_setting: String,
-    /// 插件设置与健康响应里都有的身份字段名；两者必须相等才发凭据。
-    pub identity_key: String,
-    /// 无凭据的健康检查路径。
-    pub health_path: String,
-    /// 携凭据读取状态的路径。
-    pub path: String,
-    /// Windows 凭据槽；声明后按 `DesktopTools/plugin/<插件 id>/<槽>` 注入 `Authorization: Bearer`。
-    pub credential_slot: Option<String>,
+    /// 取数据的方式：宿主主动请求，或宿主监听本机推送。
+    pub mode: StateMode,
+    /// 凭据声明；未声明时既不注入也不校验。
+    pub credential: Option<StateCredential>,
+}
+
+/// `[state]` 的两种取数方式。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StateMode
+{
+    /// 宿主主动请求：设置里的端点 + 无凭据健康检查 + 携凭据取状态。
+    Request
+    {
+        /// 插件设置里保存端点基址的字段名。
+        url_setting: String,
+        /// 插件设置与健康响应里都有的身份字段名；两者必须相等才发凭据。
+        identity_key: String,
+        /// 无凭据的健康检查路径。
+        health_path: String,
+        /// 携凭据读取状态的路径。
+        path: String,
+    },
+    /// 宿主监听 `127.0.0.1:<端口>`，把最近一条通过校验的推送交给插件。
+    Listen
+    {
+        /// 监听端口。
+        port: u16,
+    },
+}
+
+/// 凭据声明：插件命名空间里的槽（`Authorization: Bearer`），或显式目标 + 头名（原样值）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StateCredential
+{
+    /// 插件自己的凭据槽；按 `DesktopTools/plugin/<插件 id>/<槽>` 读取，`Authorization: Bearer` 注入/校验。
+    Slot(String),
+    /// 显式凭据目标与头名；值原样放进头里（例如 AstrBot 的 `X-Status-Token`）。
+    Ref
+    {
+        target: String,
+        header: String,
+    },
 }
 
 /// `[state]` 接受的全部键。
-const STATE_KEYS: [&str; 5] = ["url_setting", "identity_key", "health_path", "path", "credential_slot"];
+const STATE_KEYS: [&str; 9] = ["mode", "url_setting", "identity_key", "health_path", "path", "credential_slot", "port", "credential_ref", "header"];
 
 /// 解析 `[state]` 节；未声明返回 `None`。
 fn parse_state(lines: &[RawLine], plugin_id: Option<&str>, capabilities: &[ComponentCapability]) -> Result<Option<StateSource>, ManifestError>
@@ -282,10 +314,41 @@ fn parse_state(lines: &[RawLine], plugin_id: Option<&str>, capabilities: &[Compo
     }
     let section_line = declared[0].line; // 缺键类错误指向 `[state]` 节本身，便于定位。
     let required = |key: &str| values.get(key).map(|line| (line.value.as_str(), line.line)).ok_or_else(|| ManifestError::new(section_line, format!("[state] 缺少 {key}")));
+    let mode_name = values.get("mode").map(|line| (line.value.as_str(), line.line));
+    let listen = matches!(mode_name, Some((value, _)) if value.eq_ignore_ascii_case("listen"));
+    if let Some((value, line)) = mode_name
+    {
+        if !value.eq_ignore_ascii_case("request") && !value.eq_ignore_ascii_case("listen")
+        {
+            return Err(ManifestError::new(line, format!("[state] 的 mode 只接受 request 或 listen：{value}")));
+        }
+    }
+    if listen
+    {
+        // 监听模式：端口必填，请求模式专用键一律拒绝，避免半套声明被静默忽略。
+        for key in ["url_setting", "identity_key", "health_path", "path"]
+        {
+            if let Some(line) = values.get(key)
+            {
+                return Err(ManifestError::new(line.line, format!("[state] mode = listen 时不接受 {key}")));
+            }
+        }
+        let (port, port_line) = required("port")?;
+        let port = port.parse::<u16>().ok().filter(|port| *port > 0).ok_or_else(|| ManifestError::new(port_line, format!("[state] 的 port 必须是 1–65535：{port}")))?;
+        let credential = parse_state_credential(&values, plugin_id, section_line)?;
+        return Ok(Some(StateSource { mode: StateMode::Listen { port }, credential }));
+    }
     let (url_setting, url_line) = required("url_setting")?;
     let (identity_key, identity_line) = required("identity_key")?;
     let (health_path, health_line) = required("health_path")?;
     let (path, path_line) = required("path")?;
+    for key in ["port", "credential_ref", "header"]
+    {
+        if let Some(line) = values.get(key)
+        {
+            return Err(ManifestError::new(line.line, format!("[state] 只有 mode = listen 才接受 {key}")));
+        }
+    }
     for (name, value, line) in [("url_setting", url_setting, url_line), ("identity_key", identity_key, identity_line)]
     {
         if !is_state_key(value)
@@ -295,23 +358,75 @@ fn parse_state(lines: &[RawLine], plugin_id: Option<&str>, capabilities: &[Compo
     }
     validate_state_path(health_path, health_line, "health_path")?;
     validate_state_path(path, path_line, "path")?;
-    let credential_slot = match values.get("credential_slot").map(|line| (line.value.as_str(), line.line))
-    {
-        Some((slot, line)) if !crate::contracts::valid_credential_slot(slot) => return Err(ManifestError::new(line, format!("[state] 的 credential_slot 只允许小写字母、数字与连字符（≤32）：{slot}"))),
-        Some((slot, _)) => Some(slot.to_string()),
-        None => None,
-    };
-    if credential_slot.is_some() && plugin_id.is_none()
-    {
-        return Err(ManifestError::new(section_line, "[state] 声明了 credential_slot，但清单缺少 [plugin] id，无法定位凭据命名空间"));
-    }
+    let credential = parse_state_credential(&values, plugin_id, section_line)?;
     if !capabilities.contains(&ComponentCapability::LoopbackChannel)
     {
         return Err(ManifestError::new(declared[0].line, "[state] 必须与 required_capabilities = loopback-channel 一同声明"));
     }
-    Ok(Some(StateSource { url_setting: url_setting.to_string(), identity_key: identity_key.to_string(), health_path: health_path.to_string(), path: path.to_string(), credential_slot }))
+    Ok(Some(StateSource { mode: StateMode::Request { url_setting: url_setting.to_string(), identity_key: identity_key.to_string(), health_path: health_path.to_string(), path: path.to_string() }, credential }))
 }
 
+/// 解析凭据声明：`credential_slot` 与 `credential_ref` + `header` 二选一，且只允许引用本插件命名空间或保留目标。
+fn parse_state_credential(values: &std::collections::HashMap<&str, &RawLine>, plugin_id: Option<&str>, section_line: usize) -> Result<Option<StateCredential>, ManifestError>
+{
+    let slot = values.get("credential_slot").map(|line| (line.value.as_str(), line.line));
+    let target = values.get("credential_ref").map(|line| (line.value.as_str(), line.line));
+    let header = values.get("header").map(|line| (line.value.as_str(), line.line));
+    match (slot, target)
+    {
+        (Some(_), Some(_)) => Err(ManifestError::new(section_line, "[state] 的 credential_slot 与 credential_ref 只能声明一个")),
+        (Some((slot, line)), None) =>
+        {
+            if !crate::contracts::valid_credential_slot(slot)
+            {
+                return Err(ManifestError::new(line, format!("[state] 的 credential_slot 只允许小写字母、数字与连字符（≤32）：{slot}")));
+            }
+            if plugin_id.is_none()
+            {
+                return Err(ManifestError::new(section_line, "[state] 声明了 credential_slot，但清单缺少 [plugin] id，无法定位凭据命名空间"));
+            }
+            if header.is_some()
+            {
+                return Err(ManifestError::new(header.map(|(_, line)| line).unwrap_or(section_line), "[state] credential_slot 自带 Authorization 头，不能再声明 header"));
+            }
+            Ok(Some(StateCredential::Slot(slot.to_string())))
+        }
+        (None, Some((target, line))) =>
+        {
+            let target = target.trim();
+            let allowed = match crate::contracts::classify_credential_target(target)
+            {
+                crate::contracts::CredentialTarget::Plugin { plugin_id: owner, .. } => plugin_id == Some(owner),
+                crate::contracts::CredentialTarget::Legacy => true,
+                crate::contracts::CredentialTarget::Reserved => false,
+            };
+            if !allowed
+            {
+                return Err(ManifestError::new(line, format!("[state] 的 credential_ref 不在允许范围（本插件命名空间或保留目标）：{target}")));
+            }
+            let (header, header_line) = header.ok_or_else(|| ManifestError::new(section_line, "[state] 声明了 credential_ref 但没有声明 header"))?;
+            if !is_state_header(header)
+            {
+                return Err(ManifestError::new(header_line, format!("[state] 的 header 不是合法头名：{header}")));
+            }
+            Ok(Some(StateCredential::Ref { target: target.to_string(), header: header.to_string() }))
+        }
+        (None, None) =>
+        {
+            if header.is_some()
+            {
+                return Err(ManifestError::new(section_line, "[state] 声明了 header 但没有任何凭据目标"));
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// 头名与 loopback 渠道同一字符集（挡住 CR/LF 注入）。
+fn is_state_header(value: &str) -> bool
+{
+    !value.is_empty() && value.len() <= 64 && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'))
+}
 /// 状态字段名与插件设置键同一字符集：字母、数字、下划线与连字符。
 fn is_state_key(value: &str) -> bool { !value.is_empty() && value.len() <= 64 && value.chars().all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-')) }
 

@@ -33,10 +33,46 @@ fn serve(responses: Vec<(u16, &'static str)>) -> (String, Requests)
     (format!("http://127.0.0.1:{port}"), captured)
 }
 
-/// 一份声明了凭据槽的 `[state]`；`credential_slot` 传 `None` 时不带凭据。
+/// 一份声明了请求方式的 `[state]`；`credential_slot` 传 `None` 时不带凭据。
 fn source(credential_slot: Option<&str>) -> StateSource
 {
-    StateSource { url_setting: "baseUrl".to_string(), identity_key: "bridgeId".to_string(), health_path: "/health".to_string(), path: "/snapshot".to_string(), credential_slot: credential_slot.map(str::to_string) }
+    StateSource {
+        mode: crate::render_tree::manifest::StateMode::Request { url_setting: "baseUrl".to_string(), identity_key: "bridgeId".to_string(), health_path: "/health".to_string(), path: "/snapshot".to_string() },
+        credential: credential_slot.map(|slot| crate::render_tree::manifest::StateCredential::Slot(slot.to_string())),
+    }
+}
+
+/// 一份监听方式的 `[state]`：端口 + 保留凭据目标 + 头名。
+fn listen_source(port: u16, credential: bool) -> StateSource
+{
+    StateSource {
+        mode: crate::render_tree::manifest::StateMode::Listen { port },
+        credential: credential.then(|| crate::render_tree::manifest::StateCredential::Ref { target: crate::contracts::LEGACY_CREDENTIAL_TARGET.to_string(), header: "X-Status-Token".to_string() }),
+    }
+}
+
+/// 取一个当前空闲的本机端口（先绑定再释放，测试里紧接着由监听器绑定）。
+fn free_port() -> u16
+{
+    std::net::TcpListener::bind(("127.0.0.1", 0)).expect("应能取空闲端口").local_addr().expect("应能取端口").port()
+}
+
+/// 向本机端口发一条 JSON 推送；带可选头。
+fn push(port: u16, header: Option<(&str, &str)>, body: &str)
+{
+    use std::io::Write;
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("应能连接监听端口");
+    let mut request = format!("POST /push HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n", body.len());
+    if let Some((name, value)) = header
+    {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    request.push_str(body);
+    stream.write_all(request.as_bytes()).expect("应能发送推送");
+    let mut sink = String::new();
+    use std::io::Read;
+    let _ = stream.read_to_string(&mut sink);
 }
 
 /// 记录被请求过的凭据目标；返回固定秘密。
@@ -140,4 +176,75 @@ fn non_loopback_endpoint_is_rejected()
     let settings = serde_json::json!({ "baseUrl": "http://192.168.1.10:47832", "bridgeId": "b1" });
     let error = super::state::pull(&source(None), "plugin.demo", Some(&settings)).expect_err("外部地址应拒绝");
     assert!(error.contains("127.0.0.1"), "原因应说明只允许本机：{error}");
+/// 轮询读取监听状态（监听线程是异步的），最多等 2 秒。
+fn poll_listen(source: &StateSource, reader: &dyn Fn(&str) -> Result<String, String>) -> Result<Option<serde_json::Value>, String>
+{
+    for _ in 0..100
+    {
+        let value = super::state::pull_with(source, "plugin.demo", None, reader)?;
+        if value.is_some()
+        {
+            return Ok(value);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    super::state::pull_with(source, "plugin.demo", None, reader)
+}
+
+/// 监听模式：端口收到合法推送后原样注入；没有推送时返回 None。
+#[test]
+fn listen_mode_injects_the_latest_push()
+{
+    let port = free_port();
+    let targets = Arc::new(Mutex::new(Vec::new()));
+    let reader = secret_reader(Arc::clone(&targets));
+    let source = listen_source(port, true);
+    assert_eq!(super::state::pull_with(&source, "plugin.demo", None, &reader).expect("首次读取应成功"), None, "还没有推送");
+    push(port, Some(("X-Status-Token", "tok")), r#"{"stale":false,"service":{"probe":{"level":"ok"}}}"#);
+    let value = poll_listen(&source, &reader).expect("应读到推送").expect("应有状态");
+    assert_eq!(value["service"]["probe"]["level"], "ok");
+    assert_eq!(*targets.lock().unwrap(), vec![crate::contracts::LEGACY_CREDENTIAL_TARGET.to_string()], "保留目标只读原始秘密");
+}
+
+/// 校验失败与非 JSON 的推送被丢弃，不覆盖已有状态。
+#[test]
+fn listen_mode_drops_untrusted_pushes()
+{
+    let port = free_port();
+    let targets = Arc::new(Mutex::new(Vec::new()));
+    let reader = secret_reader(Arc::clone(&targets));
+    let source = listen_source(port, true);
+    push(port, Some(("X-Status-Token", "wrong")), r#"{"leaked":true}"#);
+    push(port, Some(("X-Status-Token", "tok")), "not json");
+    assert_eq!(super::state::pull_with(&source, "plugin.demo", None, &reader).expect("读取应成功"), None, "两条都应被丢弃");
+    push(port, Some(("X-Status-Token", "tok")), r#"{"ok":true}"#);
+    let value = poll_listen(&source, &reader).expect("应读到推送").expect("应有状态");
+    assert_eq!(value["ok"], true);
+}
+
+/// 没有凭据声明时只校验 JSON 形态。
+#[test]
+fn listen_mode_without_credential_accepts_json_only()
+{
+    let port = free_port();
+    let targets = Arc::new(Mutex::new(Vec::new()));
+    let reader = secret_reader(Arc::clone(&targets));
+    let source = listen_source(port, false);
+    push(port, None, r#"{"a":1}"#);
+    let value = poll_listen(&source, &reader).expect("应读到推送").expect("应有状态");
+    assert_eq!(value["a"], 1);
+}
+
+/// 端口被占用时失败关闭，不注入。
+#[test]
+fn listen_mode_fails_when_port_is_taken()
+{
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("应能占用端口");
+    let port = listener.local_addr().expect("应能取端口").port();
+    let targets = Arc::new(Mutex::new(Vec::new()));
+    let reader = secret_reader(Arc::clone(&targets));
+    let source = listen_source(port, false);
+    assert!(super::state::pull_with(&source, "plugin.demo", None, &reader).is_err(), "端口占用应报错");
+}
+
 }

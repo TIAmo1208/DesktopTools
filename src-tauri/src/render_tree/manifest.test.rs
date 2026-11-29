@@ -170,16 +170,12 @@ fn parses_state_source_with_author()
     let text = "[plugin]\nid = plugin.dsh-status\nauthor = 项目组\nrequired_capabilities = loopback-channel\nentry = index.js\n\n[state]\nurl_setting = baseUrl\nidentity_key = bridgeId\nhealth_path = /health\npath = /snapshot\ncredential_slot = token\n";
     let manifest = PluginManifest::parse(text).expect("应解析成功");
     assert_eq!(manifest.author.as_deref(), Some("项目组"));
+    let state = manifest.state.expect("应声明 [state]");
     assert_eq!(
-        manifest.state,
-        Some(super::manifest::StateSource {
-            url_setting: "baseUrl".to_string(),
-            identity_key: "bridgeId".to_string(),
-            health_path: "/health".to_string(),
-            path: "/snapshot".to_string(),
-            credential_slot: Some("token".to_string()),
-        })
+        state.mode,
+        super::manifest::StateMode::Request { url_setting: "baseUrl".to_string(), identity_key: "bridgeId".to_string(), health_path: "/health".to_string(), path: "/snapshot".to_string() }
     );
+    assert_eq!(state.credential, Some(super::manifest::StateCredential::Slot("token".to_string())));
 }
 
 /// 没声明 `[state]` 的插件没有状态来源，宿主不注入 `input.snapshot`。
@@ -198,13 +194,15 @@ fn rejects_state_without_loopback_capability()
     assert!(error.detail.contains("loopback-channel"), "{error}");
 }
 
-/// 未知键、缺键与非法值都让清单失败，不静默忽略。
+/// 未知键、缺键与非法值都让清单失败，不静默忽略；两种模式不接受的键互相拒绝。
 #[test]
 fn rejects_invalid_state_declarations()
 {
     let base = "[plugin]\nid = plugin.demo\nrequired_capabilities = loopback-channel\n\n[entries]\ntile = tile/main.js\n\n[state]\nurl_setting = baseUrl\nidentity_key = bridgeId\nhealth_path = /health\npath = /snapshot\n";
-    let unknown = PluginManifest::parse(&format!("{base}mode = push\n")).expect_err("未知键应拒绝");
-    assert!(unknown.detail.contains("不认识键 mode"), "{unknown}");
+    let unknown = PluginManifest::parse(&format!("{base}glow = on\n")).expect_err("未知键应拒绝");
+    assert!(unknown.detail.contains("不认识键 glow"), "{unknown}");
+    let bad_mode = PluginManifest::parse(&format!("{base}mode = push\n")).expect_err("未知模式应拒绝");
+    assert!(bad_mode.detail.contains("只接受 request 或 listen"), "{bad_mode}");
     let missing = PluginManifest::parse("[plugin]\nid = plugin.demo\nrequired_capabilities = loopback-channel\n\n[entries]\ntile = tile/main.js\n\n[state]\nurl_setting = baseUrl\n").expect_err("缺键应拒绝");
     assert!(missing.detail.contains("缺少"), "{missing}");
     let relative = PluginManifest::parse(&base.replace("path = /snapshot", "path = snapshot")).expect_err("相对路径应拒绝");
@@ -213,8 +211,26 @@ fn rejects_invalid_state_declarations()
     assert!(slot.detail.contains("credential_slot"), "{slot}");
     let duplicate = PluginManifest::parse(&format!("{base}path = /other\n")).expect_err("重复键应拒绝");
     assert!(duplicate.detail.contains("重复"), "{duplicate}");
+    let listen_with_path = PluginManifest::parse(&format!("{base}mode = listen\nport = 8765\n")).expect_err("listen 不接受 path");
+    assert!(listen_with_path.detail.contains("mode = listen 时不接受"), "{listen_with_path}");
+    let request_with_port = PluginManifest::parse(&format!("{base}port = 8765\n")).expect_err("request 不接受 port");
+    assert!(request_with_port.detail.contains("mode = listen"), "{request_with_port}");
+    let ref_without_header = PluginManifest::parse("[plugin]\nid = plugin.demo\nrequired_capabilities = loopback-channel\n\n[entries]\ntile = tile/main.js\n\n[state]\nmode = listen\nport = 8765\ncredential_ref = DesktopTools/astrbot-status\n").expect_err("缺 header 应拒绝");
+    assert!(ref_without_header.detail.contains("header"), "{ref_without_header}");
+    let foreign_ref = PluginManifest::parse("[plugin]\nid = plugin.demo\nrequired_capabilities = loopback-channel\n\n[entries]\ntile = tile/main.js\n\n[state]\nmode = listen\nport = 8765\ncredential_ref = DesktopTools/plugin/plugin.other/token\nheader = X-Status-Token\n").expect_err("别人的命名空间应拒绝");
+    assert!(foreign_ref.detail.contains("不在允许范围"), "{foreign_ref}");
 }
 
+/// 监听模式：端口 + 保留凭据目标 + 头名可解析；不要求请求模式那套键。
+#[test]
+fn parses_listen_state_source()
+{
+    let text = "[plugin]\nid = plugin.astrbot-status\nrequired_capabilities = loopback-channel\nentry = index.js\n\n[state]\nmode = listen\nport = 8765\ncredential_ref = DesktopTools/astrbot-status\nheader = X-Status-Token\n";
+    let manifest = PluginManifest::parse(text).expect("应解析成功");
+    let state = manifest.state.expect("应声明 [state]");
+    assert_eq!(state.mode, super::manifest::StateMode::Listen { port: 8765 });
+    assert_eq!(state.credential, Some(super::manifest::StateCredential::Ref { target: "DesktopTools/astrbot-status".to_string(), header: "X-Status-Token".to_string() }));
+}
 /// 切换形态：`[entries]` 同时声明 tile 与 settings，页面入口取 settings，无兼容警告。
 #[test]
 fn parses_switched_manifest_without_warning()
