@@ -84,6 +84,21 @@ impl Painter
         Ok(Self { write, family, formats: HashMap::new(), brushes: HashMap::new(), bitmaps: HashMap::new(), layers: Vec::new() })
     }
 
+    /// 测量一段文本在给定宽度下按当前字体排版的自然高度（预览排版用；不改变绘制状态）。
+    pub fn measure(&mut self, text: &str, size: f32, weight: u16, width: f32) -> Result<f32>
+    {
+        if text.is_empty() || width <= 0.0
+        {
+            return Ok(0.0);
+        }
+        let format = self.format(size, weight, TextAlign::Start)?;
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let layout = unsafe { self.write.CreateTextLayout(&utf16, &format, width, 100_000.0)? };
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        unsafe { layout.GetMetrics(&mut metrics) }?;
+        Ok(metrics.height)
+    }
+
     /// 实际使用的字体族（诊断与记录用）。
     pub fn family(&self) -> &str { &self.family }
 

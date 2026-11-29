@@ -18,6 +18,7 @@ pub mod host;
 pub mod input;
 mod live;
 pub use live::run_live;
+pub use preview_window::run_preview;
 pub mod island;
 pub mod music_tile;
 pub mod portal_tile;
@@ -40,6 +41,7 @@ pub fn preload_ui_font()
 }
 
 mod preview;
+mod preview_window;
 mod preview_markdown;
 
 mod theme;
