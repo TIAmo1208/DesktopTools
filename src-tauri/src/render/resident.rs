@@ -28,6 +28,7 @@ use super::{
     geometry::{DpiScale, HostGeometry, PixelRect},
     host::{Devices, SurfaceHost},
     input::{FocusAction, FocusState, Hit, HitRegion, HitScene, TargetKind},
+    menu::{MenuEntry, MenuEvent, MenuState, MenuStyle},
     painter::Painter,
     preview_hover::{HoverAction, HoverPreview},
     preview_window::{PreviewContent, PreviewState},
@@ -61,6 +62,8 @@ struct Resident
     pressed_control: Option<(String, String)>, // 按下控件：松开触发翻页。
     scroll_drag: Option<(String, f32)>,        // 滚动条拖动：实例 + 抓取偏移。
     opened: u64,                    // 双击/回车打开过的项目数（诊断统计）。
+    menu: Option<MenuState>,        // 右键菜单：同一窗口内的覆盖层（宿主铺满工作区，不另建弹层）。
+    menu_reference: Option<String>, // 菜单作用的项目/成员引用（键盘激活与点击共用）。
 }
 
 thread_local! {
@@ -80,7 +83,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             LRESULT(0)
         }
-        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_KEYDOWN | WM_KILLFOCUS =>
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONUP | WM_KEYDOWN | WM_KILLFOCUS =>
         {
             QUEUE.with_borrow_mut(|queue| {
                 if queue.len() < 4096
@@ -141,6 +144,22 @@ fn collect_row_under(runtime: &Resident, point: (f32, f32)) -> Option<usize>
     let area = component_content_box(&runtime.s, &runtime.p, &runtime.monitor, runtime.desktop, &component.instance_id)?;
     let (list, _, _) = super::content::collect_bands(area);
     runtime.content.as_ref()?.collect_row_at(list, &component.instance_id, point)
+}
+
+/// 右键菜单条目：本轮只开放「打开」；重命名/删除/复制等要接命令层（常驻入口还没有 Tauri 上下文）。
+fn menu_entries() -> Vec<MenuEntry> { vec![MenuEntry::item("open", "打开")] }
+
+/// 菜单项执行：返回是否已处理。
+fn apply_menu_choice(choice: &str, reference: &str, runtime: &mut Resident)
+{
+    if choice == "open"
+    {
+        match crate::platform::windows::open_desktop_items(&[reference.to_string()])
+        {
+            Ok(()) => runtime.opened += 1,
+            Err(error) => crate::log_warn!("原生常驻：菜单打开失败，引用={reference}，原因={error}"),
+        }
+    }
 }
 
 /// 打开目标：桌面项目本体或围栏成员（成员 id 就是稳定引用）；其它命中不开。
@@ -229,7 +248,7 @@ pub fn run_resident() -> Result<serde_json::Value>
     }?;
     let mut host = SurfaceHost::attach(hwnd, desktop, &devices.composition)?;
     let (work_width_dip, work_height_dip) = desktop.dip_size();
-    let mut runtime = Resident { hwnd, s, p, monitor: m.id.clone(), desktop, content, plugins, focus: FocusState::default(), hits, paints: 0, focus_changes: 0, hover_changes: 0, hovered: None, hover: HoverPreview::new(), preview: None, work_dip: super::draw::Rect::new(0., 0., work_width_dip, work_height_dip), work_offset: (work.left, work.top), hovered_control: None, pressed_control: None, scroll_drag: None, opened: 0 };
+    let mut runtime = Resident { hwnd, s, p, monitor: m.id.clone(), desktop, content, plugins, focus: FocusState::default(), hits, paints: 0, focus_changes: 0, hover_changes: 0, hovered: None, hover: HoverPreview::new(), preview: None, work_dip: super::draw::Rect::new(0., 0., work_width_dip, work_height_dip), work_offset: (work.left, work.top), hovered_control: None, pressed_control: None, scroll_drag: None, opened: 0, menu: None, menu_reference: None };
     let start = Instant::now();
     let limit = resident_limit();
     let mut last_clock = Instant::now();
@@ -256,6 +275,14 @@ pub fn run_resident() -> Result<serde_json::Value>
                 WM_MOUSEMOVE =>
                 {
                     let (x, y) = client_dip(lp, dpi);
+                    if let Some(menu) = runtime.menu.as_mut()
+                    {
+                        if let Some(MenuEvent::Highlight(_, _)) = menu.hover(x, y)
+                        {
+                            dirty = true;
+                        }
+                        continue;
+                    }
                     let hovered = runtime.hits.hit(x, y).map(|hit| hit.id);
                     if hovered != runtime.hovered
                     {
@@ -326,13 +353,40 @@ pub fn run_resident() -> Result<serde_json::Value>
                 }
                 WM_LBUTTONDOWN =>
                 {
+                    let (x, y) = client_dip(lp, dpi);
+                    if let Some(menu) = runtime.menu.as_mut()
+                    {
+                        // 菜单打开时先交给菜单：点条目执行，点菜单外关闭。
+                        let mut choice = None;
+                        match menu.click(x, y)
+                        {
+                            Some(MenuEvent::Activated(id)) => choice = Some(id),
+                            _ =>
+                            {
+                                if !menu.contains(x, y)
+                                {
+                                    runtime.menu = None;
+                                    dirty = true;
+                                }
+                            }
+                        }
+                        if let Some(choice) = choice
+                        {
+                            if let Some(reference) = runtime.menu_reference.clone()
+                            {
+                                apply_menu_choice(&choice, &reference, &mut runtime);
+                            }
+                            runtime.menu = None;
+                            dirty = true;
+                        }
+                        continue;
+                    }
                     // 单击任意位置收起预览与悬停计时（与页面「点击关闭预览」一致）。
                     runtime.hover.hide();
                     if let Some(state) = runtime.preview.as_mut()
                     {
                         state.hide();
                     }
-                    let (x, y) = client_dip(lp, dpi);
                     let hit = runtime.hits.hit(x, y);
                     if runtime.focus.apply(FocusAction::Click, &runtime.hits, hit.as_ref()).is_some()
                     {
@@ -442,7 +496,7 @@ pub fn run_resident() -> Result<serde_json::Value>
                 }
                 WM_KILLFOCUS =>
                 {
-                    // 失活：清焦点、悬停/按下底色、预览与拖动捕获，不留悬停态。
+                    // 失活：清焦点、悬停/按下底色、菜单、预览与拖动捕获，不留悬停态。
                     runtime.focus.set(None);
                     if let (Some((instance, _)), Some(content)) = (runtime.hovered_control.take(), runtime.content.as_ref())
                     {
@@ -453,6 +507,8 @@ pub fn run_resident() -> Result<serde_json::Value>
                         content.set_pressed(&instance, None);
                     }
                     runtime.scroll_drag = None;
+                    runtime.menu = None;
+                    runtime.menu_reference = None;
                     runtime.hover.hide();
                     if let Some(state) = runtime.preview.as_mut()
                     {
@@ -461,6 +517,26 @@ pub fn run_resident() -> Result<serde_json::Value>
                     let _ = unsafe { ReleaseCapture() };
                     refresh_hits(&mut runtime);
                     dirty = true;
+                }
+                WM_RBUTTONUP =>
+                {
+                    // 右键：命中项目/成员时在指针处打开覆盖层菜单；点空白或已在菜单外右键则关菜单。
+                    let (x, y) = client_dip(lp, dpi);
+                    runtime.menu = None;
+                    runtime.menu_reference = None;
+                    runtime.hover.hide();
+                    if let Some(state) = runtime.preview.as_mut()
+                    {
+                        state.hide();
+                    }
+                    if let Some(hit) = runtime.hits.hit(x, y)
+                        && let Some(reference) = open_reference(&hit).map(str::to_string)
+                    {
+                        let anchor = super::draw::Rect::new(x, y, 120., 40.);
+                        runtime.menu = MenuState::open(menu_entries(), anchor, &MenuStyle::default(), runtime.work_dip).ok();
+                        runtime.menu_reference = Some(reference);
+                        dirty = true;
+                    }
                 }
                 WM_LBUTTONDBLCLK =>
                 {
@@ -478,6 +554,33 @@ pub fn run_resident() -> Result<serde_json::Value>
                 }
                 WM_KEYDOWN =>
                 {
+                    if let Some(menu) = runtime.menu.as_mut()
+                    {
+                        let mut close = false;
+                        let mut choice = None;
+                        match menu.key(wp as u16)
+                        {
+                            Some(MenuEvent::Activated(id)) => choice = Some(id),
+                            Some(MenuEvent::Closed(_)) => close = true,
+                            Some(MenuEvent::Highlight(_, _)) => dirty = true,
+                            None => {}
+                        }
+                        if let Some(choice) = choice
+                        {
+                            // 键盘激活只在打开菜单时记录过引用的一处：用焦点块与菜单条目执行。
+                            if let Some(reference) = runtime.menu_reference.clone()
+                            {
+                                apply_menu_choice(&choice, &reference, &mut runtime);
+                            }
+                            close = true;
+                        }
+                        if close
+                        {
+                            runtime.menu = None;
+                            dirty = true;
+                        }
+                        continue;
+                    }
                     let action = match wp as u16
                     {
                         0x09 => Some(FocusAction::Next),
@@ -552,8 +655,18 @@ pub fn run_resident() -> Result<serde_json::Value>
         }
         if dirty
         {
-            let plugins = runtime.plugins.borrow();
-            let list = draw_with_focus_content_and_plugins(&runtime.s, &runtime.p, &runtime.monitor, runtime.desktop, runtime.focus.focused_id(), runtime.content.as_ref(), plugins.frames_for(&runtime.monitor));
+            let mut list = {
+                let plugins = runtime.plugins.borrow();
+                draw_with_focus_content_and_plugins(&runtime.s, &runtime.p, &runtime.monitor, runtime.desktop, runtime.focus.focused_id(), runtime.content.as_ref(), plugins.frames_for(&runtime.monitor))
+            };
+            if let Some(menu) = runtime.menu.as_ref()
+            {
+                let colors = super::theme::resolve(&runtime.p).menu;
+                for command in menu.draw(&MenuStyle::default(), &colors).commands()
+                {
+                    list.push(command.clone());
+                }
+            }
             let (surface, _) = SurfaceHost::prepare(runtime.desktop, &mut painter, &devices, &list).map_err(Error::from)?;
             host.publish(runtime.desktop, surface, &devices)?;
             runtime.paints += 1;
@@ -614,6 +727,15 @@ mod tests
         assert_eq!(open_reference(&hit(TargetKind::Fence, HitRegion::Member("pidl:member".into()))), Some("pidl:member"));
         assert_eq!(open_reference(&hit(TargetKind::Fence, HitRegion::Header)), None, "标题轨道不开项目");
         assert_eq!(open_reference(&hit(TargetKind::Component, HitRegion::Content)), None, "格子内容不开项目");
+    }
+
+    /// 右键菜单本轮只有「打开」一项，避免在没有命令层上下文时暴露删除/重命名。
+    #[test]
+    fn resident_menu_only_exposes_open()
+    {
+        let entries = menu_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0], MenuEntry::item("open", "打开"));
     }
 
     /// 客户端坐标换算按 DPI 缩放到 DIP。
