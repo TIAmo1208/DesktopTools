@@ -43,7 +43,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     {
         return LRESULT(1);
     }
-    if matches!(msg, WM_SETFOCUS | WM_KILLFOCUS | WM_MOUSEACTIVATE | WM_DPICHANGED | WM_DISPLAYCHANGE | WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEWHEEL | WM_KEYDOWN | WM_KEYUP)
+    if matches!(msg, WM_SETFOCUS | WM_KILLFOCUS | WM_MOUSEACTIVATE | WM_DPICHANGED | WM_DISPLAYCHANGE | WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEWHEEL | WM_TIMER | WM_KEYDOWN | WM_KEYUP)
     {
         let posted = DISPATCHED.get() == Some((msg, wp.0, lp.0));
         let msg = MSG { hwnd, message: msg, wParam: wp, lParam: lp, time: unsafe { GetMessageTime() } as u32, ..Default::default() };
@@ -57,7 +57,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 OVERFLOW.set(true);
             }
         });
-        if matches!(msg.message, WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEWHEEL | WM_KEYDOWN | WM_KEYUP | WM_DPICHANGED | WM_DISPLAYCHANGE)
+        if matches!(msg.message, WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEWHEEL | WM_TIMER | WM_KEYDOWN | WM_KEYUP | WM_DPICHANGED | WM_DISPLAYCHANGE)
         {
             return LRESULT(0);
         }
@@ -132,6 +132,9 @@ fn release_step(pressed: Option<(&str, &str)>, over: Option<(&str, &str)>) -> Op
         _ => None, // 滚动条在按下时就开始拖动，松开不再动作。
     }
 }
+
+/// 离开检测定时器的 id（200ms 轮询指针是否还在窗口内）。
+const TIMER_LEAVE: usize = 1;
 
 /// 指针落在哪个可交互控件上：收集箱滚动条滑块、天气翻页按钮（只返回可用控件）。
 fn control_at(scene: &Scene, content: &Content, point: (f32, f32)) -> Option<(String, String)>
@@ -396,6 +399,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
         host.publish(geometry, surface, &devices)
     };
     paint(None, probe)?;
+    let _ = unsafe { SetTimer(Some(hwnd), TIMER_LEAVE, 200, None) }; // 离开检测轮询。
     unsafe {
         let _ = ShowWindow(hwnd, if probe { SW_SHOWNOACTIVATE } else { SW_SHOW });
     }
@@ -630,6 +634,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
                 hit = hits.hit(xy[0], xy[1]);
             }
         }
+
         if msg.message == WM_MOUSEMOVE && scroll_drag.is_none()
         {
             if let (Some(point), Some(content)) = (workspace, scene.content.as_ref())
@@ -706,6 +711,29 @@ pub fn run_live(fixture: bool) -> Result<Value>
             }
         }
 
+        if msg.message == WM_TIMER
+        {
+            // 这个 windows 绑定没有 TrackMouseEvent：用 200ms 定时器轮询指针是否还在窗口内。
+            if scroll_drag.is_none() && (hovered_control.is_some() || preview.is_some())
+            {
+                let mut cursor = POINT::default();
+                let inside = unsafe { GetCursorPos(&mut cursor) }.is_ok() && unsafe { WindowFromPoint(cursor) } == hwnd;
+                if !inside
+                {
+                    hover.hide();
+                    if let Some(state) = preview.as_mut()
+                    {
+                        state.hide();
+                    }
+                    if let (Some((instance, _)), Some(content)) = (hovered_control.take(), scene.content.as_ref())
+                    {
+                        content.set_hover(&instance, None);
+                        paint(focus.focused_id(), probe && activated_at.is_none())?;
+                    }
+                }
+            }
+            continue;
+        }
         // 悬停预览：指针停在收集箱某一条上满 500ms，显示该条的预览；行几何与绘制同源。
         let mut hover_row = None; // 本次鼠标位置命中的收集项下标。
         let mut hover_target = None; // 计时状态机的目标标识（实例 + 行号）。
@@ -906,6 +934,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
             break 'pump "esc";
         }
     };
+    let _ = unsafe { KillTimer(Some(hwnd), TIMER_LEAVE) };
     drop(host);
     drop(owned);
     let after = if fixture { None } else { Some(layout_fingerprint()?) };
