@@ -5,8 +5,10 @@
 ## 原生渲染入口（迁移中）
 
 - `tiles/main.js` 是本插件的**原生渲染树入口**：只声明树，不碰 DOM、网络或浏览器 API，数据按 ADR-0054 走宿主注入的只读快照（`input.snapshot` 为插件自有数据，`hostTime` / `media` 为固定字段）。
-- 当前 `manifest.ini` 仍是旧单入口 `entry = index.js`：浮岛与设置条目还在页面路径上，因此**尚未切换清单**；`tiles/main.js` 目前只被原生渲染的测试覆盖。
-- 状态快照的拉取（loopback 通道）由宿主负责，未接线前该入口显示明确的「等待状态注入」，不编造余额或待决数量。
+- 清单已切到 `[entries]`：`tile = tiles/main.js` 给原生渲染树，`settings = index.js` 给页面路径（`renderTile` / `renderIslandHover` / `settingsEntries` 仍在 `index.js`）。决策见 [ADR-0056](../../docs/adr/0056-清单entries段与页面路径入口.md)。
+- 浮岛暂不声明 `island` 渲染树入口：原生浮岛还没有消费插件渲染树的通路，浮岛卡继续走页面路径的 `renderIslandHover`。
+- 状态由宿主按清单 `[state]` 段拉取：读插件设置里的 `baseUrl` 与已绑定的 `bridgeId` → 无凭据请求 `/health` 核对桥身份 → 用凭据槽 `token`（`Authorization: Bearer`）请求 `/snapshot`，结果原样注入为 `input.snapshot`。身份对不上或任一步失败都不注入，入口显示明确的「等待状态注入」或「数据陈旧」，不编造余额或待决数量。
+- 快照形状就是桥的 `/snapshot` 响应：`stale`、`balance.status` 与 `balance.wallets[0]`、`sessions[].status`、`pending[]`；缺字段时对应行整行不出现，不写 0 冒充未知。
 
 ## 使用
 

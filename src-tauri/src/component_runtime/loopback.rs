@@ -36,11 +36,11 @@ pub(crate) type LoopbackNotifier = Arc<dyn Fn(&str) + Send + Sync>;
 pub(crate) struct ChannelCredential
 {
     /// 注入与校验使用的头名，由插件声明。
-    header_name: String,
+    pub(crate) header_name: String,
     /// 凭据前缀（当前只允许 `Bearer `），与秘密拼接后作为头值。
-    prefix: Option<String>,
+    pub(crate) prefix: Option<String>,
     /// 密钥明文（不含前缀），Drop 时清零。
-    secret: Zeroizing<String>,
+    pub(crate) secret: Zeroizing<String>,
 }
 
 impl ChannelCredential
@@ -210,36 +210,9 @@ impl LoopbackRegistry
             }
             (entry.handle.base_url.clone().unwrap_or_default(), entry.credential.clone())
         };
-        validate_method(method)?;
-        validate_request_path(path)?;
-        // 回环传输边界：显式禁代理、禁重定向，连接与总超时都设上限。
-        let client = reqwest::blocking::Client::builder().timeout(CONNECTION_TIMEOUT).connect_timeout(CONNECTION_TIMEOUT).no_proxy().redirect(reqwest::redirect::Policy::none()).build().map_err(|_| ComponentRuntimeError::loopback_request_failed("本机请求客户端创建失败"))?;
-        let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| ComponentRuntimeError::loopback_address_invalid("请求方法无效"))?;
-        let mut builder = client.request(method, format!("{base_url}{path}"));
-        if let Some(credential) = credential
-        {
-            builder = builder.header(&credential.header_name, credential.header_value().as_str()); // 前缀与秘密只在请求头里出现，不写日志。
-        }
-        if let Some(body) = body
-        {
-            builder = builder.body(body);
-        }
-        let response = builder.send().map_err(|_| ComponentRuntimeError::loopback_request_failed("对端未响应或连接失败"))?;
-        // 即使禁用了重定向，也再确认响应仍来自最初的本机端点，不接受地址漂移。
-        if response.url().host_str() != Some("127.0.0.1") || response.url().port_or_known_default() != expected_port(&base_url)
-        {
-            return Err(ComponentRuntimeError::loopback_request_failed("对端响应地址与注册基址不一致"));
-        }
-        let status = response.status().as_u16();
-        let headers = response.headers().iter().map(|(name, value)| LoopbackHeader { name: name.as_str().to_string(), value: String::from_utf8_lossy(value.as_bytes()).into_owned() }).collect::<Vec<_>>();
-        let mut bytes = Vec::new();
-        response.take((RESPONSE_LIMIT + 1) as u64).read_to_end(&mut bytes).map_err(|_| ComponentRuntimeError::loopback_request_failed("读取对端响应失败"))?;
-        if bytes.len() > RESPONSE_LIMIT
-        {
-            return Err(ComponentRuntimeError::loopback_request_failed("对端响应超过 4 MiB 上限"));
-        }
-        crate::log_debug!("loopback：出站请求完成，实例={instance_id}，通道={channel_id}，状态={status}");
-        Ok(LoopbackResponse { status, headers, body: String::from_utf8_lossy(&bytes).into_owned() })
+        let response = outbound_request(&base_url, credential.as_deref(), method, path, body)?;
+        crate::log_debug!("loopback：出站请求完成，实例={instance_id}，通道={channel_id}，状态={}", response.status);
+        Ok(response)
     }
 
     /// 实例集合变化后释放已消失实例的全部通道；仍在的实例不受影响。
@@ -293,6 +266,45 @@ impl LoopbackRegistry
     pub(crate) fn channel_count(&self, instance_id: &str) -> usize { self.channels.lock().unwrap_or_else(|error| error.into_inner()).get(instance_id).map(HashMap::len).unwrap_or(0) }
 }
 
+/// 向本机端点发一次原始 HTTP 请求；非 2xx 也照常返回。
+///
+/// 出站传输边界只有这一处：显式禁代理、禁重定向、限定超时与响应上限，并核对响应仍来自最初的地址。
+/// 通道请求与原生渲染路径的状态拉取都走这里，避免两份传输规则漂移。
+pub(crate) fn outbound_request(base_url: &str, credential: Option<&ChannelCredential>, method: &str, path: &str, body: Option<String>) -> Result<LoopbackResponse, ComponentRuntimeError>
+{
+    // 自己再校验一次基址：调用方漏掉归一化时，凭据也不会先发出去再被拒。
+    let base_url = normalize_base_url(base_url)?;
+    validate_method(method)?;
+    validate_request_path(path)?;
+    // 回环传输边界：显式禁代理、禁重定向，连接与总超时都设上限。
+    let client = reqwest::blocking::Client::builder().timeout(CONNECTION_TIMEOUT).connect_timeout(CONNECTION_TIMEOUT).no_proxy().redirect(reqwest::redirect::Policy::none()).build().map_err(|_| ComponentRuntimeError::loopback_request_failed("本机请求客户端创建失败"))?;
+    let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| ComponentRuntimeError::loopback_address_invalid("请求方法无效"))?;
+    let mut builder = client.request(method, format!("{base_url}{path}"));
+    if let Some(credential) = credential
+    {
+        builder = builder.header(&credential.header_name, credential.header_value().as_str()); // 前缀与秘密只在请求头里出现，不写日志。
+    }
+    if let Some(body) = body
+    {
+        builder = builder.body(body);
+    }
+    let response = builder.send().map_err(|_| ComponentRuntimeError::loopback_request_failed("对端未响应或连接失败"))?;
+    // 即使禁用了重定向，也再确认响应仍来自最初的本机端点，不接受地址漂移。
+    if response.url().host_str() != Some("127.0.0.1") || response.url().port_or_known_default() != expected_port(&base_url)
+    {
+        return Err(ComponentRuntimeError::loopback_request_failed("对端响应地址与注册基址不一致"));
+    }
+    let status = response.status().as_u16();
+    let headers = response.headers().iter().map(|(name, value)| LoopbackHeader { name: name.as_str().to_string(), value: String::from_utf8_lossy(value.as_bytes()).into_owned() }).collect::<Vec<_>>();
+    let mut bytes = Vec::new();
+    response.take((RESPONSE_LIMIT + 1) as u64).read_to_end(&mut bytes).map_err(|_| ComponentRuntimeError::loopback_request_failed("读取对端响应失败"))?;
+    if bytes.len() > RESPONSE_LIMIT
+    {
+        return Err(ComponentRuntimeError::loopback_request_failed("对端响应超过 4 MiB 上限"));
+    }
+    Ok(LoopbackResponse { status, headers, body: String::from_utf8_lossy(&bytes).into_owned() })
+}
+
 /// 与宿主事件层拼出 `component-host-event` 的 kind。
 pub(crate) fn event_kind(channel_id: &str) -> String { format!("{EVENT_KIND_PREFIX}:{channel_id}") }
 
@@ -337,7 +349,7 @@ fn resolve_endpoint(request: &RegisterLoopbackChannel) -> Result<(Option<u16>, O
 }
 
 /// 只接受 `http://127.0.0.1:<port>` 或 `http://localhost:<port>`，统一归一为本机 IPv4 地址。
-fn normalize_base_url(value: &str) -> Result<String, ComponentRuntimeError>
+pub(crate) fn normalize_base_url(value: &str) -> Result<String, ComponentRuntimeError>
 {
     let Some(rest) = value.get(..7).filter(|prefix| prefix.eq_ignore_ascii_case("http://")).map(|_| &value[7..])
     else
@@ -409,7 +421,7 @@ fn resolve_credential(request: &RegisterLoopbackChannel, component_id: &str) -> 
 fn expected_port(base_url: &str) -> Option<u16> { base_url.rsplit_once(':').and_then(|(_, port)| port.parse::<u16>().ok()) }
 
 /// 从 Windows Credential Manager 读取明文；缺少记录或内容为空都按不可用处理。
-fn read_credential(target: &str) -> Result<String, ComponentRuntimeError>
+pub(crate) fn read_credential(target: &str) -> Result<String, ComponentRuntimeError>
 {
     let Some(bytes) = crate::platform::windows::credentials::read_secret(target).map_err(|_| ComponentRuntimeError::loopback_credential_unavailable("Windows 凭据存储不可用"))?
     else

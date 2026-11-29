@@ -20,6 +20,7 @@ pub mod manifest;
 pub mod node;
 pub mod palette;
 pub mod slot;
+pub mod state;
 pub mod tile;
 pub mod tokens;
 
@@ -30,7 +31,7 @@ pub use host::{DEFAULT_ENTRY, TileRender, TileRequest, render_tile};
 pub use layout::{TextMetrics, layout, layout_in};
 pub use loader::PluginSession;
 pub use tile::{FrameBatch, PluginTiles, TileFrame, TileInstance, render_frames, render_tile_frame, render_tile_instance, snapshot_for};
-pub use manifest::{Entries, ManifestError, ManifestMode, ManifestWarning, PluginManifest};
+pub use manifest::{Entries, ManifestError, ManifestMode, ManifestWarning, PluginManifest, StateSource};
 pub use node::{Align, Dimension, FlexWeight, FontWeight, Justify, LimitReason, MAX_DEPTH, MAX_NODES, Node, NodeKind, ParsedTree, Style, TextSize, TreeStats, fallback_node, parse_tree};
 pub use palette::TokenPalette;
 pub use slot::DisplaySlot;
@@ -67,3 +68,7 @@ mod adapter_tests;
 #[cfg(test)]
 #[path = "tile.test.rs"]
 mod tile_tests;
+
+#[cfg(test)]
+#[path = "state.test.rs"]
+mod state_tests;

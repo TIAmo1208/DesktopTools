@@ -868,3 +868,33 @@ fn plugin_icon_requires_single_existing_small_svg()
     assert!(manifest("").icon_path.is_empty(), "未声明图标时为空");
     std::fs::remove_dir_all(&directory).unwrap();
 }
+
+/// 清单没写 entry 时用 `[entries]` 的 settings 作页面加载脚本；entry 优先；两者都没有只让该插件失败。
+#[test]
+fn entries_settings_supplies_page_script_without_entry()
+{
+    let directory = std::env::temp_dir().join(format!("desktop-tools-plugin-entries-{}", std::process::id())); // 本测试独占目录。
+    let write = |folder: &str, id: &str, body: &str| {
+        let path = directory.join(folder); // 一个待注册的插件文件夹。
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("index.js"), "var ok = 1;").unwrap();
+        std::fs::write(path.join("main.js"), "var ok = 1;").unwrap();
+        std::fs::write(path.join("manifest.ini"), format!("[plugin]\nid = {id}\nname = {folder}\nversion = 1.0.0\n{body}")).unwrap();
+    };
+    write("有设置入口", "plugin.entries", "\n[entries]\ntile = tiles/main.js\nsettings = index.js\n");
+    // 迁移期并存：entry 优先，[entries] 里的畸形行不影响页面路径注册（与旧版本行为一致）。
+    write("两者并存", "plugin.both", "entry = main.js\n\n[entries]\ntile = tiles/main.js\nsettings = index.js\n这一行没有等号\n");
+    // entry 写了但为空：按未声明处理，回退 settings。
+    write("空入口", "plugin.empty", "entry =\n\n[entries]\nsettings = index.js\n");
+    write("无设置入口", "plugin.noentry", "\n[entries]\ntile = tiles/main.js\n");
+    let runtime = ComponentRuntimeState::new(&directory);
+    let manifests = runtime.catalog().manifests.clone();
+    // 页面路径只加载一个 DOM 脚本：[entries] 的 settings 与原生渲染树入口分开。
+    assert_eq!(manifests["plugin.entries"].script, "有设置入口/index.js");
+    assert_eq!(manifests["plugin.both"].script, "两者并存/main.js", "写了 entry 时 entry 优先");
+    assert_eq!(manifests["plugin.empty"].script, "空入口/index.js", "空 entry 按未声明处理");
+    let failures = runtime.catalog().failures.clone();
+    assert!(failures.iter().any(|failure| failure.component_id == "无设置入口" && failure.message.contains("[entries]")), "缺入口的插件应进 failures：{failures:?}");
+    assert!(!manifests.contains_key("plugin.noentry"));
+    std::fs::remove_dir_all(directory).unwrap();
+}

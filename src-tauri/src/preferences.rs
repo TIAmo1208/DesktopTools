@@ -707,8 +707,8 @@ fn validate_plugin_source(values: &std::collections::HashMap<String, String>, pl
     }
     let version = values.get("version").map(|value| value.trim()).filter(|value| !value.is_empty()).ok_or_else(|| "插件清单缺少 version".to_string())?;
     let incoming = parse_version(version).ok_or_else(|| "插件版本无效".to_string())?;
-    let entry = values.get("entry").map(|value| value.trim()).filter(|value| !value.is_empty()).ok_or_else(|| "插件清单缺少 entry".to_string())?;
-    if Path::new(entry).is_absolute() || entry.contains('\\') || Path::new(entry).components().any(|part| !matches!(part, std::path::Component::Normal(_))) || !entry.ends_with(".js")
+    let entry = values.get("entry").map(|value| value.trim()).filter(|value| !value.is_empty()).ok_or_else(|| "插件清单缺少 entry；没有 entry 时必须在 [entries] 声明 settings".to_string())?;
+    if Path::new(entry).is_absolute() || entry.contains('\\') || Path::new(entry).components().any(|part| !matches!(part, std::path::Component::Normal(_))) || !entry.to_ascii_lowercase().ends_with(".js")
     {
         return Err(format!("插件入口脚本超出插件目录：{entry}"));
     }
@@ -801,39 +801,8 @@ fn read_plugin_ini(path: &Path) -> Result<std::collections::HashMap<String, Stri
     parse_plugin_ini(&text)
 }
 
-fn parse_plugin_ini(text: &str) -> Result<std::collections::HashMap<String, String>, String>
-{
-    let mut section = false; // 当前行是否属于 [plugin]。
-    let mut values = std::collections::HashMap::new(); // 该节的键。作者写的 id 不参与校验。
-    for line in text.trim_start_matches('\u{feff}').lines()
-    {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';')
-        {
-            continue;
-        }
-        if let Some(name) = line.strip_prefix('[').and_then(|value| value.strip_suffix(']'))
-        {
-            section = name.trim().eq_ignore_ascii_case("plugin");
-            continue;
-        }
-        if !section
-        {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=')
-        else
-        {
-            return Err("插件清单格式无效".to_string());
-        };
-        values.insert(key.trim().to_string(), value.trim().to_string());
-    }
-    if values.is_empty()
-    {
-        return Err("插件清单缺少 [plugin]".to_string());
-    }
-    Ok(values)
-}
+/// 读清单：[plugin] 节，以及 entry 缺省时 `[entries]` 的 settings；与运行时同一份解析。
+fn parse_plugin_ini(text: &str) -> Result<std::collections::HashMap<String, String>, String> { crate::component_runtime::parse_plugin_ini(text) }
 
 fn copy_package(source: &Path, temp: &Path, cancel: &std::sync::atomic::AtomicBool, progress: &mut impl FnMut(&str, u8)) -> Result<(), String>
 {

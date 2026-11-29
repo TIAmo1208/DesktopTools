@@ -604,3 +604,26 @@ fn island_landing_writes_through_port_and_skips_closed_island()
     assert_eq!(state.preferences().unwrap().island_offset, 12.5, "关闭后的落点不覆盖已保存值");
     assert_eq!(SettingsState::load(path).unwrap().preferences().unwrap().island_offset, 12.5, "落点已落盘");
 }
+
+/// 安装检查与运行时同一口径：只有 `[entries] settings` 的清单能定位页面脚本，两者都没有则拒绝。
+#[test]
+fn install_plan_resolves_page_entry_from_entries_settings()
+{
+    let root = std::env::temp_dir().join(format!("desktop-tools-plugin-entries-install-{}", std::process::id())); // 本测试独占目录。
+    let plugin_root = root.join("plugins");
+    let source = root.join("source");
+    let write = |folder: &str, manifest: &str, script: &str| {
+        let package = source.join(folder); // 一层子目录里的插件。
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join(script), "var ok = 1;").unwrap();
+        std::fs::write(package.join("manifest.ini"), manifest).unwrap();
+        source.join(folder)
+    };
+    let entries_only = write("Entries", "[plugin]\nid = plugin.entries\nname = Entries\nversion = 1.0.0\n\n[entries]\ntile = tiles/main.js\nsettings = index.js\n", "index.js");
+    let prepared = inspect_plugin_folder(&entries_only, &plugin_root).expect("缺 entry 但有 settings 时应能装");
+    assert_eq!(prepared.id, "plugin.entries");
+    let no_entry = write("NoEntry", "[plugin]\nid = plugin.noentry\nname = NoEntry\nversion = 1.0.0\n\n[entries]\ntile = tiles/main.js\n", "index.js");
+    let error = inspect_plugin_folder(&no_entry, &plugin_root).expect_err("没有 entry 也没有 settings 时应拒绝");
+    assert!(error.contains("settings"), "错误应指明缺什么：{error}");
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -128,14 +128,16 @@ fn rejects_manifest_without_entries_or_entry()
     assert!(error.detail.contains("缺少 [entries]"), "{error}");
 }
 
-/// 空值与非脚本扩展名都拒绝。
+/// 空值与非 `.js` 扩展名都拒绝；`.mjs` 也不行（页面路径只路由 `.js`，两端同一规则）。
 #[test]
 fn rejects_empty_value_and_non_script_extension()
 {
     let empty = parse_entries("tile = ; 只有注释").expect_err("应报错");
     assert!(empty.detail.contains("入口文件为空"), "{empty}");
     let extension = parse_entries("tile = tiles/main.css").expect_err("应报错");
-    assert!(extension.detail.contains(".js 或 .mjs"), "{extension}");
+    assert!(extension.detail.contains(".js 文件"), "{extension}");
+    let esm = parse_entries("tile = tiles/main.mjs").expect_err("应报错");
+    assert!(esm.detail.contains(".js 文件"), "{esm}");
 }
 
 /// BOM 与 `./` 前缀都能正确处理。
@@ -159,4 +161,69 @@ fn parses_required_capabilities_with_page_path_rules()
     assert!(unknown.detail.contains("fly-to-moon"), "错误要带能力名：{unknown}");
     let duplicate = PluginManifest::parse("[plugin]\nid = plugin.demo\nrequired_capabilities = read-host-time, read-host-time\n\n[entries]\ntile = tile/main.js\n").expect_err("重复能力必须拒绝");
     assert!(duplicate.detail.contains("重复"), "{duplicate}");
+}
+
+/// `[state]` 完整声明可解析：字段名、路径与凭据槽原样保留，作者随清单一起带上。
+#[test]
+fn parses_state_source_with_author()
+{
+    let text = "[plugin]\nid = plugin.dsh-status\nauthor = 项目组\nrequired_capabilities = loopback-channel\nentry = index.js\n\n[state]\nurl_setting = baseUrl\nidentity_key = bridgeId\nhealth_path = /health\npath = /snapshot\ncredential_slot = token\n";
+    let manifest = PluginManifest::parse(text).expect("应解析成功");
+    assert_eq!(manifest.author.as_deref(), Some("项目组"));
+    assert_eq!(
+        manifest.state,
+        Some(super::manifest::StateSource {
+            url_setting: "baseUrl".to_string(),
+            identity_key: "bridgeId".to_string(),
+            health_path: "/health".to_string(),
+            path: "/snapshot".to_string(),
+            credential_slot: Some("token".to_string()),
+        })
+    );
+}
+
+/// 没声明 `[state]` 的插件没有状态来源，宿主不注入 `input.snapshot`。
+#[test]
+fn state_source_is_absent_by_default()
+{
+    let manifest = PluginManifest::parse(TILE_ONLY).expect("应解析成功");
+    assert_eq!(manifest.state, None);
+}
+
+/// `[state]` 必须与 loopback-channel 一同声明：没有能力的实例不能拿到插件自有数据。
+#[test]
+fn rejects_state_without_loopback_capability()
+{
+    let error = PluginManifest::parse("[plugin]\nid = plugin.demo\n\n[entries]\ntile = tile/main.js\n\n[state]\nurl_setting = baseUrl\nidentity_key = bridgeId\nhealth_path = /health\npath = /snapshot\n").expect_err("缺能力应拒绝");
+    assert!(error.detail.contains("loopback-channel"), "{error}");
+}
+
+/// 未知键、缺键与非法值都让清单失败，不静默忽略。
+#[test]
+fn rejects_invalid_state_declarations()
+{
+    let base = "[plugin]\nid = plugin.demo\nrequired_capabilities = loopback-channel\n\n[entries]\ntile = tile/main.js\n\n[state]\nurl_setting = baseUrl\nidentity_key = bridgeId\nhealth_path = /health\npath = /snapshot\n";
+    let unknown = PluginManifest::parse(&format!("{base}mode = push\n")).expect_err("未知键应拒绝");
+    assert!(unknown.detail.contains("不认识键 mode"), "{unknown}");
+    let missing = PluginManifest::parse("[plugin]\nid = plugin.demo\nrequired_capabilities = loopback-channel\n\n[entries]\ntile = tile/main.js\n\n[state]\nurl_setting = baseUrl\n").expect_err("缺键应拒绝");
+    assert!(missing.detail.contains("缺少"), "{missing}");
+    let relative = PluginManifest::parse(&base.replace("path = /snapshot", "path = snapshot")).expect_err("相对路径应拒绝");
+    assert!(relative.detail.contains("必须以 / 开头"), "{relative}");
+    let slot = PluginManifest::parse(&format!("{base}credential_slot = Token 槽\n")).expect_err("非法凭据槽应拒绝");
+    assert!(slot.detail.contains("credential_slot"), "{slot}");
+    let duplicate = PluginManifest::parse(&format!("{base}path = /other\n")).expect_err("重复键应拒绝");
+    assert!(duplicate.detail.contains("重复"), "{duplicate}");
+}
+
+/// 切换形态：`[entries]` 同时声明 tile 与 settings，页面入口取 settings，无兼容警告。
+#[test]
+fn parses_switched_manifest_without_warning()
+{
+    let text = "[plugin]\nid = plugin.dsh-status\nauthor = 项目组\nrequired_capabilities = loopback-channel\n\n[entries]\ntile = tiles/main.js\nsettings = index.js\n\n[state]\nurl_setting = baseUrl\nidentity_key = bridgeId\nhealth_path = /health\npath = /snapshot\n";
+    let manifest = PluginManifest::parse(text).expect("应解析成功");
+    assert_eq!(manifest.entry_for(DisplaySlot::Tile), Some("tiles/main.js"));
+    assert_eq!(manifest.entry_for(DisplaySlot::Settings), Some("index.js"));
+    assert_eq!(manifest.entry_for(DisplaySlot::Island), None);
+    assert!(manifest.warnings.is_empty(), "{:?}", manifest.warnings);
+    assert!(manifest.state.is_some());
 }

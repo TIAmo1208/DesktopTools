@@ -40,7 +40,8 @@ impl TileFrame
 /// 按清单声明的能力生成本轮只读快照：数据取自能力通道的同一份来源，不另开读取路径。
 ///
 /// 未声明的能力保持 `None`（入口里就是 `undefined`）；媒体读取失败时本轮不给媒体，不编造空对象。
-pub fn snapshot_for(capabilities: &[crate::contracts::ComponentCapability]) -> TileSnapshot
+/// `plugin` 是装配方（宿主）拉到的插件自有数据，只有声明 `loopback-channel` 的实例才注入。
+pub fn snapshot_for(capabilities: &[crate::contracts::ComponentCapability], plugin: Option<&serde_json::Value>) -> TileSnapshot
 {
     use crate::contracts::ComponentCapability;
     let mut snapshot = TileSnapshot::default();
@@ -51,6 +52,10 @@ pub fn snapshot_for(capabilities: &[crate::contracts::ComponentCapability]) -> T
     if capabilities.contains(&ComponentCapability::ReadCurrentMedia)
     {
         snapshot.media = crate::platform::windows::music::snapshot().ok(); // 读取失败保持 None，不注入假快照。
+    }
+    if capabilities.contains(&ComponentCapability::LoopbackChannel)
+    {
+        snapshot.plugin = plugin.cloned(); // 拉取失败或未声明 [state] 时保持 None，插件侧显示等待态。
     }
     snapshot
 }
@@ -79,10 +84,11 @@ impl PluginTiles
 
 /// 为一个插件实例渲染一帧：按清单能力生成快照 → 组装请求 → 渲染。
 ///
-/// 调用方负责持有会话与判定刷新时机；本函数不读偏好、不写盘。
+/// 调用方负责持有会话、拉取插件自有数据与判定刷新时机；本函数不读偏好、不写盘、不发请求。
 pub fn render_tile_instance(
     session: &PluginSession,
     capabilities: &[crate::contracts::ComponentCapability],
+    plugin_snapshot: Option<&serde_json::Value>,
     instance_id: &str,
     tile_type: &str,
     events: &[crate::render_tree::host::TileEvent],
@@ -90,7 +96,7 @@ pub fn render_tile_instance(
     palette: &TokenPalette,
 ) -> Result<TileFrame, RenderTreeError>
 {
-    let request = TileRequest::new(instance_id, tile_type).with_events(events.to_vec()).with_snapshot(snapshot_for(capabilities));
+    let request = TileRequest::new(instance_id, tile_type).with_events(events.to_vec()).with_snapshot(snapshot_for(capabilities, plugin_snapshot));
     render_tile_frame(session, &request, bounds, palette)
 }
 
@@ -105,6 +111,8 @@ pub struct TileInstance<'a>
     pub session: &'a PluginSession,
     /// 清单声明的能力（决定注入哪些快照）。
     pub capabilities: &'a [crate::contracts::ComponentCapability],
+    /// 本轮插件自有数据（`[state]` 拉取结果）；未声明或拉取失败时为 `None`。
+    pub plugin_snapshot: Option<&'a serde_json::Value>,
     /// 内容盒（DIP）。
     pub bounds: Rect,
 }
@@ -125,7 +133,7 @@ pub fn render_frames(instances: &[TileInstance<'_>], palette: &TokenPalette) -> 
     let mut batch = FrameBatch::default(); // 逐实例累计，不因单个失败中断整批。
     for instance in instances
     {
-        match render_tile_instance(instance.session, instance.capabilities, instance.instance_id, instance.tile_type, &[], instance.bounds, palette)
+        match render_tile_instance(instance.session, instance.capabilities, instance.plugin_snapshot, instance.instance_id, instance.tile_type, &[], instance.bounds, palette)
         {
             Ok(frame) => batch.tiles.insert(instance.instance_id, frame),
             Err(error) => batch.failures.push((instance.instance_id.to_string(), error.to_string())),

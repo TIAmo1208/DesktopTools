@@ -457,7 +457,7 @@ fn load_plugin_packages(directory: &std::path::Path, failures: &mut Vec<Componen
 /// 把 manifest.ini 的 [plugin] 节变成运行时清单。ini 的 entry 是脚本相对路径，不是前端分派键。
 fn plugin_manifest_from_ini(folder_name: &str, folder: &std::path::Path, text: &str) -> Result<ComponentManifest, String>
 {
-    let values = parse_plugin_ini(text)?; // 只读取 [plugin] 节。
+    let values = parse_plugin_ini(text)?; // [plugin] 节，以及 entry 缺省时 [entries] 的 settings。
     let mut tile_types = parse_plugin_tiles(text)?; // 只读取 [tiles] 节，缺省为空。
     apply_plugin_tile_sizes(&mut tile_types, text); // [tiles.size] 的可选尺寸声明，非法值退回公共尺寸。
     let name = required_ini(&values, "name")?;
@@ -480,8 +480,7 @@ fn plugin_manifest_from_ini(folder_name: &str, folder: &std::path::Path, text: &
         "theme" => ComponentRole::Theme,
         _ => return Err("插件角色无效".to_string()),
     }; // 未声明角色继续按格子处理。
-    let entry = required_ini(&values, "entry")?;
-    confirm_plugin_entry(folder, &entry)?;
+    let entry = values.get("entry").map(|value| value.trim().to_string()).filter(|value| !value.is_empty()).ok_or_else(|| "插件清单缺少 entry；没有 entry 时必须在 [entries] 声明 settings（页面路径加载的 DOM 入口）".to_string())?;    confirm_plugin_entry(folder, &entry)?;
     let (stylesheet, stylesheet_cache_key, theme_appearance, theme_fonts, theme_notification, theme_boot) = if role == ComponentRole::Theme
     {
         let stylesheet = required_ini(&values, "stylesheet")?; // 主题资产必须存在并通过相同路径规则。
@@ -755,7 +754,7 @@ fn confirm_plugin_asset(folder: &std::path::Path, entry: &str, extension: &str, 
     use std::os::windows::fs::MetadataExt;
     use std::path::Component;
     let relative = std::path::Path::new(entry); // 不把反斜杠或盘符当成文件夹内路径。
-    if entry.is_empty() || entry.contains(['\\', ':', '%', '\0']) || relative.is_absolute() || relative.components().any(|part| !matches!(part, Component::Normal(_))) || relative.extension().and_then(|value| value.to_str()) != Some(extension)
+    if entry.is_empty() || entry.contains(['\\', ':', '%', '\0']) || relative.is_absolute() || relative.components().any(|part| !matches!(part, Component::Normal(_))) || relative.extension().and_then(|value| value.to_str()).is_none_or(|value| !value.eq_ignore_ascii_case(extension))
     {
         return Err("插件资产无效".to_string());
     }
@@ -970,11 +969,16 @@ fn parse_plugin_version(value: &str) -> Option<(u64, u64, u64)>
 /// 读取必填键。插件自带的 id 若被安装流程改写，这里读到的已是宿主写入的值。
 fn required_ini(values: &HashMap<String, String>, key: &str) -> Result<String, String> { values.get(key).map(|value| value.trim().to_string()).filter(|value| !value.is_empty()).ok_or_else(|| format!("插件清单缺少 {key}")) }
 
-/// 只解析 UTF-8 ini 的 [plugin] 节。
-fn parse_plugin_ini(text: &str) -> Result<HashMap<String, String>, String>
+/// 只解析 UTF-8 ini 的 [plugin] 节；没有 `entry` 时用 `[entries]` 的 `settings` 兜底。
+///
+/// 原生渲染树入口（`[entries]` 的 `tile` / `island`）由 [`crate::render_tree`] 自己解析，这里只取页面路径要加载的 DOM 入口。
+/// 安装检查复用同一份实现，避免「能装不能用」或反过来。其余节不参与本函数的判定（畸形行一律跳过）。
+pub(crate) fn parse_plugin_ini(text: &str) -> Result<HashMap<String, String>, String>
 {
     let mut section = false; // 当前行是否属于 [plugin]。
-    let mut values = HashMap::new(); // 该节里的键。
+    let mut in_entries = false; // 当前行是否属于 [entries]。
+    let mut entries_settings: Option<String> = None; // `[entries]` 的 settings；entry 缺省时的页面入口。
+    let mut values = HashMap::new(); // [plugin] 节里的键。
     for line in text.trim_start_matches('\u{feff}').lines()
     {
         let line = line.trim();
@@ -985,24 +989,60 @@ fn parse_plugin_ini(text: &str) -> Result<HashMap<String, String>, String>
         if let Some(name) = line.strip_prefix('[').and_then(|value| value.strip_suffix(']'))
         {
             section = name.trim().eq_ignore_ascii_case("plugin");
+            in_entries = name.trim().eq_ignore_ascii_case("entries");
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=')
+        else
+        {
+            if section
+            {
+                return Err("插件清单格式无效".to_string()); // 只有 [plugin] 的无等号行会让页面路径失败。
+            }
+            continue;
+        };
+        if in_entries
+        {
+            if key.trim().eq_ignore_ascii_case("settings")
+            {
+                entries_settings = Some(normalize_ini_value(value)).filter(|value| !value.is_empty());
+            }
             continue;
         }
         if !section
         {
             continue;
         }
-        let Some((key, value)) = line.split_once('=')
-        else
-        {
-            return Err("插件清单格式无效".to_string());
-        };
         values.insert(key.trim().to_string(), value.trim().to_string());
     }
     if values.is_empty()
     {
         return Err("插件清单缺少 [plugin]".to_string());
     }
+    // 页面路径只加载一个脚本：清单写了非空 entry 就用它，否则用 [entries] 声明的 DOM 入口。
+    let has_entry = values.get("entry").is_some_and(|value| !value.trim().is_empty());
+    if !has_entry
+    {
+        if let Some(entry) = entries_settings
+        {
+            values.insert("entry".to_string(), entry);
+        }
+    }
     Ok(values)
+}
+
+/// 清单值归一：去掉行内注释与 `./` 前缀，与 `render_tree` 的清单解析同一口径。
+fn normalize_ini_value(value: &str) -> String
+{
+    let trimmed = value.trim();
+    let bytes = trimmed.as_bytes();
+    let end = (0..bytes.len()).find(|index| matches!(bytes[*index], b';' | b'#') && *index > 0 && matches!(bytes[*index - 1], b' ' | b'\t')).map(|index| index - 1).unwrap_or(trimmed.len());
+    let mut relative = trimmed[..end].trim();
+    while let Some(rest) = relative.strip_prefix("./")
+    {
+        relative = rest;
+    }
+    relative.to_string()
 }
 
 /// 读取 [tiles] 节：每行 `键 = 显示名`，顺序保留，第一节为默认类型。没有该节时为空，存在但没有有效行视为清单无效。

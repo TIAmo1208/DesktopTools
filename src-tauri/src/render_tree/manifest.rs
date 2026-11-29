@@ -126,12 +126,16 @@ pub struct PluginManifest
 {
     /// 插件标识（缺省为空，仅用于日志与错误信息）。
     pub plugin_id: Option<String>,
+    /// 清单声明的作者（用于拼插件设置键；缺省为空串）。
+    pub author: Option<String>,
     /// 显示位声明方式。
     pub mode: ManifestMode,
     /// 兼容警告，调用方负责写日志。
     pub warnings: Vec<ManifestWarning>,
     /// 清单声明的只读/写入能力（`required_capabilities`），与页面路径同一份解析规则。
     pub required_capabilities: Vec<ComponentCapability>,
+    /// `[state]` 声明的只读状态来源；未声明时宿主不注入 `input.snapshot`。
+    pub state: Option<StateSource>,
 }
 
 impl PluginManifest
@@ -141,6 +145,7 @@ impl PluginManifest
     {
         let lines = raw_lines(text)?; // 先切成「节 + 键 + 值 + 行号」。
         let plugin_id = lines.iter().find(|line| line.section == "plugin" && line.key == "id").map(|line| line.value.clone());
+        let author = lines.iter().find(|line| line.section == "plugin" && line.key == "author").map(|line| line.value.clone());
         let required_capabilities = match lines.iter().find(|line| line.section == "plugin" && line.key == "required_capabilities")
         {
             Some(line) => crate::component_runtime::plugin_capabilities(Some(&line.value)).map_err(|detail| ManifestError::new(line.line, detail))?,
@@ -177,12 +182,13 @@ impl PluginManifest
 
         if !entries.is_empty()
         {
+            let state = parse_state(&lines, plugin_id.as_deref(), &required_capabilities)?;
             let mut warnings = Vec::new();
             if let Some(legacy) = &legacy
             {
                 warnings.push(ManifestWarning::IgnoredLegacyEntry { entry: legacy.value.clone() });
             }
-            return Ok(Self { plugin_id, mode: ManifestMode::Entries(entries), warnings, required_capabilities });
+            return Ok(Self { plugin_id, author, mode: ManifestMode::Entries(entries), warnings, required_capabilities, state });
         }
 
         // 没有 [entries] 时退回旧单入口；两者都没有则视为清单不完整。
@@ -196,8 +202,9 @@ impl PluginManifest
             return Err(ManifestError::new(legacy.line, "旧格式 entry 为空"));
         }
         validate_entry_path(DisplaySlot::Tile, &legacy.value, legacy.line)?;
+        let state = parse_state(&lines, plugin_id.as_deref(), &required_capabilities)?;
         let warning = ManifestWarning::LegacyEntry { entry: legacy.value.clone() };
-        Ok(Self { plugin_id, mode: ManifestMode::Legacy { entry: legacy.value }, warnings: vec![warning], required_capabilities })
+        Ok(Self { plugin_id, author, mode: ManifestMode::Legacy { entry: legacy.value }, warnings: vec![warning], required_capabilities, state })
     }
 
     /// 取某个显示位的入口文件；未声明返回 `None`（该插件没有这个显示）。
@@ -229,6 +236,93 @@ impl PluginManifest
             ManifestMode::Legacy { entry } => format!("旧单入口 {entry}"),
         }
     }
+}
+
+/// `[state]` 声明的只读状态来源：宿主按它拉取数据，作为 `input.snapshot` 交给插件。
+///
+/// 只描述「怎么取」：数据形状由插件与装配方约定（ADR-0054）。声明 `[state]` 的插件必须同时声明
+/// `loopback-channel` 能力，否则清单解析失败，避免出现「没有能力却拿到数据」的路径。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateSource
+{
+    /// 插件设置里保存端点基址的字段名。
+    pub url_setting: String,
+    /// 插件设置与健康响应里都有的身份字段名；两者必须相等才发凭据。
+    pub identity_key: String,
+    /// 无凭据的健康检查路径。
+    pub health_path: String,
+    /// 携凭据读取状态的路径。
+    pub path: String,
+    /// Windows 凭据槽；声明后按 `DesktopTools/plugin/<插件 id>/<槽>` 注入 `Authorization: Bearer`。
+    pub credential_slot: Option<String>,
+}
+
+/// `[state]` 接受的全部键。
+const STATE_KEYS: [&str; 5] = ["url_setting", "identity_key", "health_path", "path", "credential_slot"];
+
+/// 解析 `[state]` 节；未声明返回 `None`。
+fn parse_state(lines: &[RawLine], plugin_id: Option<&str>, capabilities: &[ComponentCapability]) -> Result<Option<StateSource>, ManifestError>
+{
+    let declared: Vec<&RawLine> = lines.iter().filter(|line| line.section == "state").collect();
+    if declared.is_empty()
+    {
+        return Ok(None);
+    }
+    let mut values: std::collections::HashMap<&str, &RawLine> = std::collections::HashMap::new(); // 键 → 原始行。
+    for line in &declared
+    {
+        if !STATE_KEYS.contains(&line.key.as_str())
+        {
+            return Err(ManifestError::new(line.line, format!("[state] 不认识键 {}；只接受 {}", line.key, STATE_KEYS.join(" / "))));
+        }
+        if values.insert(line.key.as_str(), line).is_some()
+        {
+            return Err(ManifestError::new(line.line, format!("[state] 键 {} 重复声明", line.key)));
+        }
+    }
+    let section_line = declared[0].line; // 缺键类错误指向 `[state]` 节本身，便于定位。
+    let required = |key: &str| values.get(key).map(|line| (line.value.as_str(), line.line)).ok_or_else(|| ManifestError::new(section_line, format!("[state] 缺少 {key}")));
+    let (url_setting, url_line) = required("url_setting")?;
+    let (identity_key, identity_line) = required("identity_key")?;
+    let (health_path, health_line) = required("health_path")?;
+    let (path, path_line) = required("path")?;
+    for (name, value, line) in [("url_setting", url_setting, url_line), ("identity_key", identity_key, identity_line)]
+    {
+        if !is_state_key(value)
+        {
+            return Err(ManifestError::new(line, format!("[state] 的 {name} 不是合法的字段名：{value}")));
+        }
+    }
+    validate_state_path(health_path, health_line, "health_path")?;
+    validate_state_path(path, path_line, "path")?;
+    let credential_slot = match values.get("credential_slot").map(|line| (line.value.as_str(), line.line))
+    {
+        Some((slot, line)) if !crate::contracts::valid_credential_slot(slot) => return Err(ManifestError::new(line, format!("[state] 的 credential_slot 只允许小写字母、数字与连字符（≤32）：{slot}"))),
+        Some((slot, _)) => Some(slot.to_string()),
+        None => None,
+    };
+    if credential_slot.is_some() && plugin_id.is_none()
+    {
+        return Err(ManifestError::new(section_line, "[state] 声明了 credential_slot，但清单缺少 [plugin] id，无法定位凭据命名空间"));
+    }
+    if !capabilities.contains(&ComponentCapability::LoopbackChannel)
+    {
+        return Err(ManifestError::new(declared[0].line, "[state] 必须与 required_capabilities = loopback-channel 一同声明"));
+    }
+    Ok(Some(StateSource { url_setting: url_setting.to_string(), identity_key: identity_key.to_string(), health_path: health_path.to_string(), path: path.to_string(), credential_slot }))
+}
+
+/// 状态字段名与插件设置键同一字符集：字母、数字、下划线与连字符。
+fn is_state_key(value: &str) -> bool { !value.is_empty() && value.len() <= 64 && value.chars().all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-')) }
+
+/// 状态请求路径：与 loopback 出站请求同一规则（以 / 开头、不拼出别的地址）。
+fn validate_state_path(value: &str, line: usize, name: &str) -> Result<(), ManifestError>
+{
+    if value.is_empty() || value.len() > 2048 || !value.starts_with('/') || value.contains(['\r', '\n', '#']) || value.starts_with("//")
+    {
+        return Err(ManifestError::new(line, format!("[state] 的 {name} 必须以 / 开头且不含控制字符：{value}")));
+    }
+    Ok(())
 }
 
 /// 清单里的一行有效内容。
@@ -305,9 +399,10 @@ fn validate_entry_path(slot: DisplaySlot, value: &str, line: usize) -> Result<()
     }
     match path.extension().and_then(|extension| extension.to_str()).map(str::to_ascii_lowercase).as_deref()
     {
-        Some("js") | Some("mjs") =>
+        Some("js") =>
         {}
-        _ => return Err(ManifestError::new(line, format!("显示位 {slot} 的入口必须是 .js 或 .mjs 文件：{value}"))),
+        // 页面路径只路由 `.js`；两端同一规则，避免原生能加载、页面装不上的分叉。
+        _ => return Err(ManifestError::new(line, format!("显示位 {slot} 的入口必须是 .js 文件：{value}"))),
     }
     Ok(())
 }

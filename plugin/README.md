@@ -95,4 +95,4 @@ Desktop Tools 支持通过本地插件扩展桌面格子、浮岛卡与设置页
   - 宿主严格执行内容安全策略 `script-src 'self'`，**严禁使用 `eval`、`new Function` 或内联脚本 `<script>`**。
   - 宿主执行 `style-src 'self'`（未放开 `unsafe-inline`），**内联 `<style>` 标签与 DOM 元素的内联 `style="..."` 属性均会被 CSP 拦截**。插件样式只能来自独立 `.css` 静态资产或通过 JS CSSOM 属性赋值操作。
 - **静态资产路由限制**：宿主本地协议对插件目录提供 `.js`、`.css` 与 `.woff2`/`.woff`/`.ttf`/`.otf` 字体文件的路由，其他类型资源不支持通过 `/plugins/` 协议直接加载（`img-src` 允许 `data:` 图片，但字体 data URL 不可依赖；字体走 `theme.json` 的 `fonts` 声明）。
-- **声明宿主能力**：插件在清单中用 `required_capabilities` 声明宿主能力，可用值为 `read-host-time`、`read-current-media`、`probe-service-status`、`loopback-channel`，**一次只能声明其中一个**（见[开发指南](./docs/开发指南.md)）；运行时只能按实例调用已声明的能力，插件无法调用未声明的能力。需要读本机 HTTP 数据源时用 `loopback-channel`：宿主只绑 `127.0.0.1`、只收发原始 HTTP、凭据由宿主注入校验，数据解析归插件。
+- **声明宿主能力**：插件在清单中用 `required_capabilities` 声明宿主能力，可用值为 `read-host-time`、`read-current-media`、`probe-service-status`、`loopback-channel`，多个用逗号分隔（未知或重复能力让清单不注册，见[开发指南](./docs/开发指南.md)）；运行时只能按实例调用已声明的能力，插件无法调用未声明的能力。需要读本机 HTTP 数据源时用 `loopback-channel`：宿主只绑 `127.0.0.1`、只收发原始 HTTP、凭据由宿主注入校验，数据解析归插件。

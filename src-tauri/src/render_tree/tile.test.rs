@@ -125,14 +125,26 @@ fn missing_palette_token_fails_with_path()
 fn snapshot_follows_declared_capabilities()
 {
     use crate::contracts::ComponentCapability;
-    let empty = super::tile::snapshot_for(&[]);
+    let empty = super::tile::snapshot_for(&[], None);
     assert!(empty.host_time_unix_millis.is_none() && empty.media.is_none(), "未声明能力不应生成任何快照");
-    let clock = super::tile::snapshot_for(&[ComponentCapability::ReadHostTime]);
+    let clock = super::tile::snapshot_for(&[ComponentCapability::ReadHostTime], None);
     let millis = clock.host_time_unix_millis.expect("声明 read-host-time 应给宿主时间");
     assert!(millis > 1_600_000_000_000, "宿主时间应是毫秒时间戳：{millis}");
     assert!(clock.media.is_none(), "未声明 read-current-media 不应给媒体");
-    let other = super::tile::snapshot_for(&[ComponentCapability::LoopbackChannel]);
+    let other = super::tile::snapshot_for(&[ComponentCapability::LoopbackChannel], None);
     assert!(other.host_time_unix_millis.is_none() && other.media.is_none(), "其它能力不产生只读快照");
+}
+
+/// 插件自有数据只在声明 `loopback-channel` 时注入：调用方填了也不越权交给插件。
+#[test]
+fn plugin_snapshot_is_gated_by_loopback_capability()
+{
+    use crate::contracts::ComponentCapability;
+    let data = serde_json::json!({ "pending": 2 });
+    let gated = super::tile::snapshot_for(&[ComponentCapability::ReadHostTime], Some(&data));
+    assert!(gated.plugin.is_none(), "未声明 loopback-channel 不应注入插件数据");
+    let declared = super::tile::snapshot_for(&[ComponentCapability::LoopbackChannel], Some(&data));
+    assert_eq!(declared.plugin, Some(data), "声明后应原样注入");
 }
 
 /// 一步到位：按能力生成快照、注入事件，再渲染成帧（插件读到真实宿主时间）。
@@ -142,7 +154,7 @@ fn render_instance_feeds_snapshot_and_events()
     use crate::contracts::ComponentCapability;
     let fixture = Fixture::new("instance");
     let session = fixture.open(&[("tile/main.js", BUTTON_TILE)], MANIFEST);
-    let frame = super::tile::render_tile_instance(&session, &[ComponentCapability::ReadHostTime], "tile-1", "dsh", &[], Rect::new(0.0, 0.0, 396.0, 300.0), &TokenPalette::dark()).expect("应渲染成功");
+    let frame = super::tile::render_tile_instance(&session, &[ComponentCapability::ReadHostTime], None, "tile-1", "dsh", &[], Rect::new(0.0, 0.0, 396.0, 300.0), &TokenPalette::dark()).expect("应渲染成功");
     assert!(!frame.is_rejected());
     let text = frame.draw.commands().iter().find_map(|command| match command {
         crate::render::draw::DrawCommand::Text { text, .. } => Some(text.clone()),
@@ -161,9 +173,9 @@ fn render_frames_isolates_failures()
     let fixture = Fixture::new("batch");
     let session = fixture.open(&[("tile/main.js", BUTTON_TILE)], MANIFEST);
     let instances = [
-        super::tile::TileInstance { instance_id: "ok", tile_type: "dsh", session: &session, capabilities: &[ComponentCapability::ReadHostTime], bounds: Rect::new(0.0, 0.0, 396.0, 300.0) },
+        super::tile::TileInstance { instance_id: "ok", tile_type: "dsh", session: &session, capabilities: &[ComponentCapability::ReadHostTime], plugin_snapshot: None, bounds: Rect::new(0.0, 0.0, 396.0, 300.0) },
         // 零宽内容盒必须失败关闭，且不影响前一个实例。
-        super::tile::TileInstance { instance_id: "broken", tile_type: "dsh", session: &session, capabilities: &[], bounds: Rect::new(0.0, 0.0, 0.0, 300.0) },
+        super::tile::TileInstance { instance_id: "broken", tile_type: "dsh", session: &session, capabilities: &[], plugin_snapshot: None, bounds: Rect::new(0.0, 0.0, 0.0, 300.0) },
     ];
     let batch = super::tile::render_frames(&instances, &TokenPalette::dark());
     assert_eq!(batch.tiles.len(), 1, "成功实例应出帧");
@@ -217,12 +229,42 @@ fn real_dsh_tile_renders_injected_status()
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugin/DSH 接入");
     let manifest = "[plugin]\nid = plugin.dsh-status\nrequired_capabilities = loopback-channel\n\n[entries]\ntile = tiles/main.js\n";
     let session = PluginSession::open(&root, "manifest.ini", manifest).expect("会话应打开");
-    let snapshot = super::host::TileSnapshot { host_time_unix_millis: None, media: None, plugin: Some(serde_json::json!({ "status": "已连接 · 3 待决" })) };
+    let snapshot = super::host::TileSnapshot {
+        host_time_unix_millis: None,
+        media: None,
+        // 形状与 DSH 桥 /snapshot 一致：stale、balance.wallets、sessions[].status、pending[]。
+        plugin: Some(serde_json::json!({
+            "stale": false,
+            "balance": { "status": "ready", "wallets": [{ "currency": "CNY", "amount": "12.30" }] },
+            "sessions": [{ "status": "running" }, { "status": "idle" }],
+            "pending": [{ "id": "a" }, { "id": "b" }]
+        })),
+    };
     let frame = render_tile_frame(&session, &TileRequest::new("tile-1", "dsh").with_snapshot(snapshot), Rect::new(0.0, 0.0, 360.0, 280.0), &TokenPalette::dark()).expect("应渲染成功");
     let texts: Vec<&str> = frame.draw.commands().iter().filter_map(|command| match command {
         crate::render::draw::DrawCommand::Text { text, .. } => Some(text.as_str()),
         _ => None,
     }).collect();
-    assert!(texts.iter().any(|text| *text == "已连接 · 3 待决"), "应画出注入状态：{texts:?}");
+    for expected in ["已连接", "待决 2", "运行 1", "CNY 12.30"]
+    {
+        assert!(texts.iter().any(|text| *text == expected), "应画出 {expected}：{texts:?}");
+    }
     assert!(!texts.iter().any(|text| text.contains("等待状态注入")), "有快照时不应再显示等待态：{texts:?}");
+}
+
+/// 快照不完整时只画能证实的部分：缺钱包不画金额行，不拿 0 冒充未知。
+#[test]
+fn real_dsh_tile_omits_unavailable_fields()
+{
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugin/DSH 接入");
+    let manifest = "[plugin]\nid = plugin.dsh-status\nrequired_capabilities = loopback-channel\n\n[entries]\ntile = tiles/main.js\n";
+    let session = PluginSession::open(&root, "manifest.ini", manifest).expect("会话应打开");
+    let snapshot = super::host::TileSnapshot { host_time_unix_millis: None, media: None, plugin: Some(serde_json::json!({ "stale": true, "balance": { "status": "ready", "wallets": [] } })) };
+    let frame = render_tile_frame(&session, &TileRequest::new("tile-1", "dsh").with_snapshot(snapshot), Rect::new(0.0, 0.0, 360.0, 280.0), &TokenPalette::dark()).expect("应渲染成功");
+    let texts: Vec<&str> = frame.draw.commands().iter().filter_map(|command| match command {
+        crate::render::draw::DrawCommand::Text { text, .. } => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    assert!(texts.iter().any(|text| *text == "数据陈旧"), "stale=true 应写陈旧：{texts:?}");
+    assert!(!texts.iter().any(|text| text.contains("待决 ") || text.contains("运行 ")), "缺字段不应画计数：{texts:?}");
 }

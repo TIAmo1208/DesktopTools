@@ -155,6 +155,7 @@ fn assemble_plugin_frames(s: &WorkspaceSnapshot, p: &ApplicationPreferences, exp
     eprintln!("原生插件装配：插件根={}", root.display());
     eprintln!("原生插件装配：场景组件数={}", s.components.len());
     let mut sessions: Vec<PluginSession> = Vec::new(); // 已打开的插件会话。
+    let mut state_sources: std::collections::HashMap<String, (String, crate::render_tree::StateSource)> = std::collections::HashMap::new(); // 插件 id → (作者, [state] 声明)。
     for entry in std::fs::read_dir(&root).into_iter().flatten().flatten()
     {
         let folder = entry.path();
@@ -181,7 +182,15 @@ fn assemble_plugin_frames(s: &WorkspaceSnapshot, p: &ApplicationPreferences, exp
         };
         match PluginSession::open(&folder, "manifest.ini", &text)
         {
-            Ok(session) => sessions.push(session),
+            Ok(session) =>
+            {
+                // 声明了 [state] 的插件按作者 + 插件 id 定位自己的设置，供下面拉取只读状态。
+                if let (Some(state), Some(plugin_id)) = (manifest.state.clone(), manifest.plugin_id.clone())
+                {
+                    state_sources.insert(plugin_id, (manifest.author.clone().unwrap_or_default(), state));
+                }
+                sessions.push(session);
+            }
             Err(error) => eprintln!("原生插件装配：会话打开失败，插件={plugin_id}，原因={error}"),
         }
     }
@@ -189,6 +198,8 @@ fn assemble_plugin_frames(s: &WorkspaceSnapshot, p: &ApplicationPreferences, exp
     {
         return by_monitor;
     }
+    // 插件自有状态在装配期各拉一次：绘制只读，同一插件不按屏或按实例重复请求。
+    let plugin_state = pull_plugin_state(&state_sources, s, &dir);
     let palette = if p.desktop_appearance.theme == ApplicationTheme::Light { TokenPalette::light() } else { TokenPalette::dark() };
     let Ok(monitors) = crate::platform::windows::enumerate_desktop_monitors()
     else
@@ -213,7 +224,7 @@ fn assemble_plugin_frames(s: &WorkspaceSnapshot, p: &ApplicationPreferences, exp
                 eprintln!("原生插件装配：无内容盒，实例={}，屏={}", component.instance_id, monitor.id);
                 continue;
             };
-            instances.push(TileInstance { instance_id: &component.instance_id, tile_type: "tile", session, capabilities: &session.manifest().required_capabilities, bounds: crate::render_tree::draw::Rect::new(bounds.x, bounds.y, bounds.width, bounds.height) });
+            instances.push(TileInstance { instance_id: &component.instance_id, tile_type: "tile", session, capabilities: &session.manifest().required_capabilities, plugin_snapshot: plugin_state.get(&component.component_id), bounds: crate::render_tree::draw::Rect::new(bounds.x, bounds.y, bounds.width, bounds.height) });
         }
         if instances.is_empty()
         {
@@ -230,6 +241,41 @@ fn assemble_plugin_frames(s: &WorkspaceSnapshot, p: &ApplicationPreferences, exp
         }
     }
     by_monitor
+}
+
+/// 为声明了 `[state]` 的插件各拉一次只读状态：整批共用一份，绘制期不再发请求。
+///
+/// 只拉本轮工作区真的用到的插件：没有实例的插件不读凭据、不发请求。
+/// 未配置、身份不一致、不可达等失败只记 stderr 原因、不注入，插件自己显示等待态（不当成空数据）。
+fn pull_plugin_state(sources: &std::collections::HashMap<String, (String, crate::render_tree::StateSource)>, scene: &WorkspaceSnapshot, dir: &Path) -> std::collections::HashMap<String, serde_json::Value>
+{
+    let mut pulled = std::collections::HashMap::new(); // 插件 id → 本轮状态。
+    for (plugin_id, (author, source)) in sources
+    {
+        if !scene.components.iter().any(|component| component.component_id == *plugin_id)
+        {
+            continue; // 本轮没有该插件的格子：不读设置、不读凭据。
+        }
+        let settings = match crate::preferences::read_plugin_settings(dir, author, plugin_id)
+        {
+            Ok(settings) => settings,
+            Err(reason) =>
+            {
+                eprintln!("原生插件装配：插件设置读取失败，不注入状态，插件={plugin_id}，原因={reason}");
+                continue;
+            }
+        };
+        match crate::render_tree::state::pull(source, plugin_id, settings.as_ref())
+        {
+            Ok(Some(value)) =>
+            {
+                pulled.insert(plugin_id.clone(), value);
+            }
+            Ok(None) => eprintln!("原生插件装配：插件没有设置对象，不注入状态，插件={plugin_id}"),
+            Err(reason) => eprintln!("原生插件装配：状态拉取失败，插件={plugin_id}，原因={reason}"),
+        }
+    }
+    pulled
 }
 
 /// 限时诊断与常驻原生宿主使用同一只读快照投影。
