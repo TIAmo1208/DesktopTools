@@ -360,7 +360,7 @@ impl Content
             {
                 height += 12. * 1.5 * 3.;
             }
-            height += 8.;
+            height += 6.;
         }
         height
     }
@@ -392,7 +392,7 @@ impl Content
         next
     }
 
-    /// 收集箱行布局（含滚动）：每条 = 标题 18 + 摘要（≤3 行，12×1.5×3）+ 间距 8；只保留与内容盒相交的行。
+    /// 收集箱行布局（含滚动）：每条 = 标题 18 + 摘要（≤3 行，12×1.5×3）+ 间距 6（视觉规范的条目间距）；只保留与内容盒相交的行。
     pub(super) fn collect_layout_for(&self, area: Rect, instance: &str) -> Vec<(usize, Rect)>
     {
         let scroll = self.collect_scroll(instance);
@@ -414,7 +414,7 @@ impl Content
                 let clipped_bottom = bottom.min(area.bottom());
                 layout.push((index, Rect::new(area.x, clipped_top, area.width, clipped_bottom - clipped_top)));
             }
-            y = bottom - area.y + scroll + 8.;
+            y = bottom - area.y + scroll + 6.;
         }
         layout
     }
@@ -437,7 +437,7 @@ impl Content
                 bottom += (area.height - bottom).min(12. * 1.5 * 3.);
             }
             layout.push((index, Rect::new(area.x, area.y + y, area.width, bottom - y)));
-            y = bottom + 8.;
+            y = bottom + 6.;
         }
         layout
     }
@@ -881,7 +881,7 @@ mod tests
         let content = Content { clock: String::new(), weather: HashMap::new(), collect: rows, collect_note: None, scrolls: Default::default(), weather_pages: Default::default(), hovers: Default::default(), presses: Default::default() };
         let area = Rect::new(0., 0., 300., 100.);
         let total = content.collect_total_height(area);
-        assert_eq!(total, 6. * (18. + 8.), "每条标题 18 加间距 8");
+        assert_eq!(total, 6. * (18. + 6.), "每条标题 18 加间距 6");
         assert_eq!(content.collect_scroll_max(area), total - 100., "滚动范围 = 内容高 - 内容盒高");
         assert_eq!(content.collect_row_at(area, "c1", (10., 10.)), Some(0), "未滚动时第一条在顶部");
         content.set_collect_scroll("c1", 26.);
