@@ -195,6 +195,121 @@ pub struct MenuTokens
     pub text: Option<String>,    // `--menu-text`
     pub hover: Option<String>,   // `--menu-hover`，行悬停/高亮底色。
 }
+/// 主题声明的原生装饰参数（第一版十类）。装饰只影响绘制，不改变布局与命中范围；
+/// 每类都可缺省，非法颜色、未知键或越界数值使整份主题注册失败。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThemeDecoration
+{
+    pub surface: Option<DecorationSurface>,       // 表面：填充、边框、标题下划线。
+    pub texture: Option<DecorationTexture>,       // 纹理：扫描线等。
+    pub light: Option<DecorationLight>,           // 光效：悬停冷光。
+    pub gradient: Option<DecorationGradient>,     // 渐变：表面两色与角度。
+    pub shadow: Option<DecorationShadow>,         // 阴影：桌面格子的投射阴影。
+    pub bevel: Option<DecorationBevel>,           // 切角：圆角或 45° 切角。
+    pub blur: Option<DecorationBlur>,             // 模糊：表面模糊半径与染色。
+    pub motion: Option<DecorationMotion>,         // 动效：过渡时长与曲线。
+    pub typography: Option<DecorationTypography>, // 排版：标题字重、字距、等宽数字。
+    pub overlay: Option<DecorationOverlay>,       // 覆盖层：全屏装饰叠加。
+}
+
+/// 表面装饰：覆盖围栏/格子表面的填充与边框色，`titleRule` 画标题下细线。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecorationSurface
+{
+    pub fill: Option<String>,
+    pub border: Option<String>,
+    pub title_rule: Option<String>,
+}
+
+/// 纹理装饰：`none` 或 `scanlines`；`opacity` 0–100、`spacing` 1–12 DIP。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecorationTexture
+{
+    pub kind: Option<String>,
+    pub color: Option<String>,
+    pub opacity: Option<u8>,
+    pub spacing: Option<u8>,
+}
+
+/// 光效装饰：悬停冷光颜色与强度 0–100。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecorationLight
+{
+    pub hover_glow: Option<String>,
+    pub intensity: Option<u8>,
+}
+
+/// 渐变装饰：两色与角度 0–360。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecorationGradient
+{
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub angle: Option<u16>,
+}
+
+/// 阴影装饰：颜色、模糊 0–32 DIP、垂直偏移 -16–16 DIP。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecorationShadow
+{
+    pub color: Option<String>,
+    pub blur: Option<u8>,
+    pub offset_y: Option<i8>,
+}
+
+/// 切角装饰：`round` 或 `bevel`，切角量 1–24 DIP。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecorationBevel
+{
+    pub style: Option<String>,
+    pub size: Option<u8>,
+}
+
+/// 模糊装饰：半径 0–32 DIP 与染色。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecorationBlur
+{
+    pub radius: Option<u8>,
+    pub tint: Option<String>,
+}
+
+/// 动效装饰：过渡时长 0–1000ms 与曲线枚举。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecorationMotion
+{
+    pub duration_ms: Option<u16>,
+    pub easing: Option<String>,
+}
+
+/// 排版装饰：标题字重 100–900、字距 -2–8 DIP、等宽数字开关。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecorationTypography
+{
+    pub title_weight: Option<u16>,
+    pub title_letter_spacing: Option<i8>,
+    pub tabular_numbers: Option<bool>,
+}
+
+/// 覆盖层装饰：`none`、`scanlines` 或 `vignette`，颜色与不透明度 0–100。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecorationOverlay
+{
+    pub kind: Option<String>,
+    pub color: Option<String>,
+    pub opacity: Option<u8>,
+}
+
 /// 桌面项目名称阴影：`none` 或内置默认阴影（不能自定义阴影参数）。
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]

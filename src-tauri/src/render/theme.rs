@@ -189,7 +189,7 @@ mod tests
             light: Some(FenceTokens { border: Some("#1c1a14ff".to_string()), surface: Some("#fcfbf8db".to_string()), text: Some("#16181bff".to_string()), active: None, warning: None, error: None, muted: None, item_text_shadow: Some(FenceItemTextShadow::Default) }),
             dark: None,
         };
-        let theme = theme_from(&p, Some(&crate::component_runtime::ThemeTokenData { fence: tokens, menu: Default::default() }));
+        let theme = theme_from(&p, Some(&crate::component_runtime::ThemeTokenData { fence: tokens, menu: Default::default(), decoration: None }));
         let surface = theme.palette.resolve_name("--fence-surface").expect("应有表面色");
         assert_eq!(surface, Color::rgba(0xfc, 0xfb, 0xf8, 0xdb), "主题表面色应覆盖内置值");
         assert_eq!(theme.palette.resolve_name("--fence-border").expect("应有边框色"), Color::rgba(0x1c, 0x1a, 0x14, 0xff));
@@ -213,7 +213,7 @@ mod tests
     {
         let builtin = theme_from(&ApplicationPreferences::default(), None).palette.resolve_name("--fence-text");
         let tokens = ThemeFenceTokens { light: None, dark: Some(FenceTokens { text: Some("rgb(1 2 3)".to_string()), ..Default::default() }) };
-        let theme = theme_from(&ApplicationPreferences::default(), Some(&crate::component_runtime::ThemeTokenData { fence: tokens, menu: Default::default() }));
+        let theme = theme_from(&ApplicationPreferences::default(), Some(&crate::component_runtime::ThemeTokenData { fence: tokens, menu: Default::default(), decoration: None }));
         assert_eq!(theme.palette.resolve_name("--fence-text"), builtin);
     }
 
@@ -225,6 +225,7 @@ mod tests
         let tokens = crate::component_runtime::ThemeTokenData {
             fence: Default::default(),
             menu: ThemeMenuTokens { light: None, dark: Some(MenuTokens { border: Some("#ff0000ff".to_string()), surface: Some("#00ff00ff".to_string()), text: None, hover: Some("#0000ff80".to_string()) }) },
+            decoration: None,
         };
         let themed = theme_from(&ApplicationPreferences::default(), Some(&tokens));
         assert_eq!(themed.menu.surface, Color::rgba(0x00, 0xff, 0x00, 0xff));

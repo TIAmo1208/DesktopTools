@@ -840,6 +840,8 @@ fn read_theme_data(folder: &std::path::Path, folder_name: &str) -> Result<(Theme
         fence_tokens: Option<crate::contracts::ThemeFenceTokens>, // 原生呈现用的围栏令牌，缺省沿用内置值。
         #[serde(default, rename = "menuTokens")]
         menu_tokens: Option<crate::contracts::ThemeMenuTokens>, // 自绘菜单的配色令牌，缺省沿用内置值。
+        #[serde(default)]
+        decoration: Option<crate::contracts::ThemeDecoration>, // 原生装饰参数，缺省不装饰。
     }
     confirm_plugin_asset(folder, "theme.json", "json", false)?;
     let mut bytes = Vec::new(); // 64 KiB 加溢出哨兵，与清单读取上限一致。
@@ -955,6 +957,7 @@ pub(crate) struct ThemeTokenData
 {
     pub fence: crate::contracts::ThemeFenceTokens, // 桌面围栏令牌。
     pub menu: crate::contracts::ThemeMenuTokens,   // 自绘菜单令牌。
+    pub decoration: Option<crate::contracts::ThemeDecoration>, // 原生装饰参数（十类），缺省不装饰。
 }
 
 /// 校验主题声明的菜单令牌：只认四个配色键，颜色格式与围栏令牌同一规则。
@@ -973,6 +976,124 @@ fn validate_menu_tokens(tokens: &crate::contracts::ThemeMenuTokens) -> Result<()
             {
                 return Err(format!("主题菜单令牌 {mode}.{name} 无效：{color}"));
             }
+        }
+    }
+    Ok(())
+}
+
+/// 校验十类装饰参数：颜色 6/8 位十六进制、枚举有限、数值在区间内；任一非法让整份主题注册失败。
+fn validate_decoration(decoration: &crate::contracts::ThemeDecoration) -> Result<(), String>
+{
+    let color = |name: &str, value: &Option<String>| -> Result<(), String>
+    {
+        if let Some(value) = value.as_deref().filter(|value| !is_theme_rgba(value))
+        {
+            return Err(format!("主题装饰 {name} 颜色无效：{value}"));
+        }
+        Ok(())
+    };
+    if let Some(surface) = &decoration.surface
+    {
+        color("surface.fill", &surface.fill)?;
+        color("surface.border", &surface.border)?;
+        color("surface.titleRule", &surface.title_rule)?;
+    }
+    if let Some(texture) = &decoration.texture
+    {
+        color("texture.color", &texture.color)?;
+        if texture.kind.as_deref().is_some_and(|kind| !matches!(kind, "none" | "scanlines"))
+        {
+            return Err("主题装饰 texture.kind 无效".to_string());
+        }
+        if texture.opacity.is_some_and(|value| value > 100)
+        {
+            return Err("主题装饰 texture.opacity 超出范围".to_string());
+        }
+        if texture.spacing.is_some_and(|value| !(1..=12).contains(&value))
+        {
+            return Err("主题装饰 texture.spacing 超出范围".to_string());
+        }
+    }
+    if let Some(light) = &decoration.light
+    {
+        color("light.hoverGlow", &light.hover_glow)?;
+        if light.intensity.is_some_and(|value| value > 100)
+        {
+            return Err("主题装饰 light.intensity 超出范围".to_string());
+        }
+    }
+    if let Some(gradient) = &decoration.gradient
+    {
+        color("gradient.from", &gradient.from)?;
+        color("gradient.to", &gradient.to)?;
+        if gradient.angle.is_some_and(|value| value > 360)
+        {
+            return Err("主题装饰 gradient.angle 超出范围".to_string());
+        }
+    }
+    if let Some(shadow) = &decoration.shadow
+    {
+        color("shadow.color", &shadow.color)?;
+        if shadow.blur.is_some_and(|value| value > 32)
+        {
+            return Err("主题装饰 shadow.blur 超出范围".to_string());
+        }
+        if shadow.offset_y.is_some_and(|value| !(-16..=16).contains(&value))
+        {
+            return Err("主题装饰 shadow.offsetY 超出范围".to_string());
+        }
+    }
+    if let Some(bevel) = &decoration.bevel
+    {
+        if bevel.style.as_deref().is_some_and(|style| !matches!(style, "round" | "bevel"))
+        {
+            return Err("主题装饰 bevel.style 无效".to_string());
+        }
+        if bevel.size.is_some_and(|value| !(1..=24).contains(&value))
+        {
+            return Err("主题装饰 bevel.size 超出范围".to_string());
+        }
+    }
+    if let Some(blur) = &decoration.blur
+    {
+        color("blur.tint", &blur.tint)?;
+        if blur.radius.is_some_and(|value| value > 32)
+        {
+            return Err("主题装饰 blur.radius 超出范围".to_string());
+        }
+    }
+    if let Some(motion) = &decoration.motion
+    {
+        if motion.duration_ms.is_some_and(|value| value > 1000)
+        {
+            return Err("主题装饰 motion.durationMs 超出范围".to_string());
+        }
+        if motion.easing.as_deref().is_some_and(|easing| !matches!(easing, "ease-out" | "ease-in-out" | "linear"))
+        {
+            return Err("主题装饰 motion.easing 无效".to_string());
+        }
+    }
+    if let Some(typography) = &decoration.typography
+    {
+        if typography.title_weight.is_some_and(|value| !(100..=900).contains(&value))
+        {
+            return Err("主题装饰 typography.titleWeight 超出范围".to_string());
+        }
+        if typography.title_letter_spacing.is_some_and(|value| !(-2..=8).contains(&value))
+        {
+            return Err("主题装饰 typography.titleLetterSpacing 超出范围".to_string());
+        }
+    }
+    if let Some(overlay) = &decoration.overlay
+    {
+        color("overlay.color", &overlay.color)?;
+        if overlay.kind.as_deref().is_some_and(|kind| !matches!(kind, "none" | "scanlines" | "vignette"))
+        {
+            return Err("主题装饰 overlay.kind 无效".to_string());
+        }
+        if overlay.opacity.is_some_and(|value| value > 100)
+        {
+            return Err("主题装饰 overlay.opacity 超出范围".to_string());
         }
     }
     Ok(())
@@ -1001,8 +1122,17 @@ pub(crate) fn read_theme_tokens(folder: &std::path::Path) -> Result<ThemeTokenDa
         None => crate::contracts::ThemeMenuTokens::default(),
     };
     validate_fence_tokens(&fence)?;
+    let decoration = match value.get("decoration")
+    {
+        Some(value) => Some(serde_json::from_value::<crate::contracts::ThemeDecoration>(value.clone()).map_err(|error| format!("主题装饰参数无效：{error}"))?),
+        None => None,
+    };
+    if let Some(decoration) = &decoration
+    {
+        validate_decoration(decoration)?;
+    }
     validate_menu_tokens(&menu)?;
-    Ok(ThemeTokenData { fence, menu })
+    Ok(ThemeTokenData { fence, menu, decoration })
 }
 
 /// 校验字体声明并转成插件根相对路径。文件必须存在，数量、体积和扩展名都有上限。

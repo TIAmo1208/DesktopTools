@@ -899,6 +899,34 @@ fn entries_settings_supplies_page_script_without_entry()
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+/// 主题装饰参数：十类可选，颜色/枚举/区间非法或未知键都让整份主题注册失败。
+#[test]
+fn theme_decoration_is_validated()
+{
+    let directory = std::env::temp_dir().join(format!("desktop-tools-theme-decoration-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or_default()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let write = |top: &str| std::fs::write(directory.join("theme.json"), format!("{{ \"appearance\": {{}}, {top} }}")).unwrap();
+    write("\"decoration\": { \"bevel\": { \"style\": \"bevel\", \"size\": 8 }, \"typography\": { \"titleWeight\": 650 }, \"texture\": { \"kind\": \"scanlines\", \"opacity\": 40 } }");
+    let tokens = super::read_theme_tokens(&directory).expect("合法装饰应可读");
+    let decoration = tokens.decoration.expect("应解析出装饰参数");
+    assert_eq!(decoration.bevel.as_ref().and_then(|bevel| bevel.size), Some(8));
+    assert_eq!(decoration.typography.as_ref().and_then(|typography| typography.title_weight), Some(650));
+    write("\"decoration\": { \"bevel\": { \"size\": 25 } }");
+    assert!(super::read_theme_tokens(&directory).is_err(), "切角越界应失败");
+    write("\"decoration\": { \"shadow\": { \"blur\": 40 } }");
+    assert!(super::read_theme_tokens(&directory).is_err(), "阴影模糊越界应失败");
+    write("\"decoration\": { \"texture\": { \"kind\": \"dots\" } }");
+    let error = super::read_theme_tokens(&directory).expect_err("未知纹理应失败");
+    assert!(error.contains("texture.kind"), "原因应点名字段：{error}");
+    write("\"decoration\": { \"surface\": { \"fill\": \"rgb(1 2 3)\" } }");
+    assert!(super::read_theme_tokens(&directory).is_err(), "非法颜色应失败");
+    write("\"decoration\": { \"unknown\": {} }");
+    assert!(super::read_theme_tokens(&directory).is_err(), "未知装饰类应失败");
+    write("\"decoration\": { \"bevel\": { \"style\": \"bevel\", \"size\": 8, \"extra\": 1 } }");
+    assert!(super::read_theme_tokens(&directory).is_err(), "装饰类内的未知键应失败");
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
 /// 主题围栏令牌：6/8 位十六进制可读，非法颜色与未知键让主题数据失败。
 #[test]
 fn theme_fence_tokens_are_validated()
