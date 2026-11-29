@@ -31,8 +31,8 @@ pub const EXPANDED_COLUMN_WIDTH: f32 = 400.0;
 pub const SCROLLBAR_GUTTER: f32 = 16.0;
 /// 胶囊态贴边间距（刘海形态为 0）。
 pub const CAPSULE_GAP: f32 = 6.0;
-/// 常态胶囊/收起态固定高度（音乐胶囊固定件的合计高度）。
-pub const COLLAPSED_HEIGHT: f32 = 52.0;
+/// 常态胶囊/收起态固定高度：视觉规范「高 44 = 内边距 8 + 锚点圆 28 + 内边距 8」。
+pub const COLLAPSED_HEIGHT: f32 = 44.0;
 /// 悬停进入/回落的双向延迟（`docs/design/浮岛.md` §32）。
 pub const HOVER_DELAY_MS: u64 = 180;
 /// 透明边距停留判定阈值（`docs/design/浮岛.md` §41/§43：停留满 `120ms` 回落）。
@@ -1345,13 +1345,13 @@ mod tests
         }
     }
 
-    /// 三态几何：收起 52 高贴顶 6 DIP；紧凑按卡片高度排；展开覆盖整个工作区、内容列 400。
+    /// 三态几何：收起 44 高贴顶 6 DIP；紧凑按卡片高度排；展开覆盖整个工作区、内容列 400。
     #[test]
     fn three_states_follow_spec_geometry()
     {
         let work = Rect::new(0.0, 0.0, 1920.0, 1080.0);
         let collapsed = geometry(&config(), IslandState::Collapsed, work).expect("收起态");
-        assert_eq!(collapsed.window.height, 52.0);
+        assert_eq!(collapsed.window.height, 44.0);
         assert_eq!(collapsed.window.y, 6.0, "胶囊态贴边间距 6 DIP");
         assert_eq!(collapsed.window.width, 240.0, "宽度取卡片最大自然宽");
         let compact = geometry(&config(), IslandState::Compact, work).expect("紧凑态");
