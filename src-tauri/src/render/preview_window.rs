@@ -20,7 +20,7 @@ use windows::{
     Win32::{
         Foundation::{E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         System::LibraryLoader::GetModuleHandleW,
-        UI::{HiDpi::*, WindowsAndMessaging::*},
+        UI::{HiDpi::*, WindowsAndMessaging::{GetForegroundWindow, GetWindowLongPtrW, IsWindow, IsWindowVisible, GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, *}},
     },
     core::{Error, Result, w},
 };
@@ -277,6 +277,20 @@ impl PreviewWindow
         }
         cursor.x >= rect.left && cursor.x < rect.right && cursor.y >= rect.top && cursor.y < rect.bottom
     }
+    /// 诊断用：窗口句柄（十进制），以及输入穿透/不激活/可见/是否仍存在。
+    pub(super) fn diagnostics(&self) -> serde_json::Value
+    {
+        let style = unsafe { GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) } as u32;
+        serde_json::json!({
+            "hwnd": self.hwnd.0 as usize,
+            "ex_style": style,
+            "input_transparent": style & WS_EX_TRANSPARENT.0 != 0,
+            "no_activate": style & WS_EX_NOACTIVATE.0 != 0,
+            "tool_window": style & WS_EX_TOOLWINDOW.0 != 0,
+            "visible": unsafe { IsWindowVisible(self.hwnd) }.as_bool(),
+        })
+    }
+
     /// 关闭并销毁窗口。
     pub(super) fn close(self)
     {
@@ -326,17 +340,35 @@ pub fn run_preview(image: bool) -> Result<serde_json::Value>
         PreviewContent::Markdown("# 预览标题\n\n正文示例：**强调**摊平、列表与代码块。\n\n- 第一项\n- 第二项\n\n```\nlet a = 1;\n```\n\n> 引用\n\n---\n\n结尾段落。".to_string())
     };
     let pointer = (work.width / 2., work.height / 2.);
+    let foreground_before = unsafe { GetForegroundWindow() }; // 显示前的前台窗口（打开预览不得改变它）。
     let window = PreviewWindow::show(&content, work, pointer, dpi, (monitor.work_x, monitor.work_y), &palette, &devices, &mut painter)?;
+    let style = window.diagnostics();
+    std::thread::sleep(std::time::Duration::from_millis(200)); // 等显示消息处理完再看前台与可见性。
+    let foreground_after = unsafe { GetForegroundWindow() };
     let card = build_card(&content, &mut painter)?;
     let rect = card_rect(work, pointer, card.width, card.height);
     std::thread::sleep(std::time::Duration::from_secs(6));
+    let foreground_unchanged = foreground_before == foreground_after;
+    if !foreground_unchanged || style["input_transparent"] != true || style["no_activate"] != true || style["visible"] != true
+    {
+        window.close();
+        return Err(Error::new(E_FAIL, "预览窗抢焦点、非穿透、非不激活或不可见"));
+    }
+    let handle = window.diagnostics();
     let report = serde_json::json!({
         "kind": if image { "image" } else { "markdown" },
         "card": { "x": rect.x, "y": rect.y, "width": rect.width, "height": rect.height },
         "blocks": card.markdown.as_ref().map_or(0, |blocks| blocks.len()),
         "font": painter.family(),
+        "foreground_unchanged": foreground_unchanged,
+        "style": style,
     });
     window.close();
+    // 销毁后句柄必须失效（残留窗口会让下次预览叠层）。
+    if unsafe { IsWindow(Some(HWND(handle["hwnd"].as_u64().unwrap_or(0) as _))) }.as_bool()
+    {
+        return Err(Error::new(E_FAIL, "预览窗销毁后仍存在"));
+    }
     if image
     {
         if let PreviewContent::Image(path) = &content
