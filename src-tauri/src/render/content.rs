@@ -463,6 +463,13 @@ impl Content
         self.collect_layout_for(area, instance).into_iter().find(|(_, rect)| rect.contains(point.0, point.1)).map(|(index, _)| index)
     }
 
+    /// 最新一条收集项的（标题、摘要首行）：收起态标题轨道用（页面 collapsedTitle / subtitle）。
+    pub(super) fn collect_peek(&self) -> Option<(&str, &str)>
+    {
+        let row = self.collect.first()?;
+        Some((row.title.as_str(), row.summary.lines().next().unwrap_or("")))
+    }
+
     /// 第 index 条的预览内容。
     pub(super) fn collect_preview(&self, index: usize) -> Option<&CollectSource> { self.collect.get(index).map(|row| &row.source) }
 

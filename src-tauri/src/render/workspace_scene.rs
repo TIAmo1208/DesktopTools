@@ -511,7 +511,19 @@ fn component_view(p: &ApplicationPreferences, component_id: &str) -> Option<(Str
 fn shell_rects(bounds: WorkspaceRect, g: HostGeometry, appearance: Option<&TileAppearance>, collapsed: bool, closed_h: f32) -> (Rect, f32)
 {
     let r = local_rect(bounds, g, collapsed.then_some(closed_h));
-    let header = if collapsed || !appearance.is_some_and(|a| a.title_mode == TileTitleMode::Hover) { HEADER.min(r.height) } else { 0. };
+    let header = if collapsed
+    {
+        // 页面：收起时标题轨道 = 收起高度 - 4（如收集箱 56 → 52），标题与折叠摘要都画在轨道里。
+        (r.height - 4.).max(HEADER.min(r.height))
+    }
+    else if !appearance.is_some_and(|a| a.title_mode == TileTitleMode::Hover)
+    {
+        HEADER.min(r.height)
+    }
+    else
+    {
+        0.
+    };
     (r, header)
 }
 
@@ -558,7 +570,7 @@ pub(super) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
     let item_shadow = theme.item_text_shadow;
     let radius = p.corner_radius.min(8) as f32;
     let mut blocks: Vec<Block> = Vec::new();
-    let shell = |bounds: WorkspaceRect, title: &str, appearance: Option<&TileAppearance>, collapsed: bool, closed_h: f32| -> (DrawList, Rect, f32) {
+    let shell = |bounds: WorkspaceRect, title: &str, appearance: Option<&TileAppearance>, collapsed: bool, closed_h: f32, subtitle: Option<&str>| -> (DrawList, Rect, f32) {
         let (r, header) = shell_rects(bounds, g, appearance, collapsed, closed_h);
         let mut l = DrawList::new();
         l.push(DrawCommand::FillRoundRect { rect: r, radius, color: fill });
@@ -567,8 +579,25 @@ pub(super) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
         if header > 0.
         {
             let size = p.font_size as f32;
-            let y = (header - size * 1.5).max(0.) / 2.;
-            l.push(DrawCommand::Text { rect: Rect::new(r.x + 6., r.y + y, (r.width - 12.).max(0.), header - y), text: appearance.and_then(|a| a.title.as_deref()).unwrap_or(title).into(), size, weight: 600, color: text, align: TextAlign::Start, max_lines: 1 });
+            let label: String = appearance.and_then(|a| a.title.as_deref()).unwrap_or(title).into();
+            // 标题内边距 4 DIP、字重 650（页面 `.desktop-tile-header` padding: 2px 4px、h2 font-weight: 650）。
+            match subtitle
+            {
+                Some(subtitle) if collapsed =>
+                {
+                    // 收起态两行：标题 + 折叠摘要，行距 6（页面 `__text[data-has-subtitle]` 的 gap）。
+                    let line = size * 1.25;
+                    let sub_line = 12. * 1.2;
+                    let top = ((header - (line + 6. + sub_line)) / 2.).max(0.);
+                    l.push(DrawCommand::Text { rect: Rect::new(r.x + 4., r.y + top, (r.width - 8.).max(0.), line), text: label, size, weight: 650, color: text, align: TextAlign::Start, max_lines: 1 });
+                    l.push(DrawCommand::Caption { rect: Rect::new(r.x + 4., r.y + top + line + 6., (r.width - 8.).max(0.), sub_line), text: subtitle.into(), size: 12., weight: 400, color: text.with_alpha(0.78), align: TextAlign::Start });
+                }
+                _ =>
+                {
+                    let y = (header - size * 1.5).max(0.) / 2.;
+                    l.push(DrawCommand::Text { rect: Rect::new(r.x + 4., r.y + y, (r.width - 8.).max(0.), header - y), text: label, size, weight: 650, color: text, align: TextAlign::Start, max_lines: 1 });
+                }
+            }
         }
         (l, r, header)
     };
@@ -594,7 +623,7 @@ pub(super) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
         }
         let a = s.tile_appearances.get(&format!("fence:{}", f.id));
         let collapsed = a.map_or(f.collapsed, |a| a.collapsed);
-        let (mut l, r, header) = shell(f.projection_monitor_id.as_ref().and(f.projection_bounds).unwrap_or(f.bounds), &f.title, a, collapsed, HEADER);
+        let (mut l, r, header) = shell(f.projection_monitor_id.as_ref().and(f.projection_bounds).unwrap_or(f.bounds), &f.title, a, collapsed, HEADER, None);
         let mut members: Vec<(String, Rect)> = Vec::new();
         let mut content_clip = None;
         if !collapsed && r.height > header + 4.
@@ -640,7 +669,12 @@ pub(super) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
             continue;
         }
         let a = s.tile_appearances.get(&format!("component:{}", c.instance_id));
-        let (mut l, r, header) = shell(c.projection_monitor_id.as_ref().and(c.projection_bounds).unwrap_or(c.bounds), &label, a, a.is_some_and(|a| a.collapsed), if c.component_id == "official.collect-box" { 56. } else { HEADER });
+        // 收集箱收起时标题换成最新条目、下面补摘要首行（页面 collapsedTitle/subtitle 同源）。
+        let collapsed = a.is_some_and(|a| a.collapsed);
+        let peek = if collapsed && c.component_id == "official.collect-box" { content.and_then(|content| content.collect_peek()) } else { None };
+        let title_text: &str = peek.map(|(title, _)| title).unwrap_or(&label);
+        let subtitle: Option<&str> = peek.map(|(_, summary)| summary);
+        let (mut l, r, header) = shell(c.projection_monitor_id.as_ref().and(c.projection_bounds).unwrap_or(c.bounds), title_text, a, collapsed, if c.component_id == "official.collect-box" { 56. } else { HEADER }, subtitle);
         // 插件格子优先：已经渲染好的帧按内容盒平移进格子；没有帧才回落到内置内容。
         let mut actions: Vec<(String, Rect)> = Vec::new(); // 本次绘制的动作区，与帧同一次布局产出。
         let mut content_clip = None; // 有插件帧时把内容盒当可见区，命中按它裁剪。
@@ -660,7 +694,7 @@ pub(super) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
                 actions = frame.actions.iter().filter_map(|hit| intersect(Rect::new(hit.rect.x + area.x, hit.rect.y + area.y, hit.rect.width, hit.rect.height), area).map(|rect| (hit.action.clone(), rect))).collect();
             }
         }
-        else if let Some(content) = content
+        else if let Some(content) = content.filter(|_| !a.is_some_and(|a| a.collapsed))
         {
             content.draw(&mut l, &c.component_id, &c.instance_id, r, header, text);
         }
@@ -672,7 +706,7 @@ pub(super) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
         if p.folder_portal_enabled && portal.monitor_id == id
         {
             let label = Path::new(&portal.root_path).file_name().and_then(|v| v.to_str()).unwrap_or("文件夹门户");
-            let (l, r, header) = shell(portal.bounds, label, Some(&portal.appearance), portal.appearance.collapsed, HEADER);
+            let (l, r, header) = shell(portal.bounds, label, Some(&portal.appearance), portal.appearance.collapsed, HEADER, None);
             // 门户同样是 `1000 + 持久 z`、优先级 60（与组件同优先级，靠插入顺序决定先后：门户在后）。
             blocks.push(Block { id: portal.id.clone(), kind: TargetKind::Portal, rect: r, header, members: Vec::new(), actions: Vec::new(), content_clip: None, priority: 60, z: TILE_Z_BASE + portal.z_index as i32, list: l });
         }
@@ -987,6 +1021,35 @@ mod tests
         let without = draw_with_focus_and_plugins(&scene, &p, "A", g, None, None);
         assert!(!without.commands().iter().any(|command| matches!(command, DrawCommand::Caption { .. } | DrawCommand::TabularCaption { .. })), "不传内容时只画外壳");
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// 收起态收集箱：标题换成最新条目、下面画摘要首行，正文行不画（页面折叠后内容视口隐藏）。
+    #[test]
+    fn collapsed_collect_box_uses_latest_item_peek_and_hides_rows()
+    {
+        let dir = std::env::temp_dir().join(format!("desktop-tools-collapsed-peek-{}", std::process::id()));
+        let collect = dir.join("collect");
+        std::fs::create_dir_all(&collect).unwrap();
+        std::fs::write(collect.join("a.md"), "第一条标题\n\n摘要首行\n摘要第二行").unwrap();
+        let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [],
+            "components": [{ "instanceId": "c1", "componentId": "official.collect-box", "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 360, "height": 280 }, "stateVersion": 1, "state": {} }],
+            "tileAppearances": { "component:c1": { "title": null, "titleMode": "fixed", "buttonMode": "hover", "collapsed": true, "autoExpand": false } }
+        })).unwrap();
+        let p = ApplicationPreferences::default();
+        let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
+        let content = super::super::content::Content::read(&dir, &scene, &p);
+        let (title, summary) = content.collect_peek().expect("应读到最新一条");
+        let list = draw_with_content(&scene, &p, "A", g, Some(&content), None);
+        let texts: Vec<String> = list.commands().iter().filter_map(|command| match command {
+            DrawCommand::Text { text, .. } | DrawCommand::Caption { text, .. } => Some(text.clone()),
+            _ => None,
+        }).collect();
+        assert!(texts.iter().any(|text| text == title), "收起态标题应换成最新条目 {title}：{texts:?}");
+        assert!(texts.iter().any(|text| text == summary), "收起态应画摘要首行 {summary}：{texts:?}");
+        assert!(!texts.iter().any(|text| text.contains("摘要第二行")), "收起态不画正文行：{texts:?}");
+        assert!(!texts.iter().any(|text| text.contains("项")), "收起态不画列表状态栏：{texts:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// 插件格子：已渲染帧按内容盒平移进格子，优先于内置内容。
