@@ -471,10 +471,23 @@ pub fn run_live(fixture: bool) -> Result<Value>
                 shift = false;
                 focus.set(None);
                 hits = scene.hits(None);
-                if before.is_some()
+                // 失焦收掉预览与控件态，避免留下悬停/按下底色或继续拖动（拖动时鼠标已捕获，必须释放）。
+                hover.hide();
+                if let Some(state) = preview.as_mut()
                 {
-                    paint(None, probe && activated_at.is_none())?;
+                    state.hide();
                 }
+                if let (Some((instance, _)), Some(content)) = (pressed_control.take(), scene.content.as_ref())
+                {
+                    content.set_pressed(&instance, None);
+                }
+                if let (Some((instance, _)), Some(content)) = (hovered_control.take(), scene.content.as_ref())
+                {
+                    content.set_hover(&instance, None);
+                }
+                scroll_drag = None;
+                let _ = unsafe { ReleaseCapture() };
+                paint(None, probe && activated_at.is_none())?;
             }
             let name = match msg.message
             {
