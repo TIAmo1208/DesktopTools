@@ -7,7 +7,7 @@ use super::{
     painter::Painter,
     content::{CollectSource, Content},
     preview_hover::{HoverAction, HoverPreview},
-    preview_window::{PreviewContent, PreviewWindow},
+    preview_window::{PreviewContent, PreviewState},
     workspace_scene::{draw_with_focus_content_and_plugins, intersect, layout_fingerprint, read_scene, scene_hits, PluginStage},
 };
 use crate::contracts::{WorkspaceSnapshot, settings::ApplicationPreferences};
@@ -116,112 +116,20 @@ impl Scene
     }
 }
 
-/// 松开左键是否触发控件：只有按下与松开在同一实例的同一控件上才触发；翻页按钮给步长。
+/// 松开左键是否触发控件（共用实现见 `workspace_scene::release_step`）。
 fn release_step(pressed: Option<(&str, &str)>, over: Option<(&str, &str)>) -> Option<isize>
 {
-    let (pressed_instance, pressed_control) = pressed?;
-    let (over_instance, over_control) = over?;
-    if pressed_instance != over_instance || pressed_control != over_control
-    {
-        return None;
-    }
-    match over_control
-    {
-        "page-prev" => Some(-1),
-        "page-next" => Some(1),
-        _ => None, // 滚动条在按下时就开始拖动，松开不再动作。
-    }
+    super::workspace_scene::release_step(pressed, over)
 }
 
-/// 预览窗空闲存活上限：60 秒（issue #19 的 30–60 秒区间上限；可配尚未数据化）。
-const PREVIEW_IDLE: Duration = Duration::from_secs(60);
-
-/// 空闲销毁判定：距显示时刻达到上限即过期（纯函数，便于单测边界）。
-fn preview_idle_expired(shown_at: Instant, now: Instant) -> bool { now.duration_since(shown_at) >= PREVIEW_IDLE }
 
 /// 离开检测定时器的 id（200ms 轮询指针是否还在窗口内）。
 const TIMER_LEAVE: usize = 1;
 
-/// 指针落在哪个可交互控件上：收集箱滚动条滑块、天气翻页按钮（只返回可用控件）。
+/// 指针落在哪个可交互控件上（共用实现见 `workspace_scene::control_at`）。
 fn control_at(scene: &Scene, content: &Content, point: (f32, f32)) -> Option<(String, String)>
 {
-    for component in scene.s.components.iter()
-    {
-        let Some(area) = super::workspace_scene::component_content_box(&scene.s, &scene.p, &scene.id, scene.desktop, &component.instance_id)
-        else
-        {
-            continue;
-        };
-        if !area.contains(point.0, point.1)
-        {
-            continue;
-        }
-        if component.component_id == "official.collect-box"
-        {
-            if let Some((_, thumb)) = content.collect_scrollbar(area, &component.instance_id)
-            {
-                if thumb.contains(point.0, point.1)
-                {
-                    return Some((component.instance_id.clone(), "scrollbar".to_string()));
-                }
-            }
-            return None;
-        }
-        if component.component_id == "official.weather"
-        {
-            let mode = super::content::weather_mode(area.width, area.height);
-            if matches!(mode, super::content::WeatherMode::Hourly | super::content::WeatherMode::Full)
-            {
-                if let Some(step) = content.weather_hourly_button_at(&component.instance_id, area, point)
-                {
-                    let control = if step < 0 { "page-prev" } else { "page-next" };
-                    return Some((component.instance_id.clone(), control.to_string()));
-                }
-            }
-            return None;
-        }
-    }
-    None
-}
-
-/// 悬停预览的运行期状态：独立设备链，避免与主窗口的绘制器互相借用。
-struct PreviewState
-{
-    devices: Devices,
-    painter: Painter,
-    palette: crate::render_tree::TokenPalette,
-    window: Option<PreviewWindow>,
-    shown_at: Instant, // 最近一次显示时刻，用于空闲销毁。
-}
-impl PreviewState
-{
-    fn new(preferences: &ApplicationPreferences) -> Result<Self>
-    {
-        Ok(Self { devices: Devices::new()?, painter: Painter::new()?, palette: super::theme::resolve(preferences).palette, window: None, shown_at: Instant::now() })
-    }
-
-    /// 显示一张预览卡；已有预览先关，单实例。
-    fn show(&mut self, content: &PreviewContent, work: Rect, pointer: (f32, f32), dpi: DpiScale, offset_px: (i32, i32)) -> Result<()>
-    {
-        self.hide();
-        self.window = Some(PreviewWindow::show(content, work, pointer, dpi, offset_px, &self.palette, &self.devices, &mut self.painter)?);
-        self.shown_at = Instant::now();
-        Ok(())
-    }
-
-    /// 指针是否落在预览窗上（透明窗按屏幕矩形判断）。
-    fn is_over_cursor(&self) -> bool { self.window.as_ref().map(|window| window.is_over_cursor()).unwrap_or(false) }
-
-    /// 空闲是否超过预览窗存活上限。
-    fn idle_expired(&self) -> bool { self.window.is_some() && preview_idle_expired(self.shown_at, Instant::now()) }
-    /// 关闭并销毁预览窗。
-    fn hide(&mut self)
-    {
-        if let Some(window) = self.window.take()
-        {
-            window.close();
-        }
-    }
+    super::workspace_scene::control_at(&scene.s, &scene.p, &scene.id, scene.desktop, content, point)
 }
 
 /// 仅显式验收用：在 HWND 所属 GUI 线程逐个定向投递，不走系统输入流，不调用焦点状态机。
@@ -988,14 +896,6 @@ mod tests
     use super::super::input::TargetKind;
     use super::*;
     /// 松开左键只在按下与松开同一实例的同一控件上触发；翻页按钮给步长，滚动条不重复触发。
-    /// 预览空闲销毁：差 1 秒不过期，满 60 秒过期。
-    #[test]
-    fn preview_idle_expires_after_sixty_seconds()
-    {
-        let shown = Instant::now();
-        assert!(!preview_idle_expired(shown, shown + Duration::from_secs(59)));
-        assert!(preview_idle_expired(shown, shown + Duration::from_secs(60)));
-    }
 
     #[test]
     fn release_triggers_only_when_press_and_release_share_the_control()

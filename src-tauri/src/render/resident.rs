@@ -21,12 +21,14 @@ use windows::{
 };
 
 use super::{
-    content::Content,
+    content::{CollectSource, Content},
     geometry::{DpiScale, HostGeometry, PixelRect},
     host::{Devices, SurfaceHost},
     input::{FocusAction, FocusState, HitScene},
     painter::Painter,
-    workspace_scene::{config_dir, draw_with_focus_content_and_plugins, read_scene, scene_hits, PluginStage},
+    preview_hover::{HoverAction, HoverPreview},
+    preview_window::{PreviewContent, PreviewState},
+    workspace_scene::{component_content_box, config_dir, draw_with_focus_content_and_plugins, read_scene, scene_hits, PluginStage},
 };
 
 /// 一轮循环最长等待时间：既保证时钟按秒刷新，也让指针移动及时响应。
@@ -48,6 +50,10 @@ struct Resident
     focus_changes: u64,
     hover_changes: u64,
     hovered: Option<String>,
+    hover: HoverPreview,      // 悬停计时（500ms 后显示预览）。
+    preview: Option<PreviewState>, // 预览窗（懒创建）。
+    work_dip: super::draw::Rect,   // 工作区 DIP，用于预览定位。
+    work_offset: (i32, i32),       // 工作区屏幕原点，预览窗定位用。
 }
 
 thread_local! {
@@ -103,6 +109,26 @@ fn resident_limit() -> Option<Duration>
         .map(Duration::from_millis)
 }
 
+/// 指针落在哪个收集箱条目上：返回行号（预览按行号取内容，与绘制同一份布局）。
+fn collect_row_under(runtime: &Resident, point: (f32, f32)) -> Option<usize>
+{
+    let hit = runtime.hits.hit(point.0, point.1)?;
+    let component = runtime.s.components.iter().find(|component| component.instance_id == hit.id && component.component_id == "official.collect-box")?;
+    let area = component_content_box(&runtime.s, &runtime.p, &runtime.monitor, runtime.desktop, &component.instance_id)?;
+    let (list, _, _) = super::content::collect_bands(area);
+    runtime.content.as_ref()?.collect_row_at(list, &component.instance_id, point)
+}
+
+/// 收集箱某一行的预览内容：Markdown 原文或图片路径。
+fn content_preview(runtime: &Resident, index: usize) -> Option<PreviewContent>
+{
+    match runtime.content.as_ref()?.collect_preview(index)?
+    {
+        CollectSource::Markdown(text) => Some(PreviewContent::Markdown(text.clone())),
+        CollectSource::Image(path) => Some(PreviewContent::Image(path.clone())),
+    }
+}
+
 /// 客户端坐标 → 工作区 DIP（窗口铺满工作区，客户区原点就是工作区左上角）。
 fn client_dip(lp: isize, dpi: DpiScale) -> (f32, f32)
 {
@@ -153,7 +179,8 @@ pub fn run_resident() -> Result<serde_json::Value>
         )
     }?;
     let mut host = SurfaceHost::attach(hwnd, desktop, &devices.composition)?;
-    let mut runtime = Resident { hwnd, s, p, monitor: m.id.clone(), desktop, content, plugins, focus: FocusState::default(), hits, paints: 0, focus_changes: 0, hover_changes: 0, hovered: None };
+    let (work_width_dip, work_height_dip) = desktop.dip_size();
+    let mut runtime = Resident { hwnd, s, p, monitor: m.id.clone(), desktop, content, plugins, focus: FocusState::default(), hits, paints: 0, focus_changes: 0, hover_changes: 0, hovered: None, hover: HoverPreview::new(), preview: None, work_dip: super::draw::Rect::new(0., 0., work_width_dip, work_height_dip), work_offset: (work.left, work.top) };
     let start = Instant::now();
     let limit = resident_limit();
     let mut last_clock = Instant::now();
@@ -186,9 +213,47 @@ pub fn run_resident() -> Result<serde_json::Value>
                         runtime.hovered = hovered;
                         runtime.hover_changes += 1;
                     }
+                    // 收集箱行预览：指针停在同一行满 500ms 后显示，移开收起。
+                    let row = collect_row_under(&runtime, (x, y));
+                    let target = row.map(|index| format!("collect:{index}"));
+                    match runtime.hover.update(target.as_deref(), start.elapsed().as_millis() as u64)
+                    {
+                        HoverAction::Show =>
+                        {
+                            if let Some(card) = row.and_then(|index| content_preview(&runtime, index))
+                            {
+                                if runtime.preview.is_none()
+                                {
+                                    runtime.preview = PreviewState::new(&runtime.p).ok();
+                                }
+                                if let Some(state) = runtime.preview.as_mut()
+                                {
+                                    let _ = state.show(&card, runtime.work_dip, (x, y), dpi, runtime.work_offset);
+                                }
+                            }
+                        }
+                        HoverAction::Hide =>
+                        {
+                            // 指针停在预览窗上不算离开（透明窗按屏幕矩形判断）。
+                            if !runtime.preview.as_ref().is_some_and(|state| state.is_over_cursor())
+                            {
+                                if let Some(state) = runtime.preview.as_mut()
+                                {
+                                    state.hide();
+                                }
+                            }
+                        }
+                        HoverAction::Keep => {}
+                    }
                 }
                 WM_LBUTTONDOWN =>
                 {
+                    // 单击任意位置收起预览与悬停计时（与页面「点击关闭预览」一致）。
+                    runtime.hover.hide();
+                    if let Some(state) = runtime.preview.as_mut()
+                    {
+                        state.hide();
+                    }
                     let (x, y) = client_dip(lp, dpi);
                     let hit = runtime.hits.hit(x, y);
                     if runtime.focus.apply(FocusAction::Click, &runtime.hits, hit.as_ref()).is_some()
@@ -218,6 +283,14 @@ pub fn run_resident() -> Result<serde_json::Value>
                     }
                 }
                 _ => {}
+            }
+        }
+        // 预览窗空闲超过 60 秒即销毁（与诊断路径同一判定）。
+        if runtime.preview.as_ref().is_some_and(PreviewState::idle_expired)
+        {
+            if let Some(state) = runtime.preview.as_mut()
+            {
+                state.hide();
             }
         }
         // 时钟按秒刷新：文字变化才重绘，避免每秒空转全量绘制。

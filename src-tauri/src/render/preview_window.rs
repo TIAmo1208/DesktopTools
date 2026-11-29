@@ -8,6 +8,9 @@
 //! 诊断：`--native-surface-preview`（Markdown）与 `--native-surface-preview-image`（图片）。
 
 use std::sync::Arc;
+use std::time::Instant;
+
+use crate::contracts::settings::ApplicationPreferences;
 
 use super::draw::{Color, DrawCommand, DrawList, Rect, TextAlign, fit_center};
 use super::geometry::{DpiScale, HostGeometry, PixelRect};
@@ -380,10 +383,65 @@ pub fn run_preview(image: bool) -> Result<serde_json::Value>
     Ok(report)
 }
 
+/// 预览窗空闲存活上限：60 秒（issue #19 的 30–60 秒区间上限；可配尚未数据化）。
+pub(super) const PREVIEW_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// 空闲销毁判定：距显示时刻达到上限即过期（纯函数，便于单测边界）。
+pub(super) fn preview_idle_expired(shown_at: Instant, now: Instant) -> bool { now.duration_since(shown_at) >= PREVIEW_IDLE }
+
+/// 悬停预览的运行期状态：独立设备链，避免与主窗口的绘制器互相借用。
+pub(super) struct PreviewState
+{
+    devices: Devices,
+    painter: Painter,
+    palette: crate::render_tree::TokenPalette,
+    window: Option<PreviewWindow>,
+    shown_at: Instant, // 最近一次显示时刻，用于空闲销毁。
+}
+impl PreviewState
+{
+    pub(super) fn new(preferences: &ApplicationPreferences) -> Result<Self>
+    {
+        Ok(Self { devices: Devices::new()?, painter: Painter::new()?, palette: super::theme::resolve(preferences).palette, window: None, shown_at: Instant::now() })
+    }
+
+    /// 显示一张预览卡；已有预览先关，单实例。
+    pub(super) fn show(&mut self, content: &PreviewContent, work: Rect, pointer: (f32, f32), dpi: DpiScale, offset_px: (i32, i32)) -> Result<()>
+    {
+        self.hide();
+        self.window = Some(PreviewWindow::show(content, work, pointer, dpi, offset_px, &self.palette, &self.devices, &mut self.painter)?);
+        self.shown_at = Instant::now();
+        Ok(())
+    }
+
+    /// 指针是否落在预览窗上（透明窗按屏幕矩形判断）。
+    pub(super) fn is_over_cursor(&self) -> bool { self.window.as_ref().map(|window| window.is_over_cursor()).unwrap_or(false) }
+
+    /// 空闲是否超过预览窗存活上限。
+    pub(super) fn idle_expired(&self) -> bool { self.window.is_some() && preview_idle_expired(self.shown_at, Instant::now()) }
+    /// 关闭并销毁预览窗。
+    pub(super) fn hide(&mut self)
+    {
+        if let Some(window) = self.window.take()
+        {
+            window.close();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests
 {
     use super::*;
+
+    /// 预览空闲销毁：差 1 秒不过期，满 60 秒过期。
+    #[test]
+    fn preview_idle_expires_after_sixty_seconds()
+    {
+        let shown = Instant::now();
+        assert!(!preview_idle_expired(shown, shown + std::time::Duration::from_secs(59)));
+        assert!(preview_idle_expired(shown, shown + std::time::Duration::from_secs(60)));
+    }
 
     /// 浮层默认贴指针右下；右侧/下方越界翻到另一侧，再钳回工作区。
     #[test]

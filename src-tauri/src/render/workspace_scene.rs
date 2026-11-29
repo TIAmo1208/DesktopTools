@@ -857,6 +857,62 @@ fn append_overlay(list: &mut DrawList, p: &ApplicationPreferences, g: HostGeomet
     }
 }
 
+/// 指针落在哪个可交互控件上：收集箱滚动条滑块、天气翻页按钮（只返回可用控件）。
+/// 诊断与常驻运行器共用；命中几何与绘制都从同一个内容盒算出。
+pub(super) fn control_at(s: &WorkspaceSnapshot, p: &ApplicationPreferences, monitor: &str, desktop: HostGeometry, content: &super::content::Content, point: (f32, f32)) -> Option<(String, String)>
+{
+    for component in s.components.iter()
+    {
+        let Some(area) = component_content_box(s, p, monitor, desktop, &component.instance_id)
+        else
+        {
+            continue;
+        };
+        if !area.contains(point.0, point.1)
+        {
+            continue;
+        }
+        if component.component_id == "official.collect-box"
+        {
+            if let Some((_, thumb)) = content.collect_scrollbar(area, &component.instance_id)
+                && thumb.contains(point.0, point.1)
+            {
+                return Some((component.instance_id.clone(), "scrollbar".to_string()));
+            }
+            return None;
+        }
+        if component.component_id == "official.weather"
+        {
+            let mode = super::content::weather_mode(area.width, area.height);
+            if matches!(mode, super::content::WeatherMode::Hourly | super::content::WeatherMode::Full)
+                && let Some(step) = content.weather_hourly_button_at(&component.instance_id, area, point)
+            {
+                let control = if step < 0 { "page-prev" } else { "page-next" };
+                return Some((component.instance_id.clone(), control.to_string()));
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// 松开左键是否触发控件：只有按下与松开在同一实例的同一控件上才触发；翻页按钮给步长。
+pub(super) fn release_step(pressed: Option<(&str, &str)>, over: Option<(&str, &str)>) -> Option<isize>
+{
+    let (pressed_instance, pressed_control) = pressed?;
+    let (over_instance, over_control) = over?;
+    if pressed_instance != over_instance || pressed_control != over_control
+    {
+        return None;
+    }
+    match over_control
+    {
+        "page-prev" => Some(-1),
+        "page-next" => Some(1),
+        _ => None, // 滚动条在按下时就开始拖动，松开不再动作。
+    }
+}
+
 /// 把块的指令按顺序拼起来。
 fn join(blocks: Vec<Block>) -> DrawList
 {
