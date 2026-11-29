@@ -27,7 +27,7 @@ use super::{
     content::{CollectSource, Content, WeatherMode, collect_bands, collect_scroll_from_pointer, weather_mode},
     geometry::{DpiScale, HostGeometry, PixelRect},
     host::{Devices, SurfaceHost},
-    input::{FocusAction, FocusState, HitRegion, HitScene},
+    input::{FocusAction, FocusState, Hit, HitRegion, HitScene, TargetKind},
     painter::Painter,
     preview_hover::{HoverAction, HoverPreview},
     preview_window::{PreviewContent, PreviewState},
@@ -60,6 +60,7 @@ struct Resident
     hovered_control: Option<(String, String)>, // 悬停控件：实例 + 控件 id。
     pressed_control: Option<(String, String)>, // 按下控件：松开触发翻页。
     scroll_drag: Option<(String, f32)>,        // 滚动条拖动：实例 + 抓取偏移。
+    opened: u64,                    // 双击/回车打开过的项目数（诊断统计）。
 }
 
 thread_local! {
@@ -79,7 +80,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             LRESULT(0)
         }
-        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_KEYDOWN | WM_KILLFOCUS =>
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_KEYDOWN | WM_KILLFOCUS =>
         {
             QUEUE.with_borrow_mut(|queue| {
                 if queue.len() < 4096
@@ -142,6 +143,17 @@ fn collect_row_under(runtime: &Resident, point: (f32, f32)) -> Option<usize>
     runtime.content.as_ref()?.collect_row_at(list, &component.instance_id, point)
 }
 
+/// 打开目标：桌面项目本体或围栏成员（成员 id 就是稳定引用）；其它命中不开。
+fn open_reference(hit: &Hit) -> Option<&str>
+{
+    match (&hit.kind, &hit.region)
+    {
+        (TargetKind::Item, _) => Some(hit.id.as_str()),
+        (_, HitRegion::Member(member)) => Some(member.as_str()),
+        _ => None,
+    }
+}
+
 /// 重算命中场景：焦点与插件帧变化后调用，绘制与命中继续同源。
 fn refresh_hits(runtime: &mut Resident)
 {
@@ -191,7 +203,8 @@ pub fn run_resident() -> Result<serde_json::Value>
     }
     let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }?.0);
     let class = w!("DesktopToolsNativeResident");
-    let wc = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, hInstance: instance, lpszClassName: class, lpfnWndProc: Some(proc), hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }?, ..Default::default() };
+    // CS_DBLCLKS：系统才会为同一位置的两连击投递 WM_LBUTTONDBLCLK。
+    let wc = WNDCLASSEXW { style: CS_DBLCLKS, cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, hInstance: instance, lpszClassName: class, lpfnWndProc: Some(proc), hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }?, ..Default::default() };
     if unsafe { RegisterClassExW(&wc) } == 0
     {
         return Err(Error::from_win32());
@@ -216,7 +229,7 @@ pub fn run_resident() -> Result<serde_json::Value>
     }?;
     let mut host = SurfaceHost::attach(hwnd, desktop, &devices.composition)?;
     let (work_width_dip, work_height_dip) = desktop.dip_size();
-    let mut runtime = Resident { hwnd, s, p, monitor: m.id.clone(), desktop, content, plugins, focus: FocusState::default(), hits, paints: 0, focus_changes: 0, hover_changes: 0, hovered: None, hover: HoverPreview::new(), preview: None, work_dip: super::draw::Rect::new(0., 0., work_width_dip, work_height_dip), work_offset: (work.left, work.top), hovered_control: None, pressed_control: None, scroll_drag: None };
+    let mut runtime = Resident { hwnd, s, p, monitor: m.id.clone(), desktop, content, plugins, focus: FocusState::default(), hits, paints: 0, focus_changes: 0, hover_changes: 0, hovered: None, hover: HoverPreview::new(), preview: None, work_dip: super::draw::Rect::new(0., 0., work_width_dip, work_height_dip), work_offset: (work.left, work.top), hovered_control: None, pressed_control: None, scroll_drag: None, opened: 0 };
     let start = Instant::now();
     let limit = resident_limit();
     let mut last_clock = Instant::now();
@@ -449,6 +462,20 @@ pub fn run_resident() -> Result<serde_json::Value>
                     refresh_hits(&mut runtime);
                     dirty = true;
                 }
+                WM_LBUTTONDBLCLK =>
+                {
+                    // 双击桌面项目/围栏成员：走与页面一致的 Shell 默认动词打开；失败只记日志，不退出常驻。
+                    let (x, y) = client_dip(lp, dpi);
+                    if let Some(hit) = runtime.hits.hit(x, y)
+                        && let Some(reference) = open_reference(&hit)
+                    {
+                        match crate::platform::windows::open_desktop_items(&[reference.to_string()])
+                        {
+                            Ok(()) => runtime.opened += 1,
+                            Err(error) => crate::log_warn!("原生常驻：打开项目失败，引用={reference}，原因={error}"),
+                        }
+                    }
+                }
                 WM_KEYDOWN =>
                 {
                     let action = match wp as u16
@@ -460,6 +487,19 @@ pub fn run_resident() -> Result<serde_json::Value>
                         0x28 => Some(FocusAction::Down),
                         _ => None,
                     };
+                    if wp as u16 == 0x0D
+                    {
+                        // 回车：焦点是桌面项目时打开它（焦点在围栏上不猜成员）。
+                        if let Some(id) = runtime.focus.focused_id().map(str::to_string)
+                            && let Some(entry) = runtime.hits.entries().into_iter().find(|entry| entry.id == id && entry.kind == TargetKind::Item)
+                        {
+                            match crate::platform::windows::open_desktop_items(&[entry.id.clone()])
+                            {
+                                Ok(()) => runtime.opened += 1,
+                                Err(error) => crate::log_warn!("原生常驻：回车打开失败，引用={}，原因={error}", entry.id),
+                            }
+                        }
+                    }
                     if let Some(action) = action
                         && runtime.focus.apply(action, &runtime.hits, None).is_some()
                     {
@@ -541,6 +581,7 @@ pub fn run_resident() -> Result<serde_json::Value>
         "paints": runtime.paints,
         "focus_changes": runtime.focus_changes,
         "hover_changes": runtime.hover_changes,
+        "opened": runtime.opened,
         "focused": runtime.focus.focused_id(),
     }))
 }
@@ -562,6 +603,17 @@ mod tests
         assert_eq!(resident_limit(), None);
         unsafe { std::env::remove_var("DESKTOP_NATIVE_RESIDENT_MS") };
         assert_eq!(resident_limit(), None);
+    }
+
+    /// 双击/回车只打开桌面项目本体或围栏成员，标题轨道与内容区不猜目标。
+    #[test]
+    fn open_reference_targets_items_and_members_only()
+    {
+        let hit = |kind, region| Hit { id: "pidl:abc".into(), kind, region, entry: 0 };
+        assert_eq!(open_reference(&hit(TargetKind::Item, HitRegion::Content)), Some("pidl:abc"));
+        assert_eq!(open_reference(&hit(TargetKind::Fence, HitRegion::Member("pidl:member".into()))), Some("pidl:member"));
+        assert_eq!(open_reference(&hit(TargetKind::Fence, HitRegion::Header)), None, "标题轨道不开项目");
+        assert_eq!(open_reference(&hit(TargetKind::Component, HitRegion::Content)), None, "格子内容不开项目");
     }
 
     /// 客户端坐标换算按 DPI 缩放到 DIP。
