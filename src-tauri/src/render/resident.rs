@@ -12,19 +12,22 @@ use crate::contracts::settings::ApplicationPreferences;
 use crate::contracts::WorkspaceSnapshot;
 use windows::{
     Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
-        Graphics::Gdi::ValidateRect,
+        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
+        Graphics::Gdi::{ScreenToClient, ValidateRect},
         System::LibraryLoader::GetModuleHandleW,
-        UI::WindowsAndMessaging::*,
+        UI::{
+            Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
+            WindowsAndMessaging::*,
+        },
     },
     core::{Error, Result, w},
 };
 
 use super::{
-    content::{CollectSource, Content},
+    content::{CollectSource, Content, WeatherMode, collect_bands, collect_scroll_from_pointer, weather_mode},
     geometry::{DpiScale, HostGeometry, PixelRect},
     host::{Devices, SurfaceHost},
-    input::{FocusAction, FocusState, HitScene},
+    input::{FocusAction, FocusState, HitRegion, HitScene},
     painter::Painter,
     preview_hover::{HoverAction, HoverPreview},
     preview_window::{PreviewContent, PreviewState},
@@ -54,6 +57,9 @@ struct Resident
     preview: Option<PreviewState>, // 预览窗（懒创建）。
     work_dip: super::draw::Rect,   // 工作区 DIP，用于预览定位。
     work_offset: (i32, i32),       // 工作区屏幕原点，预览窗定位用。
+    hovered_control: Option<(String, String)>, // 悬停控件：实例 + 控件 id。
+    pressed_control: Option<(String, String)>, // 按下控件：松开触发翻页。
+    scroll_drag: Option<(String, f32)>,        // 滚动条拖动：实例 + 抓取偏移。
 }
 
 thread_local! {
@@ -73,12 +79,29 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             LRESULT(0)
         }
-        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_KEYDOWN | WM_MOUSEWHEEL =>
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_KEYDOWN | WM_KILLFOCUS =>
         {
             QUEUE.with_borrow_mut(|queue| {
                 if queue.len() < 4096
                 {
                     queue.push_back((msg, wp.0, lp.0));
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL =>
+        {
+            // 滚轮消息的坐标是屏幕坐标：统一换成客户端，循环里与其它输入同一套换算。
+            let mut point = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
+            if !unsafe { ScreenToClient(hwnd, &mut point) }.as_bool()
+            {
+                return LRESULT(0);
+            }
+            let client = ((point.x as isize) & 0xFFFF) | (((point.y as isize) & 0xFFFF) << 16);
+            QUEUE.with_borrow_mut(|queue| {
+                if queue.len() < 4096
+                {
+                    queue.push_back((msg, wp.0, client));
                 }
             });
             LRESULT(0)
@@ -117,6 +140,19 @@ fn collect_row_under(runtime: &Resident, point: (f32, f32)) -> Option<usize>
     let area = component_content_box(&runtime.s, &runtime.p, &runtime.monitor, runtime.desktop, &component.instance_id)?;
     let (list, _, _) = super::content::collect_bands(area);
     runtime.content.as_ref()?.collect_row_at(list, &component.instance_id, point)
+}
+
+/// 重算命中场景：焦点与插件帧变化后调用，绘制与命中继续同源。
+fn refresh_hits(runtime: &mut Resident)
+{
+    runtime.hits = HitScene::new(scene_hits(&runtime.s, &runtime.p, &runtime.monitor, runtime.desktop, runtime.focus.focused_id(), runtime.plugins.borrow().frames_for(&runtime.monitor)), runtime.focus.focused_id());
+}
+
+/// 指针下的可交互控件（实例 + 控件 id）。
+fn control_under(runtime: &Resident, point: (f32, f32)) -> Option<(String, String)>
+{
+    let content = runtime.content.as_ref()?;
+    super::workspace_scene::control_at(&runtime.s, &runtime.p, &runtime.monitor, runtime.desktop, content, point)
 }
 
 /// 收集箱某一行的预览内容：Markdown 原文或图片路径。
@@ -180,7 +216,7 @@ pub fn run_resident() -> Result<serde_json::Value>
     }?;
     let mut host = SurfaceHost::attach(hwnd, desktop, &devices.composition)?;
     let (work_width_dip, work_height_dip) = desktop.dip_size();
-    let mut runtime = Resident { hwnd, s, p, monitor: m.id.clone(), desktop, content, plugins, focus: FocusState::default(), hits, paints: 0, focus_changes: 0, hover_changes: 0, hovered: None, hover: HoverPreview::new(), preview: None, work_dip: super::draw::Rect::new(0., 0., work_width_dip, work_height_dip), work_offset: (work.left, work.top) };
+    let mut runtime = Resident { hwnd, s, p, monitor: m.id.clone(), desktop, content, plugins, focus: FocusState::default(), hits, paints: 0, focus_changes: 0, hover_changes: 0, hovered: None, hover: HoverPreview::new(), preview: None, work_dip: super::draw::Rect::new(0., 0., work_width_dip, work_height_dip), work_offset: (work.left, work.top), hovered_control: None, pressed_control: None, scroll_drag: None };
     let start = Instant::now();
     let limit = resident_limit();
     let mut last_clock = Instant::now();
@@ -245,6 +281,35 @@ pub fn run_resident() -> Result<serde_json::Value>
                         }
                         HoverAction::Keep => {}
                     }
+                    // 控件悬停（滚动条、天气翻页）：只改内容态，不动几何。
+                    if runtime.scroll_drag.is_none()
+                    {
+                        let next = control_under(&runtime, (x, y));
+                        if next != runtime.hovered_control
+                        {
+                            if let (Some((instance, _)), Some(content)) = (runtime.hovered_control.take(), runtime.content.as_ref())
+                            {
+                                content.set_hover(&instance, None);
+                            }
+                            if let (Some((instance, control)), Some(content)) = (next.as_ref(), runtime.content.as_ref())
+                            {
+                                content.set_hover(instance, Some(control));
+                            }
+                            runtime.hovered_control = next;
+                            dirty = true;
+                        }
+                    }
+                    // 滚动条拖动：左键仍按下时按指针位置换算滚动偏移。
+                    if let (Some((instance, grab)), Some(content)) = (runtime.scroll_drag.clone(), runtime.content.as_ref())
+                        && wp & 0x0001 != 0
+                        && let Some(component) = runtime.s.components.iter().find(|component| component.instance_id == instance)
+                        && let Some(area) = component_content_box(&runtime.s, &runtime.p, &runtime.monitor, runtime.desktop, &component.instance_id)
+                    {
+                        let list = collect_bands(area).0;
+                        let max = content.collect_scroll_max(list);
+                        content.set_collect_scroll(&instance, collect_scroll_from_pointer(list, max, y, grab));
+                        dirty = true;
+                    }
                 }
                 WM_LBUTTONDOWN =>
                 {
@@ -259,9 +324,130 @@ pub fn run_resident() -> Result<serde_json::Value>
                     if runtime.focus.apply(FocusAction::Click, &runtime.hits, hit.as_ref()).is_some()
                     {
                         runtime.focus_changes += 1;
-                        runtime.hits = HitScene::new(scene_hits(&runtime.s, &runtime.p, &runtime.monitor, runtime.desktop, runtime.focus.focused_id(), runtime.plugins.borrow().frames_for(&runtime.monitor)), runtime.focus.focused_id());
+                        refresh_hits(&mut runtime);
                         dirty = true;
                     }
+                    // 控件按下底色与滚动条抓取。
+                    if let Some((instance, control)) = control_under(&runtime, (x, y))
+                    {
+                        if let Some(content) = runtime.content.as_ref()
+                        {
+                            content.set_pressed(&instance, Some(&control));
+                        }
+                        runtime.pressed_control = Some((instance.clone(), control.clone()));
+                        if control == "scrollbar"
+                            && let Some(component) = runtime.s.components.iter().find(|component| component.instance_id == instance)
+                            && let Some(area) = component_content_box(&runtime.s, &runtime.p, &runtime.monitor, runtime.desktop, &component.instance_id)
+                            && let (Some(content), Some((track, thumb))) = (runtime.content.as_ref(), runtime.content.as_ref().and_then(|content| content.collect_scrollbar(collect_bands(area).0, &instance)))
+                        {
+                            let list = collect_bands(area).0;
+                            if thumb.contains(x, y)
+                            {
+                                runtime.scroll_drag = Some((instance.clone(), y - thumb.y));
+                            }
+                            else if track.contains(x, y)
+                            {
+                                let grab = thumb.height / 2.;
+                                let max = content.collect_scroll_max(list);
+                                content.set_collect_scroll(&instance, collect_scroll_from_pointer(list, max, y, grab));
+                                runtime.scroll_drag = Some((instance.clone(), grab));
+                            }
+                            let _ = unsafe { SetCapture(runtime.hwnd) };
+                        }
+                        dirty = true;
+                    }
+                    // 插件声明的动作区：点击即回传动作，宿主用同一实例重渲染出新帧。
+                    if let Some(entry) = hit.as_ref()
+                        && let HitRegion::Action(declared) = &entry.region
+                        && runtime.plugins.borrow_mut().dispatch_persist(&entry.id, declared)
+                    {
+                        refresh_hits(&mut runtime);
+                        dirty = true;
+                    }
+                }
+                WM_LBUTTONUP =>
+                {
+                    let (x, y) = client_dip(lp, dpi);
+                    // 天气翻页与滚动条：按下与松开在同一控件才生效（翻页），滚动条按下即开始拖动。
+                    if let (Some(content), Some((pressed_instance, pressed_control))) = (runtime.content.as_ref(), runtime.pressed_control.clone())
+                    {
+                        let over = control_under(&runtime, (x, y));
+                        let step = super::workspace_scene::release_step(Some((pressed_instance.as_str(), pressed_control.as_str())), over.as_ref().map(|(instance, control)| (instance.as_str(), control.as_str())));
+                        if let Some(step) = step
+                            && let Some(component) = runtime.s.components.iter().find(|component| component.instance_id == pressed_instance)
+                            && let Some(area) = component_content_box(&runtime.s, &runtime.p, &runtime.monitor, runtime.desktop, &component.instance_id)
+                        {
+                            content.step_weather_page(&pressed_instance, area.width, step);
+                            refresh_hits(&mut runtime);
+                            dirty = true;
+                        }
+                    }
+                    runtime.scroll_drag = None;
+                    if let (Some((instance, _)), Some(content)) = (runtime.pressed_control.take(), runtime.content.as_ref())
+                    {
+                        content.set_pressed(&instance, None);
+                        dirty = true;
+                    }
+                    let _ = unsafe { ReleaseCapture() };
+                }
+                WM_MOUSEWHEEL =>
+                {
+                    let (x, y) = client_dip(lp, dpi);
+                    let delta = (wp >> 16) as i16;
+                    if let Some(content) = runtime.content.as_ref()
+                    {
+                        for component in runtime.s.components.iter()
+                        {
+                            let Some(area) = component_content_box(&runtime.s, &runtime.p, &runtime.monitor, runtime.desktop, &component.instance_id)
+                            else
+                            {
+                                continue;
+                            };
+                            if !area.contains(x, y)
+                            {
+                                continue;
+                            }
+                            if component.component_id == "official.collect-box"
+                            {
+                                let list = collect_bands(area).0; // 只滚列表区。
+                                let step = delta as f32 / 120.0 * 48.0; // 每格 48 DIP。
+                                let max = content.collect_scroll_max(list);
+                                let next = (content.collect_scroll(&component.instance_id) - step).clamp(0., max);
+                                content.set_collect_scroll(&component.instance_id, next);
+                                dirty = true;
+                                break;
+                            }
+                            if component.component_id == "official.weather"
+                                && matches!(weather_mode(area.width, area.height), WeatherMode::Hourly | WeatherMode::Full)
+                            {
+                                content.step_weather_page(&component.instance_id, area.width, if delta < 0 { 1 } else { -1 });
+                                dirty = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                WM_KILLFOCUS =>
+                {
+                    // 失活：清焦点、悬停/按下底色、预览与拖动捕获，不留悬停态。
+                    runtime.focus.set(None);
+                    if let (Some((instance, _)), Some(content)) = (runtime.hovered_control.take(), runtime.content.as_ref())
+                    {
+                        content.set_hover(&instance, None);
+                    }
+                    if let (Some((instance, _)), Some(content)) = (runtime.pressed_control.take(), runtime.content.as_ref())
+                    {
+                        content.set_pressed(&instance, None);
+                    }
+                    runtime.scroll_drag = None;
+                    runtime.hover.hide();
+                    if let Some(state) = runtime.preview.as_mut()
+                    {
+                        state.hide();
+                    }
+                    let _ = unsafe { ReleaseCapture() };
+                    refresh_hits(&mut runtime);
+                    dirty = true;
                 }
                 WM_KEYDOWN =>
                 {
@@ -278,7 +464,7 @@ pub fn run_resident() -> Result<serde_json::Value>
                         && runtime.focus.apply(action, &runtime.hits, None).is_some()
                     {
                         runtime.focus_changes += 1;
-                        runtime.hits = HitScene::new(scene_hits(&runtime.s, &runtime.p, &runtime.monitor, runtime.desktop, runtime.focus.focused_id(), runtime.plugins.borrow().frames_for(&runtime.monitor)), runtime.focus.focused_id());
+                        refresh_hits(&mut runtime);
                         dirty = true;
                     }
                 }
