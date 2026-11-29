@@ -907,13 +907,16 @@ fn theme_fence_tokens_are_validated()
     std::fs::create_dir_all(&directory).unwrap();
     let write = |top: &str| std::fs::write(directory.join("theme.json"), format!("{{ \"appearance\": {{}}, {top} }}")).unwrap();
     write("\"fenceTokens\": { \"light\": { \"border\": \"#11223344\", \"itemTextShadow\": \"none\" }, \"dark\": { \"surface\": \"#05070d94\" } }");
-    let tokens = super::read_theme_fence_tokens(&directory).expect("合法令牌应可读");
-    assert_eq!(tokens.light.expect("应有浅色").border.as_deref(), Some("#11223344"));
-    assert_eq!(tokens.dark.expect("应有深色").surface.as_deref(), Some("#05070d94"));
+    let tokens = super::read_theme_tokens(&directory).expect("合法令牌应可读");
+    assert!(tokens.menu.light.is_none() && tokens.menu.dark.is_none(), "没有菜单令牌时为空");
+    assert_eq!(tokens.fence.light.expect("应有浅色").border.as_deref(), Some("#11223344"));
+    assert_eq!(tokens.fence.dark.expect("应有深色").surface.as_deref(), Some("#05070d94"));
     write("\"fenceTokens\": { \"light\": { \"border\": \"rgb(1 2 3)\" } }");
-    let error = super::read_theme_fence_tokens(&directory).expect_err("非法颜色应失败");
+    let error = super::read_theme_tokens(&directory).expect_err("非法颜色应失败");
     assert!(error.contains("围栏令牌"), "原因应点名令牌：{error}");
     write("\"fenceTokens\": { \"light\": { \"glow\": \"#112233\" } }");
-    assert!(super::read_theme_fence_tokens(&directory).is_err(), "未知键应失败");
+    assert!(super::read_theme_tokens(&directory).is_err(), "未知键应失败");
+    write("\"menuTokens\": { \"dark\": { \"hover\": \"rgb(1 2 3)\" } }");
+    assert!(super::read_theme_tokens(&directory).is_err(), "菜单令牌非法颜色应失败");
     std::fs::remove_dir_all(directory).unwrap();
 }

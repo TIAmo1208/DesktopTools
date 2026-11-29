@@ -19,5 +19,19 @@
             "text": "#f3ecdfff",
             "itemTextShadow": "default"
         }
+    },
+    "menuTokens": {
+        "light": {
+            "border": "#3f5a463d",
+            "surface": "#ecf4edf5",
+            "text": "#1d2a22ff",
+            "hover": "#3f5a461a"
+        },
+        "dark": {
+            "border": "#96a89a66",
+            "surface": "#1c2820f5",
+            "text": "#e7f0e6ff",
+            "hover": "#4e6e56b8"
+        }
     }
 }

@@ -20,6 +20,20 @@
             "itemTextShadow": "default"
         }
     },
+    "menuTokens": {
+        "light": {
+            "border": "#0b12202e",
+            "surface": "#fffffff5",
+            "text": "#0b1220ff",
+            "hover": "#0b122014"
+        },
+        "dark": {
+            "border": "#00f0ff42",
+            "surface": "#0d1322f5",
+            "text": "#e8f1ffff",
+            "hover": "#00f0ff24"
+        }
+    },
     "notification": {
         "surface": "#0d1322",
         "border": "#1f2c47",

@@ -175,6 +175,26 @@ pub struct FenceTokens
     pub item_text_shadow: Option<FenceItemTextShadow>, // `--fence-item-text-shadow` 的开关形态。
 }
 
+
+/// 主题声明的自绘菜单令牌覆盖（浅/深各一套）；缺省字段沿用内置值。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThemeMenuTokens
+{
+    pub light: Option<MenuTokens>, // 浅色模式覆盖。
+    pub dark: Option<MenuTokens>,  // 深色模式覆盖。
+}
+
+/// 一套菜单令牌：只有配色项；菜单内距、行高与阴影由组件与窗口自身持有。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MenuTokens
+{
+    pub border: Option<String>,  // `--menu-border`
+    pub surface: Option<String>, // `--menu-surface`
+    pub text: Option<String>,    // `--menu-text`
+    pub hover: Option<String>,   // `--menu-hover`，行悬停/高亮底色。
+}
 /// 桌面项目名称阴影：`none` 或内置默认阴影（不能自定义阴影参数）。
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]

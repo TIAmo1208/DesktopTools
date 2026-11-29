@@ -838,6 +838,8 @@ fn read_theme_data(folder: &std::path::Path, folder_name: &str) -> Result<(Theme
         fonts: Vec<ThemeFontDocument>, // 字体声明，缺省没有自带字体。
         #[serde(default, rename = "fenceTokens")]
         fence_tokens: Option<crate::contracts::ThemeFenceTokens>, // 原生呈现用的围栏令牌，缺省沿用内置值。
+        #[serde(default, rename = "menuTokens")]
+        menu_tokens: Option<crate::contracts::ThemeMenuTokens>, // 自绘菜单的配色令牌，缺省沿用内置值。
     }
     confirm_plugin_asset(folder, "theme.json", "json", false)?;
     let mut bytes = Vec::new(); // 64 KiB 加溢出哨兵，与清单读取上限一致。
@@ -875,6 +877,10 @@ fn read_theme_data(folder: &std::path::Path, folder_name: &str) -> Result<(Theme
     if let Some(tokens) = &document.fence_tokens
     {
         validate_fence_tokens(tokens)?;
+    }
+    if let Some(tokens) = &document.menu_tokens
+    {
+        validate_menu_tokens(tokens)?;
     }
     let notification = document.notification; // 缺省整套落回内置调色板。
     if let Some(colors) = &notification
@@ -943,8 +949,37 @@ fn validate_fence_tokens(tokens: &crate::contracts::ThemeFenceTokens) -> Result<
     Ok(())
 }
 
-/// 读取主题的围栏令牌覆盖（原生呈现用）。文件缺失、超限、字段或颜色非法都返回原因。
-pub(crate) fn read_theme_fence_tokens(folder: &std::path::Path) -> Result<crate::contracts::ThemeFenceTokens, String>
+/// 主题声明的原生令牌：围栏与自绘菜单各一套。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ThemeTokenData
+{
+    pub fence: crate::contracts::ThemeFenceTokens, // 桌面围栏令牌。
+    pub menu: crate::contracts::ThemeMenuTokens,   // 自绘菜单令牌。
+}
+
+/// 校验主题声明的菜单令牌：只认四个配色键，颜色格式与围栏令牌同一规则。
+fn validate_menu_tokens(tokens: &crate::contracts::ThemeMenuTokens) -> Result<(), String>
+{
+    for (mode, set) in [("light", &tokens.light), ("dark", &tokens.dark)]
+    {
+        let Some(set) = set
+        else
+        {
+            continue;
+        };
+        for (name, color) in [("border", &set.border), ("surface", &set.surface), ("text", &set.text), ("hover", &set.hover)]
+        {
+            if let Some(color) = color.as_deref().filter(|value| !is_theme_rgba(value))
+            {
+                return Err(format!("主题菜单令牌 {mode}.{name} 无效：{color}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 读取主题声明的原生令牌（围栏 + 菜单）。文件缺失、超限、字段或颜色非法都返回原因。
+pub(crate) fn read_theme_tokens(folder: &std::path::Path) -> Result<ThemeTokenData, String>
 {
     use std::io::Read;
     confirm_plugin_asset(folder, "theme.json", "json", false)?;
@@ -955,13 +990,19 @@ pub(crate) fn read_theme_fence_tokens(folder: &std::path::Path) -> Result<crate:
         return Err("主题数据超过 64 KiB".to_string());
     }
     let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| format!("主题数据无效：{error}"))?;
-    let tokens = match value.get("fenceTokens")
+    let fence = match value.get("fenceTokens")
     {
         Some(value) => serde_json::from_value::<crate::contracts::ThemeFenceTokens>(value.clone()).map_err(|error| format!("主题围栏令牌无效：{error}"))?,
         None => crate::contracts::ThemeFenceTokens::default(),
     };
-    validate_fence_tokens(&tokens)?;
-    Ok(tokens)
+    let menu = match value.get("menuTokens")
+    {
+        Some(value) => serde_json::from_value::<crate::contracts::ThemeMenuTokens>(value.clone()).map_err(|error| format!("主题菜单令牌无效：{error}"))?,
+        None => crate::contracts::ThemeMenuTokens::default(),
+    };
+    validate_fence_tokens(&fence)?;
+    validate_menu_tokens(&menu)?;
+    Ok(ThemeTokenData { fence, menu })
 }
 
 /// 校验字体声明并转成插件根相对路径。文件必须存在，数量、体积和扩展名都有上限。

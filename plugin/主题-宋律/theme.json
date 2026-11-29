@@ -20,6 +20,20 @@
             "itemTextShadow": "default"
         }
     },
+    "menuTokens": {
+        "light": {
+            "border": "#9a6b5047",
+            "surface": "#fbfaf6f5",
+            "text": "#26221cff",
+            "hover": "#3a72841f"
+        },
+        "dark": {
+            "border": "#7fb4c457",
+            "surface": "#191f26f5",
+            "text": "#e8e3d6ff",
+            "hover": "#3a72848c"
+        }
+    },
     "fonts": [
         {
             "family": "宋律宋体",

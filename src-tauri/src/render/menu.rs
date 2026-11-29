@@ -311,14 +311,17 @@ impl MenuState
     }
 
     /// 生成绘制列表（菜单局部坐标）。
-    pub fn draw(&self, style: &MenuStyle, dark: bool, accent: Color) -> DrawList
+    pub fn draw(&self, style: &MenuStyle, colors: &super::theme::MenuColors) -> DrawList
     {
         let mut list = DrawList::new();
-        let surface = if dark { Color::rgba(0x20, 0x26, 0x28, 0xF2) } else { Color::rgba(0xB9, 0xB9, 0xB9, 0xF2) };
-        let border = if dark { Color::rgba(0xD2, 0xE0, 0xE3, 0x3D) } else { Color::rgba(0x37, 0x42, 0x45, 0x2E) };
-        let text = if dark { Color::rgba(0xE8, 0xEF, 0xF0, 0xFF) } else { Color::rgba(0x20, 0x25, 0x26, 0xFF) };
-        let muted = if dark { Color::rgba(0xA8, 0xB4, 0xB6, 0xFF) } else { Color::rgba(0x5C, 0x66, 0x68, 0xFF) };
-        let danger = if dark { Color::rgba(0xF0, 0x8A, 0x80, 0xFF) } else { Color::rgba(0xA3, 0x21, 0x18, 0xFF) };
+        let theme = colors;
+        let surface = theme.surface;
+        let border = theme.border;
+        let text = theme.text;
+        let muted = theme.muted;
+        let danger = theme.danger;
+        let accent = theme.accent;
+        let hover = theme.hover;
         let rect = Rect::new(0.0, 0.0, self.layout.rect.width, self.layout.rect.height);
         list.push(DrawCommand::FillRoundRect { rect, radius: style.radius, color: surface });
         list.push(DrawCommand::StrokeRoundRect { rect: Rect::new(0.5, 0.5, rect.width - 1.0, rect.height - 1.0), radius: (style.radius - 0.5).max(0.0), width: 1.0, color: border });
@@ -336,8 +339,8 @@ impl MenuState
                     let highlighted = self.highlight == Some(row.index);
                     if highlighted && *enabled
                     {
-                        // 选中/悬停：强调色 18% 底（视觉规范「选中使用强调色 18% 底色及边框」）。
-                        let wash = accent.with_alpha(0.18);
+                        // 选中/悬停：主题声明的 `--menu-hover` 优先，缺省用强调色 18% 底（视觉规范）。
+                        let wash = hover.unwrap_or(accent.with_alpha(0.18));
                         list.push(DrawCommand::FillRoundRect { rect: row.rect, radius: 4.0, color: wash });
                     }
                     // 左侧固定图标列：16 DIP 图标 + 24 DIP 列宽（规范取值），图标本体先用占位方块。
@@ -557,8 +560,7 @@ pub struct MenuRuntime
     pub close_requested: bool,
     pub close_reason: Option<String>,
     pub style: MenuStyle,
-    pub dark: bool,
-    pub accent: Color,
+    pub colors: super::theme::MenuColors,
     pub host: SurfaceHost,
     pub painter: *mut Painter,
     pub devices: *mut Devices,
@@ -586,14 +588,14 @@ impl MenuWindow
     /// 资源边界：owner/菜单的 HWND 与两处运行时 Box 从创建那一刻就交给 `WindowGuard`；
     /// 之后 `SurfaceHost::attach`、`SetWindowPos(SWP_SHOWWINDOW)`、可见性后验任一步失败，
     /// guard 都会把 Box 与窗口一起回收，不留半建 HWND，也不漏 Box。
-    pub fn open(initial: MenuState, style: MenuStyle, dark: bool, accent: Color, painter: &mut Painter, devices: &mut Devices, work_area: PixelRect, dpi: DpiScale) -> Result<Self>
+    pub fn open(initial: MenuState, style: MenuStyle, colors: super::theme::MenuColors, painter: &mut Painter, devices: &mut Devices, work_area: PixelRect, dpi: DpiScale) -> Result<Self>
     {
-        Self::open_with_fault(initial, style, dark, accent, painter, devices, work_area, dpi, OpenFault::None)
+        Self::open_with_fault(initial, style, colors, painter, devices, work_area, dpi, OpenFault::None)
     }
 
     /// 带故障注入的打开（诊断/测试用）：`OpenFault::Show` 会在窗口建好之后让显示这一步失败。
     #[allow(clippy::too_many_arguments)]
-    pub fn open_with_fault(initial: MenuState, style: MenuStyle, dark: bool, accent: Color, painter: &mut Painter, devices: &mut Devices, work_area: PixelRect, dpi: DpiScale, fault: OpenFault) -> Result<Self>
+    pub fn open_with_fault(initial: MenuState, style: MenuStyle, colors: super::theme::MenuColors, painter: &mut Painter, devices: &mut Devices, work_area: PixelRect, dpi: DpiScale, fault: OpenFault) -> Result<Self>
     {
         let instance: HINSTANCE = unsafe { GetModuleHandleW(None) }.map(|value| HINSTANCE(value.0))?;
         register_menu_class(instance)?;
@@ -631,7 +633,7 @@ impl MenuWindow
         guard.menu = hwnd;
         let geometry = HostGeometry::for_work_area(PixelRect::new(x, y, x + width, y + height), dpi);
         let host = SurfaceHost::attach(hwnd, geometry, &devices.composition)?; // 失败 → guard 回收窗口与 owner
-        let runtime = Box::into_raw(Box::new(MenuRuntime { state: initial, close_requested: false, close_reason: None, style, dark, accent, host, painter: painter as *mut Painter, devices: devices as *mut Devices, geometry, events: Vec::new(), closed: false }));
+        let runtime = Box::into_raw(Box::new(MenuRuntime { state: initial, close_requested: false, close_reason: None, style, colors, host, painter: painter as *mut Painter, devices: devices as *mut Devices, geometry, events: Vec::new(), closed: false }));
         LIVE_RUNTIMES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         guard.menu_runtime = runtime;
         unsafe {
@@ -661,7 +663,7 @@ impl MenuWindow
     pub fn repaint(&self) -> Result<()>
     {
         let runtime = unsafe { &mut *self.runtime };
-        let list = runtime.state.draw(&runtime.style, runtime.dark, runtime.accent);
+        let list = runtime.state.draw(&runtime.style, &runtime.colors);
         let painter = unsafe { &mut *runtime.painter };
         let devices = unsafe { &mut *runtime.devices };
         let (surface, _) = SurfaceHost::prepare(runtime.geometry, painter, devices, &list)?;
@@ -896,7 +898,7 @@ fn cursor_in_menu(hwnd: HWND, lparam: LPARAM) -> (f32, f32)
 /// 重绘（忽略错误：状态变化不该把进程带崩）。
 fn repaint_runtime(runtime: &mut MenuRuntime)
 {
-    let list = runtime.state.draw(&runtime.style, runtime.dark, runtime.accent);
+    let list = runtime.state.draw(&runtime.style, &runtime.colors);
     let painter = unsafe { &mut *runtime.painter };
     let devices = unsafe { &mut *runtime.devices };
     if let Ok((surface, _)) = SurfaceHost::prepare(runtime.geometry, painter, devices, &list)
@@ -952,6 +954,9 @@ pub fn window_styles(hwnd: HWND) -> (i64, i64)
 mod tests
 {
     use super::*;
+
+    /// 测试用内置菜单颜色（不读主题数据）。
+    fn menu_colors() -> super::super::theme::MenuColors { super::super::theme::MenuColors::builtin(true, super::super::input::focus_border_color("#2563EB")) }
 
     fn entries() -> Vec<MenuEntry>
     {
@@ -1009,7 +1014,7 @@ mod tests
         let before_runtimes = live_runtimes();
         let before_windows = count_menu_windows();
         let pixel = PixelRect::new(0, 0, 1200, 800);
-        let outcome = MenuWindow::open_with_fault(state, style, true, Color::rgba(0x25, 0x63, 0xEB, 0xFF), &mut painter, &mut devices, pixel, DpiScale::new(96), OpenFault::Show).map(|window| {
+        let outcome = MenuWindow::open_with_fault(state, style, super::super::theme::MenuColors::builtin(true, Color::rgba(0x25, 0x63, 0xEB, 0xFF)), &mut painter, &mut devices, pixel, DpiScale::new(96), OpenFault::Show).map(|window| {
             let _ = window.close();
         });
         assert!(outcome.is_err(), "注入故障必须返回错误");
@@ -1132,7 +1137,7 @@ mod tests
         let style = MenuStyle::default();
         let work = Rect::new(0.0, 0.0, 1920.0, 1080.0);
         let state = MenuState::open(entries(), Rect::new(0.0, 0.0, 100.0, 100.0), &style, work).expect("应打开");
-        let list = state.draw(&style, true, Color::rgba(0xFF, 0xB0, 0x3A, 0xFF));
+        let list = state.draw(&style, &super::super::theme::MenuColors::builtin(true, Color::rgba(0xFF, 0xB0, 0x3A, 0xFF)));
         assert!(list.is_balanced());
         match list.commands()[0]
         {
@@ -1215,8 +1220,7 @@ pub fn run_menu() -> Result<MenuReport>
     // 明确固定的**演示调色**：不读偏好也不读布局（诊断期自包含）。
     // 强调色取视觉规范默认令牌 `--color-accent: #2563eb`，其余表面色取围栏令牌的深色默认值。
     // 这不是「与用户主题等价」，正式接入时须换成主题令牌。
-    let accent = super::input::focus_border_color("#2563EB");
-    let dark = true;
+    let colors = super::theme::MenuColors::builtin(true, super::input::focus_border_color("#2563EB"));
 
     // 定位与越界用例（纯逻辑，逐条记进报告）。
     let tiles = fixture_tiles(work);
@@ -1284,7 +1288,7 @@ pub fn run_menu() -> Result<MenuReport>
 
     // ② 打开菜单（在第二块格子旁展开），记录打开前后的前台窗口。
     let anchor = tiles[1].1;
-    let mut window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, dark, accent, &mut painter, &mut devices, work_px, dpi)?;
+    let mut window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, colors, &mut painter, &mut devices, work_px, dpi)?;
     events.push(format!("menu opened at ({:.0},{:.0}) {:.0}x{:.0}", window.state().layout.rect.x, window.state().layout.rect.y, window.state().layout.rect.width, window.state().layout.rect.height));
     let (ex_style, window_style) = window_styles(window.hwnd);
     let foreground_while_open = unsafe { GetForegroundWindow() }.0 as i64;
@@ -1322,7 +1326,7 @@ pub fn run_menu() -> Result<MenuReport>
     let _ = window.close();
 
     // ④ 鼠标悬停 + 点击触发。
-    let mut window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, dark, accent, &mut painter, &mut devices, work_px, dpi)?;
+    let mut window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, colors, &mut painter, &mut devices, work_px, dpi)?;
     let row = window.state().layout.rows[2].rect;
     let scale = dpi.scale();
     let lparam = (((((row.y + row.height / 2.0) * scale) as i32) << 16) | (((row.x + 30.0) * scale) as i32 & 0xFFFF)) as isize;
@@ -1342,7 +1346,7 @@ pub fn run_menu() -> Result<MenuReport>
     let _ = window.close();
 
     // ⑤ Esc 关闭 + 失活关闭。
-    let mut window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, dark, accent, &mut painter, &mut devices, work_px, dpi)?;
+    let mut window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, colors, &mut painter, &mut devices, work_px, dpi)?;
     unsafe {
         let _ = PostMessageW(Some(window.hwnd), WM_KEYDOWN, WPARAM(0x1B), LPARAM(0));
     }
@@ -1350,7 +1354,7 @@ pub fn run_menu() -> Result<MenuReport>
     events.extend(window.take_events());
     events.extend(window.owner_events());
     let _ = window.close();
-    let mut window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, dark, accent, &mut painter, &mut devices, work_px, dpi)?;
+    let mut window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, colors, &mut painter, &mut devices, work_px, dpi)?;
     unsafe {
         let _ = PostMessageW(Some(window.hwnd), WM_ACTIVATE, WPARAM(0), LPARAM(0));
     }
@@ -1360,7 +1364,7 @@ pub fn run_menu() -> Result<MenuReport>
     let _ = window.close();
 
     // ⑤-1 owner 收到菜单矩形外的合成点击 → 关闭（真正的「外部点击」入口）。
-    let mut window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, dark, accent, &mut painter, &mut devices, work_px, dpi)?;
+    let mut window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, colors, &mut painter, &mut devices, work_px, dpi)?;
     let outside_x = (window.state().layout.rect.x * scale) as i32 + work_px.left - 200;
     let outside_y = (window.state().layout.rect.y * scale) as i32 + work_px.top - 100;
     let owner_param = (((outside_y as i16 as i32) << 16) | (outside_x as i16 as i32 & 0xFFFF)) as isize;
@@ -1373,7 +1377,7 @@ pub fn run_menu() -> Result<MenuReport>
     let _ = window.close();
 
     // ⑤-2 owner 自身失焦 → 关闭。
-    let mut window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, dark, accent, &mut painter, &mut devices, work_px, dpi)?;
+    let mut window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, colors, &mut painter, &mut devices, work_px, dpi)?;
     unsafe {
         let _ = PostMessageW(Some(window.owner), WM_KILLFOCUS, WPARAM(0), LPARAM(0));
     }
@@ -1383,7 +1387,7 @@ pub fn run_menu() -> Result<MenuReport>
     let _ = window.close();
 
     // ⑤-3 非零原点：把 owner 挪到 (700,0)，用两个客户区点证明先 ClientToScreen 再比较。
-    let mut window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, dark, accent, &mut painter, &mut devices, work_px, dpi)?;
+    let mut window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, colors, &mut painter, &mut devices, work_px, dpi)?;
     unsafe {
         let _ = SetWindowPos(window.owner, None, 700, 0, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
@@ -1407,7 +1411,7 @@ pub fn run_menu() -> Result<MenuReport>
     let _ = window.close();
 
     // ⑥ 点击落在菜单窗口内、但不在任何条目上：走「菜单内非条目区点击」的关闭分支。
-    let mut window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, dark, accent, &mut painter, &mut devices, work_px, dpi)?;
+    let mut window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, colors, &mut painter, &mut devices, work_px, dpi)?;
     let lparam = ((((window.state().layout.rect.height - 1.0) * scale) as i32) << 16 | 20) as isize;
     unsafe {
         let _ = PostMessageW(Some(window.hwnd), WM_LBUTTONDOWN, WPARAM(0), LPARAM(lparam));
@@ -1420,7 +1424,7 @@ pub fn run_menu() -> Result<MenuReport>
     // ⑦ 失败注入：极小工作区必须在建窗前拒绝，且不留窗口。
     let tiny = PixelRect::new(work_px.left, work_px.top, work_px.left + 60, work_px.top + 40);
     let rejected = match open_state(&menu_entries(), anchor, &style, Rect::new(0.0, 0.0, 10.0, 10.0))
-        .and_then(|state| MenuWindow::open(state, style, dark, accent, &mut painter, &mut devices, tiny, dpi))
+        .and_then(|state| MenuWindow::open(state, style, colors, &mut painter, &mut devices, tiny, dpi))
     {
         Ok(window) =>
         {
