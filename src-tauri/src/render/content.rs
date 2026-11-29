@@ -401,6 +401,17 @@ impl Content
                             list.push(DrawCommand::Caption { rect: Rect::new(rect.x, rect.y + title_h, rect.width, rect.height - title_h), text: item.summary.clone(), size: 12., weight: 400, color, align: TextAlign::Start });
                         }
                     }
+                    // 滚动条：只画 4 DIP 覆盖式滑块（页面是系统滚动条，原生先给可滚动提示，不占行宽）。
+                    let scroll_max = self.collect_scroll_max(area);
+                    if scroll_max > 0.
+                    {
+                        let total = self.collect_total_height(area).max(1.);
+                        let thumb_h = (area.height * area.height / total).max(16.).min(area.height);
+                        let travel = (area.height - thumb_h).max(0.);
+                        let progress = (self.collect_scroll(id) / scroll_max).clamp(0., 1.);
+                        let thumb = Rect::new(area.right() - 4., area.y + travel * progress, 4., thumb_h);
+                        list.push(DrawCommand::FillRoundRect { rect: thumb, radius: 2., color: color.with_alpha(0.45) });
+                    }
                 }
             }
             "official.weather" =>
@@ -684,6 +695,33 @@ mod tests
         let mut blank = DrawList::new();
         empty.draw(&mut blank, "official.collect-box", "id", r, 28., Color::TRANSPARENT);
         assert!(blank.commands().iter().any(|command| matches!(command, DrawCommand::Caption { text, .. } if text == "暂无收集项")));
+    }
+
+    /// 滚动条：内容超出时画一条 4 DIP 滑块，滑到末尾贴在底部；不超出时不画。
+    #[test]
+    fn collect_scrollbar_appears_only_when_content_overflows()
+    {
+        let rows = (0..10).map(|index| CollectRow { title: format!("第{index}条"), summary: String::new(), source: CollectSource::Markdown(String::new()) }).collect::<Vec<_>>();
+        let content = Content { clock: String::new(), weather: HashMap::new(), collect: rows, collect_note: None, scrolls: Default::default() };
+        let outer = Rect::new(0., 0., 200., 100.); // 组件外框。
+        let area = Rect::new(10., 34., 180., 60.); // 绘制时内容盒：10 内边距、28 标题、底部 6：宽 200−20、高 100−28−12。
+        let bars = |content: &Content| {
+            let mut list = DrawList::new();
+            content.draw(&mut list, "official.collect-box", "c1", outer, 28., Color::TRANSPARENT);
+            list.commands().iter().filter_map(|command| match command {
+                DrawCommand::FillRoundRect { rect, radius, .. } if (*radius - 2.).abs() < 0.01 => Some(*rect),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let top = bars(&content);
+        assert_eq!(top.len(), 1, "可滚动时有一条滑块");
+        assert!((top[0].x - (area.right() - 4.)).abs() < 0.01 && (top[0].width - 4.).abs() < 0.01, "滑块贴内容盒右侧 4 DIP：{:?}", top[0]);
+        assert!((top[0].y - area.y).abs() < 0.01, "未滚动时滑块在顶部：{:?}", top[0]);
+        content.set_collect_scroll("c1", content.collect_scroll_max(area));
+        let bottom = bars(&content);
+        assert!((bottom[0].bottom() - area.bottom()).abs() < 0.01, "滚到底时滑块贴底：{:?}", bottom[0]);
+        let single = Content { clock: String::new(), weather: HashMap::new(), collect: vec![CollectRow { title: "只有一条".into(), summary: String::new(), source: CollectSource::Markdown(String::new()) }], collect_note: None, scrolls: Default::default() };
+        assert!(bars(&single).is_empty(), "内容不超出时不画滑块");
     }
 
     /// 滚动：偏移改变可见行与命中；滚出内容盒的行不再命中，滚动范围到内容总高为止。
