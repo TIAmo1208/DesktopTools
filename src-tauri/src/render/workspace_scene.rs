@@ -938,6 +938,17 @@ fn draw_with_focus_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: 
             // 焦点边框画在该块自己的指令末尾：和内容同层，随块一起被抬到最上层。
             let r = block.rect;
             let inner = Rect::new(r.x + 0.5, r.y + 0.5, (r.width - 1.).max(0.), (r.height - 1.).max(0.));
+            // 主题冷光（decoration.light）：原生桌面上唯一稳定的「活动表面」是焦点块，冷光跟随焦点描边。
+            let glow = super::theme::resolve(p).decor.light;
+            if let Some((color, intensity)) = glow
+            {
+                let alpha = (intensity / 100.).clamp(0., 1.);
+                for spread in [2.0f32, 1.0f32]
+                {
+                    let halo = Rect::new(r.x - spread, r.y - spread, r.width + spread * 2., r.height + spread * 2.);
+                    block.list.push(DrawCommand::StrokeRoundRect { rect: halo, radius: radius + spread, width: 1., color: color.with_alpha(alpha * if spread > 1. { 0.35 } else { 0.6 }) });
+                }
+            }
             block.list.push(DrawCommand::StrokeRoundRect { rect: inner, radius: (radius - 0.5).max(0.), width: 1., color: accent });
         }
     }
@@ -1117,6 +1128,36 @@ mod tests
         assert_eq!(box1, Rect::new(10.0, 34.0, 180.0, 80.0), "内容盒 = 内边距 10 / 标题 28 + 6 / 底部 6");
         assert!(component_content_box(&scene, &p, "B", g, "c1").is_none(), "其它屏不应给出内容盒");
         assert!(component_content_box(&scene, &p, "A", g, "missing").is_none(), "未知实例不应给出内容盒");
+    }
+
+    /// 主题冷光：焦点块外圈按 decoration.light 的冷光色与强度画两层光晕，不影响命中。
+    #[test]
+    fn focus_glow_uses_theme_light()
+    {
+        let root = std::env::temp_dir().join(format!("desktop-tools-theme-glow-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or_default()));
+        let folder = root.join("主题-冷光");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("manifest.ini"), "[plugin]\nid = plugin.test-glow\nname = 主题-冷光\nversion = 1.0.0\nrole = theme\n").unwrap();
+        std::fs::write(folder.join("theme.json"), r##"{ "appearance": {}, "decoration": { "light": { "hoverGlow": "#00f0ff", "intensity": 50 } } }"##).unwrap();
+        let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "revision": 1, "unclassifiedItems": [],
+            "fences": [{ "id": "f", "title": "资料", "monitorId": "A", "bounds": { "left": 40, "top": 40, "width": 300, "height": 200 }, "members": [], "layoutMode": "tile", "scrollTop": 0, "collapsed": false, "lastExpandedHeight": 200, "zIndex": 1 }]
+        })).unwrap();
+        let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
+        let themed = ApplicationPreferences { theme_plugin_id: Some("plugin.test-glow".into()), plugin_directory: root.to_string_lossy().to_string(), ..Default::default() };
+        let list = draw_with_focus_content_and_plugins(&scene, &themed, "A", g, Some("f"), None, None);
+        let halos: Vec<_> = list.commands().iter().filter_map(|command| match command {
+            DrawCommand::StrokeRoundRect { rect, color, .. } if rect.x < 40. && color.to_unit()[0] < 0.1 && color.to_unit()[1] > 0.8 => Some(*rect),
+            _ => None,
+        }).collect();
+        assert_eq!(halos.len(), 2, "焦点冷光应画两层：{:?}", list.commands());
+        assert!(halos[0].width > 300., "冷光应画在块外侧：{:?}", halos[0]);
+        // 冷光只影响绘制：命中条目与无主题时一致。
+        let plain = ApplicationPreferences::default();
+        let themed_hits: Vec<_> = scene_hits(&scene, &themed, "A", g, Some("f"), None).iter().map(|entry| (entry.id.clone(), entry.rect)).collect();
+        let plain_hits: Vec<_> = scene_hits(&scene, &plain, "A", g, Some("f"), None).iter().map(|entry| (entry.id.clone(), entry.rect)).collect();
+        assert_eq!(plain_hits, themed_hits, "冷光不得改变命中矩形");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// 主题装饰：渐变与标题字重进入绘制，但命中矩形与无装饰时完全一致（issue #18 约束）。

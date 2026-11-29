@@ -35,6 +35,7 @@ pub(super) struct NativeDecor
     pub shadow: Option<(Color, f32, f32)>,    // 投影（颜色、模糊、垂直偏移）。
     pub texture: Option<(Color, f32)>,        // 扫描线（颜色含不透明度、行距）。
     pub overlay: Option<(Color, bool)>,       // 覆盖层（颜色、是否扫描线）。
+    pub light: Option<(Color, f32)>,          // 冷光（颜色、强度 0–1）。
     pub title_weight: Option<u16>,            // 标题字重覆盖。
     pub motion_ms: Option<f32>,               // 装饰过渡时长。
     pub bevel: Option<f32>,                   // 45° 切角尺寸。
@@ -176,6 +177,11 @@ fn decor_from(decoration: Option<&crate::contracts::ThemeDecoration>) -> NativeD
         let alpha = (texture.opacity.unwrap_or(100) as f32 / 100.).clamp(0., 1.) * color.to_unit()[3];
         decor.texture = Some((color.with_alpha(alpha), (texture.spacing.unwrap_or(4) as f32).clamp(1., 12.)));
     }
+    if let Some(light) = &decoration.light
+        && let Some(color) = light.hover_glow.as_deref().and_then(parse_rgba)
+    {
+        decor.light = Some((color, (light.intensity.unwrap_or(100) as f32 / 100.).clamp(0., 1.)));
+    }
     if let Some(overlay) = &decoration.overlay
         && let Some(kind @ ("scanlines" | "vignette")) = overlay.kind.as_deref()
         && let Some(color) = overlay.color.as_deref().and_then(parse_rgba)
@@ -310,6 +316,7 @@ mod tests
             texture: Some(DecorationTexture { kind: Some("scanlines".into()), color: Some("#000000".into()), opacity: Some(50), spacing: Some(4) }),
             gradient: Some(DecorationGradient { from: Some("#ff0000".into()), to: Some("#0000ff".into()), angle: Some(90) }),
             bevel: Some(DecorationBevel { style: Some("bevel".into()), size: Some(8) }),
+            light: Some(crate::contracts::DecorationLight { hover_glow: Some("#00f0ff".into()), intensity: Some(45) }),
             motion: Some(DecorationMotion { duration_ms: Some(240), easing: Some("ease-out".into()) }),
             typography: Some(DecorationTypography { title_weight: Some(700), title_letter_spacing: None, tabular_numbers: None }),
             ..Default::default()
@@ -324,6 +331,9 @@ mod tests
         let (texture, spacing) = theme.decor.texture.expect("应有纹理");
         assert_eq!(spacing, 4.);
         assert!((texture.to_unit()[3] - 0.5).abs() < 0.01, "不透明度 50%：{}", texture.to_unit()[3]);
+        let (glow, intensity) = theme.decor.light.expect("应有冷光");
+        assert_eq!(glow, Color::rgba(0x00, 0xf0, 0xff, 0xff));
+        assert!((intensity - 0.45).abs() < 0.01, "冷光强度 45%：{intensity}");
         assert_eq!(theme.decor.title_weight, Some(700));
         assert_eq!(theme.decor.bevel, Some(8.));
         assert_eq!(theme.decor.motion_ms, Some(240.));
