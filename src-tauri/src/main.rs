@@ -8,6 +8,8 @@ fn main()
     let plugin_dir = std::env::args_os().skip(1).find_map(|arg| arg.to_str().and_then(|value| value.strip_prefix("--plugin-dir=").map(std::path::PathBuf::from)));
     if let Some(mode) = std::env::args_os().skip(1).find(|arg| arg == "--native-surface-demo" || arg == "--native-surface-workspace" || arg == "--native-surface-actions" || arg == "--native-surface-content" || arg == "--native-content-overflow-example" || arg == "--native-surface-input" || arg == "--native-surface-input-live" || arg == "--native-surface-input-fixture" || arg == "--native-surface-menu" || arg == "--native-surface-island" || arg == "--native-surface-music" || arg == "--native-surface-portal")
     {
+        // 原生窗口的文字用偏好里的界面字体（主题 fontFamily 经偏好生效）；读不到偏好就用系统默认。
+        desktop_tools_lib::render::preload_ui_font();
         // 动作区诊断：真实插件帧 → 原生命中 → `input.events` 重渲染，不建窗。
         if mode == "--native-surface-actions"
         {

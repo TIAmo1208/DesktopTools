@@ -30,6 +30,15 @@ pub use island::run_island;
 pub use music_tile::run_music;
 pub use portal_tile::run_portal;
 pub use menu::run_menu;
+/// 诊断入口在装配前把偏好里的界面字体交给绘制器：主题只改数据，字体经偏好生效（ADR-0053 阶段 4）。
+pub fn preload_ui_font()
+{
+    if let Ok((_, preferences)) = workspace_scene::read_scene()
+    {
+        painter::set_preferred_family(&preferences.font_family);
+    }
+}
+
 mod theme;
 mod workspace_scene;
 pub use workspace_scene::{run_actions, run_workspace};

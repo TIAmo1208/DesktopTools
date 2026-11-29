@@ -26,6 +26,22 @@ use windows::{
 use super::draw::{Color, DrawCommand, DrawList, Rect, TextAlign};
 use super::geometry::DpiScale;
 
+/// 字体退回只记一次，避免每个窗口各刷一条。
+static FONT_FALLBACK_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 偏好里的界面字体（诊断入口装配前写入；空表示回到系统默认）。
+static PREFERRED_FAMILY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// 记录偏好字体；空串清掉偏好，回到系统字体解析。
+pub fn set_preferred_family(family: &str)
+{
+    let family = family.trim();
+    *PREFERRED_FAMILY.lock().unwrap_or_else(|error| error.into_inner()) = (!family.is_empty()).then(|| family.to_string());
+}
+
+/// 当前偏好字体（设置过且非空）。
+fn preferred_family() -> Option<String> { PREFERRED_FAMILY.lock().unwrap_or_else(|error| error.into_inner()).clone() }
+
 /// 文本格式缓存上限：超出就整体清空（字体档位本来就少，不做 LRU）。
 const MAX_FORMATS: usize = 32;
 /// 位图缓存上限：超出就整体清空（桌面项目数量有限，不做 LRU）。
@@ -44,11 +60,27 @@ pub struct Painter
 
 impl Painter
 {
-    /// 创建文本工厂并解析可用的界面字体。
-    pub fn new() -> Result<Self>
+    /// 创建文本工厂；字体族优先用偏好里保存的界面字体，没有才解析系统默认。
+    pub fn new() -> Result<Self> { Self::with_family(preferred_family().as_deref()) }
+
+    /// 指定字体族创建；空串或 `None` 时退回系统字体解析（偏好里是主题写入的字体名，主题只改数据）。
+    pub fn with_family(family: Option<&str>) -> Result<Self>
     {
         let write: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
-        let family = resolve_ui_family(&write)?;
+        // 只有系统里装了的字族才能在 DWrite 里直接生效；主题自带的 woff2 字体仅页面路径可用。
+        let family = match family.map(str::trim).filter(|family| !family.is_empty())
+        {
+            Some(family) if family_exists(&write, family) => family.to_string(),
+            Some(family) =>
+            {
+                if !FONT_FALLBACK_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    crate::log_warn!("原生绘制：偏好字体不在系统字体里，退回系统界面字体（主题自带字体只作用于页面路径），偏好字体={family}");
+                }
+                resolve_ui_family(&write)?
+            }
+            None => resolve_ui_family(&write)?,
+        };
         Ok(Self { write, family, formats: HashMap::new(), brushes: HashMap::new(), bitmaps: HashMap::new(), layers: Vec::new() })
     }
 
@@ -306,6 +338,24 @@ fn rounded(rect: &Rect, radius: f32) -> D2D1_ROUNDED_RECT
 /// 图层内容边界：不裁剪。
 fn infinite_bounds() -> D2D_RECT_F { D2D_RECT_F { left: f32::NEG_INFINITY * 0.5, top: f32::NEG_INFINITY * 0.5, right: f32::INFINITY * 0.5, bottom: f32::INFINITY * 0.5 } }
 
+/// 系统字体集合里是否有这个字族（大小写不敏感由 DWrite 处理）。
+fn family_exists(write: &IDWriteFactory, family: &str) -> bool
+{
+    let mut collection = None;
+    if unsafe { write.GetSystemFontCollection(&mut collection, false) }.is_err()
+    {
+        return false;
+    }
+    let Some(collection) = collection
+    else
+    {
+        return false;
+    };
+    let mut index = 0u32;
+    let mut exists = windows::core::BOOL(0);
+    unsafe { collection.FindFamilyName(&HSTRING::from(family), &mut index, &mut exists) }.is_ok() && exists.as_bool()
+}
+
 /// 在系统字体集合里挑一个能显示中文的界面字体。
 fn resolve_ui_family(write: &IDWriteFactory) -> Result<String>
 {
@@ -349,6 +399,22 @@ mod text_tests
         }
         Ok(())
     }
+    /// 偏好字体优先于系统默认；清掉偏好后回到解析结果。
+    #[test]
+    fn preferred_font_family_wins_over_system_default() -> Result<()>
+    {
+        let _apt = super::super::host::ComApartment::enter()?;
+        set_preferred_family("SimSun");
+        assert_eq!(Painter::new()?.family(), "SimSun", "偏好字体应直接用作界面字体");
+        set_preferred_family("");
+        assert!(!Painter::new()?.family().is_empty(), "清掉偏好后应回落到系统字体解析");
+        // 主题自带字体（woff2）装不进 DWrite：偏好指向未知字族时必须退回系统字体，而不是硬用未知名字。
+        let fallback = Painter::with_family(Some("绝不存在字族"))?;
+        assert_ne!(fallback.family(), "绝不存在字族");
+        assert!(!fallback.family().is_empty());
+        Ok(())
+    }
+
     /// 字号统一舍入到 0.1 DIP，缓存键与创建值因此不会各自漂移。
     #[test]
     fn font_size_rounds_to_one_tenth()
