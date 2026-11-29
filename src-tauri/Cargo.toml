@@ -35,6 +35,8 @@ reqwest = { version = "0.13", default-features = false, features = ["blocking", 
 zeroize = "1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 png = "0.17"
+# 原生预览的多格式图像解码（BMP/GIF/JPEG/PNG/WebP）；只启用解码所需特性。
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 resvg = { version = "0.45", default-features = false }
 serde = { version = "1", features = ["derive"] }

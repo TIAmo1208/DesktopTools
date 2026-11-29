@@ -39,6 +39,9 @@ pub fn preload_ui_font()
     }
 }
 
+mod preview;
+mod preview_markdown;
+
 mod theme;
 mod workspace_scene;
 pub use workspace_scene::{run_actions, run_workspace};
