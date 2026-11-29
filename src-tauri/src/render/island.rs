@@ -474,12 +474,19 @@ impl TransparentMargin
 }
 
 /// 生成浮岛绘制列表（窗口局部 DIP）。
-pub fn draw(config: &IslandConfig, geometry: &IslandGeometry, dark: bool) -> DrawList
+pub fn draw(config: &IslandConfig, geometry: &IslandGeometry, theme: &super::theme::NativeTheme) -> DrawList
 {
     let mut list = DrawList::new();
-    let surface = if dark { Color::rgba(0x1C, 0x22, 0x24, 0xF7) } else { Color::rgba(0xF3, 0xF3, 0xF3, 0xF7) };
-    let text = if dark { Color::rgba(0xE8, 0xEF, 0xF0, 0xFF) } else { Color::rgba(0x20, 0x25, 0x26, 0xFF) };
-    let muted = if dark { Color::rgba(0xA8, 0xB4, 0xB6, 0xFF) } else { Color::rgba(0x5C, 0x66, 0x68, 0xFF) };
+    // 浮岛只消费围栏令牌（主题变量契约）：表面按形态固定不透明度，正文与次要文字取主题色。
+    let base_surface = theme.palette.resolve_name("--fence-surface").unwrap_or(Color::rgba(0x1C, 0x22, 0x24, 0xF7));
+    let surface = base_surface.with_alpha(match geometry.state
+    {
+        IslandState::Collapsed => 0.98,
+        IslandState::Compact => 0.94,
+        IslandState::Expanded => 0.90,
+    });
+    let text = theme.palette.resolve_name("--fence-text").unwrap_or(Color::rgba(0xE8, 0xEF, 0xF0, 0xFF));
+    let muted = theme.palette.resolve_name("--fence-muted").unwrap_or(Color::rgba(0xA8, 0xB4, 0xB6, 0xFF));
     for (card, rect) in config.cards.iter().zip(geometry.cards.iter())
     {
         list.push(DrawCommand::FillRoundRect { rect: *rect, radius: geometry.radius, color: surface });
@@ -563,7 +570,7 @@ pub struct IslandRuntime
     pub config: IslandConfig,
     pub hover: HoverState,
     pub geometry: IslandGeometry,
-    pub dark: bool,
+    pub theme: super::theme::NativeTheme,
     pub host: SurfaceHost,
     pub painter: *mut Painter,
     pub devices: *mut Devices,
@@ -632,27 +639,27 @@ pub struct IslandWindow
 impl IslandWindow
 {
     /// 建窗并应用首次区域。
-    pub fn open(config: IslandConfig, state: IslandState, dark: bool, painter: &mut Painter, devices: &mut Devices, work_px: PixelRect, work_dip: Rect, dpi: DpiScale) -> Result<Self>
+    pub fn open(config: IslandConfig, state: IslandState, theme: super::theme::NativeTheme, painter: &mut Painter, devices: &mut Devices, work_px: PixelRect, work_dip: Rect, dpi: DpiScale) -> Result<Self>
     {
-        Self::open_with_fault(config, state, dark, painter, devices, work_px, work_dip, dpi, RegionFault::None)
+        Self::open_with_fault(config, state, theme, painter, devices, work_px, work_dip, dpi, RegionFault::None)
     }
 
     /// 带采样器与故障注入的建窗（测试用注入采样器，生产走 `open`）。
     #[allow(clippy::too_many_arguments)]
-    pub fn open_with_sampler(config: IslandConfig, state: IslandState, dark: bool, painter: &mut Painter, devices: &mut Devices, work_px: PixelRect, work_dip: Rect, dpi: DpiScale, sampler: CursorSampler) -> Result<Self>
+    pub fn open_with_sampler(config: IslandConfig, state: IslandState, theme: super::theme::NativeTheme, painter: &mut Painter, devices: &mut Devices, work_px: PixelRect, work_dip: Rect, dpi: DpiScale, sampler: CursorSampler) -> Result<Self>
     {
-        Self::open_inner(config, state, dark, painter, devices, work_px, work_dip, dpi, RegionFault::None, sampler)
+        Self::open_inner(config, state, theme, painter, devices, work_px, work_dip, dpi, RegionFault::None, sampler)
     }
 
     /// 带区域故障注入的建窗：区域门禁在**显示与发布之前**，失败即销毁窗口并返回错误。
     #[allow(clippy::too_many_arguments)]
-    pub fn open_with_fault(config: IslandConfig, state: IslandState, dark: bool, painter: &mut Painter, devices: &mut Devices, work_px: PixelRect, work_dip: Rect, dpi: DpiScale, fault: RegionFault) -> Result<Self>
+    pub fn open_with_fault(config: IslandConfig, state: IslandState, theme: super::theme::NativeTheme, painter: &mut Painter, devices: &mut Devices, work_px: PixelRect, work_dip: Rect, dpi: DpiScale, fault: RegionFault) -> Result<Self>
     {
-        Self::open_inner(config, state, dark, painter, devices, work_px, work_dip, dpi, fault, CursorSampler::Real)
+        Self::open_inner(config, state, theme, painter, devices, work_px, work_dip, dpi, fault, CursorSampler::Real)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open_inner(config: IslandConfig, state: IslandState, dark: bool, painter: &mut Painter, devices: &mut Devices, work_px: PixelRect, work_dip: Rect, dpi: DpiScale, fault: RegionFault, sampler: CursorSampler) -> Result<Self>
+    fn open_inner(config: IslandConfig, state: IslandState, theme: super::theme::NativeTheme, painter: &mut Painter, devices: &mut Devices, work_px: PixelRect, work_dip: Rect, dpi: DpiScale, fault: RegionFault, sampler: CursorSampler) -> Result<Self>
     {
         let instance: HINSTANCE = unsafe { GetModuleHandleW(None) }.map(|value| HINSTANCE(value.0))?;
         register_island_class(instance)?;
@@ -682,7 +689,7 @@ impl IslandWindow
             config,
             hover,
             geometry: geometry.clone(),
-            dark,
+            theme,
             host,
             painter: painter as *mut Painter,
             devices: devices as *mut Devices,
@@ -785,7 +792,7 @@ impl IslandWindow
     {
         let runtime = unsafe { &mut *self.runtime };
         let (x, y, width, height) = window_pixels(&runtime.geometry, runtime.work_px, runtime.dpi);
-        let list = draw(&runtime.config, &runtime.geometry, runtime.dark);
+        let list = draw(&runtime.config, &runtime.geometry, &runtime.theme);
         let painter = unsafe { &mut *runtime.painter };
         let devices = unsafe { &mut *runtime.devices };
         let host_geometry = HostGeometry::for_work_area(PixelRect::new(x, y, x + width, y + height), runtime.dpi);
@@ -1456,7 +1463,7 @@ mod tests
             (card.x + card.width / 2.0, card.y + card.height / 2.0)
         };
         // 收起态打开（不启动定时器），注入固定时刻序列后手动投递 WM_TIMER，得到确定的时间戳。
-        let window = IslandWindow::open_with_sampler(config(), IslandState::Collapsed, true, &mut painter, &mut devices, pixel, work, DpiScale::new(96), CursorSampler::script(vec![inside])).expect("收起态");
+        let window = IslandWindow::open_with_sampler(config(), IslandState::Collapsed, crate::render::theme::builtin(&crate::contracts::settings::ApplicationPreferences::default()), &mut painter, &mut devices, pixel, work, DpiScale::new(96), CursorSampler::script(vec![inside])).expect("收起态");
         window.set_clock(ClockSource::script(vec![1_000, 1_070, 1_140, 1_210]));
         let polls_before = poll_calls();
         for _ in 0..4
@@ -1508,7 +1515,7 @@ mod tests
         };
         // 序列：内、外、外、内、外、外（用完后重复最后一个点）。
         let sampler = CursorSampler::script(vec![inside, (-100.0, -100.0), (-100.0, -100.0), inside, (-100.0, -100.0), (-100.0, -100.0)]);
-        let window = IslandWindow::open_with_sampler(config(), IslandState::Expanded, true, &mut painter, &mut devices, pixel, work, DpiScale::new(96), sampler).expect("展开态");
+        let window = IslandWindow::open_with_sampler(config(), IslandState::Expanded, crate::render::theme::builtin(&crate::contracts::settings::ApplicationPreferences::default()), &mut painter, &mut devices, pixel, work, DpiScale::new(96), sampler).expect("展开态");
         // 1000ms 在轮廓内 → 计时为 0。
         assert!(!window.poll_leave(1_000).expect("轮询"), "轮廓内不应开始计时");
         // 1020ms 到轮廓外 → 开始计时。
@@ -1540,7 +1547,7 @@ mod tests
         let work = Rect::new(0.0, 0.0, 2560.0, 1400.0);
         // 窗口原点在 (1161,0)：旧实现会减掉 1161 把合法窗口判成不合格。
         let pixel = PixelRect::new(1161, 0, 1401, 176);
-        let window = IslandWindow::open_with_sampler(config(), IslandState::Compact, true, &mut painter, &mut devices, pixel, work, DpiScale::new(96), CursorSampler::Real).expect("非零原点必须放行");
+        let window = IslandWindow::open_with_sampler(config(), IslandState::Compact, crate::render::theme::builtin(&crate::contracts::settings::ApplicationPreferences::default()), &mut painter, &mut devices, pixel, work, DpiScale::new(96), CursorSampler::Real).expect("非零原点必须放行");
         let mut rect = RECT::default();
         assert!(unsafe { GetWindowRect(window.hwnd, &mut rect) }.is_ok());
         let local_x = window.geometry().window.x.round() as i32;
@@ -1560,7 +1567,7 @@ mod tests
         let mut painter = Painter::new().expect("画笔");
         let work = Rect::new(0.0, 0.0, 1200.0, 800.0);
         let pixel = PixelRect::new(0, 0, 1200, 800);
-        let window = IslandWindow::open(config(), IslandState::Collapsed, true, &mut painter, &mut devices, pixel, work, DpiScale::new(96)).expect("收起态");
+        let window = IslandWindow::open(config(), IslandState::Collapsed, crate::render::theme::builtin(&crate::contracts::settings::ApplicationPreferences::default()), &mut painter, &mut devices, pixel, work, DpiScale::new(96)).expect("收起态");
         let before = poll_calls();
         window.tick_polling(2_000).expect("收起态调用");
         assert_eq!(poll_calls(), before, "收起态不得轮询（无守卫时此断言失败）");
@@ -1587,7 +1594,7 @@ mod tests
         let before_windows = count_island_windows();
         let before_live = live_runtimes();
         let before_frames = published_frames();
-        let outcome = IslandWindow::open_with_fault(config(), IslandState::Compact, true, &mut painter, &mut devices, pixel, work, DpiScale::new(96), fault).map(|window| window.close());
+        let outcome = IslandWindow::open_with_fault(config(), IslandState::Compact, crate::render::theme::builtin(&crate::contracts::settings::ApplicationPreferences::default()), &mut painter, &mut devices, pixel, work, DpiScale::new(96), fault).map(|window| window.close());
         let failed = outcome.is_err();
         // 销毁是同步的，但 `EnumWindows` 与消息队列的收尾可能有几毫秒尾差：给 200ms 收敛窗口再断言。
         let mut windows = count_island_windows().saturating_sub(before_windows);
@@ -1693,7 +1700,7 @@ mod tests
         config.cards[1].body = String::new();
         let work = Rect::new(0.0, 0.0, 1920.0, 1080.0);
         let compact = geometry(&config, IslandState::Compact, work).expect("紧凑态");
-        let list = draw(&config, &compact, true);
+        let list = draw(&config, &compact, &crate::render::theme::builtin(&crate::contracts::settings::ApplicationPreferences::default()));
         let texts: Vec<&str> = list
             .commands()
             .iter()
@@ -1713,7 +1720,7 @@ mod tests
     {
         let work = Rect::new(0.0, 0.0, 1920.0, 1080.0);
         let collapsed = geometry(&config(), IslandState::Collapsed, work).expect("收起态");
-        let list = draw(&config(), &collapsed, true);
+        let list = draw(&config(), &collapsed, &crate::render::theme::builtin(&crate::contracts::settings::ApplicationPreferences::default()));
         let texts: Vec<&str> = list
             .commands()
             .iter()
@@ -1823,7 +1830,7 @@ pub fn run_island() -> Result<IslandReport>
         states.push(format!("{}: window=({:.0},{:.0}) {:.0}x{:.0} cards={:?} overhang={:.0}", state.as_str(), geometry.window.x, geometry.window.y, geometry.window.width, geometry.window.height, geometry.cards.iter().map(|rect| (rect.x, rect.y, rect.width, rect.height)).collect::<Vec<_>>(), geometry.overhang));
     }
 
-    let window = IslandWindow::open(config.clone(), IslandState::Compact, true, &mut painter, &mut devices, work_px, work, dpi)?;
+    let window = IslandWindow::open(config.clone(), IslandState::Compact, crate::render::theme::resolve(&prefs), &mut painter, &mut devices, work_px, work, dpi)?;
     let (ex_style, style) = window_styles(window.hwnd);
     let compact = window.geometry();
     let (wx, wy, ww, wh) = window_pixels(&compact, work_px, dpi);
@@ -1925,6 +1932,7 @@ pub fn run_island() -> Result<IslandReport>
     })
 }
 
+
 /// 统计仍存活的浮岛窗口。
 fn count_island_windows() -> usize
 {
@@ -1945,4 +1953,37 @@ fn count_island_windows() -> usize
         let _ = EnumWindows(Some(callback), LPARAM(0));
     }
     COUNT.load(Ordering::SeqCst)
+
+
+}
+
+#[cfg(test)]
+mod theme_tests
+{
+    use super::*;
+
+    /// 浮岛表面取主题围栏表面色，按形态固定不透明度（98/94/90%），正文取主题文字色。
+    #[test]
+    fn island_surface_uses_theme_fence_tokens()
+    {
+        use crate::render_tree::{ThemeToken, TokenPalette};
+        let mut palette = TokenPalette::dark();
+        palette.set(&ThemeToken::parse("--fence-surface").expect("令牌合法"), Color::rgba(10, 20, 30, 255));
+        palette.set(&ThemeToken::parse("--fence-text").expect("令牌合法"), Color::rgba(1, 2, 3, 255));
+        let theme = crate::render::theme::NativeTheme { palette, item_text_shadow: true };
+        let config = IslandConfig { edge: IslandEdge::Top, offset: 0.0, radius: 12.0, notch: false, cards: vec![IslandCard { id: "card".into(), title: "标题".into(), body: String::new(), width: 240.0, height: 72.0 }] };
+        let work = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        let geometry = geometry(&config, IslandState::Expanded, work).expect("展开态几何");
+        let list = draw(&config, &geometry, &theme);
+        let fill = list.commands().iter().find_map(|command| match command {
+            DrawCommand::FillRoundRect { color, .. } => Some(*color),
+            _ => None,
+        }).expect("应绘制卡片表面");
+        assert_eq!(fill, Color::rgba(10, 20, 30, (0.90_f32 * 255.0).round() as u8), "表面取主题色并套展开态 90% 不透明度");
+        let text = list.commands().iter().find_map(|command| match command {
+            DrawCommand::Text { color, .. } => Some(*color),
+            _ => None,
+        }).expect("应绘制标题");
+        assert_eq!(text, Color::rgba(1, 2, 3, 255), "正文取主题文字色");
+    }
 }

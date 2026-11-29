@@ -40,6 +40,9 @@ pub(super) fn resolve(p: &ApplicationPreferences) -> NativeTheme
     theme
 }
 
+/// 内置主题（不读盘）：没有主题插件数据的诊断与测试用。
+pub(super) fn builtin(p: &ApplicationPreferences) -> NativeTheme { theme_from(p, None) }
+
 /// 由偏好与主题令牌构造原生主题（不读盘，便于单测）。
 fn theme_from(p: &ApplicationPreferences, tokens: Option<&ThemeFenceTokens>) -> NativeTheme
 {
