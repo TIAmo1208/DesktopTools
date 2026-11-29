@@ -38,6 +38,7 @@ pub(super) struct Weather
 {
     temperature: String,
     condition: String,
+    code: Option<String>, // 当前天气图形代码（和风/彩云的天气 code）。
     today_range: Option<String>, // 「今天 10°–20°」；日预报缺失时不编造。
     hours: Vec<WeatherHour>,
     days: Vec<WeatherDay>,
@@ -48,7 +49,7 @@ pub(super) struct Weather
 pub(super) struct WeatherHour
 {
     time: String,
-    condition: String,
+    code: Option<String>,
     temperature: String,
 }
 
@@ -57,8 +58,38 @@ pub(super) struct WeatherHour
 pub(super) struct WeatherDay
 {
     weekday: String,
-    condition: String,
+    code: Option<String>,
     range: String,
+}
+
+/// 天气图形代码：只接受数字串，其余当没有图形（不猜天气）。
+fn condition_code(value: Option<&Value>) -> Option<String> { value.and_then(Value::as_str).map(str::trim).filter(|code| !code.is_empty() && code.chars().all(|character| character.is_ascii_digit())).map(str::to_string) }
+
+/// 天气图形：太阳（圆 + 四向射线）与 code ≥ 300 时的云。圆用整圆角矩形近似（半径为半边长）。
+fn weather_glyph(list: &mut DrawList, rect: Rect, code: Option<&str>, color: Color)
+{
+    let unit = rect.width.min(rect.height) / 24.;
+    if unit <= 0.
+    {
+        return;
+    }
+    let cx = rect.x + rect.width / 2.;
+    let cy = rect.y + rect.height / 2.;
+    let circle = |radius: f32| Rect::new(cx - radius, cy - radius, radius * 2., radius * 2.);
+    let sun = 4. * unit;
+    list.push(DrawCommand::StrokeRoundRect { rect: circle(sun), radius: sun, width: (1.4 * unit).max(0.5), color });
+    for (dx, dy, w, h) in [(0., -10., 1.4, 4.), (0., 10., 1.4, 4.), (-10., 0., 4., 1.4), (10., 0., 4., 1.4)]
+    {
+        let bar = Rect::new(cx + dx * unit - w * unit / 2., cy + dy * unit - h * unit / 2., w * unit, h * unit);
+        list.push(DrawCommand::FillRoundRect { rect: bar, radius: (0.7 * unit).max(0.5), color });
+    }
+    if code.and_then(|code| code.parse::<i32>().ok()).is_some_and(|code| code >= 300)
+    {
+        // 云：底部横条 + 两个圆，近似设计稿的云轮廓。
+        list.push(DrawCommand::FillRoundRect { rect: Rect::new(cx - 5. * unit, cy + 4. * unit, 10. * unit, 3. * unit), radius: 1.5 * unit, color });
+        list.push(DrawCommand::FillRoundRect { rect: Rect::new(cx - 4. * unit, cy + 1. * unit, 4. * unit, 4. * unit), radius: 2. * unit, color });
+        list.push(DrawCommand::FillRoundRect { rect: Rect::new(cx - 0.5 * unit, cy - 1. * unit, 5. * unit, 5. * unit), radius: 2.5 * unit, color });
+    }
 }
 
 /// 内容区按尺寸选模块（视觉规范：完整 → 7 天 → 小时 → 摘要的优先级链）。
@@ -106,7 +137,7 @@ fn local_date(time: &str, tz: chrono_tz::Tz) -> Option<chrono::NaiveDate>
 
 impl Weather
 {
-    fn empty(condition: &str) -> Self { Self { temperature: temperature_text(None), condition: condition.into(), today_range: None, hours: Vec::new(), days: Vec::new() } }
+    fn empty(condition: &str) -> Self { Self { temperature: temperature_text(None), condition: condition.into(), code: None, today_range: None, hours: Vec::new(), days: Vec::new() } }
     fn read(state: &WeatherState, config: &Value) -> Self
     {
         let Some(source) = config.get("weatherSource").and_then(|v| serde_json::from_value::<Source>(v.clone()).ok())
@@ -147,6 +178,7 @@ impl Weather
         {
             weather.condition = text.into();
         }
+        weather.code = condition_code(value.pointer("/current/condition/code"));
         let today = chrono::Utc::now().with_timezone(&tz).date_naive();
         let days = value.pointer("/daily/days").and_then(Value::as_array).cloned().unwrap_or_default();
         for day in &days
@@ -156,7 +188,6 @@ impl Weather
             {
                 continue;
             };
-            let condition = day.pointer("/daytime/condition/text").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("--").to_string();
             let start = day.get("forecastStartTime").and_then(Value::as_str);
             let date = start.and_then(|time| local_date(time, tz));
             if date == Some(today) && weather.today_range.is_none()
@@ -164,16 +195,15 @@ impl Weather
                 weather.today_range = Some(format!("今天 {} – {}", temperature_text(Some(low)), temperature_text(Some(high))));
             }
             let weekday = date.map(|date| ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][date.weekday().num_days_from_monday() as usize]).unwrap_or("--").to_string();
-            weather.days.push(WeatherDay { weekday, condition, range: format!("{} – {}", temperature_text(Some(low)), temperature_text(Some(high))) });
+            weather.days.push(WeatherDay { weekday, code: condition_code(day.pointer("/daytime/condition/code")), range: format!("{} – {}", temperature_text(Some(low)), temperature_text(Some(high))) });
         }
         if let Some(hours) = value.pointer("/hourly/hours").and_then(Value::as_array)
         {
             for hour in hours.iter().take(12)
             {
                 let time = hour.get("forecastTime").and_then(Value::as_str).and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok()).map(|time| time.with_timezone(&tz).format("%H:%M").to_string()).unwrap_or_else(|| "--:--".to_string());
-                let condition = hour.pointer("/condition/text").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("--").to_string();
                 let temperature = temperature_text(hour.pointer("/temperature/value").and_then(Value::as_f64));
-                weather.hours.push(WeatherHour { time, condition, temperature });
+                weather.hours.push(WeatherHour { time, code: condition_code(hour.pointer("/condition/code")), temperature });
             }
         }
         weather
@@ -294,13 +324,17 @@ impl Content
 /// 当前天气块：温度在左，右侧是天气与今天的范围；范围缺失时只画天气。
 fn weather_current(list: &mut DrawList, area: Rect, w: &Weather, color: Color)
 {
+    // 主图标 28px（视觉规范），左侧占位后温度与文字依次排开。
+    let icon = 28f32.min(area.height).min(area.width * 0.25);
+    weather_glyph(list, Rect::new(area.x, area.y, icon, icon), w.code.as_deref(), color);
     let temp_w = (area.width * 0.4).min(78.);
-    let gap = 8f32.min((area.width - temp_w) / 2.);
-    let txt_x = area.x + temp_w + gap;
-    let txt_w = (area.width - temp_w - gap).max(0.);
+    let gap = 8f32.min((area.width - temp_w) / 2.).max(0.);
+    let x = area.x + icon + 8.;
+    let txt_x = x + temp_w + gap;
+    let txt_w = (area.right() - txt_x).max(0.);
     let line_h = (area.height / 2.).min(19.5);
     let temp_h = area.height.min(26.);
-    list.push(DrawCommand::Caption { rect: Rect::new(area.x, area.y, temp_w, temp_h), text: w.temperature.clone(), size: 26., weight: 400, color, align: TextAlign::Start });
+    list.push(DrawCommand::Caption { rect: Rect::new(x, area.y, temp_w, temp_h), text: w.temperature.clone(), size: 26., weight: 400, color, align: TextAlign::Start });
     list.push(DrawCommand::Caption { rect: Rect::new(txt_x, area.y, txt_w, line_h), text: w.condition.clone(), size: 13., weight: 400, color, align: TextAlign::Start });
     if let Some(range) = &w.today_range
     {
@@ -317,8 +351,9 @@ fn weather_hourly(list: &mut DrawList, area: Rect, w: &Weather, color: Color)
     {
         let x = area.x + index as f32 * (cell_w + 8.);
         list.push(DrawCommand::Caption { rect: Rect::new(x, area.y, cell_w, 14.), text: hour.time.clone(), size: 11., weight: 400, color, align: TextAlign::Center });
-        list.push(DrawCommand::Caption { rect: Rect::new(x, area.y + 14., cell_w, 14.), text: hour.condition.clone(), size: 12., weight: 400, color, align: TextAlign::Center });
-        list.push(DrawCommand::Caption { rect: Rect::new(x, area.y + 28., cell_w, 18.), text: hour.temperature.clone(), size: 13., weight: 400, color, align: TextAlign::Center });
+        let icon = 16f32.min(cell_w).min(18.);
+        weather_glyph(list, Rect::new(x + (cell_w - icon) / 2., area.y + 15., icon, icon), hour.code.as_deref(), color);
+        list.push(DrawCommand::Caption { rect: Rect::new(x, area.y + 34., cell_w, 18.), text: hour.temperature.clone(), size: 13., weight: 400, color, align: TextAlign::Center });
     }
     if w.hours.is_empty()
     {
@@ -340,7 +375,8 @@ fn weather_daily(list: &mut DrawList, area: Rect, w: &Weather, color: Color)
         }
         let range_w = (area.width * 0.35).min(110.);
         list.push(DrawCommand::Caption { rect: Rect::new(area.x, y, 44., row_h), text: day.weekday.clone(), size: 13., weight: 400, color, align: TextAlign::Start });
-        list.push(DrawCommand::Caption { rect: Rect::new(area.x + 44., y, (area.width - 44. - range_w).max(0.), row_h), text: day.condition.clone(), size: 12., weight: 400, color, align: TextAlign::Start });
+        let icon = 16f32.min(row_h).min((area.width - 44. - range_w).max(0.));
+        weather_glyph(list, Rect::new(area.x + 44., y + (row_h - icon) / 2., icon, icon), day.code.as_deref(), color);
         list.push(DrawCommand::Caption { rect: Rect::new(area.right() - range_w, y, range_w, row_h), text: day.range.clone(), size: 13., weight: 400, color, align: TextAlign::End });
     }
     if w.days.is_empty()
@@ -540,7 +576,7 @@ mod tests
     {
         for width in [164., 649.]
         {
-            let weather = Weather { temperature: "23°".into(), condition: "仅供测试的长天气描述".into(), today_range: Some("今天 10° – 20°".into()), hours: Vec::new(), days: Vec::new() };
+            let weather = Weather { temperature: "23°".into(), condition: "仅供测试的长天气描述".into(), code: Some("100".to_string()), today_range: Some("今天 10° – 20°".into()), hours: Vec::new(), days: Vec::new() };
             let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, weather: HashMap::from([("id".to_string(), weather)]) };
             let r = Rect::new(0., 0., width, 96.);
             let mut l = DrawList::new();
@@ -586,6 +622,28 @@ mod tests
         }
     }
 
+    /// 天气图形：晴天只有太阳（描边 + 四向射线），雨天叠加云；图元都落在给定方框内。
+    #[test]
+    fn weather_glyph_draws_sun_and_cloud_inside_bounds()
+    {
+        let rect = Rect::new(10., 20., 28., 28.);
+        let mut sun = DrawList::new();
+        weather_glyph(&mut sun, rect, Some("100"), Color::TRANSPARENT);
+        let mut rain = DrawList::new();
+        weather_glyph(&mut rain, rect, Some("300"), Color::TRANSPARENT);
+        assert_eq!(sun.commands().len(), 5, "太阳 = 1 描边 + 4 射线");
+        assert_eq!(rain.commands().len(), 8, "雨天再加 3 块云");
+        for command in rain.commands()
+        {
+            let r = match command
+            {
+                DrawCommand::FillRoundRect { rect, .. } | DrawCommand::StrokeRoundRect { rect, .. } => rect,
+                _ => continue,
+            };
+            assert!(r.x >= rect.x - 0.01 && r.y >= rect.y - 0.01 && r.right() <= rect.right() + 0.01 && r.bottom() <= rect.bottom() + 0.01, "图元越界：{r:?}");
+        }
+    }
+
     /// 模块选择按内容区尺寸的优先级链：完整 → 7 天 → 小时 → 摘要，宽高必须同时满足。
     #[test]
     fn weather_mode_follows_size_thresholds()
@@ -609,9 +667,9 @@ mod tests
         let start = format!("{}T00:00:00+08:00", today);
         let hour = format!("{}T14:00:00+08:00", today);
         let value = serde_json::json!({
-            "current": { "temperature": { "value": 23.4 }, "condition": { "text": "多云" } },
-            "hourly": { "hours": [{ "forecastTime": hour, "temperature": { "value": 24.6 }, "condition": { "text": "晴" } }] },
-            "daily": { "days": [{ "forecastStartTime": start, "temperatureMin": { "value": 10.2 }, "temperatureMax": { "value": 20.8 }, "daytime": { "condition": { "text": "多云" } } }] }
+            "current": { "temperature": { "value": 23.4 }, "condition": { "text": "多云", "code": "100" } },
+            "hourly": { "hours": [{ "forecastTime": hour, "temperature": { "value": 24.6 }, "condition": { "text": "晴", "code": "100" } }] },
+            "daily": { "days": [{ "forecastStartTime": start, "temperatureMin": { "value": 10.2 }, "temperatureMax": { "value": 20.8 }, "daytime": { "condition": { "text": "多云", "code": "101" } } }] }
         });
         let weather = Weather::from_forecast(&value, tz);
         assert_eq!(weather.temperature, "23°");
@@ -620,8 +678,10 @@ mod tests
         assert_eq!(weather.hours.len(), 1);
         assert_eq!(weather.hours[0].time, "14:00");
         assert_eq!(weather.hours[0].temperature, "25°");
+        assert_eq!(weather.hours[0].code.as_deref(), Some("100"), "小时天气代码被保留");
         assert_eq!(weather.days.len(), 1);
         assert_eq!(weather.days[0].range, "10° – 21°");
+        assert_eq!(weather.days[0].code.as_deref(), Some("101"), "日预报代码被保留");
         // 没有当前与日预报时保留占位句，不编造数字。
         let empty = Weather::from_forecast(&serde_json::json!({}), tz);
         assert_eq!(empty.temperature, "--");
