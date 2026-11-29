@@ -3,8 +3,10 @@ use super::{
     draw::{Color, DrawCommand, DrawList, Rect},
     geometry::{DpiScale, HostGeometry, PixelRect},
     host::{ComApartment, DemoWindows, Devices, SurfaceHost},
-    input::{FocusAction, FocusState, HitEntry, HitRegion, HitScene, identity_scene},
+    input::{FocusAction, FocusState, HitEntry, HitRegion, HitScene, TargetKind, identity_scene},
     painter::Painter,
+    preview_hover::{HoverAction, HoverPreview},
+    preview_window::{PreviewContent, PreviewWindow},
     workspace_scene::{draw_with_focus_and_plugins, intersect, layout_fingerprint, read_scene, scene_hits, PluginStage},
 };
 use crate::contracts::{WorkspaceSnapshot, settings::ApplicationPreferences};
@@ -110,6 +112,52 @@ impl Scene
         }
         l
     }
+}
+
+/// 悬停预览的运行期状态：独立设备链，避免与主窗口的绘制器互相借用。
+struct PreviewState
+{
+    devices: Devices,
+    painter: Painter,
+    palette: crate::render_tree::TokenPalette,
+    window: Option<PreviewWindow>,
+}
+impl PreviewState
+{
+    fn new(preferences: &ApplicationPreferences) -> Result<Self>
+    {
+        Ok(Self { devices: Devices::new()?, painter: Painter::new()?, palette: super::theme::resolve(preferences).palette, window: None })
+    }
+
+    /// 显示一张预览卡；已有预览先关，单实例。
+    fn show(&mut self, content: &PreviewContent, work: Rect, pointer: (f32, f32), dpi: DpiScale, offset_px: (i32, i32)) -> Result<()>
+    {
+        self.hide();
+        self.window = Some(PreviewWindow::show(content, work, pointer, dpi, offset_px, &self.palette, &self.devices, &mut self.painter)?);
+        Ok(())
+    }
+
+    /// 关闭并销毁预览窗。
+    fn hide(&mut self)
+    {
+        if let Some(window) = self.window.take()
+        {
+            window.close();
+        }
+    }
+}
+
+/// 读收集箱最新一条作为预览内容：图片项直接看图，其余按 Markdown；读不到就不显示预览。
+fn collect_preview_content() -> Option<PreviewContent>
+{
+    let directory = super::workspace_scene::config_dir().ok()?;
+    let mut items = crate::collect::list_existing(&directory).ok()?;
+    let item = items.drain(..).next()?;
+    Some(match item.kind
+    {
+        crate::collect::CollectKind::Image => item.path.map(|path| PreviewContent::Image(std::path::PathBuf::from(path))).unwrap_or(PreviewContent::Markdown(item.content)),
+        _ => PreviewContent::Markdown(item.content),
+    })
 }
 
 /// 仅显式验收用：在 HWND 所属 GUI 线程逐个定向投递，不走系统输入流，不调用焦点状态机。
@@ -234,6 +282,10 @@ pub fn run_live(fixture: bool) -> Result<Value>
     let plugins = std::cell::RefCell::new(if fixture { PluginStage::empty() } else { PluginStage::load(&s, &p, None) });
     let mut scene = Scene { s, p, id: if fixture { "fixture".into() } else { m.id.clone() }, desktop: if fixture { HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, w, h), dpi) } else { desktop }, crop, plugins };
     let mut focus = FocusState::default();
+    let work_dip = Rect::new(0., 0., dpi.px_to_dip(work.width()), dpi.px_to_dip(work.height())); // 全工作区 DIP，用于预览定位。
+    let preview_content = if fixture { None } else { collect_preview_content() };
+    let mut hover = HoverPreview::new();
+    let mut preview: Option<PreviewState> = None;
     let mut hits = scene.hits(None);
     if hits.focus_candidates().is_empty()
     {
@@ -463,6 +515,45 @@ pub fn run_live(fixture: bool) -> Result<Value>
                 hit = hits.hit(xy[0], xy[1]);
             }
         }
+        // 悬停预览：指针停在收集箱格子内容区满 500ms，显示最新一条收集项的预览。
+        if let Some(content) = preview_content.as_ref()
+        {
+            let target = hit
+                .as_ref()
+                .filter(|hit| hit.kind == TargetKind::Component)
+                .and_then(|hit| scene.s.components.iter().find(|component| component.instance_id == hit.id))
+                .filter(|component| component.component_id == "official.collect-box")
+                .map(|component| component.instance_id.as_str());
+            match hover.update(target, msg.time as u64)
+            {
+                HoverAction::Show =>
+                {
+                    if let Some(point) = workspace
+                    {
+                        if preview.is_none()
+                        {
+                            preview = PreviewState::new(&scene.p).ok();
+                        }
+                        if let Some(state) = preview.as_mut()
+                        {
+                            if let Err(error) = state.show(content, work_dip, (point[0], point[1]), dpi, (work.left, work.top))
+                            {
+                                events.push(json!({ "seq": events.len() + dropped + 1, "source": "preview", "action": "error", "message": error.message() }));
+                            }
+                        }
+                    }
+                }
+                HoverAction::Hide =>
+                {
+                    if let Some(state) = preview.as_mut()
+                    {
+                        state.hide();
+                    }
+                }
+                HoverAction::Keep =>
+                {}
+            }
+        }
         let vk = msg.wParam.0;
         let pressed = msg.message == WM_KEYDOWN;
         if key && vk == 0x10
@@ -542,6 +633,11 @@ pub fn run_live(fixture: bool) -> Result<Value>
         }
         if pressed && vk == 27
         {
+            hover.hide();
+            if let Some(state) = preview.as_mut()
+            {
+                state.hide();
+            }
             break 'pump "esc";
         }
     };

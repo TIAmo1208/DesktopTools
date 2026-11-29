@@ -5,7 +5,7 @@
 //! 越界先翻到另一侧再钳回工作区。
 //!
 //! 降级（ADR-0054 式明确降级）：不可滚动、不可选择复制、链接不可点；GIF/WebP 只画首帧，逐帧播放留后续。
-//! 本模块同时提供诊断入口 `--native-surface-preview`（Markdown）与 `--native-surface-preview-image`（图片）。
+//! 诊断：`--native-surface-preview`（Markdown）与 `--native-surface-preview-image`（图片）。
 
 use std::sync::Arc;
 
@@ -14,6 +14,7 @@ use super::geometry::{DpiScale, HostGeometry, PixelRect};
 use super::host::{ComApartment, Devices, SurfaceHost};
 use super::painter::Painter;
 use super::preview::{PreviewFrame, decode_first_frame};
+use super::preview_hover::HoverPreview;
 use super::preview_markdown::{PreviewBlock, blocks};
 use windows::{
     Win32::{
@@ -30,8 +31,9 @@ pub(super) const MAX_WIDTH: f32 = 520.;
 pub(super) const MAX_HEIGHT: f32 = 420.;
 /// 卡片与指针的距离。
 pub(super) const GAP: f32 = 16.;
-/// 内容内边距（视觉规范：城市弹窗同类浮层取 16）。
+/// 内容内边距（视觉规范：同类浮层取 16）。
 const PADDING: f32 = 16.;
+
 /// 预览里的一段文字或装饰线。
 pub(super) enum PreviewItem
 {
@@ -47,6 +49,13 @@ pub(super) enum PreviewTone
     Muted,
     Title,
     Code,
+}
+
+/// 预览内容来源；正式接入时由悬停命中的条目提供。
+pub(super) enum PreviewContent
+{
+    Markdown(String),
+    Image(std::path::PathBuf),
 }
 
 /// 浮层位置：贴指针右下；右侧/下方越界先翻到另一侧，再钳回工作区；尺寸超出按工作区收窄。
@@ -127,8 +136,8 @@ pub(super) fn layout_markdown(blocks: &[PreviewBlock], width: f32, max_height: f
     items
 }
 
-/// 已解码的预览内容。
-struct Card
+/// 已解码并排好版的预览卡。
+pub(super) struct Card
 {
     width: f32,
     height: f32,
@@ -137,7 +146,7 @@ struct Card
 }
 
 /// 生成卡片：Markdown 先排版再定高，图片按 contain 放入最大内容盒。
-fn build_card(content: &PreviewContent, kinds: &mut Painter) -> Result<Card>
+pub(super) fn build_card(content: &PreviewContent, painter: &mut Painter) -> Result<Card>
 {
     match content
     {
@@ -145,7 +154,7 @@ fn build_card(content: &PreviewContent, kinds: &mut Painter) -> Result<Card>
         {
             let blocks = blocks(text);
             let width = MAX_WIDTH;
-            let mut measure = |text: &str, size: f32, weight: u16, width: f32| kinds.measure(text, size, weight, width).unwrap_or(size * 1.5);
+            let mut measure = |text: &str, size: f32, weight: u16, width: f32| painter.measure(text, size, weight, width).unwrap_or(size * 1.5);
             let items = layout_markdown(&blocks, width, MAX_HEIGHT, &mut measure);
             let bottom = items
                 .iter()
@@ -160,8 +169,7 @@ fn build_card(content: &PreviewContent, kinds: &mut Painter) -> Result<Card>
         PreviewContent::Image(path) =>
         {
             let frame = decode_first_frame(path).map_err(|error| Error::new(E_FAIL, error))?;
-            let image = Arc::new(shell_image(&frame));
-            Ok(Card { width: MAX_WIDTH, height: MAX_HEIGHT, markdown: None, image: Some(image) })
+            Ok(Card { width: MAX_WIDTH, height: MAX_HEIGHT, markdown: None, image: Some(Arc::new(shell_image(&frame))) })
         }
     }
 }
@@ -170,13 +178,6 @@ fn build_card(content: &PreviewContent, kinds: &mut Painter) -> Result<Card>
 fn shell_image(frame: &PreviewFrame) -> crate::platform::windows::shell_image::ShellImage
 {
     crate::platform::windows::shell_image::ShellImage { width: frame.width as i32, height: frame.height as i32, bgra: frame.bgra.clone(), data_url: String::new() }
-}
-
-/// 预览内容来源；诊断用样例，正式接入时由悬停命中的条目提供。
-pub(super) enum PreviewContent
-{
-    Markdown(String),
-    Image(std::path::PathBuf),
 }
 
 /// 画一帧预览：表面、边框与内容。
@@ -201,10 +202,8 @@ fn draw_card(card: &Card, palette: &crate::render_tree::TokenPalette, painter: &
     {
         return list;
     };
-    // 排版用真实绘制器测量，与 draw 的字体一致。
     let mut measure = |text: &str, size: f32, weight: u16, width: f32| painter.measure(text, size, weight, width).unwrap_or(size * 1.5);
-    let items = layout_markdown(blocks, card.width, card.height, &mut measure);
-    for item in items
+    for item in layout_markdown(blocks, card.width, card.height, &mut measure)
     {
         match item
         {
@@ -232,6 +231,49 @@ unsafe extern "system" fn proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
+/// 一张已显示的预览浮层。
+pub(super) struct PreviewWindow
+{
+    hwnd: HWND,
+    host: SurfaceHost,
+    geometry: HostGeometry,
+}
+
+impl PreviewWindow
+{
+    /// 建窗、附着合成表面并画一帧；窗口不接收焦点。
+    pub(super) fn show(content: &PreviewContent, work: Rect, pointer: (f32, f32), dpi: DpiScale, offset_px: (i32, i32), palette: &crate::render_tree::TokenPalette, devices: &Devices, painter: &mut Painter) -> Result<Self>
+    {
+        let card = build_card(content, painter)?;
+        let rect = card_rect(work, pointer, card.width, card.height);
+        let class = w!("DesktopToolsNativePreview");
+        let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }?.0);
+        let wc = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, hInstance: instance, lpszClassName: class, lpfnWndProc: Some(proc), ..Default::default() };
+        // 重复注册同类名会失败（已经注册过），忽略即可。
+        let _ = unsafe { RegisterClassExW(&wc) };
+        let width_px = dpi.dip_to_px(rect.width).max(1);
+        let height_px = dpi.dip_to_px(rect.height).max(1);
+        let x_px = offset_px.0 + dpi.dip_to_px(rect.x);
+        let y_px = offset_px.1 + dpi.dip_to_px(rect.y);
+        let hwnd = unsafe { CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST, class, w!("预览"), WS_POPUP, x_px, y_px, width_px, height_px, None, None, Some(instance), None) }?;
+        unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), x_px, y_px, width_px, height_px, SWP_NOACTIVATE)? };
+        let geometry = HostGeometry::for_work_area(PixelRect::from_xywh(x_px, y_px, width_px, height_px), dpi);
+        let mut host = SurfaceHost::attach(hwnd, geometry, &devices.composition)?;
+        let list = draw_card(&card, palette, painter);
+        let (surface, _) = SurfaceHost::prepare(geometry, painter, devices, &list)?;
+        host.publish(geometry, surface, devices)?;
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        Ok(Self { hwnd, host, geometry })
+    }
+
+    /// 关闭并销毁窗口。
+    pub(super) fn close(self)
+    {
+        let _ = unsafe { DestroyWindow(self.hwnd) };
+        drop(self.host);
+    }
+}
+
 /// 诊断：在独立窗口里画一张预览卡（Markdown 或图片），约 6 秒后关闭。
 pub fn run_preview(image: bool) -> Result<serde_json::Value>
 {
@@ -246,9 +288,10 @@ pub fn run_preview(image: bool) -> Result<serde_json::Value>
         Err(_) => crate::contracts::settings::ApplicationPreferences::default(),
     };
     let palette = super::theme::resolve(&preferences).palette;
+    let mut devices = Devices::new()?;
+    let mut painter = Painter::new()?;
     let content = if image
     {
-        // 样例图：用已有 png 编码器画一张渐变图，不依赖外部素材。
         let path = std::env::temp_dir().join(format!("desktop-tools-preview-window-{}.png", std::process::id()));
         let width = 320u32;
         let height = 200u32;
@@ -271,44 +314,18 @@ pub fn run_preview(image: bool) -> Result<serde_json::Value>
     {
         PreviewContent::Markdown("# 预览标题\n\n正文示例：**强调**摊平、列表与代码块。\n\n- 第一项\n- 第二项\n\n```\nlet a = 1;\n```\n\n> 引用\n\n---\n\n结尾段落。".to_string())
     };
-    let mut devices = Devices::new()?;
-    let mut painter = Painter::new()?;
-    let card = build_card(&content, &mut painter)?;
     let pointer = (work.width / 2., work.height / 2.);
+    let window = PreviewWindow::show(&content, work, pointer, dpi, (monitor.work_x, monitor.work_y), &palette, &devices, &mut painter)?;
+    let card = build_card(&content, &mut painter)?;
     let rect = card_rect(work, pointer, card.width, card.height);
-    let class = w!("DesktopToolsNativePreview");
-    let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }?.0);
-    let wc = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, hInstance: instance, lpszClassName: class, lpfnWndProc: Some(proc), ..Default::default() };
-    if unsafe { RegisterClassExW(&wc) } == 0
-    {
-        return Err(Error::from_win32());
-    }
-    let width_px = dpi.dip_to_px(rect.width).max(1);
-    let height_px = dpi.dip_to_px(rect.height).max(1);
-    let x_px = monitor.work_x + dpi.dip_to_px(rect.x);
-    let y_px = monitor.work_y + dpi.dip_to_px(rect.y);
-    let hwnd = unsafe { CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST, class, w!("预览"), WS_POPUP | WS_VISIBLE, x_px, y_px, width_px, height_px, None, None, Some(instance), None) }?;
-    let geometry = HostGeometry::for_work_area(PixelRect::from_xywh(x_px, y_px, width_px, height_px), dpi);
-    let mut host = SurfaceHost::attach(hwnd, geometry, &devices.composition)?;
-    let list = draw_card(&card, &palette, &mut painter);
-    let (surface, outcome) = SurfaceHost::prepare(geometry, &mut painter, &devices, &list)?;
-    host.publish(geometry, surface, &devices)?;
     std::thread::sleep(std::time::Duration::from_secs(6));
-    let items = match &card.markdown
-    {
-        Some(blocks) => blocks.len(),
-        None => 0,
-    };
     let report = serde_json::json!({
         "kind": if image { "image" } else { "markdown" },
         "card": { "x": rect.x, "y": rect.y, "width": rect.width, "height": rect.height },
-        "window_px": { "width": width_px, "height": height_px, "x": x_px, "y": y_px },
-        "blocks": items,
-        "commands": list.commands().len(),
-        "full_update": outcome.full,
+        "blocks": card.markdown.as_ref().map_or(0, |blocks| blocks.len()),
         "font": painter.family(),
     });
-    let _ = unsafe { DestroyWindow(hwnd) };
+    window.close();
     if image
     {
         if let PreviewContent::Image(path) = &content
@@ -316,6 +333,7 @@ pub fn run_preview(image: bool) -> Result<serde_json::Value>
             let _ = std::fs::remove_file(path);
         }
     }
+    drop(devices);
     Ok(report)
 }
 
@@ -372,3 +390,7 @@ mod tests
         assert!(rects.iter().all(|rect| rect.bottom() <= 420. - 16. + 0.01 || rect.height < 14.), "块不越出内容盒");
     }
 }
+
+// HoverPreview 与窗口共用同一份窗口实现（见 preview_hover.rs）。
+#[allow(dead_code)]
+fn _shared(_: HoverPreview) {}

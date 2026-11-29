@@ -41,6 +41,7 @@ pub fn preload_ui_font()
 }
 
 mod preview;
+mod preview_hover;
 mod preview_window;
 mod preview_markdown;
 
