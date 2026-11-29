@@ -58,6 +58,7 @@ pub(super) struct WeatherHour
 pub(super) struct WeatherDay
 {
     weekday: String,
+    is_today: bool, // 是今天：显示「今天」而不是星期（与页面同一判断）。
     code: Option<String>,
     range: String,
 }
@@ -195,7 +196,7 @@ impl Weather
                 weather.today_range = Some(format!("今天 {} – {}", temperature_text(Some(low)), temperature_text(Some(high))));
             }
             let weekday = date.map(|date| ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][date.weekday().num_days_from_monday() as usize]).unwrap_or("--").to_string();
-            weather.days.push(WeatherDay { weekday, code: condition_code(day.pointer("/daytime/condition/code")), range: format!("{} – {}", temperature_text(Some(low)), temperature_text(Some(high))) });
+            weather.days.push(WeatherDay { weekday, is_today: date == Some(today), code: condition_code(day.pointer("/daytime/condition/code")), range: format!("{} – {}", temperature_text(Some(low)), temperature_text(Some(high))) });
         }
         if let Some(hours) = value.pointer("/hourly/hours").and_then(Value::as_array)
         {
@@ -419,7 +420,8 @@ fn weather_daily(list: &mut DrawList, area: Rect, w: &Weather, color: Color)
             break;
         }
         let range_w = (area.width * 0.35).min(110.);
-        list.push(DrawCommand::Caption { rect: Rect::new(area.x, y, 44., row_h), text: day.weekday.clone(), size: 13., weight: 400, color, align: TextAlign::Start });
+        let label = if day.is_today { "今天".to_string() } else { day.weekday.clone() };
+        list.push(DrawCommand::Caption { rect: Rect::new(area.x, y, 44., row_h), text: label, size: 13., weight: 400, color, align: TextAlign::Start });
         let icon = 16f32.min(row_h).min((area.width - 44. - range_w).max(0.));
         weather_glyph(list, Rect::new(area.x + 44., y + (row_h - icon) / 2., icon, icon), day.code.as_deref(), color);
         list.push(DrawCommand::Caption { rect: Rect::new(area.right() - range_w, y, range_w, row_h), text: day.range.clone(), size: 13., weight: 400, color, align: TextAlign::End });
@@ -435,15 +437,18 @@ fn weather_full(list: &mut DrawList, area: Rect, w: &Weather, color: Color)
 {
     let current_h = area.height.min(66.);
     weather_current(list, Rect::new(area.x, area.y, area.width, current_h), w, color);
+    // 模块标题与页面同一组：小时预报、7 天预报各占 18 DIP。
     let hourly_top = area.y + current_h + 6.;
-    if hourly_top + 44. <= area.bottom()
+    if hourly_top + 18. + 44. <= area.bottom()
     {
-        weather_hourly(list, Rect::new(area.x, hourly_top, area.width, 44.), w, color);
+        list.push(DrawCommand::Caption { rect: Rect::new(area.x, hourly_top, area.width, 18.), text: "小时预报".into(), size: 12., weight: 400, color, align: TextAlign::Start });
+        weather_hourly(list, Rect::new(area.x, hourly_top + 18., area.width, 44.), w, color);
     }
-    let daily_top = hourly_top + 50.;
-    if daily_top < area.bottom()
+    let daily_top = hourly_top + 18. + 44. + 8.;
+    if daily_top + 18. < area.bottom()
     {
-        weather_daily(list, Rect::new(area.x, daily_top, area.width, area.bottom() - daily_top), w, color);
+        list.push(DrawCommand::Caption { rect: Rect::new(area.x, daily_top, area.width, 18.), text: "7 天预报".into(), size: 12., weight: 400, color, align: TextAlign::Start });
+        weather_daily(list, Rect::new(area.x, daily_top + 18., area.width, area.bottom() - daily_top - 18.), w, color);
     }
 }
 
@@ -711,6 +716,30 @@ mod tests
         }
     }
 
+    /// 日预报把今天标成「今天」；完整预报带小时预报与 7 天预报两个模块标题。
+    #[test]
+    fn weather_daily_marks_today_and_full_has_module_titles()
+    {
+        let weather = Weather { temperature: "23°".into(), condition: "多云".into(), code: Some("100".into()), today_range: Some("今天 10° – 21°".into()), hours: vec![WeatherHour { time: "14:00".into(), code: Some("100".into()), temperature: "25°".into() }], days: vec![WeatherDay { weekday: "周三".into(), is_today: true, code: Some("100".into()), range: "10° – 21°".into() }, WeatherDay { weekday: "周四".into(), is_today: false, code: Some("101".into()), range: "9° – 19°".into() }] };
+        let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, weather: HashMap::from([("id".to_string(), weather)]) };
+        let mut daily = DrawList::new();
+        content.draw(&mut daily, "official.weather", "id", Rect::new(0., 0., 224., 360.), 28., Color::TRANSPARENT);
+        let daily_texts: Vec<&str> = daily.commands().iter().filter_map(|command| match command {
+            DrawCommand::Caption { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert!(daily_texts.contains(&"今天"), "日预报首行应是今天：{daily_texts:?}");
+        assert!(daily_texts.contains(&"周四"), "其余行仍是星期：{daily_texts:?}");
+        let mut full = DrawList::new();
+        content.draw(&mut full, "official.weather", "id", Rect::new(0., 0., 454., 400.), 28., Color::TRANSPARENT);
+        let full_texts: Vec<&str> = full.commands().iter().filter_map(|command| match command {
+            DrawCommand::Caption { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert!(full_texts.contains(&"小时预报"), "完整预报应有小时预报标题：{full_texts:?}");
+        assert!(full_texts.contains(&"7 天预报"), "完整预报应有 7 天预报标题：{full_texts:?}");
+    }
+
     /// 模块选择按内容区尺寸的优先级链：完整 → 7 天 → 小时 → 摘要，宽高必须同时满足。
     #[test]
     fn weather_mode_follows_size_thresholds()
@@ -748,6 +777,7 @@ mod tests
         assert_eq!(weather.hours[0].code.as_deref(), Some("100"), "小时天气代码被保留");
         assert_eq!(weather.days.len(), 1);
         assert_eq!(weather.days[0].range, "10° – 21°");
+        assert!(weather.days[0].is_today, "今天的日预报要标出来");
         assert_eq!(weather.days[0].code.as_deref(), Some("101"), "日预报代码被保留");
         // 没有当前与日预报时保留占位句，不编造数字。
         let empty = Weather::from_forecast(&serde_json::json!({}), tz);
