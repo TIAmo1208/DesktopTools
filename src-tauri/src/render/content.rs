@@ -254,6 +254,69 @@ fn decode_thumbnail(path: &Path) -> Option<super::draw::ImageRef>
     Some(super::draw::ImageRef::new(std::sync::Arc::new(image)))
 }
 
+/// 收集项 → 列表行：标题/摘要按类型与可用性取页面口径（文本取首个 Markdown 标题或文件名；图片显示「图片」；
+/// 文件显示路径；失效条目标题带「（不可用）」、摘要写「源路径无法访问」，也不再解码缩略图）。
+fn collect_row(item: &crate::collect::CollectItem) -> CollectRow
+{
+    let base_title = match item.kind
+    {
+        crate::collect::CollectKind::Text => markdown_title(&item.content).unwrap_or_else(|| item.name.trim_end_matches(".md").to_string()),
+        _ => item.display_name.clone(),
+    };
+    let title = if item.available { base_title } else { format!("{base_title}（不可用）") };
+    let summary = if !item.available
+    {
+        "源路径无法访问".to_string()
+    }
+    else
+    {
+        match item.kind
+        {
+            crate::collect::CollectKind::Text => compact_summary(&item.content),
+            crate::collect::CollectKind::Image => "图片".to_string(),
+            crate::collect::CollectKind::File => item.path.clone().unwrap_or_else(|| item.display_name.clone()),
+        }
+    };
+    CollectRow
+    {
+        title,
+        summary,
+        source: match (item.kind, item.path.as_deref())
+        {
+            (crate::collect::CollectKind::Image, Some(path)) => CollectSource::Image(std::path::PathBuf::from(path)),
+            _ => CollectSource::Markdown(item.content.clone()),
+        },
+        image: match (item.kind, item.available, item.path.as_deref())
+        {
+            (crate::collect::CollectKind::Image, true, Some(path)) => decode_thumbnail(std::path::Path::new(path)),
+            _ => None,
+        },
+    }
+}
+
+/// 文本收集项的首个 Markdown 标题（`# 标题` 到 `###### 标题`），没有就给 None。
+fn markdown_title(content: &str) -> Option<String>
+{
+    content.lines().find_map(|line|
+    {
+        let trimmed = line.trim_start();
+        let hashes = trimmed.chars().take_while(|character| *character == '#').count();
+        (1..=6).contains(&hashes).then(|| trimmed[hashes..].trim()).filter(|title| !title.is_empty()).map(str::to_string)
+    })
+}
+
+/// 收集箱一行的实际高度：标题 18 + 摘要实际行数（最多三行）× 18；图片条目至少等于图像槽高（宽 × 2/3）。
+fn collect_row_height(item: &CollectRow, image_width: f32) -> f32
+{
+    let lines = (item.summary.lines().count().min(3)) as f32;
+    let mut height = 18. + lines * 12. * 1.5;
+    if item.image.is_some()
+    {
+        height = height.max(image_width * 2. / 3.);
+    }
+    height
+}
+
 /// 收集项摘要：去掉无意义空行与行首缩进，最多保留三行（视觉规范的展开态上限）。
 fn compact_summary(content: &str) -> String
 {
@@ -380,16 +443,7 @@ impl Content
         let mut height = 0f32;
         for item in &self.collect
         {
-            let mut row = 18f32;
-            if !item.summary.is_empty()
-            {
-                row += 12. * 1.5 * 3.;
-            }
-            if item.image.is_some()
-            {
-                row = row.max(self.collect_image_width * 2. / 3.);
-            }
-            height += row + 6.;
+            height += collect_row_height(item, self.collect_image_width) + 6.;
         }
         height
     }
@@ -429,16 +483,7 @@ impl Content
         let mut y = 0f32;
         for (index, item) in self.collect.iter().enumerate()
         {
-            let title_h = 18f32;
-            let mut bottom = y + title_h;
-            if !item.summary.is_empty()
-            {
-                bottom += 12. * 1.5 * 3.;
-            }
-            if item.image.is_some()
-            {
-                bottom = bottom.max(y + self.collect_image_width * 2. / 3.); // 页面图片槽：宽 × 2/3，行高至少等于槽高。
-            }
+            let bottom = y + collect_row_height(item, self.collect_image_width);
             let top = area.y + y - scroll;
             let bottom = area.y + bottom - scroll;
             if bottom > area.y && top < area.bottom()
@@ -467,7 +512,8 @@ impl Content
             let mut bottom = y + title_h;
             if !item.summary.is_empty() && bottom < area.height
             {
-                bottom += (area.height - bottom).min(12. * 1.5 * 3.);
+                let lines = (item.summary.lines().count().min(3)) as f32;
+                bottom += (area.height - bottom).min(lines * 12. * 1.5);
             }
             layout.push((index, Rect::new(area.x, area.y + y, area.width, bottom - y)));
             y = bottom + 6.;
@@ -500,21 +546,7 @@ impl Content
         {
             Ok(items) => (items
                 .iter()
-                .map(|item| CollectRow
-                {
-                    title: item.display_name.clone(),
-                    summary: compact_summary(&item.content),
-                    source: match (item.kind, item.path.as_deref())
-                    {
-                        (crate::collect::CollectKind::Image, Some(path)) => CollectSource::Image(std::path::PathBuf::from(path)),
-                        _ => CollectSource::Markdown(item.content.clone()),
-                    },
-                    image: match (item.kind, item.path.as_deref())
-                    {
-                        (crate::collect::CollectKind::Image, Some(path)) => decode_thumbnail(std::path::Path::new(path)),
-                        _ => None,
-                    },
-                })
+                .map(collect_row)
                 .collect(), None),
             Err(_) => (Vec::new(), Some("收集项暂不可用".to_string())),
         };
@@ -1050,6 +1082,24 @@ mod tests
         assert!((image.width - 78.).abs() < 0.01 && (image.height - 32.5).abs() < 0.01, "96×40 等比 78×32.5：{image:?}");
         assert!((image.y - (list_area.y + (52. - 32.5) / 2.)).abs() < 0.01, "缩略图在槽内竖向居中：{image:?}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 列表行取页面口径：文本标题取首个 Markdown 标题、图片摘要「图片」、文件摘要路径、失效条目带「（不可用）」。
+    #[test]
+    fn collect_rows_follow_page_titles_and_summaries()
+    {
+        let item = |name: &str, kind: crate::collect::CollectKind, display: &str, path: Option<&str>, content: &str, available: bool| crate::collect::CollectItem { name: name.into(), kind, display_name: display.into(), path: path.map(str::to_string), content: content.into(), created_unix_ms: 0, pinned: false, available };
+        let text_row = collect_row(&item("note.md", crate::collect::CollectKind::Text, "note", None, "# 标题\n正文第一行\n正文第二行", true));
+        assert_eq!(text_row.title, "标题", "文本标题取首个 Markdown 标题");
+        assert_eq!(text_row.summary, "# 标题\n正文第一行\n正文第二行", "摘要压缩空行后保留三行原文");
+        let image_row = collect_row(&item("img1", crate::collect::CollectKind::Image, "风景.png", None, "", true));
+        assert_eq!((image_row.title.as_str(), image_row.summary.as_str()), ("风景.png", "图片"), "图片条目标题用显示名、摘要「图片」");
+        let file_row = collect_row(&item("file1", crate::collect::CollectKind::File, "报告.pdf", Some("C:/x/报告.pdf"), "", true));
+        assert_eq!(file_row.summary, "C:/x/报告.pdf", "文件摘要显示路径");
+        let missing = collect_row(&item("img2", crate::collect::CollectKind::Image, "旧图.png", Some("C:/missing.png"), "", false));
+        assert_eq!(missing.title, "旧图.png（不可用）");
+        assert_eq!(missing.summary, "源路径无法访问");
+        assert!(missing.image.is_none(), "失效条目不解码缩略图");
     }
 
     /// 摘要压缩去掉空行与行首缩进，最多三行。
