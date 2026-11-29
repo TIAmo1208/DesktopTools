@@ -99,7 +99,7 @@ pub async fn get_weather_forecast(app: tauri::AppHandle, source: Source, city_id
 #[tauri::command]
 pub fn create_weather_tile(app: tauri::AppHandle, source: Source, city_id: String, monitor_id: Option<String>) -> Result<String, String>
 {
-    let runtime = app.state::<std::sync::Arc<crate::host::DesktopHostRuntime>>(); // 未指定显示器时使用主显示器。
+    let runtime = crate::commands::host_runtime(&app)?; // 未指定显示器时使用主显示器（原生路径下报可读错误）。
     let monitor = match monitor_id
     {
         Some(monitor_id) => monitor_id,

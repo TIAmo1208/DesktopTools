@@ -33,6 +33,14 @@ const DEFAULT_TILE_HEIGHT: f64 = 280.0;
 /// 天气格子的官方组件包身份。
 const WEATHER_COMPONENT_ID: &str = "official.weather";
 
+/// 取桌面宿主运行时。原生呈现路径（无 WebView 宿主）没有这个状态：返回可读错误，
+/// 让调用方优雅失败，而不是在 `state()` 上 panic。
+pub(crate) fn host_runtime(app: &tauri::AppHandle) -> Result<std::sync::Arc<DesktopHostRuntime>, String>
+{
+    use tauri::Manager;
+    app.try_state::<std::sync::Arc<DesktopHostRuntime>>().map(|state| state.inner().clone()).ok_or_else(|| "桌面宿主未启动（原生呈现路径暂不支持该操作）".to_string())
+}
+
 /// 收集箱的官方组件包身份。
 const COLLECT_COMPONENT_ID: &str = "official.collect-box";
 
@@ -40,7 +48,7 @@ const COLLECT_COMPONENT_ID: &str = "official.collect-box";
 pub(crate) fn execute_create_collect_box(app: &tauri::AppHandle, monitor_id: String) -> Result<(), String>
 {
     use tauri::Manager;
-    let runtime = app.state::<std::sync::Arc<DesktopHostRuntime>>();
+    let runtime = host_runtime(app)?;
     let workspace = app.state::<WorkspaceState>();
     let items = app.state::<DesktopItemState>();
     let bounds = workspace.next_component_bounds(&monitor_id, DEFAULT_TILE_WIDTH, DEFAULT_TILE_HEIGHT).map_err(|error| error.message)?;
@@ -61,7 +69,8 @@ pub(crate) fn primary_monitor_id(runtime: &DesktopHostRuntime) -> Result<String,
 pub fn create_collect_box(app: tauri::AppHandle) -> Result<(), String>
 {
     use tauri::Manager;
-    let monitor_id = primary_monitor_id(&app.state::<std::sync::Arc<DesktopHostRuntime>>())?;
+    let runtime = host_runtime(&app)?;
+    let monitor_id = primary_monitor_id(&runtime)?;
     execute_create_collect_box(&app, monitor_id)
 }
 
@@ -72,7 +81,8 @@ pub fn create_tile_to_desktop(app: tauri::AppHandle, component_id: String) -> Re
 {
     use tauri::Manager;
     let workspace = app.state::<WorkspaceState>();
-    let monitor_id = primary_monitor_id(&app.state::<std::sync::Arc<DesktopHostRuntime>>())?;
+    let runtime = host_runtime(&app)?;
+    let monitor_id = primary_monitor_id(&runtime)?;
     match component_id.as_str()
     {
         COLLECT_COMPONENT_ID =>
@@ -84,7 +94,7 @@ pub fn create_tile_to_desktop(app: tauri::AppHandle, component_id: String) -> Re
         _ =>
         {
             let bounds = workspace.next_component_bounds(&monitor_id, DEFAULT_TILE_WIDTH, DEFAULT_TILE_HEIGHT).map_err(|error| error.message)?;
-            let runtime = app.state::<std::sync::Arc<DesktopHostRuntime>>();
+            let runtime = host_runtime(&app)?;
             let existing = workspace.snapshot().map_err(|error| error.message)?.components.into_iter().filter(|component| component.component_id == component_id).map(|component| component.instance_id).collect::<Vec<_>>(); // 创建前的实例身份。
             let snapshot = workspace::execute_apply_workspace_command(&app, &workspace, &app.state::<DesktopItemState>(), &runtime, monitor_id.clone(), WorkspaceCommand::CreateComponent { component_id: component_id.clone(), bounds, state: json!({}) }).map_err(|error| error.message)?;
             // 本次事务新提交的实例身份。
@@ -121,9 +131,10 @@ pub fn enable_feature(app: tauri::AppHandle, component_id: String) -> Result<(),
         crate::log_info!("设置：功能已开启，桌面已有格子，组件={component_id}");
         return Ok(());
     }
-    let monitor_id = primary_monitor_id(&app.state::<std::sync::Arc<DesktopHostRuntime>>())?;
+    let runtime = host_runtime(&app)?;
+    let monitor_id = primary_monitor_id(&runtime)?;
     let bounds = workspace.next_component_bounds(&monitor_id, DEFAULT_TILE_WIDTH, DEFAULT_TILE_HEIGHT).map_err(|error| error.message)?;
-    let runtime = app.state::<std::sync::Arc<DesktopHostRuntime>>();
+    let runtime = host_runtime(&app)?;
     workspace::execute_apply_workspace_command(&app, &workspace, &app.state::<DesktopItemState>(), &runtime, monitor_id.clone(), WorkspaceCommand::CreateComponent { component_id: component_id.clone(), bounds, state: json!({}) }).map_err(|error| error.message)?;
     crate::log_info!("设置：功能已开启并补齐默认格子，组件={component_id}，显示器={monitor_id}");
     Ok(())
@@ -229,7 +240,7 @@ pub(crate) fn execute_create_weather_tile(app: &tauri::AppHandle, binding: Optio
     // 新格子的初始状态只保存来源与城市两个标识，未绑定入口保持空状态。
     let state = weather_tile_state(binding.as_ref().map(|(source, city_id)| (source, city_id.as_str())));
     let workspace = app.state::<WorkspaceState>();
-    let runtime = app.state::<std::sync::Arc<DesktopHostRuntime>>();
+    let runtime = host_runtime(app)?;
     // 创建前已存在的天气实例身份。
     let existing = workspace.snapshot().map_err(|error| error.message)?.components.into_iter().filter(|component| component.component_id == WEATHER_COMPONENT_ID).map(|component| component.instance_id).collect::<Vec<_>>();
     let bounds = workspace.next_component_bounds(&monitor_id, DEFAULT_TILE_WIDTH, DEFAULT_TILE_HEIGHT).map_err(|error| error.message)?; // 创建前计算的可用位置。
@@ -253,7 +264,7 @@ pub(crate) fn execute_registered_desktop_menu(app: &tauri::AppHandle, selected: 
         app.exit(0);
         return Ok(());
     }
-    let runtime = app.state::<std::sync::Arc<DesktopHostRuntime>>(); // 当前逐屏宿主。
+    let runtime = host_runtime(app)?; // 当前逐屏宿主（原生路径下没有，报可读错误）。
     let hosts = runtime.snapshot().map_err(|error| error.message)?; // 当前显示器环境。
     let mut point = windows::Win32::Foundation::POINT::default(); // 执行动作时的物理指针位置。
     unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) }.map_err(|error| error.to_string())?;

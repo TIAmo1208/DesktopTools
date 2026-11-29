@@ -113,8 +113,12 @@ pub(crate) fn complete_external(app: &AppHandle, plan: ExternalDrop, mut complet
         let items = if transfers.is_empty() { state.snapshot() } else { state.refresh() }.map_err(|error| error.message)?;
         if !transfers.is_empty() && (drop_target.fence_id.is_none() || completed.aborted)
         {
-            let runtime = app.state::<std::sync::Arc<crate::host::DesktopHostRuntime>>();
-            let monitors = runtime.snapshot().map_err(|error| error.message)?.hosts.into_iter().map(|host| host.monitor).collect::<Vec<_>>();
+            // 原生呈现路径没有 WebView 宿主：回退到系统显示器枚举，布局事务仍可完成。
+            let monitors = match app.try_state::<std::sync::Arc<crate::host::DesktopHostRuntime>>()
+            {
+                Some(runtime) => runtime.snapshot().map_err(|error| error.message)?.hosts.into_iter().map(|host| host.monitor).collect::<Vec<_>>(),
+                None => crate::platform::windows::enumerate_desktop_monitors().map_err(|error| error.to_string())?,
+            };
             let placement_monitor = drop_target.fence_id.as_ref().and_then(|id| snapshot.fences.iter().find(|fence| &fence.id == id)).map(|fence| &fence.monitor_id).unwrap_or(&drop_target.monitor_id);
             let assignments = completed.items.iter().filter(|item| transfers.contains(&item.source_reference)).filter_map(|item| item.result_reference.as_ref()).filter(|id| !snapshot.unclassified_items.iter().any(|item| &item.stable_reference == *id)).map(|id| (id.clone(), placement_monitor.clone())).collect::<Vec<_>>(); // 只分配此次准确结果，不收走并发创建。
             workspace.reconcile_environment(crate::workspace::WorkspaceEnvironment { new_item_positions: &[], transfer_assignments: true, monitors: &monitors, items: &items.items, assignments: &assignments, renames: &[], identities: &crate::platform::windows::monitor_stable_ids() }).map_err(|error| error.message)?;

@@ -85,7 +85,7 @@ pub fn create_plugin_component(app: AppHandle, plugin_id: String, tile_type: Opt
     }; // 隐式单类型不写 state。
     let workspace = app.state::<crate::workspace::WorkspaceState>(); // 统一布局事务。
     super::enforce_tile_limit(&workspace, &plugin_id, &state)?; // 按类型分别计数。
-    let runtime = app.state::<std::sync::Arc<crate::host::DesktopHostRuntime>>(); // 用来取主显示器。
+    let runtime = super::host_runtime(&app)?; // 用来取主显示器（原生路径下报可读错误）。
     let monitor_id = super::primary_monitor_id(&runtime)?; // 与收集箱创建入口同一台主显示器。
     // 类型级默认尺寸优先；未声明时沿用公共默认尺寸，且不低于该类型的有效下限。
     let default_size = crate::component_runtime::tile_default_size(&manifest.tile_types, &state);

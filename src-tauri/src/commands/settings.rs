@@ -90,7 +90,12 @@ pub fn save_preferences(app: AppHandle, state: State<'_, SettingsState>, prefere
 /// 统一的偏好应用流程：保存、原生提示更新与事件广播只在这一处表达，设置页保存与创建入口共用。
 pub(crate) fn execute_apply_preferences(app: &AppHandle, state: &SettingsState, preferences: ApplicationPreferences) -> Result<ApplicationPreferences, String>
 {
-    let monitors = app.state::<std::sync::Arc<crate::host::DesktopHostRuntime>>().snapshot().map_err(|error| error.message)?.hosts.into_iter().map(|host| host.monitor).collect::<Vec<_>>(); // 原生宿主的当前工作区尺寸。
+    // 原生宿主的当前工作区尺寸；原生呈现路径没有 WebView 宿主时回退到系统显示器枚举。
+    let monitors = match app.try_state::<std::sync::Arc<crate::host::DesktopHostRuntime>>()
+    {
+        Some(runtime) => runtime.snapshot().map_err(|error| error.message)?.hosts.into_iter().map(|host| host.monitor).collect::<Vec<_>>(),
+        None => crate::platform::windows::enumerate_desktop_monitors().map_err(|error| error.to_string())?,
+    };
     let workspace = app.state::<crate::workspace::WorkspaceState>(); // 全部布局共同使用的权威状态。
     let previous_lyrics = state.preferences().map(|value| value.music_lyrics_enabled).ok(); // 取词开关变化后需要重新请求第二事实。
     crate::preferences::validate_preferences(&preferences)?; // 保存前先做完整校验，失败不进入布局事务。
