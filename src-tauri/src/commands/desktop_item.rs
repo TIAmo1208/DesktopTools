@@ -207,8 +207,15 @@ pub fn start_desktop_item_change_monitor(app: AppHandle, changes: Receiver<Shell
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
+            // 原生桌面路径没有 WebView 桌面宿主：缺少宿主状态时跳过依赖宿主的协调，不 panic。
+            let Some(host) = app.try_state::<Arc<DesktopHostRuntime>>()
+            else
+            {
+                crate::log_warn!("Shell：桌面宿主未启动，跳过本次变化协调");
+                continue;
+            };
             // 拖动期间到达的变化等待布局事务完成或取消。
-            while app.state::<Arc<DesktopHostRuntime>>().is_input_drag_active()
+            while host.is_input_drag_active()
             {
                 thread::sleep(Duration::from_millis(25));
                 for change in changes.try_iter()
@@ -233,7 +240,7 @@ pub fn start_desktop_item_change_monitor(app: AppHandle, changes: Receiver<Shell
                 crate::log_error!("Shell：操作历史对账失败，错误：{}", error.message);
             }
             // 精确重命名和最终枚举共同产生的权威工作区快照。
-            let workspace_snapshot = match reconcile_workspace_environment(&app.state::<WorkspaceState>(), &app.state::<Arc<DesktopHostRuntime>>(), &item_snapshot, true, &renames)
+            let workspace_snapshot = match reconcile_workspace_environment(&app.state::<WorkspaceState>(), &host, &item_snapshot, true, &renames)
             {
                 Ok(snapshot) => snapshot,
                 Err(error) =>

@@ -269,14 +269,24 @@ pub fn run()
                     let _ = window.hide();
                 }
             });
-            let desktop_host = DesktopHostRuntime::start(app.handle())?;
-            app.manage(Arc::clone(&desktop_host));
+            // 呈现路径二选一：#20 的默认路径切换由显式开关启用，默认仍走 WebView 桌面宿主。
+            let native_desktop = std::env::var("DESKTOP_NATIVE_DESKTOP").is_ok_and(|value| value == "1");
+            if native_desktop
+            {
+                crate::render::spawn_native_desktop(app.handle().clone());
+                crate::log_warn!("原生桌面路径：已启用（不启动 WebView 桌面宿主与 renderer/environment watchdog；岛与设置窗命令在宿主未管理时返回错误）");
+            }
+            else
+            {
+                let desktop_host = DesktopHostRuntime::start(app.handle())?;
+                app.manage(Arc::clone(&desktop_host));
+                DesktopHostRuntime::start_environment_watchdog(app.handle().clone(), Arc::clone(&app.state::<Arc<DesktopHostRuntime>>()));
+                DesktopHostRuntime::start_renderer_watchdog(app.handle().clone(), Arc::clone(&app.state::<Arc<DesktopHostRuntime>>()));
+            }
             crate::platform::windows::island::install(app.handle(), desktop_host_command_handler(app.handle().clone()), crate::preferences::reader(app.handle()), std::sync::Arc::new(crate::app::preferences_writer::AppPreferencesWriter { app: app.handle().clone() }), std::sync::Arc::new(crate::app::desktop_drop::AppDesktopDrop { app: app.handle().clone() })); // 仅偏好开启时懒建独立岛页面；投放收入仍走应用层端口。
             // Shell 变化通知由唯一协调线程消费。
             let changes = app.state::<DesktopItemState>().take_change_receiver().map_err(|error| error.message)?;
             start_desktop_item_change_monitor(app.handle().clone(), changes);
-            DesktopHostRuntime::start_environment_watchdog(app.handle().clone(), Arc::clone(&app.state::<Arc<DesktopHostRuntime>>()));
-            DesktopHostRuntime::start_renderer_watchdog(app.handle().clone(), Arc::clone(&app.state::<Arc<DesktopHostRuntime>>()));
             ComponentRuntimeState::start_host_events(app.handle().clone(), crate::preferences::reader(app.handle()));
             crate::weather::activity::start(app.handle().clone(), crate::preferences::reader(app.handle()));
             crate::platform::windows::music::start_monitor(app.handle().clone(), crate::preferences::reader(app.handle()));

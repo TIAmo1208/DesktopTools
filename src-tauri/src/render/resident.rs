@@ -319,6 +319,46 @@ fn deactivate(shared: &mut Shared, screen: &mut Screen)
     screen.dirty = true;
 }
 
+/// Tauri 托管入口（#20 默认路径切换的实现半边）：在独立线程运行常驻桌面，注入应用句柄供后续
+/// 编辑窗与命令层使用。接管 Explorer 需要显式 `DESKTOP_NATIVE_TAKEOVER=1`（guardian 在退出/崩溃时恢复），
+/// 默认不接管，避免在未验收的路径上改动真实桌面。
+pub fn spawn_native_desktop(app: tauri::AppHandle)
+{
+    std::thread::spawn(move || {
+        // Shell PIDL 解析与打开动词需要当前线程的 COM apartment。
+        if let Err(error) = crate::platform::windows::initialize_shell_apartment()
+        {
+            crate::log_warn!("原生桌面：Shell apartment 初始化失败：{error}");
+        }
+        let takeover = std::env::var("DESKTOP_NATIVE_TAKEOVER").is_ok_and(|value| value == "1");
+        // guardian 必须活到常驻循环结束：离开作用域时恢复 Explorer 桌面层。
+        let _guardian = if takeover
+        {
+            match crate::host::open_guarded_desktop(crate::recovery::GuardianMode::Takeover)
+            {
+                Ok((_shell, guardian)) => Some(guardian),
+                Err(error) =>
+                {
+                    crate::log_warn!("原生桌面：接管 Explorer 失败，继续不接管运行：{error}");
+                    None
+                }
+            }
+        }
+        else
+        {
+            None
+        };
+        match run_resident()
+        {
+            Ok(report) => crate::log_info!("原生桌面：运行结束 {}", report),
+            Err(error) => crate::log_warn!("原生桌面：运行失败：{error}"),
+        }
+        crate::platform::windows::uninitialize_shell_apartment();
+        // 后续编辑窗与命令层直接使用该句柄（目前常驻实现尚未用到）。
+        let _ = app;
+    });
+}
+
 /// 外层入口：显示器拓扑/DPI 变化时整组重建（上限 8 次，防止驱动反复抖动时无限重建）。
 pub fn run_resident() -> Result<serde_json::Value>
 {
