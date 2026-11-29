@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use windows::{
     Win32::{
         Foundation::{E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-        Graphics::Gdi::{ClientToScreen, ValidateRect},
+        Graphics::Gdi::{ClientToScreen, ScreenToClient, ValidateRect},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             HiDpi::*,
@@ -43,7 +43,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     {
         return LRESULT(1);
     }
-    if matches!(msg, WM_SETFOCUS | WM_KILLFOCUS | WM_MOUSEACTIVATE | WM_DPICHANGED | WM_DISPLAYCHANGE | WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_KEYDOWN | WM_KEYUP)
+    if matches!(msg, WM_SETFOCUS | WM_KILLFOCUS | WM_MOUSEACTIVATE | WM_DPICHANGED | WM_DISPLAYCHANGE | WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEWHEEL | WM_KEYDOWN | WM_KEYUP)
     {
         let posted = DISPATCHED.get() == Some((msg, wp.0, lp.0));
         let msg = MSG { hwnd, message: msg, wParam: wp, lParam: lp, time: unsafe { GetMessageTime() } as u32, ..Default::default() };
@@ -57,7 +57,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 OVERFLOW.set(true);
             }
         });
-        if matches!(msg.message, WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_KEYDOWN | WM_KEYUP | WM_DPICHANGED | WM_DISPLAYCHANGE)
+        if matches!(msg.message, WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEWHEEL | WM_KEYDOWN | WM_KEYUP | WM_DPICHANGED | WM_DISPLAYCHANGE)
         {
             return LRESULT(0);
         }
@@ -447,6 +447,38 @@ pub fn run_live(fixture: bool) -> Result<Value>
             rejected += 1;
             continue;
         }
+        if msg.message == WM_MOUSEWHEEL
+        {
+            // 滚轮坐标是屏幕坐标；换算到工作区 DIP 后判断是否落在收集箱内容盒上。
+            let mut point = POINT { x: msg.lParam.0 as i16 as i32, y: (msg.lParam.0 >> 16) as i16 as i32 };
+            if unsafe { ScreenToClient(hwnd, &mut point) }.as_bool()
+            {
+                let xy = (crop.x + dpi.px_to_dip(point.x), crop.y + dpi.px_to_dip(point.y));
+                if let Some(content) = scene.content.as_ref()
+                {
+                    for component in scene.s.components.iter().filter(|component| component.component_id == "official.collect-box")
+                    {
+                        let Some(area) = super::workspace_scene::component_content_box(&scene.s, &scene.p, &scene.id, scene.desktop, &component.instance_id)
+                        else
+                        {
+                            continue;
+                        };
+                        if !area.contains(xy.0, xy.1)
+                        {
+                            continue;
+                        }
+                        let step = (msg.wParam.0 >> 16) as i16 as f32 / 120.0 * 48.0; // 每格 48 DIP。
+                        let max = content.collect_scroll_max(area);
+                        let next = (content.collect_scroll(&component.instance_id) - step).clamp(0., max);
+                        content.set_collect_scroll(&component.instance_id, next);
+                        paint(focus.focused_id(), probe && activated_at.is_none())?;
+                        break;
+                    }
+                }
+            }
+            events.push(json!({ "seq": events.len() + dropped + 1, "source": source, "message": "WM_MOUSEWHEEL", "time": msg.time, "delta": (msg.wParam.0 >> 16) as i16 }));
+            continue;
+        }
         let px = msg.lParam.0 as i16 as i32;
         let py = (msg.lParam.0 >> 16) as i16 as i32;
         let click = msg.message == WM_LBUTTONDOWN && button.contains(dpi.px_to_dip(px), dpi.px_to_dip(py));
@@ -521,7 +553,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
             {
                 if let Some(area) = super::workspace_scene::component_content_box(&scene.s, &scene.p, &scene.id, scene.desktop, &component.instance_id)
                 {
-                    hover_row = content.collect_row_at(area, (point[0], point[1]));
+                    hover_row = content.collect_row_at(area, &component.instance_id, (point[0], point[1]));
                 }
                 hover_target = hover_row.map(|index| format!("collect:{index}"));
             }

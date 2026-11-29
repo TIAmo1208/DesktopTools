@@ -249,10 +249,61 @@ pub(super) struct Content
     weather: HashMap<String, Weather>,
     collect: Vec<CollectRow>,
     collect_note: Option<String>,
+    scrolls: std::cell::RefCell<HashMap<String, f32>>, // 实例 → 收集箱滚动偏移（DIP，不持久化）。
 }
 impl Content
 {
-    /// 收集箱行布局：每条 = 标题 18 + 摘要（≤3 行，12×1.5×3）+ 间距 8，超出内容盒的行不参与。
+    /// 收集箱内容总高（含间距），用于滚动范围。
+    pub(super) fn collect_total_height(&self, area: Rect) -> f32
+    {
+        let mut height = 0f32;
+        for item in &self.collect
+        {
+            height += 18.;
+            if !item.summary.is_empty()
+            {
+                height += 12. * 1.5 * 3.;
+            }
+            height += 8.;
+        }
+        height
+    }
+
+    /// 可滚动范围：内容高于内容盒时的最大偏移。
+    pub(super) fn collect_scroll_max(&self, area: Rect) -> f32 { (self.collect_total_height(area) - area.height).max(0.) }
+
+    /// 读取/写入某实例的滚动偏移；到边界钳位。
+    pub(super) fn collect_scroll(&self, instance: &str) -> f32 { self.scrolls.borrow().get(instance).copied().unwrap_or(0.) }
+    pub(super) fn set_collect_scroll(&self, instance: &str, value: f32) { self.scrolls.borrow_mut().insert(instance.to_string(), value.max(0.)); }
+
+    /// 收集箱行布局（含滚动）：每条 = 标题 18 + 摘要（≤3 行，12×1.5×3）+ 间距 8；只保留与内容盒相交的行。
+    pub(super) fn collect_layout_for(&self, area: Rect, instance: &str) -> Vec<(usize, Rect)>
+    {
+        let scroll = self.collect_scroll(instance);
+        let mut layout = Vec::new();
+        let mut y = 0f32;
+        for (index, item) in self.collect.iter().enumerate()
+        {
+            let title_h = 18f32;
+            let mut bottom = y + title_h;
+            if !item.summary.is_empty()
+            {
+                bottom += 12. * 1.5 * 3.;
+            }
+            let top = area.y + y - scroll;
+            let bottom = area.y + bottom - scroll;
+            if bottom > area.y && top < area.bottom()
+            {
+                let clipped_top = top.max(area.y);
+                let clipped_bottom = bottom.min(area.bottom());
+                layout.push((index, Rect::new(area.x, clipped_top, area.width, clipped_bottom - clipped_top)));
+            }
+            y = bottom - area.y + scroll + 8.;
+        }
+        layout
+    }
+
+    /// 收集箱行布局（无滚动）：测试与不滚动的调用方用。
     pub(super) fn collect_layout(&self, area: Rect) -> Vec<(usize, Rect)>
     {
         let mut layout = Vec::new();
@@ -276,9 +327,9 @@ impl Content
     }
 
     /// 指针落在那一条收集项上；不在任何一行的可见范围内给 None。
-    pub(super) fn collect_row_at(&self, area: Rect, point: (f32, f32)) -> Option<usize>
+    pub(super) fn collect_row_at(&self, area: Rect, instance: &str, point: (f32, f32)) -> Option<usize>
     {
-        self.collect_layout(area).into_iter().find(|(_, rect)| rect.contains(point.0, point.1)).map(|(index, _)| index)
+        self.collect_layout_for(area, instance).into_iter().find(|(_, rect)| rect.contains(point.0, point.1)).map(|(index, _)| index)
     }
 
     /// 第 index 条的预览内容。
@@ -306,7 +357,7 @@ impl Content
                 .collect(), None),
             Err(_) => (Vec::new(), Some("收集项暂不可用".to_string())),
         };
-        Self { clock: clock_text(Some(crate::tools::time::host_unix_millis()), &Local, p.clock_hour12, p.clock_show_seconds), weather, collect, collect_note }
+        Self { clock: clock_text(Some(crate::tools::time::host_unix_millis()), &Local, p.clock_hour12, p.clock_show_seconds), weather, collect, collect_note, scrolls: Default::default() }
     }
     /// 每条行框受格子内容内边距与剩余高度双重限制；收集箱按行模型绘制，超出内容盒的行不画（原生暂无滚动）。
     pub(super) fn draw(&self, list: &mut DrawList, component: &str, id: &str, r: Rect, header: f32, color: Color)
@@ -340,7 +391,7 @@ impl Content
                 else
                 {
                     // 展开态：行几何与命中共用 collect_layout，超出内容盒的行不画（原生暂无滚动）。
-                    for (index, rect) in self.collect_layout(area)
+                    for (index, rect) in self.collect_layout_for(area, id)
                     {
                         let item = &self.collect[index];
                         let title_h = 18f32.min(rect.height);
@@ -607,7 +658,7 @@ mod tests
             CollectRow { title: "第一条".into(), summary: compact_summary("第一行\n\n第二行"), source: CollectSource::Markdown("第一行正文".into()) },
             CollectRow { title: "第二条".into(), summary: "只在够高时出现".into(), source: CollectSource::Markdown("第二段".into()) },
         ];
-        let content = Content { clock: String::new(), weather: HashMap::new(), collect: rows, collect_note: None };
+        let content = Content { clock: String::new(), weather: HashMap::new(), collect: rows, collect_note: None, scrolls: Default::default() };
         let r = Rect::new(0., 0., 320., 200.);
         let mut list = DrawList::new();
         content.draw(&mut list, "official.collect-box", "id", r, 28., Color::TRANSPARENT);
@@ -625,14 +676,33 @@ mod tests
         }).collect();
         assert_eq!(short_texts, vec!["第一条"], "放不下的条目与摘要不画：{short_texts:?}");
         // 列表失败不伪装成空列表；空列表给「暂无收集项」。
-        let failed = Content { clock: String::new(), weather: HashMap::new(), collect: Vec::new(), collect_note: Some("收集项暂不可用".into()) };
+        let failed = Content { clock: String::new(), weather: HashMap::new(), collect: Vec::new(), collect_note: Some("收集项暂不可用".into()), scrolls: Default::default() };
         let mut failure = DrawList::new();
         failed.draw(&mut failure, "official.collect-box", "id", r, 28., Color::TRANSPARENT);
         assert!(failure.commands().iter().any(|command| matches!(command, DrawCommand::Caption { text, .. } if text == "收集项暂不可用")));
-        let empty = Content { clock: String::new(), weather: HashMap::new(), collect: Vec::new(), collect_note: None };
+        let empty = Content { clock: String::new(), weather: HashMap::new(), collect: Vec::new(), collect_note: None, scrolls: Default::default() };
         let mut blank = DrawList::new();
         empty.draw(&mut blank, "official.collect-box", "id", r, 28., Color::TRANSPARENT);
         assert!(blank.commands().iter().any(|command| matches!(command, DrawCommand::Caption { text, .. } if text == "暂无收集项")));
+    }
+
+    /// 滚动：偏移改变可见行与命中；滚出内容盒的行不再命中，滚动范围到内容总高为止。
+    #[test]
+    fn collect_scroll_moves_rows_and_clamps()
+    {
+        let rows = (0..6).map(|index| CollectRow { title: format!("第{index}条"), summary: String::new(), source: CollectSource::Markdown(String::new()) }).collect::<Vec<_>>();
+        let content = Content { clock: String::new(), weather: HashMap::new(), collect: rows, collect_note: None, scrolls: Default::default() };
+        let area = Rect::new(0., 0., 300., 100.);
+        let total = content.collect_total_height(area);
+        assert_eq!(total, 6. * (18. + 8.), "每条标题 18 加间距 8");
+        assert_eq!(content.collect_scroll_max(area), total - 100., "滚动范围 = 内容高 - 内容盒高");
+        assert_eq!(content.collect_row_at(area, "c1", (10., 10.)), Some(0), "未滚动时第一条在顶部");
+        content.set_collect_scroll("c1", 26.);
+        assert_eq!(content.collect_row_at(area, "c1", (10., 10.)), Some(1), "滚 26 DIP 后第一条移出、第二条到顶");
+        content.set_collect_scroll("c1", 9999.);
+        let last = content.collect_layout_for(area, "c1");
+        assert!(last.iter().all(|(_, rect)| rect.bottom() <= area.bottom() + 0.01), "行不越出内容盒：{last:?}");
+        assert_eq!(content.collect_scroll("c2"), 0., "不同实例互不影响");
     }
 
     /// 行命中：指针落在某条收集项的可见范围内才给出下标；行几何与绘制同源。
@@ -643,16 +713,16 @@ mod tests
             CollectRow { title: "第一条".into(), summary: "摘要一".into(), source: CollectSource::Markdown("正文一".into()) },
             CollectRow { title: "第二条".into(), summary: "摘要二".into(), source: CollectSource::Image(std::path::PathBuf::from("C:/tmp/pic.png")) },
         ];
-        let content = Content { clock: String::new(), weather: HashMap::new(), collect: rows, collect_note: None };
+        let content = Content { clock: String::new(), weather: HashMap::new(), collect: rows, collect_note: None, scrolls: Default::default() };
         let area = Rect::new(10., 40., 300., 200.);
         let layout = content.collect_layout(area);
         assert_eq!(layout.len(), 2);
         let first = layout[0].1;
         let second = layout[1].1;
-        assert_eq!(content.collect_row_at(area, (first.x + 1., first.y + 1.)), Some(0), "第一条内的点");
-        assert_eq!(content.collect_row_at(area, (second.x + 1., second.y + 1.)), Some(1), "第二条内的点");
-        assert_eq!(content.collect_row_at(area, (first.x + 1., first.bottom() + 1.)), None, "行间距不属于任何一条");
-        assert_eq!(content.collect_row_at(area, (5., 5.)), None, "内容盒外不命中");
+        assert_eq!(content.collect_row_at(area, "id", (first.x + 1., first.y + 1.)), Some(0), "第一条内的点");
+        assert_eq!(content.collect_row_at(area, "id", (second.x + 1., second.y + 1.)), Some(1), "第二条内的点");
+        assert_eq!(content.collect_row_at(area, "id", (first.x + 1., first.bottom() + 1.)), None, "行间距不属于任何一条");
+        assert_eq!(content.collect_row_at(area, "id", (5., 5.)), None, "内容盒外不命中");
         assert!(matches!(content.collect_preview(0), Some(CollectSource::Markdown(text)) if text == "正文一"));
         assert!(matches!(content.collect_preview(1), Some(CollectSource::Image(path)) if path.ends_with("pic.png")));
     }
@@ -672,7 +742,7 @@ mod tests
         for width in [164., 649.]
         {
             let weather = Weather { temperature: "23°".into(), condition: "仅供测试的长天气描述".into(), code: Some("100".to_string()), today_range: Some("今天 10° – 20°".into()), hours: Vec::new(), days: Vec::new(), hourly_error: None, daily_error: None };
-            let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, weather: HashMap::from([("id".to_string(), weather)]) };
+            let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, scrolls: Default::default(), weather: HashMap::from([("id".to_string(), weather)]) };
             let r = Rect::new(0., 0., width, 96.);
             let mut l = DrawList::new();
             content.draw(&mut l, "official.weather", "id", r, 28., Color::TRANSPARENT);
@@ -744,7 +814,7 @@ mod tests
     fn weather_module_errors_replace_generic_placeholders()
     {
         let weather = Weather { temperature: "--".into(), condition: "当前天气暂不可用".into(), code: None, today_range: None, hours: Vec::new(), days: Vec::new(), hourly_error: Some("小时接口限流".into()), daily_error: Some("日预报暂缺".into()) };
-        let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, weather: HashMap::from([("id".to_string(), weather)]) };
+        let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, scrolls: Default::default(), weather: HashMap::from([("id".to_string(), weather)]) };
         let captions = |area: Rect| {
             let mut list = DrawList::new();
             content.draw(&mut list, "official.weather", "id", area, 28., Color::TRANSPARENT);
@@ -761,7 +831,7 @@ mod tests
         assert!(!daily.contains(&"日预报暂不可用".to_string()), "有原因时不再显示通用占位");
         // 没有错误原因时仍是通用占位。
         let plain = Weather { hourly_error: None, daily_error: None, ..weather_fields() };
-        let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, weather: HashMap::from([("id".to_string(), plain)]) };
+        let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, scrolls: Default::default(), weather: HashMap::from([("id".to_string(), plain)]) };
         let mut list = DrawList::new();
         content.draw(&mut list, "official.weather", "id", Rect::new(0., 0., 404., 172.), 28., Color::TRANSPARENT);
         assert!(list.commands().iter().any(|command| matches!(command, DrawCommand::Caption { text, .. } if text == "小时预报暂不可用")));
@@ -778,7 +848,7 @@ mod tests
     fn weather_daily_marks_today_and_full_has_module_titles()
     {
         let weather = Weather { temperature: "23°".into(), condition: "多云".into(), code: Some("100".into()), today_range: Some("今天 10° – 21°".into()), hours: vec![WeatherHour { time: "14:00".into(), code: Some("100".into()), temperature: "25°".into() }], days: vec![WeatherDay { weekday: "周三".into(), is_today: true, code: Some("100".into()), range: "10° – 21°".into() }, WeatherDay { weekday: "周四".into(), is_today: false, code: Some("101".into()), range: "9° – 19°".into() }], hourly_error: None, daily_error: None };
-        let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, weather: HashMap::from([("id".to_string(), weather)]) };
+        let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, scrolls: Default::default(), weather: HashMap::from([("id".to_string(), weather)]) };
         let mut daily = DrawList::new();
         content.draw(&mut daily, "official.weather", "id", Rect::new(0., 0., 224., 360.), 28., Color::TRANSPARENT);
         let daily_texts: Vec<&str> = daily.commands().iter().filter_map(|command| match command {
