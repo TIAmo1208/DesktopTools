@@ -141,10 +141,10 @@
 .desktop-item__label {
     display: -webkit-box;
     max-width: 100%;
-    max-height: calc((var(--interface-font-size) + 3px) * 2);
+    max-height: 30px;
     overflow: hidden;
-    font-size: calc(var(--interface-font-size) - 1px);
-    line-height: calc(var(--interface-font-size) + 3px);
+    font-size: 12px; /* 视觉规范：桌面项目名称固定 12px，不跟随正文字号缩放。 */
+    line-height: 15px;
     overflow-wrap: anywhere;
     text-overflow: ellipsis;
     -webkit-box-orient: vertical;
@@ -223,8 +223,8 @@
 /* 小格子与大字号组合时只收紧项目名称，避免文字跨出选择边界。 */
 .desktop-item--unclassified .desktop-item__label,
 .desktop-item--fence:not(.desktop-item--list) .desktop-item__label {
-    font-size: min(calc(var(--interface-font-size) - 1px), calc((var(--item-grid-height) - 58px) / 2 - 3px));
-    line-height: min(calc(var(--interface-font-size) + 3px), calc((var(--item-grid-height) - 58px) / 2));
+    font-size: min(12px, calc((var(--item-grid-height) - 58px) / 2 - 3px));
+    line-height: min(15px, calc((var(--item-grid-height) - 58px) / 2));
     max-height: 100%;
 }
 
