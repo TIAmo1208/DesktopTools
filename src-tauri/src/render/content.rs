@@ -42,6 +42,8 @@ pub(super) struct Weather
     today_range: Option<String>, // 「今天 10°–20°」；日预报缺失时不编造。
     hours: Vec<WeatherHour>,
     days: Vec<WeatherDay>,
+    hourly_error: Option<String>, // `moduleErrors.hourly`：模块失败原因（页面在列表下方显示）。
+    daily_error: Option<String>,  // `moduleErrors.daily`。
 }
 
 /// 小时预报的一格：本地时间、天气与温度。
@@ -138,7 +140,7 @@ fn local_date(time: &str, tz: chrono_tz::Tz) -> Option<chrono::NaiveDate>
 
 impl Weather
 {
-    fn empty(condition: &str) -> Self { Self { temperature: temperature_text(None), condition: condition.into(), code: None, today_range: None, hours: Vec::new(), days: Vec::new() } }
+    fn empty(condition: &str) -> Self { Self { temperature: temperature_text(None), condition: condition.into(), code: None, today_range: None, hours: Vec::new(), days: Vec::new(), hourly_error: None, daily_error: None } }
     fn read(state: &WeatherState, config: &Value) -> Self
     {
         let Some(source) = config.get("weatherSource").and_then(|v| serde_json::from_value::<Source>(v.clone()).ok())
@@ -180,6 +182,8 @@ impl Weather
             weather.condition = text.into();
         }
         weather.code = condition_code(value.pointer("/current/condition/code"));
+        weather.hourly_error = value.pointer("/moduleErrors/hourly").and_then(Value::as_str).map(str::trim).filter(|message| !message.is_empty()).map(str::to_string);
+        weather.daily_error = value.pointer("/moduleErrors/daily").and_then(Value::as_str).map(str::trim).filter(|message| !message.is_empty()).map(str::to_string);
         let today = chrono::Utc::now().with_timezone(&tz).date_naive();
         let days = value.pointer("/daily/days").and_then(Value::as_array).cloned().unwrap_or_default();
         for day in &days
@@ -403,7 +407,17 @@ fn weather_hourly(list: &mut DrawList, area: Rect, w: &Weather, color: Color)
     }
     if w.hours.is_empty()
     {
-        list.push(DrawCommand::Caption { rect: Rect::new(area.x, area.y, area.width, 14.), text: "小时预报暂不可用".into(), size: 12., weight: 400, color, align: TextAlign::Start });
+        let notice = w.hourly_error.clone().unwrap_or_else(|| "小时预报暂不可用".to_string());
+        list.push(DrawCommand::Caption { rect: Rect::new(area.x, area.y, area.width, 14.), text: notice, size: 12., weight: 400, color, align: TextAlign::Start });
+    }
+    else if let Some(notice) = &w.hourly_error
+    {
+        // 有数据但模块报错：与页面一样在列表下补一条原因，放不下就不画。
+        let y = area.bottom() - 12.;
+        if y >= area.y + 34.
+        {
+            list.push(DrawCommand::Caption { rect: Rect::new(area.x, y, area.width, 12.), text: notice.clone(), size: 11., weight: 400, color, align: TextAlign::Start });
+        }
     }
 }
 
@@ -428,7 +442,16 @@ fn weather_daily(list: &mut DrawList, area: Rect, w: &Weather, color: Color)
     }
     if w.days.is_empty()
     {
-        list.push(DrawCommand::Caption { rect: Rect::new(area.x, area.y, area.width, 14.), text: "日预报暂不可用".into(), size: 12., weight: 400, color, align: TextAlign::Start });
+        let notice = w.daily_error.clone().unwrap_or_else(|| "日预报暂不可用".to_string());
+        list.push(DrawCommand::Caption { rect: Rect::new(area.x, area.y, area.width, 14.), text: notice, size: 12., weight: 400, color, align: TextAlign::Start });
+    }
+    else if let Some(notice) = &w.daily_error
+    {
+        let used = (w.days.len().min(7).max(1)) as f32 * row_h;
+        if area.y + used + 12. <= area.bottom()
+        {
+            list.push(DrawCommand::Caption { rect: Rect::new(area.x, area.y + used, area.width, 12.), text: notice.clone(), size: 11., weight: 400, color, align: TextAlign::Start });
+        }
     }
 }
 
@@ -648,7 +671,7 @@ mod tests
     {
         for width in [164., 649.]
         {
-            let weather = Weather { temperature: "23°".into(), condition: "仅供测试的长天气描述".into(), code: Some("100".to_string()), today_range: Some("今天 10° – 20°".into()), hours: Vec::new(), days: Vec::new() };
+            let weather = Weather { temperature: "23°".into(), condition: "仅供测试的长天气描述".into(), code: Some("100".to_string()), today_range: Some("今天 10° – 20°".into()), hours: Vec::new(), days: Vec::new(), hourly_error: None, daily_error: None };
             let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, weather: HashMap::from([("id".to_string(), weather)]) };
             let r = Rect::new(0., 0., width, 96.);
             let mut l = DrawList::new();
@@ -716,11 +739,45 @@ mod tests
         }
     }
 
+    /// 逐模块错误：空列表用错误原因代替通用占位；没有错误时仍是通用占位。
+    #[test]
+    fn weather_module_errors_replace_generic_placeholders()
+    {
+        let weather = Weather { temperature: "--".into(), condition: "当前天气暂不可用".into(), code: None, today_range: None, hours: Vec::new(), days: Vec::new(), hourly_error: Some("小时接口限流".into()), daily_error: Some("日预报暂缺".into()) };
+        let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, weather: HashMap::from([("id".to_string(), weather)]) };
+        let captions = |area: Rect| {
+            let mut list = DrawList::new();
+            content.draw(&mut list, "official.weather", "id", area, 28., Color::TRANSPARENT);
+            list.commands().iter().filter_map(|command| match command {
+                DrawCommand::Caption { text, .. } => Some(text.clone()),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let hourly = captions(Rect::new(0., 0., 404., 172.));
+        assert!(hourly.contains(&"小时接口限流".to_string()), "小时空的错误原因应显示：{hourly:?}");
+        assert!(!hourly.contains(&"小时预报暂不可用".to_string()), "有原因时不再显示通用占位");
+        let daily = captions(Rect::new(0., 0., 224., 352.));
+        assert!(daily.contains(&"日预报暂缺".to_string()), "日预报错误原因应显示：{daily:?}");
+        assert!(!daily.contains(&"日预报暂不可用".to_string()), "有原因时不再显示通用占位");
+        // 没有错误原因时仍是通用占位。
+        let plain = Weather { hourly_error: None, daily_error: None, ..weather_fields() };
+        let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, weather: HashMap::from([("id".to_string(), plain)]) };
+        let mut list = DrawList::new();
+        content.draw(&mut list, "official.weather", "id", Rect::new(0., 0., 404., 172.), 28., Color::TRANSPARENT);
+        assert!(list.commands().iter().any(|command| matches!(command, DrawCommand::Caption { text, .. } if text == "小时预报暂不可用")));
+    }
+
+    /// 空天气（无任何模块）的字段默认值，供上面的用例复用。
+    fn weather_fields() -> Weather
+    {
+        Weather { temperature: "--".into(), condition: "当前天气暂不可用".into(), code: None, today_range: None, hours: Vec::new(), days: Vec::new(), hourly_error: None, daily_error: None }
+    }
+
     /// 日预报把今天标成「今天」；完整预报带小时预报与 7 天预报两个模块标题。
     #[test]
     fn weather_daily_marks_today_and_full_has_module_titles()
     {
-        let weather = Weather { temperature: "23°".into(), condition: "多云".into(), code: Some("100".into()), today_range: Some("今天 10° – 21°".into()), hours: vec![WeatherHour { time: "14:00".into(), code: Some("100".into()), temperature: "25°".into() }], days: vec![WeatherDay { weekday: "周三".into(), is_today: true, code: Some("100".into()), range: "10° – 21°".into() }, WeatherDay { weekday: "周四".into(), is_today: false, code: Some("101".into()), range: "9° – 19°".into() }] };
+        let weather = Weather { temperature: "23°".into(), condition: "多云".into(), code: Some("100".into()), today_range: Some("今天 10° – 21°".into()), hours: vec![WeatherHour { time: "14:00".into(), code: Some("100".into()), temperature: "25°".into() }], days: vec![WeatherDay { weekday: "周三".into(), is_today: true, code: Some("100".into()), range: "10° – 21°".into() }, WeatherDay { weekday: "周四".into(), is_today: false, code: Some("101".into()), range: "9° – 19°".into() }], hourly_error: None, daily_error: None };
         let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, weather: HashMap::from([("id".to_string(), weather)]) };
         let mut daily = DrawList::new();
         content.draw(&mut daily, "official.weather", "id", Rect::new(0., 0., 224., 360.), 28., Color::TRANSPARENT);
@@ -779,6 +836,10 @@ mod tests
         assert_eq!(weather.days[0].range, "10° – 21°");
         assert!(weather.days[0].is_today, "今天的日预报要标出来");
         assert_eq!(weather.days[0].code.as_deref(), Some("101"), "日预报代码被保留");
+        // 模块错误进预览 / 绘制：解析时原样保留。
+        let with_errors = Weather::from_forecast(&serde_json::json!({ "moduleErrors": { "hourly": "小时接口限流", "daily": "日预报暂缺" } }), tz);
+        assert_eq!(with_errors.hourly_error.as_deref(), Some("小时接口限流"));
+        assert_eq!(with_errors.daily_error.as_deref(), Some("日预报暂缺"));
         // 没有当前与日预报时保留占位句，不编造数字。
         let empty = Weather::from_forecast(&serde_json::json!({}), tz);
         assert_eq!(empty.temperature, "--");
