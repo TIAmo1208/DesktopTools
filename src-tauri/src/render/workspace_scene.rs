@@ -35,7 +35,7 @@ const ITEM_NAME_LINES: u16 = 2;
 /// 图标与名称的间距（自定：规范未规定，取 4 DIP）。
 const ITEM_NAME_GAP: f32 = 4.;
 /// 平铺图像的顶部留白（自定：规范未规定，取 2 DIP）。
-const ITEM_ICON_TOP: f32 = 2.;
+const ITEM_ICON_TOP: f32 = 9.; // 页面的 8px 上内边距 + 1px 边框：图像从格子顶算起的位置。
 /// 列表模式下图标左侧留白（自定：规范未规定，取 4 DIP）。
 const ITEM_LIST_PAD: f32 = 4.;
 /// 列表模式下图标与名称间距（自定：规范未规定，取 8 DIP，与门户图标名称间距一致）。
@@ -90,7 +90,8 @@ pub(super) fn draw_item(list: &mut DrawList, reference: &str, cell: Rect, list_m
     else
     {
         let top = icon.bottom() + ITEM_NAME_GAP;
-        Rect::new(cell.x, top, cell.width, (ITEM_NAME_FONT * 1.25 * f32::from(ITEM_NAME_LINES)).min((cell.bottom() - top).max(0.)))
+        // 名称左右各留 4 DIP 内边距（页面 .desktop-item 的 4px 横内边距）。
+        Rect::new(cell.x + 4., top, (cell.width - 8.).max(0.), (ITEM_NAME_FONT * 1.25 * f32::from(ITEM_NAME_LINES)).min((cell.bottom() - top).max(0.)))
     };
     if name_rect.width <= 0.0 || name_rect.height <= 0.0
     {
@@ -835,8 +836,8 @@ mod tests
         assert!(matches!(list.commands()[1], DrawCommand::StrokeRoundRect { width: 1., .. }));
         assert!(matches!(&list.commands()[2], DrawCommand::Text { text, .. } if text == "资料"));
         assert!(matches!(list.commands()[3], DrawCommand::PushClip { rect } if rect.y == 40. + 2. + 28.));
-        // 成员格原点 (40, 78)：图标 48 在单元格内水平居中、上留 2 DIP（规范 48×48 外框）。
-        assert!(matches!(list.commands()[4], DrawCommand::FillRoundRect { rect, .. } if rect == Rect::new(50., 80., 48., 48.)));
+        // 成员格原点 (40, 78)：图标 48 在单元格内水平居中，上留 8px 内边距 + 1px 边框（页面 .desktop-item 内边距）。
+        assert!(matches!(list.commands()[4], DrawCommand::FillRoundRect { rect, .. } if rect == Rect::new(50., 87., 48., 48.)));
     }
 
     #[test]
@@ -932,7 +933,7 @@ mod tests
         assert_eq!(texts.len(), 2, "阴影 + 正文");
         assert_eq!(texts[0].1, "设计稿.png", "名称取引用路径末段");
         assert_eq!((texts[1].2, texts[1].3), (12.0, 2), "名称 12px、最多两行");
-        assert!((texts[1].0.width - 68.0).abs() < 0.001 && texts[1].0.bottom() <= tile.bottom() + 0.01, "名称在单元格内：{:?}", texts[1].0);
+        assert!((texts[1].0.width - 60.0).abs() < 0.001 && texts[1].0.bottom() <= tile.bottom() + 0.01, "名称左右各留 4 内边距、在单元格内：{:?}", texts[1].0);
         assert!(texts[0].0.y > texts[1].0.y, "阴影在正文下方 1 DIP");
         // 列表模式：36 外框贴左，名称在图标右侧，不画阴影。
         let row = Rect::new(0.0, 0.0, 200.0, 46.0);
@@ -1152,8 +1153,8 @@ mod tests
             _ => None,
         }).expect("落定后应画真实图像");
         assert!((image.width - 48.0).abs() < 0.001 && (image.height - 20.0).abs() < 0.001, "等比 48×20：{image:?}");
-        // 外框 (10, 2, 48, 48)：48×20 的图像水平铺满、竖向居中 ⇒ y = 2 + (48-20)/2。
-        assert!((image.x - 10.0).abs() < 0.001 && (image.y - 16.0).abs() < 0.001, "居中于 48 外框：{image:?}");
+        // 外框 (10, 9, 48, 48)：48×20 的图像水平铺满、竖向居中 ⇒ y = 9 + (48-20)/2。
+        assert!((image.x - 10.0).abs() < 0.001 && (image.y - 23.0).abs() < 0.001, "居中于 48 外框：{image:?}");
         drop(thumbs);
         std::fs::remove_file(&path).ok();
     }
