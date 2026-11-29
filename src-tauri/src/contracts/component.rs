@@ -332,6 +332,35 @@ pub struct ThemeAppearance
     pub font_size: Option<u32>,               // 正文字号。
 }
 
+/// 主题声明的界面调色板（浅/深各一套）；#18 保留的 13 个界面令牌，缺省字段沿用内置值。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThemeUiTokens
+{
+    pub light: Option<UiTokens>,
+    pub dark: Option<UiTokens>,
+}
+
+/// 一套界面令牌：`--color-*` 的 13 个颜色，只覆盖配色，不改布局与控件尺寸。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UiTokens
+{
+    pub background: Option<String>,    // `--color-background`
+    pub surface: Option<String>,       // `--color-surface`
+    pub subtle: Option<String>,        // `--color-subtle`
+    pub border: Option<String>,        // `--color-border`
+    pub text: Option<String>,          // `--color-text`
+    pub muted: Option<String>,         // `--color-muted`
+    pub ready: Option<String>,         // `--color-ready`
+    pub active: Option<String>,        // `--color-active`
+    pub action: Option<String>,        // `--color-action`
+    pub action_hover: Option<String>,  // `--color-action-hover`
+    pub action_text: Option<String>,   // `--color-action-text`
+    pub error: Option<String>,         // `--color-error`
+    pub error_surface: Option<String>, // `--color-error-surface`
+}
+
 /// 主题声明的启动覆盖层时长；缺省用内置时长，0 表示不播。
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -457,6 +486,9 @@ pub struct ComponentManifest
     /// 主题外观覆盖，非主题为空。
     #[serde(default)]
     pub theme_appearance: Option<ThemeAppearance>,
+    /// 主题声明的界面调色板，非主题或未声明时为空。
+    #[serde(default)]
+    pub theme_ui_tokens: Option<ThemeUiTokens>,
     /// 主题声明的原生消息配色，非主题或未声明时为空。
     #[serde(default)]
     pub theme_notification: Option<ThemeNotification>,

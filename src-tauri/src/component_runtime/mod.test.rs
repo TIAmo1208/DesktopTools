@@ -129,7 +129,7 @@ fn theme_manifest_validates_assets_and_appearance()
     std::fs::write(folder.join("theme.css"), ":root {}").unwrap();
     let base = "[plugin]\nid=plugin.theme\nname=theme\nversion=1.0.0\nentry=main.js\ncreatable=true\nmaxTiles=5\n"; // 保留原有 entry 校验。
     let theme = format!("{base}role=theme\nstylesheet=theme.css\n"); // 合法主题声明。
-    std::fs::write(folder.join("theme.json"), r##"{"appearance":{"accentColor":"#Ab12Cd","desktopAccentColor":"#123456","cornerRadius":12,"islandRadius":16,"fontFamily":"Arial","fontSize":18},"notification":{"surface":"#0d1322","text":"#e8f1ff","success":"#00f5a0","weight":"semibold","cornerStyle":"bevel","cornerSize":12},"boot":{"durationMs":2600}}"##).unwrap();
+    std::fs::write(folder.join("theme.json"), r##"{"appearance":{"accentColor":"#Ab12Cd","desktopAccentColor":"#123456","cornerRadius":12,"islandRadius":16,"fontFamily":"Arial","fontSize":18},"notification":{"surface":"#0d1322","text":"#e8f1ff","success":"#00f5a0","weight":"semibold","cornerStyle":"bevel","cornerSize":12},"boot":{"durationMs":2600},"uiTokens":{"light":{"background":"#f7f5ef","text":"#26221c","actionHover":"#2f5f70"},"dark":{"surface":"#191f26","errorSurface":"#2b1d1c"}}}"##).unwrap();
     std::fs::write(folder.join("manifest.ini"), &theme).unwrap();
     let runtime = ComponentRuntimeState::new(&directory); // 检查运行时下发载荷。
     assert!(runtime.catalog().failures.is_empty());
@@ -145,6 +145,9 @@ fn theme_manifest_validates_assets_and_appearance()
     assert_eq!(serde_json::to_value(manifest.theme_appearance).unwrap()["accentColor"], "#Ab12Cd");
     let notification = manifest.theme_notification.clone().expect("主题可以声明消息配色"); // 未声明的字段留给内置调色板。
     assert_eq!((notification.surface.as_deref(), notification.text.as_deref()), (Some("#0d1322"), Some("#e8f1ff")));
+    let ui_tokens = manifest.theme_ui_tokens.clone().expect("主题可以声明界面调色板");
+    assert_eq!(ui_tokens.light.as_ref().and_then(|set| set.background.as_deref()), Some("#f7f5ef"));
+    assert_eq!(ui_tokens.dark.as_ref().and_then(|set| set.error_surface.as_deref()), Some("#2b1d1c"));
     assert_eq!(notification.border, None);
     assert_eq!(notification.success.as_deref(), Some("#00f5a0")); // 状态色可选，逐项覆盖内置语义色。
     assert_eq!(notification.weight.as_deref(), Some("semibold")); // 字重只接受四个枚举。
@@ -475,7 +478,7 @@ fn time_subscriptions_are_scoped_and_do_not_reuse_identity()
 #[test]
 fn manifest_rejects_an_unauthorized_capability_set()
 {
-    let manifest = ComponentManifest { theme_notification: None, theme_boot: None, id: "official.local-clock".to_string(), name: "本地时间".to_string(), version: String::new(), stylesheet_cache_key: String::new(), icon_path: String::new(), entry: "official:local-clock".to_string(), script: String::new(), role: crate::contracts::ComponentRole::Tile, stylesheet: String::new(), theme_appearance: None, theme_fonts: Vec::new(), required_capabilities: Vec::new(), creatable: true, removable: true, island: false, persistence_version: 1, max_tiles: 0, tile_types: Vec::new(), repository: String::new(), description: String::new(), author: String::new() }; // 缺少宿主时间能力的无效官方清单。
+    let manifest = ComponentManifest { theme_ui_tokens: None, theme_notification: None, theme_boot: None, id: "official.local-clock".to_string(), name: "本地时间".to_string(), version: String::new(), stylesheet_cache_key: String::new(), icon_path: String::new(), entry: "official:local-clock".to_string(), script: String::new(), role: crate::contracts::ComponentRole::Tile, stylesheet: String::new(), theme_appearance: None, theme_fonts: Vec::new(), required_capabilities: Vec::new(), creatable: true, removable: true, island: false, persistence_version: 1, max_tiles: 0, tile_types: Vec::new(), repository: String::new(), description: String::new(), author: String::new() }; // 缺少宿主时间能力的无效官方清单。
 
     assert_eq!(validate_manifest(&manifest).expect_err("空能力集合应被拒绝").code, "invalid-component-manifest");
 }
@@ -924,6 +927,29 @@ fn theme_decoration_is_validated()
     assert!(super::read_theme_tokens(&directory).is_err(), "未知装饰类应失败");
     write("\"decoration\": { \"bevel\": { \"style\": \"bevel\", \"size\": 8, \"extra\": 1 } }");
     assert!(super::read_theme_tokens(&directory).is_err(), "装饰类内的未知键应失败");
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// 界面调色板：非法颜色或未知键让整份主题注册失败。
+#[test]
+fn theme_ui_tokens_are_validated()
+{
+    let directory = std::env::temp_dir().join(format!("desktop-tools-theme-ui-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or_default()));
+    let folder = directory.join("theme");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("main.js"), "").unwrap();
+    std::fs::write(folder.join("theme.css"), ":root {}").unwrap();
+    std::fs::write(folder.join("manifest.ini"), "[plugin]\nid=plugin.ui-theme\nname=theme\nversion=1.0.0\nentry=main.js\nrole=theme\nstylesheet=theme.css\n").unwrap();
+    let write = |tokens: &str| std::fs::write(folder.join("theme.json"), format!("{{ \"appearance\": {{}}, {tokens} }}")).unwrap();
+    write("\"uiTokens\": { \"light\": { \"background\": \"#f7f5ef\", \"actionHover\": \"#2f5f70ff\" } }");
+    let runtime = ComponentRuntimeState::new(&directory);
+    assert!(runtime.catalog().failures.is_empty(), "合法界面令牌应注册：{:?}", runtime.catalog().failures);
+    write("\"uiTokens\": { \"light\": { \"background\": \"rgb(1 2 3)\" } }");
+    let runtime = ComponentRuntimeState::new(&directory);
+    assert!(runtime.catalog().failures.iter().any(|failure| failure.message.contains("界面令牌")), "非法颜色应失败：{:?}", runtime.catalog().failures);
+    write("\"uiTokens\": { \"light\": { \"glow\": \"#112233\" } }");
+    let runtime = ComponentRuntimeState::new(&directory);
+    assert!(!runtime.catalog().failures.is_empty(), "未知键应失败");
     std::fs::remove_dir_all(&directory).unwrap();
 }
 

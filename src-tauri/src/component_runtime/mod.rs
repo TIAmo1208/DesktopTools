@@ -481,17 +481,17 @@ fn plugin_manifest_from_ini(folder_name: &str, folder: &std::path::Path, text: &
         _ => return Err("插件角色无效".to_string()),
     }; // 未声明角色继续按格子处理。
     let entry = values.get("entry").map(|value| value.trim().to_string()).filter(|value| !value.is_empty()).ok_or_else(|| "插件清单缺少 entry；没有 entry 时必须在 [entries] 声明 settings（页面路径加载的 DOM 入口）".to_string())?;    confirm_plugin_entry(folder, &entry)?;
-    let (stylesheet, stylesheet_cache_key, theme_appearance, theme_fonts, theme_notification, theme_boot) = if role == ComponentRole::Theme
+    let (stylesheet, stylesheet_cache_key, theme_appearance, theme_fonts, theme_notification, theme_boot, theme_ui_tokens) = if role == ComponentRole::Theme
     {
         let stylesheet = required_ini(&values, "stylesheet")?; // 主题资产必须存在并通过相同路径规则。
         confirm_plugin_asset(folder, &stylesheet, "css", false)?;
         let cache_key = stylesheet_cache_key(&version, &folder.join(&stylesheet)); // 仅读元数据，不为缓存失效读取整份 CSS。
-        let (appearance, fonts, notification, boot) = read_theme_data(folder, folder_name)?;
-        (format!("{folder_name}/{stylesheet}"), cache_key, Some(appearance), fonts, notification, boot)
+        let (appearance, fonts, notification, boot, ui_tokens) = read_theme_data(folder, folder_name)?;
+        (format!("{folder_name}/{stylesheet}"), cache_key, Some(appearance), fonts, notification, boot, ui_tokens)
     }
     else
     {
-        (String::new(), String::new(), None, Vec::new(), None, None)
+        (String::new(), String::new(), None, Vec::new(), None, None, None)
     };
     let app_version = parse_plugin_version(env!("CARGO_PKG_VERSION")).ok_or_else(|| "程序版本无效".to_string())?; // 与 package_info 使用同一份 Cargo 版本。
     if let Some(minimum) = optional_version(&values, "minAppVersion")?
@@ -531,7 +531,7 @@ fn plugin_manifest_from_ini(folder_name: &str, folder: &std::path::Path, text: &
     let creatable = creatable && (role == ComponentRole::Tile || !script.is_empty());
     let max_tiles = if role == ComponentRole::Theme && !creatable { 0 } else { max_tiles }; // 不能创建的主题忽略格子上限。
     let icon_path = plugin_icon_path(folder, folder_name, &id, values.get("icon").map(String::as_str)); // 图标失败只清空该字段。
-    let manifest = ComponentManifest { id, name, version, entry: PLUGIN_SLOT_ENTRY.to_string(), script, role, stylesheet, stylesheet_cache_key, icon_path, theme_appearance, theme_notification, theme_boot, theme_fonts, required_capabilities, creatable, removable, island, persistence_version: 1, max_tiles, tile_types, repository, description, author };
+    let manifest = ComponentManifest { id, name, version, entry: PLUGIN_SLOT_ENTRY.to_string(), script, role, stylesheet, stylesheet_cache_key, icon_path, theme_appearance, theme_ui_tokens, theme_notification, theme_boot, theme_fonts, required_capabilities, creatable, removable, island, persistence_version: 1, max_tiles, tile_types, repository, description, author };
     validate_manifest(&manifest).map_err(|error| error.message)?;
     Ok(manifest)
 }
@@ -821,7 +821,7 @@ struct ThemeFontDocument
 }
 
 /// 有界读取主题外观与自带字体，所有覆盖值必须满足现有偏好校验。
-fn read_theme_data(folder: &std::path::Path, folder_name: &str) -> Result<(ThemeAppearance, Vec<ThemeFont>, Option<ThemeNotification>, Option<ThemeBoot>), String>
+fn read_theme_data(folder: &std::path::Path, folder_name: &str) -> Result<(ThemeAppearance, Vec<ThemeFont>, Option<ThemeNotification>, Option<ThemeBoot>, Option<crate::contracts::ThemeUiTokens>), String>
 {
     use std::io::Read;
     /// 主题数据承载外观覆盖与自带字体，不接受未知顶层字段。
@@ -836,6 +836,8 @@ fn read_theme_data(folder: &std::path::Path, folder_name: &str) -> Result<(Theme
         boot: Option<ThemeBoot>, // 启动覆盖层时长，缺省用内置时长。
         #[serde(default)]
         fonts: Vec<ThemeFontDocument>, // 字体声明，缺省没有自带字体。
+        #[serde(default, rename = "uiTokens")]
+        ui_tokens: Option<crate::contracts::ThemeUiTokens>, // 界面调色板令牌，缺省沿用内置值。
         #[serde(default, rename = "fenceTokens")]
         fence_tokens: Option<crate::contracts::ThemeFenceTokens>, // 原生呈现用的围栏令牌，缺省沿用内置值。
         #[serde(default, rename = "menuTokens")]
@@ -852,6 +854,10 @@ fn read_theme_data(folder: &std::path::Path, folder_name: &str) -> Result<(Theme
     }
     let document: ThemeDocument = serde_json::from_slice(&bytes).map_err(|error| format!("主题数据无效：{error}"))?; // JSON 类型错误也拒绝注册。
     let appearance = document.appearance; // 缺省字段保留 None，序列化为 null。
+    if let Some(tokens) = &document.ui_tokens
+    {
+        validate_ui_tokens(tokens)?;
+    }
     let fonts = read_theme_fonts(folder, folder_name, document.fonts)?; // 字体文件缺失或越界同样拒绝注册。
     for color in [&appearance.accent_color, &appearance.desktop_accent_color].into_iter().flatten()
     {
@@ -913,7 +919,7 @@ fn read_theme_data(folder: &std::path::Path, folder_name: &str) -> Result<(Theme
     {
         return Err("主题启动覆盖层时长超过 10 秒".to_string()); // 上限挡住“永远挡着桌面”的错误配置。
     }
-    Ok((appearance, fonts, notification, boot))
+    Ok((appearance, fonts, notification, boot, document.ui_tokens))
 }
 
 /// 主题配色只接受 `#` 加六位十六进制。
@@ -928,6 +934,27 @@ fn is_theme_rgba(value: &str) -> bool
         return false;
     };
     matches!(text.len(), 6 | 8) && text.as_bytes().iter().all(u8::is_ascii_hexdigit)
+}
+
+/// 校验主题界面调色板：只认 13 个 `--color-*`，颜色 6/8 位十六进制；未知键由 serde 拒绝。
+fn validate_ui_tokens(tokens: &crate::contracts::ThemeUiTokens) -> Result<(), String>
+{
+    for (mode, set) in [("light", &tokens.light), ("dark", &tokens.dark)]
+    {
+        let Some(set) = set
+        else
+        {
+            continue;
+        };
+        for (name, color) in [("background", &set.background), ("surface", &set.surface), ("subtle", &set.subtle), ("border", &set.border), ("text", &set.text), ("muted", &set.muted), ("ready", &set.ready), ("active", &set.active), ("action", &set.action), ("actionHover", &set.action_hover), ("actionText", &set.action_text), ("error", &set.error), ("errorSurface", &set.error_surface)]
+        {
+            if let Some(color) = color.as_deref().filter(|value| !is_theme_rgba(value))
+            {
+                return Err(format!("主题界面令牌 {mode}.{name} 无效：{color}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 校验主题声明的围栏令牌：未知键由 serde 拒绝，颜色格式单独检查，越界让整份主题注册失败。
