@@ -728,6 +728,14 @@ pub fn run_live(fixture: bool) -> Result<Value>
 
         if msg.message == WM_TIMER
         {
+            // 时钟每秒重算一次：文本变化才重绘（与页面的秒级刷新一致）。
+            if let Some(content) = scene.content.as_ref()
+            {
+                if content.update_clock(&scene.p)
+                {
+                    paint(focus.focused_id(), probe && activated_at.is_none())?;
+                }
+            }
             // 这个 windows 绑定没有 TrackMouseEvent：用 200ms 定时器轮询指针是否还在窗口内。
             if let Some(state) = preview.as_mut()
             {
