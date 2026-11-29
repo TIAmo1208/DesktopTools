@@ -265,6 +265,8 @@ pub(super) struct Content
     collect_note: Option<String>,
     scrolls: std::cell::RefCell<HashMap<String, f32>>, // 实例 → 收集箱滚动偏移（DIP，不持久化）。
     weather_pages: std::cell::RefCell<HashMap<String, usize>>, // 实例 → 小时预报页码（不持久化）。
+    hovers: std::cell::RefCell<HashMap<String, String>>, // 实例 → 悬停控件（不持久化）。
+    presses: std::cell::RefCell<HashMap<String, String>>, // 实例 → 按下控件（不持久化）。
 }
 /// 小时预报标题行的翻页按钮（上一条、下一条）：贴内容盒右侧，各 24×18 DIP。
 pub(super) fn weather_hourly_buttons(area: Rect) -> (Rect, Rect)
@@ -297,6 +299,32 @@ impl Content
         let travel = (area.height - thumb_h).max(0.);
         let progress = (self.collect_scroll(instance) / scroll_max).clamp(0., 1.);
         Some((Rect::new(area.right() - 4., area.y, 4., area.height), Rect::new(area.right() - 4., area.y + travel * progress, 4., thumb_h)))
+    }
+
+    /// 记录某实例的悬停控件；`None` 清掉。
+    pub(super) fn set_hover(&self, instance: &str, control: Option<&str>)
+    {
+        match control
+        {
+            Some(control) => self.hovers.borrow_mut().insert(instance.to_string(), control.to_string()),
+            None => self.hovers.borrow_mut().remove(instance),
+        };
+    }
+
+    /// 记录某实例的按下控件；`None` 清掉。
+    pub(super) fn set_pressed(&self, instance: &str, control: Option<&str>)
+    {
+        match control
+        {
+            Some(control) => self.presses.borrow_mut().insert(instance.to_string(), control.to_string()),
+            None => self.presses.borrow_mut().remove(instance),
+        };
+    }
+
+    /// 某实例的悬停/按下控件（绘制用）。
+    fn hover_press(&self, instance: &str) -> (Option<String>, Option<String>)
+    {
+        (self.hovers.borrow().get(instance).cloned(), self.presses.borrow().get(instance).cloned())
     }
 
     /// 小时翻页按钮命中：点在可用按钮上返回步长（-1/1），禁用态与按钮外返回 None。
@@ -445,7 +473,7 @@ impl Content
                 .collect(), None),
             Err(_) => (Vec::new(), Some("收集项暂不可用".to_string())),
         };
-        Self { clock: clock_text(Some(crate::tools::time::host_unix_millis()), &Local, p.clock_hour12, p.clock_show_seconds), weather, collect, collect_note, scrolls: Default::default(), weather_pages: Default::default() }
+        Self { clock: clock_text(Some(crate::tools::time::host_unix_millis()), &Local, p.clock_hour12, p.clock_show_seconds), weather, collect, collect_note, scrolls: Default::default(), weather_pages: Default::default(), hovers: Default::default(), presses: Default::default() }
     }
     /// 每条行框受格子内容内边距与剩余高度双重限制；收集箱按行模型绘制，超出内容盒的行不画（原生暂无滚动）。
     pub(super) fn draw(&self, list: &mut DrawList, component: &str, id: &str, r: Rect, header: f32, color: Color)
@@ -492,7 +520,9 @@ impl Content
                     // 滚动条：只画 4 DIP 覆盖式滑块（页面是系统滚动条，原生先给可滚动提示，不占行宽）。
                     if let Some((_, thumb)) = self.collect_scrollbar(area, id)
                     {
-                        list.push(DrawCommand::FillRoundRect { rect: thumb, radius: 2., color: color.with_alpha(0.45) });
+                        let (hover, press) = self.hover_press(id);
+                        let alpha = if press.as_deref() == Some("scrollbar") { 0.75 } else if hover.as_deref() == Some("scrollbar") { 0.6 } else { 0.45 };
+                        list.push(DrawCommand::FillRoundRect { rect: thumb, radius: 2., color: color.with_alpha(alpha) });
                     }
                 }
             }
@@ -503,9 +533,17 @@ impl Content
                     match weather_mode(area.width, area.height)
                     {
                         WeatherMode::Summary => weather_current(list, area, w, color),
-                        WeatherMode::Hourly => weather_hourly(list, area, w, color, self.weather_page(id, area.width)),
+                        WeatherMode::Hourly =>
+                        {
+                            let (hover, press) = self.hover_press(id);
+                            weather_hourly(list, area, w, color, self.weather_page(id, area.width), hover.as_deref(), press.as_deref());
+                        }
                         WeatherMode::Daily => weather_daily(list, area, w, color),
-                        WeatherMode::Full => weather_full(list, area, w, color, self.weather_page(id, area.width)),
+                        WeatherMode::Full =>
+                        {
+                            let (hover, press) = self.hover_press(id);
+                            weather_full(list, area, w, color, self.weather_page(id, area.width), hover.as_deref(), press.as_deref());
+                        }
                     }
                 }
             }            _ =>
@@ -537,7 +575,7 @@ fn weather_current(list: &mut DrawList, area: Rect, w: &Weather, color: Color)
 }
 
 /// 小时预报：每格不少于 56 DIP、间距 8、最多 12 格；只画第一页（原生暂无翻页）。
-fn weather_hourly(list: &mut DrawList, area: Rect, w: &Weather, color: Color, page: usize)
+fn weather_hourly(list: &mut DrawList, area: Rect, w: &Weather, color: Color, page: usize, hover: Option<&str>, press: Option<&str>)
 {
     // 标题行：左边模块名、右边翻页按钮（与页面同一组，禁用态用次要色）。
     let (visible, pages) = hourly_paging(area.width, w.hours.len());
@@ -546,6 +584,17 @@ fn weather_hourly(list: &mut DrawList, area: Rect, w: &Weather, color: Color, pa
     if pages > 1
     {
         let disabled = color.with_alpha(0.38);
+        for (control, rect) in [("page-prev", prev), ("page-next", next)]
+        {
+            if press == Some(control)
+            {
+                list.push(DrawCommand::FillRoundRect { rect, radius: 4., color: color.with_alpha(0.20) });
+            }
+            else if hover == Some(control)
+            {
+                list.push(DrawCommand::FillRoundRect { rect, radius: 4., color: color.with_alpha(0.12) });
+            }
+        }
         list.push(DrawCommand::Caption { rect: prev, text: "‹".into(), size: 13., weight: 400, color: if page == 0 { disabled } else { color }, align: TextAlign::Center });
         list.push(DrawCommand::Caption { rect: next, text: "›".into(), size: 13., weight: 400, color: if page + 1 >= pages { disabled } else { color }, align: TextAlign::Center });
     }
@@ -610,7 +659,7 @@ fn weather_daily(list: &mut DrawList, area: Rect, w: &Weather, color: Color)
 }
 
 /// 完整预报：当前天气在上，小时条在中，日预报占剩余高度。
-fn weather_full(list: &mut DrawList, area: Rect, w: &Weather, color: Color, page: usize)
+fn weather_full(list: &mut DrawList, area: Rect, w: &Weather, color: Color, page: usize, hover: Option<&str>, press: Option<&str>)
 {
     let current_h = area.height.min(66.);
     weather_current(list, Rect::new(area.x, area.y, area.width, current_h), w, color);
@@ -618,7 +667,7 @@ fn weather_full(list: &mut DrawList, area: Rect, w: &Weather, color: Color, page
     let hourly_top = area.y + current_h + 6.;
     if hourly_top + 18. + 44. <= area.bottom()
     {
-        weather_hourly(list, Rect::new(area.x, hourly_top, area.width, 18. + 44.), w, color, page);
+        weather_hourly(list, Rect::new(area.x, hourly_top, area.width, 18. + 44.), w, color, page, hover, press);
     }
     let daily_top = hourly_top + 18. + 44. + 8.;
     if daily_top + 18. < area.bottom()
@@ -760,7 +809,7 @@ mod tests
             CollectRow { title: "第一条".into(), summary: compact_summary("第一行\n\n第二行"), source: CollectSource::Markdown("第一行正文".into()) },
             CollectRow { title: "第二条".into(), summary: "只在够高时出现".into(), source: CollectSource::Markdown("第二段".into()) },
         ];
-        let content = Content { clock: String::new(), weather: HashMap::new(), collect: rows, collect_note: None, scrolls: Default::default(), weather_pages: Default::default() };
+        let content = Content { clock: String::new(), weather: HashMap::new(), collect: rows, collect_note: None, scrolls: Default::default(), weather_pages: Default::default(), hovers: Default::default(), presses: Default::default() };
         let r = Rect::new(0., 0., 320., 200.);
         let mut list = DrawList::new();
         content.draw(&mut list, "official.collect-box", "id", r, 28., Color::TRANSPARENT);
@@ -778,11 +827,11 @@ mod tests
         }).collect();
         assert_eq!(short_texts, vec!["第一条"], "放不下的条目与摘要不画：{short_texts:?}");
         // 列表失败不伪装成空列表；空列表给「暂无收集项」。
-        let failed = Content { clock: String::new(), weather: HashMap::new(), collect: Vec::new(), collect_note: Some("收集项暂不可用".into()), scrolls: Default::default(), weather_pages: Default::default() };
+        let failed = Content { clock: String::new(), weather: HashMap::new(), collect: Vec::new(), collect_note: Some("收集项暂不可用".into()), scrolls: Default::default(), weather_pages: Default::default(), hovers: Default::default(), presses: Default::default() };
         let mut failure = DrawList::new();
         failed.draw(&mut failure, "official.collect-box", "id", r, 28., Color::TRANSPARENT);
         assert!(failure.commands().iter().any(|command| matches!(command, DrawCommand::Caption { text, .. } if text == "收集项暂不可用")));
-        let empty = Content { clock: String::new(), weather: HashMap::new(), collect: Vec::new(), collect_note: None, scrolls: Default::default(), weather_pages: Default::default() };
+        let empty = Content { clock: String::new(), weather: HashMap::new(), collect: Vec::new(), collect_note: None, scrolls: Default::default(), weather_pages: Default::default(), hovers: Default::default(), presses: Default::default() };
         let mut blank = DrawList::new();
         empty.draw(&mut blank, "official.collect-box", "id", r, 28., Color::TRANSPARENT);
         assert!(blank.commands().iter().any(|command| matches!(command, DrawCommand::Caption { text, .. } if text == "暂无收集项")));
@@ -793,7 +842,7 @@ mod tests
     fn collect_scrollbar_appears_only_when_content_overflows()
     {
         let rows = (0..10).map(|index| CollectRow { title: format!("第{index}条"), summary: String::new(), source: CollectSource::Markdown(String::new()) }).collect::<Vec<_>>();
-        let content = Content { clock: String::new(), weather: HashMap::new(), collect: rows, collect_note: None, scrolls: Default::default(), weather_pages: Default::default() };
+        let content = Content { clock: String::new(), weather: HashMap::new(), collect: rows, collect_note: None, scrolls: Default::default(), weather_pages: Default::default(), hovers: Default::default(), presses: Default::default() };
         let outer = Rect::new(0., 0., 200., 100.); // 组件外框。
         let area = Rect::new(10., 34., 180., 60.); // 绘制时内容盒：10 内边距、28 标题、底部 6：宽 200−20、高 100−28−12。
         let bars = |content: &Content| {
@@ -811,7 +860,7 @@ mod tests
         content.set_collect_scroll("c1", content.collect_scroll_max(area));
         let bottom = bars(&content);
         assert!((bottom[0].bottom() - area.bottom()).abs() < 0.01, "滚到底时滑块贴底：{:?}", bottom[0]);
-        let single = Content { clock: String::new(), weather: HashMap::new(), collect: vec![CollectRow { title: "只有一条".into(), summary: String::new(), source: CollectSource::Markdown(String::new()) }], collect_note: None, scrolls: Default::default(), weather_pages: Default::default() };
+        let single = Content { clock: String::new(), weather: HashMap::new(), collect: vec![CollectRow { title: "只有一条".into(), summary: String::new(), source: CollectSource::Markdown(String::new()) }], collect_note: None, scrolls: Default::default(), weather_pages: Default::default(), hovers: Default::default(), presses: Default::default() };
         assert!(bars(&single).is_empty(), "内容不超出时不画滑块");
         // 拖动换算：顶部给 0、底部给满偏移，中间按比例。
         let scroll_max = content.collect_scroll_max(area);
@@ -829,7 +878,7 @@ mod tests
     fn collect_scroll_moves_rows_and_clamps()
     {
         let rows = (0..6).map(|index| CollectRow { title: format!("第{index}条"), summary: String::new(), source: CollectSource::Markdown(String::new()) }).collect::<Vec<_>>();
-        let content = Content { clock: String::new(), weather: HashMap::new(), collect: rows, collect_note: None, scrolls: Default::default(), weather_pages: Default::default() };
+        let content = Content { clock: String::new(), weather: HashMap::new(), collect: rows, collect_note: None, scrolls: Default::default(), weather_pages: Default::default(), hovers: Default::default(), presses: Default::default() };
         let area = Rect::new(0., 0., 300., 100.);
         let total = content.collect_total_height(area);
         assert_eq!(total, 6. * (18. + 8.), "每条标题 18 加间距 8");
@@ -851,7 +900,7 @@ mod tests
             CollectRow { title: "第一条".into(), summary: "摘要一".into(), source: CollectSource::Markdown("正文一".into()) },
             CollectRow { title: "第二条".into(), summary: "摘要二".into(), source: CollectSource::Image(std::path::PathBuf::from("C:/tmp/pic.png")) },
         ];
-        let content = Content { clock: String::new(), weather: HashMap::new(), collect: rows, collect_note: None, scrolls: Default::default(), weather_pages: Default::default() };
+        let content = Content { clock: String::new(), weather: HashMap::new(), collect: rows, collect_note: None, scrolls: Default::default(), weather_pages: Default::default(), hovers: Default::default(), presses: Default::default() };
         let area = Rect::new(10., 40., 300., 200.);
         let layout = content.collect_layout(area);
         assert_eq!(layout.len(), 2);
@@ -880,7 +929,7 @@ mod tests
         for width in [164., 649.]
         {
             let weather = Weather { temperature: "23°".into(), condition: "仅供测试的长天气描述".into(), code: Some("100".to_string()), today_range: Some("今天 10° – 20°".into()), hours: Vec::new(), days: Vec::new(), hourly_error: None, daily_error: None };
-            let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, scrolls: Default::default(), weather_pages: Default::default(), weather: HashMap::from([("id".to_string(), weather)]) };
+            let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, scrolls: Default::default(), weather_pages: Default::default(), hovers: Default::default(), presses: Default::default(), weather: HashMap::from([("id".to_string(), weather)]) };
             let r = Rect::new(0., 0., width, 96.);
             let mut l = DrawList::new();
             content.draw(&mut l, "official.weather", "id", r, 28., Color::TRANSPARENT);
@@ -947,6 +996,54 @@ mod tests
         }
     }
 
+    /// 悬停/按下反馈：翻页按钮出现底色且按下更明显；滚动条滑块悬停/按下提高不透明度。
+    #[test]
+    fn hover_and_pressed_states_change_control_feedback()
+    {
+        let hours = (0..12).map(|index| WeatherHour { time: format!("{index:02}:00"), code: None, temperature: "20°".into() }).collect::<Vec<_>>();
+        let weather = Weather { temperature: "23°".into(), condition: "多云".into(), code: None, today_range: None, hours, days: Vec::new(), hourly_error: None, daily_error: None };
+        let content = Content { clock: String::new(), weather: HashMap::from([("id".to_string(), weather)]), collect: Vec::new(), collect_note: None, scrolls: Default::default(), weather_pages: Default::default(), hovers: Default::default(), presses: Default::default() };
+        let r = Rect::new(0., 0., 404., 160.);
+        let button_alphas = |content: &Content| {
+            let mut list = DrawList::new();
+            content.draw(&mut list, "official.weather", "id", r, 28., Color::TRANSPARENT);
+            list.commands().iter().filter_map(|command| match command {
+                DrawCommand::FillRoundRect { radius, color, .. } if (*radius - 4.).abs() < 0.01 => Some(color.to_unit()[3]),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        assert!(button_alphas(&content).is_empty(), "未悬停时按钮没有底色");
+        content.set_hover("id", Some("page-next"));
+        let hover = button_alphas(&content);
+        assert_eq!(hover.len(), 1, "悬停时只有一个按钮有底色");
+        assert!((hover[0] - 0.12).abs() < 0.01, "悬停底色 12%：{}", hover[0]);
+        content.set_pressed("id", Some("page-next"));
+        let press = button_alphas(&content);
+        assert!((press[0] - 0.20).abs() < 0.01, "按下底色 20%：{}", press[0]);
+        content.set_pressed("id", None);
+        content.set_hover("id", None);
+        assert!(button_alphas(&content).is_empty(), "清掉状态后没有底色");
+        // 滚动条滑块：默认 45%，悬停 60%，按下 75%。
+        let rows = (0..10).map(|index| CollectRow { title: format!("第{index}条"), summary: String::new(), source: CollectSource::Markdown(String::new()) }).collect::<Vec<_>>();
+        let bar = Content { clock: String::new(), weather: HashMap::new(), collect: rows, collect_note: None, scrolls: Default::default(), weather_pages: Default::default(), hovers: Default::default(), presses: Default::default() };
+        let area = Rect::new(10., 34., 180., 60.);
+        let outer = Rect::new(0., 0., 200., 100.);
+        let thumb_alpha = |content: &Content| {
+            let mut list = DrawList::new();
+            content.draw(&mut list, "official.collect-box", "c1", outer, 28., Color::TRANSPARENT);
+            list.commands().iter().filter_map(|command| match command {
+                DrawCommand::FillRoundRect { radius, color, .. } if (*radius - 2.).abs() < 0.01 => Some(color.to_unit()[3]),
+                _ => None,
+            }).next()
+        };
+        assert!((thumb_alpha(&bar).expect("应有滑块") - 0.45).abs() < 0.01);
+        bar.set_hover("c1", Some("scrollbar"));
+        assert!((thumb_alpha(&bar).expect("应有滑块") - 0.60).abs() < 0.01);
+        bar.set_pressed("c1", Some("scrollbar"));
+        assert!((thumb_alpha(&bar).expect("应有滑块") - 0.75).abs() < 0.01);
+        let _ = area;
+    }
+
     /// 小时分页：可见格数与页数按宽度取整；滚轮翻页后画第二页并显示页码。
     #[test]
     fn hourly_paging_shows_second_page_and_indicator()
@@ -957,7 +1054,7 @@ mod tests
         assert_eq!(hourly_paging(380., 0), (1, 1), "没有小时时按 1 格 1 页");
         let hours = (0..12).map(|index| WeatherHour { time: format!("{index:02}:00"), code: None, temperature: "20°".into() }).collect::<Vec<_>>();
         let weather = Weather { temperature: "23°".into(), condition: "多云".into(), code: None, today_range: None, hours, days: Vec::new(), hourly_error: None, daily_error: None };
-        let content = Content { clock: String::new(), weather: HashMap::from([("id".to_string(), weather)]), collect: Vec::new(), collect_note: None, scrolls: Default::default(), weather_pages: Default::default() };
+        let content = Content { clock: String::new(), weather: HashMap::from([("id".to_string(), weather)]), collect: Vec::new(), collect_note: None, scrolls: Default::default(), weather_pages: Default::default(), hovers: Default::default(), presses: Default::default() };
         let r = Rect::new(0., 0., 404., 160.); // 内容盒 384×120：小时档。
         let mut first = DrawList::new();
         content.draw(&mut first, "official.weather", "id", r, 28., Color::TRANSPARENT);
@@ -995,7 +1092,7 @@ mod tests
     fn weather_module_errors_replace_generic_placeholders()
     {
         let weather = Weather { temperature: "--".into(), condition: "当前天气暂不可用".into(), code: None, today_range: None, hours: Vec::new(), days: Vec::new(), hourly_error: Some("小时接口限流".into()), daily_error: Some("日预报暂缺".into()) };
-        let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, scrolls: Default::default(), weather_pages: Default::default(), weather: HashMap::from([("id".to_string(), weather)]) };
+        let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, scrolls: Default::default(), weather_pages: Default::default(), hovers: Default::default(), presses: Default::default(), weather: HashMap::from([("id".to_string(), weather)]) };
         let captions = |area: Rect| {
             let mut list = DrawList::new();
             content.draw(&mut list, "official.weather", "id", area, 28., Color::TRANSPARENT);
@@ -1012,7 +1109,7 @@ mod tests
         assert!(!daily.contains(&"日预报暂不可用".to_string()), "有原因时不再显示通用占位");
         // 没有错误原因时仍是通用占位。
         let plain = Weather { hourly_error: None, daily_error: None, ..weather_fields() };
-        let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, scrolls: Default::default(), weather_pages: Default::default(), weather: HashMap::from([("id".to_string(), plain)]) };
+        let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, scrolls: Default::default(), weather_pages: Default::default(), hovers: Default::default(), presses: Default::default(), weather: HashMap::from([("id".to_string(), plain)]) };
         let mut list = DrawList::new();
         content.draw(&mut list, "official.weather", "id", Rect::new(0., 0., 404., 172.), 28., Color::TRANSPARENT);
         assert!(list.commands().iter().any(|command| matches!(command, DrawCommand::Caption { text, .. } if text == "小时预报暂不可用")));
@@ -1029,7 +1126,7 @@ mod tests
     fn weather_daily_marks_today_and_full_has_module_titles()
     {
         let weather = Weather { temperature: "23°".into(), condition: "多云".into(), code: Some("100".into()), today_range: Some("今天 10° – 21°".into()), hours: vec![WeatherHour { time: "14:00".into(), code: Some("100".into()), temperature: "25°".into() }], days: vec![WeatherDay { weekday: "周三".into(), is_today: true, code: Some("100".into()), range: "10° – 21°".into() }, WeatherDay { weekday: "周四".into(), is_today: false, code: Some("101".into()), range: "9° – 19°".into() }], hourly_error: None, daily_error: None };
-        let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, scrolls: Default::default(), weather_pages: Default::default(), weather: HashMap::from([("id".to_string(), weather)]) };
+        let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, scrolls: Default::default(), weather_pages: Default::default(), hovers: Default::default(), presses: Default::default(), weather: HashMap::from([("id".to_string(), weather)]) };
         let mut daily = DrawList::new();
         content.draw(&mut daily, "official.weather", "id", Rect::new(0., 0., 224., 360.), 28., Color::TRANSPARENT);
         let daily_texts: Vec<&str> = daily.commands().iter().filter_map(|command| match command {

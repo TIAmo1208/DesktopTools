@@ -20,7 +20,7 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             HiDpi::*,
-            Input::KeyboardAndMouse::{GetFocus, GetKeyState, VK_SHIFT},
+            Input::KeyboardAndMouse::{GetFocus, GetKeyState, ReleaseCapture, SetCapture, VK_SHIFT},
             WindowsAndMessaging::*,
         },
     },
@@ -114,6 +114,48 @@ impl Scene
         }
         l
     }
+}
+
+/// 指针落在哪个可交互控件上：收集箱滚动条滑块、天气翻页按钮（只返回可用控件）。
+fn control_at(scene: &Scene, content: &Content, point: (f32, f32)) -> Option<(String, String)>
+{
+    for component in scene.s.components.iter()
+    {
+        let Some(area) = super::workspace_scene::component_content_box(&scene.s, &scene.p, &scene.id, scene.desktop, &component.instance_id)
+        else
+        {
+            continue;
+        };
+        if !area.contains(point.0, point.1)
+        {
+            continue;
+        }
+        if component.component_id == "official.collect-box"
+        {
+            if let Some((_, thumb)) = content.collect_scrollbar(area, &component.instance_id)
+            {
+                if thumb.contains(point.0, point.1)
+                {
+                    return Some((component.instance_id.clone(), "scrollbar".to_string()));
+                }
+            }
+            return None;
+        }
+        if component.component_id == "official.weather"
+        {
+            let mode = super::content::weather_mode(area.width, area.height);
+            if matches!(mode, super::content::WeatherMode::Hourly | super::content::WeatherMode::Full)
+            {
+                if let Some(step) = content.weather_hourly_button_at(&component.instance_id, area, point)
+                {
+                    let control = if step < 0 { "page-prev" } else { "page-next" };
+                    return Some((component.instance_id.clone(), control.to_string()));
+                }
+            }
+            return None;
+        }
+    }
+    None
 }
 
 /// 悬停预览的运行期状态：独立设备链，避免与主窗口的绘制器互相借用。
@@ -279,6 +321,8 @@ pub fn run_live(fixture: bool) -> Result<Value>
     let mut hover = HoverPreview::new();
     let mut preview: Option<PreviewState> = None;
     let mut scroll_drag: Option<(String, f32)> = None; // 收集箱滚动条拖动：实例 + 抓取偏移。
+    let mut hovered_control: Option<(String, String)> = None; // 悬停控件：实例 + 控件 id。
+    let mut pressed_control: Option<(String, String)> = None; // 按下控件（松开或翻页后清掉）。
     let mut hits = scene.hits(None);
     if hits.focus_candidates().is_empty()
     {
@@ -556,6 +600,32 @@ pub fn run_live(fixture: bool) -> Result<Value>
                 hit = hits.hit(xy[0], xy[1]);
             }
         }
+        if msg.message == WM_MOUSEMOVE && scroll_drag.is_none()
+        {
+            if let (Some(point), Some(content)) = (workspace, scene.content.as_ref())
+            {
+                let next = control_at(&scene, content, (point[0], point[1]));
+                let changed = match (&hovered_control, &next)
+                {
+                    (Some((instance, control)), Some((next_instance, next_control))) => instance != next_instance || control != next_control,
+                    (Some(_), None) | (None, Some(_)) => true,
+                    (None, None) => false,
+                };
+                if changed
+                {
+                    if let Some((instance, _)) = hovered_control.take()
+                    {
+                        content.set_hover(&instance, None);
+                    }
+                    if let Some((instance, control)) = &next
+                    {
+                        content.set_hover(instance, Some(control));
+                    }
+                    hovered_control = next;
+                    paint(focus.focused_id(), probe && activated_at.is_none())?;
+                }
+            }
+        }
         if msg.message == WM_MOUSEMOVE
         {
             if let (Some((instance, grab)), Some(point), Some(content)) = (scroll_drag.as_ref(), workspace, scene.content.as_ref())
@@ -580,6 +650,12 @@ pub fn run_live(fixture: bool) -> Result<Value>
         if msg.message == WM_LBUTTONUP
         {
             scroll_drag = None; // 松开左键结束拖动。
+            if let (Some((instance, _)), Some(content)) = (pressed_control.take(), scene.content.as_ref())
+            {
+                content.set_pressed(&instance, None);
+                paint(focus.focused_id(), probe && activated_at.is_none())?;
+            }
+            let _ = unsafe { ReleaseCapture() };
         }
         // 悬停预览：指针停在收集箱某一条上满 500ms，显示该条的预览；行几何与绘制同源。
         let mut hover_row = None; // 本次鼠标位置命中的收集项下标。
@@ -693,6 +769,15 @@ pub fn run_live(fixture: bool) -> Result<Value>
             {
                 state.hide();
             }
+            // 记录按下控件（按钮的按下底色），滚动条拖动另走下面的抓取逻辑。
+            if let (Some(point), Some(content)) = (workspace, scene.content.as_ref())
+            {
+                if let Some((instance, control)) = control_at(&scene, content, (point[0], point[1]))
+                {
+                    content.set_pressed(&instance, Some(&control));
+                    pressed_control = Some((instance, control));
+                }
+            }
             // 收集箱滚动条：点在滑块上开始拖动；点在轨道上直接跳到该位置并继续拖动。
             if let (Some(point), Some(content)) = (workspace, scene.content.as_ref())
             {
@@ -712,6 +797,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
                         if thumb.contains(point[0], point[1])
                         {
                             scroll_drag = Some((component.instance_id.clone(), point[1] - thumb.y));
+                            let _ = unsafe { SetCapture(hwnd) }; // 拖出窗口也继续收到移动/松开。
                         }
                         else if track.contains(point[0], point[1])
                         {
@@ -719,6 +805,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
                             let max = content.collect_scroll_max(area);
                             content.set_collect_scroll(&component.instance_id, super::content::collect_scroll_from_pointer(area, max, point[1], grab));
                             scroll_drag = Some((component.instance_id.clone(), grab));
+                            let _ = unsafe { SetCapture(hwnd) };
                             paint(focus.focused_id(), probe && activated_at.is_none())?;
                         }
                     }
