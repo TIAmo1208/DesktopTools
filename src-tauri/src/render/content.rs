@@ -284,6 +284,21 @@ pub(super) fn hourly_paging(width: f32, hours: usize) -> (usize, usize)
     (visible, pages)
 }
 
+/// 收集箱底部固定两条带（视觉规范：投放带与状态栏各 24 DIP）；返回（列表区、投放带、状态栏）。
+pub(super) fn collect_bands(area: Rect) -> (Rect, Rect, Rect)
+{
+    // 矮于 72 的内容盒不切两条带：页面最小内容视口 164×110 才有这个空间，过矮时先保证列表可见。
+    if area.height < 72.
+    {
+        let empty = Rect::new(area.x, area.bottom(), area.width, 0.);
+        return (area, empty, empty);
+    }
+    let list_h = (area.height - 48.).max(0.);
+    let status = Rect::new(area.x, area.bottom() - 24., area.width, 24.);
+    let drop = Rect::new(area.x, status.y - 24., area.width, 24.);
+    (Rect::new(area.x, area.y, area.width, list_h), drop, status)
+}
+
 impl Content
 {
     /// 收集箱滚动条几何：轨道（右侧 4 DIP 整列）与滑块；不可滚动时返回 None。
@@ -506,7 +521,8 @@ impl Content
                 }
                 else
                 {
-                    // 展开态：行几何与命中共用 collect_layout，超出内容盒的行不画（原生暂无滚动）。
+                    // 展开态：行几何与命中共用 collect_layout，超出列表区的行不画。
+                    let (area, _, status) = collect_bands(area);
                     for (index, rect) in self.collect_layout_for(area, id)
                     {
                         let item = &self.collect[index];
@@ -523,6 +539,12 @@ impl Content
                         let (hover, press) = self.hover_press(id);
                         let alpha = if press.as_deref() == Some("scrollbar") { 0.75 } else if hover.as_deref() == Some("scrollbar") { 0.6 } else { 0.45 };
                         list.push(DrawCommand::FillRoundRect { rect: thumb, radius: 2., color: color.with_alpha(alpha) });
+                    }
+                    // 状态栏：与页面同一口径（读取失败 / N 项），次要色 70%；矮内容盒没有状态轨道就不画。
+                    if status.height > 0.
+                    {
+                        let status_text = if self.collect_note.is_some() { "读取失败".to_string() } else { format!("{} 项", self.collect.len()) };
+                        list.push(DrawCommand::Caption { rect: status, text: status_text, size: 12., weight: 400, color: color.with_alpha(0.7), align: TextAlign::Start });
                     }
                 }
             }
@@ -817,7 +839,7 @@ mod tests
             DrawCommand::Caption { text, .. } => Some(text.as_str()),
             _ => None,
         }).collect();
-        assert_eq!(texts, vec!["第一条", "第一行\n第二行", "第二条", "只在够高时出现"], "顺序与摘要压缩按行模型");
+        assert_eq!(texts, vec!["第一条", "第一行\n第二行", "第二条", "只在够高时出现", "2 项"], "顺序与摘要压缩按行模型，底部是状态栏");
         // 高度不足时只画放得下的行：标题 18 必须完整，摘要至少要有 1 行高度。
         let mut short = DrawList::new();
         content.draw(&mut short, "official.collect-box", "id", Rect::new(0., 0., 320., 28. + 12. + 14.), 28., Color::TRANSPARENT);
@@ -837,14 +859,16 @@ mod tests
         assert!(blank.commands().iter().any(|command| matches!(command, DrawCommand::Caption { text, .. } if text == "暂无收集项")));
     }
 
-    /// 滚动条：内容超出时画一条 4 DIP 滑块，滑到末尾贴在底部；不超出时不画。
+    /// 滚动条：内容超出时画一条 4 DIP 滑块（只在列表区，不含底部两条带），滑到末尾贴列表区底部；不超出时不画。
     #[test]
     fn collect_scrollbar_appears_only_when_content_overflows()
     {
         let rows = (0..10).map(|index| CollectRow { title: format!("第{index}条"), summary: String::new(), source: CollectSource::Markdown(String::new()) }).collect::<Vec<_>>();
         let content = Content { clock: String::new(), weather: HashMap::new(), collect: rows, collect_note: None, scrolls: Default::default(), weather_pages: Default::default(), hovers: Default::default(), presses: Default::default() };
-        let outer = Rect::new(0., 0., 200., 100.); // 组件外框。
-        let area = Rect::new(10., 34., 180., 60.); // 绘制时内容盒：10 内边距、28 标题、底部 6：宽 200−20、高 100−28−12。
+        let outer = Rect::new(0., 0., 200., 220.); // 组件外框。
+        let content_box = Rect::new(10., 34., 180., 180.); // 内容盒：10 内边距、28 标题、底部 6（外框 220 高）。
+        let area = collect_bands(content_box).0; // 列表区：去掉投放带与状态栏各 24。
+        assert_eq!(area.height, 132., "列表区 = 内容盒 - 48");
         let bars = |content: &Content| {
             let mut list = DrawList::new();
             content.draw(&mut list, "official.collect-box", "c1", outer, 28., Color::TRANSPARENT);
@@ -855,24 +879,24 @@ mod tests
         };
         let top = bars(&content);
         assert_eq!(top.len(), 1, "可滚动时有一条滑块");
-        assert!((top[0].x - (area.right() - 4.)).abs() < 0.01 && (top[0].width - 4.).abs() < 0.01, "滑块贴内容盒右侧 4 DIP：{:?}", top[0]);
+        assert!((top[0].x - (area.right() - 4.)).abs() < 0.01 && (top[0].width - 4.).abs() < 0.01, "滑块贴列表区右侧 4 DIP：{:?}", top[0]);
         assert!((top[0].y - area.y).abs() < 0.01, "未滚动时滑块在顶部：{:?}", top[0]);
         content.set_collect_scroll("c1", content.collect_scroll_max(area));
         let bottom = bars(&content);
-        assert!((bottom[0].bottom() - area.bottom()).abs() < 0.01, "滚到底时滑块贴底：{:?}", bottom[0]);
+        assert!((bottom[0].bottom() - area.bottom()).abs() < 0.01, "滚到底时滑块贴列表区底部：{:?}", bottom[0]);
         let single = Content { clock: String::new(), weather: HashMap::new(), collect: vec![CollectRow { title: "只有一条".into(), summary: String::new(), source: CollectSource::Markdown(String::new()) }], collect_note: None, scrolls: Default::default(), weather_pages: Default::default(), hovers: Default::default(), presses: Default::default() };
         assert!(bars(&single).is_empty(), "内容不超出时不画滑块");
-        // 拖动换算：顶部给 0、底部给满偏移，中间按比例。
+        // 拖动换算：顶部给 0、底部给满偏移、中间按比例。
         let scroll_max = content.collect_scroll_max(area);
         let (track, thumb) = content.collect_scrollbar(area, "c1").expect("可滚动时应有滑块");
-        assert_eq!(track.height, area.height, "轨道占满内容盒高");
-        assert_eq!(collect_scroll_from_pointer(area, scroll_max, area.y + thumb.height / 2., thumb.height / 2.), 0., "拖到顶部为 0");
+        assert_eq!(track.height, area.height, "轨道占满列表区高");
+        let top = collect_scroll_from_pointer(area, scroll_max, area.y + thumb.height / 2., thumb.height / 2.);
+        assert!(top.abs() < 0.01, "拖到顶部为 0：{top}");
         let bottom = collect_scroll_from_pointer(area, scroll_max, area.bottom(), thumb.height / 2.);
         assert!((bottom - scroll_max).abs() < 0.01, "拖到底部为满偏移：{bottom}");
-        let middle = collect_scroll_from_pointer(area, scroll_max, area.y + (area.height + thumb.height) / 2., thumb.height / 2.);
+        let middle = collect_scroll_from_pointer(area, scroll_max, area.y + thumb.height / 2. + (area.height - thumb.height) / 2., thumb.height / 2.);
         assert!(middle > 0. && middle < scroll_max, "中间按比例：{middle}");
     }
-
     /// 滚动：偏移改变可见行与命中；滚出内容盒的行不再命中，滚动范围到内容总高为止。
     #[test]
     fn collect_scroll_moves_rows_and_clamps()

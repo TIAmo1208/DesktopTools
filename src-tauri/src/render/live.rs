@@ -561,6 +561,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
                         }
                         if component.component_id == "official.collect-box"
                         {
+                            let area = super::content::collect_bands(area).0; // 只滚列表区。
                             let step = (msg.wParam.0 >> 16) as i16 as f32 / 120.0 * 48.0; // 每格 48 DIP。
                             let max = content.collect_scroll_max(area);
                             let next = (content.collect_scroll(&component.instance_id) - step).clamp(0., max);
@@ -716,6 +717,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
                         {
                             continue;
                         };
+                        let area = super::content::collect_bands(area).0;
                         let max = content.collect_scroll_max(area);
                         content.set_collect_scroll(instance, super::content::collect_scroll_from_pointer(area, max, point[1], *grab));
                         paint(focus.focused_id(), probe && activated_at.is_none())?;
@@ -773,7 +775,8 @@ pub fn run_live(fixture: bool) -> Result<Value>
             {
                 if let Some(area) = super::workspace_scene::component_content_box(&scene.s, &scene.p, &scene.id, scene.desktop, &component.instance_id)
                 {
-                    hover_row = content.collect_row_at(area, &component.instance_id, (point[0], point[1]));
+                    let (list, _, _) = super::content::collect_bands(area); // 行只在列表区里。
+                    hover_row = content.collect_row_at(list, &component.instance_id, (point[0], point[1]));
                 }
                 hover_target = hover_row.map(|index| format!("collect:{index}"));
             }
@@ -894,6 +897,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
                     {
                         continue;
                     }
+                    let area = super::content::collect_bands(area).0; // 滚动条只在列表区。
                     if let Some((track, thumb)) = content.collect_scrollbar(area, &component.instance_id)
                     {
                         if thumb.contains(point[0], point[1])
