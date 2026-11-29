@@ -5,6 +5,7 @@ use super::{
     host::{ComApartment, DemoWindows, Devices, SurfaceHost},
     input::{FocusAction, FocusState, HitEntry, HitRegion, HitScene, TargetKind, identity_scene},
     painter::Painter,
+    content::{CollectSource, Content},
     preview_hover::{HoverAction, HoverPreview},
     preview_window::{PreviewContent, PreviewWindow},
     workspace_scene::{draw_with_focus_and_plugins, intersect, layout_fingerprint, read_scene, scene_hits, PluginStage},
@@ -147,19 +148,6 @@ impl PreviewState
     }
 }
 
-/// 读收集箱最新一条作为预览内容：图片项直接看图，其余按 Markdown；读不到就不显示预览。
-fn collect_preview_content() -> Option<PreviewContent>
-{
-    let directory = super::workspace_scene::config_dir().ok()?;
-    let mut items = crate::collect::list_existing(&directory).ok()?;
-    let item = items.drain(..).next()?;
-    Some(match item.kind
-    {
-        crate::collect::CollectKind::Image => item.path.map(|path| PreviewContent::Image(std::path::PathBuf::from(path))).unwrap_or(PreviewContent::Markdown(item.content)),
-        _ => PreviewContent::Markdown(item.content),
-    })
-}
-
 /// 仅显式验收用：在 HWND 所属 GUI 线程逐个定向投递，不走系统输入流，不调用焦点状态机。
 /// 同线程不能在校验和 PostMessage 之间销毁/复用这个窗口；即使前台变化，目标也不是新前台窗。
 fn post_probe(hwnd: HWND, hits: &HitScene, crop: Rect, dpi: DpiScale) -> Result<(std::collections::VecDeque<(u32, usize, isize)>, Vec<Value>)>
@@ -283,7 +271,8 @@ pub fn run_live(fixture: bool) -> Result<Value>
     let mut scene = Scene { s, p, id: if fixture { "fixture".into() } else { m.id.clone() }, desktop: if fixture { HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, w, h), dpi) } else { desktop }, crop, plugins };
     let mut focus = FocusState::default();
     let work_dip = Rect::new(0., 0., dpi.px_to_dip(work.width()), dpi.px_to_dip(work.height())); // 全工作区 DIP，用于预览定位。
-    let preview_content = if fixture { None } else { collect_preview_content() };
+    // 收集箱内容：行布局与悬停预览都读这一份（不重复读盘）。
+    let content = if fixture { None } else { super::workspace_scene::config_dir().ok().map(|directory| Content::read(&directory, &scene.s, &scene.p)) };
     let mut hover = HoverPreview::new();
     let mut preview: Option<PreviewState> = None;
     let mut hits = scene.hits(None);
@@ -515,20 +504,33 @@ pub fn run_live(fixture: bool) -> Result<Value>
                 hit = hits.hit(xy[0], xy[1]);
             }
         }
-        // 悬停预览：指针停在收集箱格子内容区满 500ms，显示最新一条收集项的预览。
-        if let Some(content) = preview_content.as_ref()
+        // 悬停预览：指针停在收集箱某一条上满 500ms，显示该条的预览；行几何与绘制同源。
+        let mut hover_row = None; // 本次鼠标位置命中的收集项下标。
+        let mut hover_target = None; // 计时状态机的目标标识（实例 + 行号）。
+        if let (Some(content), Some(point)) = (content.as_ref(), workspace.as_ref())
         {
-            let target = hit
+            let collect_instance = hit
                 .as_ref()
                 .filter(|hit| hit.kind == TargetKind::Component)
                 .and_then(|hit| scene.s.components.iter().find(|component| component.instance_id == hit.id))
-                .filter(|component| component.component_id == "official.collect-box")
-                .map(|component| component.instance_id.as_str());
+                .filter(|component| component.component_id == "official.collect-box");
+            if let Some(component) = collect_instance
+            {
+                if let Some(area) = super::workspace_scene::component_content_box(&scene.s, &scene.p, &scene.id, scene.desktop, &component.instance_id)
+                {
+                    hover_row = content.collect_row_at(area, (point[0], point[1]));
+                }
+                hover_target = hover_row.map(|index| format!("collect:{index}"));
+            }
+        }
+        if content.is_some()
+        {
+            let target = hover_target.as_deref();
             match hover.update(target, msg.time as u64)
             {
                 HoverAction::Show =>
                 {
-                    if let Some(point) = workspace
+                    if let (Some(point), Some(content), Some(index)) = (workspace, content.as_ref(), hover_row)
                     {
                         if preview.is_none()
                         {
@@ -536,9 +538,18 @@ pub fn run_live(fixture: bool) -> Result<Value>
                         }
                         if let Some(state) = preview.as_mut()
                         {
-                            if let Err(error) = state.show(content, work_dip, (point[0], point[1]), dpi, (work.left, work.top))
+                            let card = match content.collect_preview(index)
                             {
-                                events.push(json!({ "seq": events.len() + dropped + 1, "source": "preview", "action": "error", "message": error.message() }));
+                                Some(CollectSource::Markdown(text)) => Some(PreviewContent::Markdown(text.clone())),
+                                Some(CollectSource::Image(path)) => Some(PreviewContent::Image(path.clone())),
+                                None => None,
+                            };
+                            if let Some(card) = card
+                            {
+                                if let Err(error) = state.show(&card, work_dip, (point[0], point[1]), dpi, (work.left, work.top))
+                                {
+                                    events.push(json!({ "seq": events.len() + dropped + 1, "source": "preview", "action": "error", "message": error.message() }));
+                                }
                             }
                         }
                     }

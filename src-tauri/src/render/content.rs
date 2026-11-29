@@ -215,6 +215,15 @@ pub(super) struct CollectRow
 {
     title: String,
     summary: String,
+    source: CollectSource, // 悬停预览的内容来源（图片或 Markdown）。
+}
+
+/// 收集项预览来源：图片项给文件路径，其余给 Markdown 正文。
+#[derive(Debug)]
+pub(super) enum CollectSource
+{
+    Markdown(String),
+    Image(std::path::PathBuf),
 }
 
 /// 收集项摘要：去掉无意义空行与行首缩进，最多保留三行（视觉规范的展开态上限）。
@@ -238,14 +247,58 @@ pub(super) struct Content
 }
 impl Content
 {
-    fn read(dir: &Path, s: &WorkspaceSnapshot, p: &ApplicationPreferences) -> Self
+    /// 收集箱行布局：每条 = 标题 18 + 摘要（≤3 行，12×1.5×3）+ 间距 8，超出内容盒的行不参与。
+    pub(super) fn collect_layout(&self, area: Rect) -> Vec<(usize, Rect)>
+    {
+        let mut layout = Vec::new();
+        let mut y = 0f32;
+        for (index, item) in self.collect.iter().enumerate()
+        {
+            if y >= area.height
+            {
+                break;
+            }
+            let title_h = (area.height - y).min(18.);
+            let mut bottom = y + title_h;
+            if !item.summary.is_empty() && bottom < area.height
+            {
+                bottom += (area.height - bottom).min(12. * 1.5 * 3.);
+            }
+            layout.push((index, Rect::new(area.x, area.y + y, area.width, bottom - y)));
+            y = bottom + 8.;
+        }
+        layout
+    }
+
+    /// 指针落在那一条收集项上；不在任何一行的可见范围内给 None。
+    pub(super) fn collect_row_at(&self, area: Rect, point: (f32, f32)) -> Option<usize>
+    {
+        self.collect_layout(area).into_iter().find(|(_, rect)| rect.contains(point.0, point.1)).map(|(index, _)| index)
+    }
+
+    /// 第 index 条的预览内容。
+    pub(super) fn collect_preview(&self, index: usize) -> Option<&CollectSource> { self.collect.get(index).map(|row| &row.source) }
+
+    pub(super) fn read(dir: &Path, s: &WorkspaceSnapshot, p: &ApplicationPreferences) -> Self
     {
         let w = WeatherState::new(dir);
         let weather = s.components.iter().filter(|c| c.component_id == "official.weather").map(|c| (c.instance_id.clone(), Weather::read(&w, &c.state))).collect();
         // 列表失败与空列表分开：失败给可读原因，不伪装成「没有收集项」。
         let (collect, collect_note) = match collect::list_existing(dir)
         {
-            Ok(items) => (items.iter().map(|item| CollectRow { title: item.display_name.clone(), summary: compact_summary(&item.content) }).collect(), None),
+            Ok(items) => (items
+                .iter()
+                .map(|item| CollectRow
+                {
+                    title: item.display_name.clone(),
+                    summary: compact_summary(&item.content),
+                    source: match (item.kind, item.path.as_deref())
+                    {
+                        (crate::collect::CollectKind::Image, Some(path)) => CollectSource::Image(std::path::PathBuf::from(path)),
+                        _ => CollectSource::Markdown(item.content.clone()),
+                    },
+                })
+                .collect(), None),
             Err(_) => (Vec::new(), Some("收集项暂不可用".to_string())),
         };
         Self { clock: clock_text(Some(crate::tools::time::host_unix_millis()), &Local, p.clock_hour12, p.clock_show_seconds), weather, collect, collect_note }
@@ -281,24 +334,16 @@ impl Content
                 }
                 else
                 {
-                    // 展开态：每条 标题 18 + 摘要最多三行 12×1.5×3，超出内容盒的行不画（原生暂无滚动）。
-                    let mut y = 0f32;
-                    for item in &self.collect
+                    // 展开态：行几何与命中共用 collect_layout，超出内容盒的行不画（原生暂无滚动）。
+                    for (index, rect) in self.collect_layout(area)
                     {
-                        if y >= area.height
+                        let item = &self.collect[index];
+                        let title_h = 18f32.min(rect.height);
+                        list.push(DrawCommand::Caption { rect: Rect::new(rect.x, rect.y, rect.width, title_h), text: item.title.clone(), size: 13., weight: 400, color, align: TextAlign::Start });
+                        if !item.summary.is_empty() && rect.height > title_h
                         {
-                            break;
+                            list.push(DrawCommand::Caption { rect: Rect::new(rect.x, rect.y + title_h, rect.width, rect.height - title_h), text: item.summary.clone(), size: 12., weight: 400, color, align: TextAlign::Start });
                         }
-                        let title_h = (area.height - y).min(18.);
-                        list.push(DrawCommand::Caption { rect: Rect::new(area.x, area.y + y, area.width, title_h), text: item.title.clone(), size: 13., weight: 400, color, align: TextAlign::Start });
-                        y += 18.;
-                        if !item.summary.is_empty() && y < area.height
-                        {
-                            let summary_h = (area.height - y).min(12. * 1.5 * 3.);
-                            list.push(DrawCommand::Caption { rect: Rect::new(area.x, area.y + y, area.width, summary_h), text: item.summary.clone(), size: 12., weight: 400, color, align: TextAlign::Start });
-                            y += summary_h;
-                        }
-                        y += 8.; // 条目间距。
                     }
                 }
             }
@@ -531,8 +576,8 @@ mod tests
     fn collect_box_draws_rows_and_separates_failure_from_empty()
     {
         let rows = vec![
-            CollectRow { title: "第一条".into(), summary: compact_summary("第一行\n\n第二行") },
-            CollectRow { title: "第二条".into(), summary: "只在够高时出现".into() },
+            CollectRow { title: "第一条".into(), summary: compact_summary("第一行\n\n第二行"), source: CollectSource::Markdown("第一行正文".into()) },
+            CollectRow { title: "第二条".into(), summary: "只在够高时出现".into(), source: CollectSource::Markdown("第二段".into()) },
         ];
         let content = Content { clock: String::new(), weather: HashMap::new(), collect: rows, collect_note: None };
         let r = Rect::new(0., 0., 320., 200.);
@@ -560,6 +605,28 @@ mod tests
         let mut blank = DrawList::new();
         empty.draw(&mut blank, "official.collect-box", "id", r, 28., Color::TRANSPARENT);
         assert!(blank.commands().iter().any(|command| matches!(command, DrawCommand::Caption { text, .. } if text == "暂无收集项")));
+    }
+
+    /// 行命中：指针落在某条收集项的可见范围内才给出下标；行几何与绘制同源。
+    #[test]
+    fn collect_row_hit_matches_drawn_rows()
+    {
+        let rows = vec![
+            CollectRow { title: "第一条".into(), summary: "摘要一".into(), source: CollectSource::Markdown("正文一".into()) },
+            CollectRow { title: "第二条".into(), summary: "摘要二".into(), source: CollectSource::Image(std::path::PathBuf::from("C:/tmp/pic.png")) },
+        ];
+        let content = Content { clock: String::new(), weather: HashMap::new(), collect: rows, collect_note: None };
+        let area = Rect::new(10., 40., 300., 200.);
+        let layout = content.collect_layout(area);
+        assert_eq!(layout.len(), 2);
+        let first = layout[0].1;
+        let second = layout[1].1;
+        assert_eq!(content.collect_row_at(area, (first.x + 1., first.y + 1.)), Some(0), "第一条内的点");
+        assert_eq!(content.collect_row_at(area, (second.x + 1., second.y + 1.)), Some(1), "第二条内的点");
+        assert_eq!(content.collect_row_at(area, (first.x + 1., first.bottom() + 1.)), None, "行间距不属于任何一条");
+        assert_eq!(content.collect_row_at(area, (5., 5.)), None, "内容盒外不命中");
+        assert!(matches!(content.collect_preview(0), Some(CollectSource::Markdown(text)) if text == "正文一"));
+        assert!(matches!(content.collect_preview(1), Some(CollectSource::Image(path)) if path.ends_with("pic.png")));
     }
 
     /// 摘要压缩去掉空行与行首缩进，最多三行。
