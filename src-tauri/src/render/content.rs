@@ -75,11 +75,32 @@ impl Weather
     }
 }
 
+/// 收集箱的一行：标题 + 压缩空行后的摘要（最多三行由绘制侧截断）。
+#[derive(Debug)]
+pub(super) struct CollectRow
+{
+    title: String,
+    summary: String,
+}
+
+/// 收集项摘要：去掉无意义空行与行首缩进，最多保留三行（视觉规范的展开态上限）。
+fn compact_summary(content: &str) -> String
+{
+    content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(3)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub(super) struct Content
 {
     clock: String,
     weather: HashMap<String, Weather>,
-    collect: String,
+    collect: Vec<CollectRow>,
+    collect_note: Option<String>,
 }
 impl Content
 {
@@ -87,11 +108,15 @@ impl Content
     {
         let w = WeatherState::new(dir);
         let weather = s.components.iter().filter(|c| c.component_id == "official.weather").map(|c| (c.instance_id.clone(), Weather::read(&w, &c.state))).collect();
-        let count = collect::list_existing(dir).ok().map(|items| items.len());
-        let collect = count.map_or_else(|| "收集项暂不可用".into(), |n| format!("{n} 项"));
-        Self { clock: clock_text(Some(crate::tools::time::host_unix_millis()), &Local, p.clock_hour12, p.clock_show_seconds), weather, collect }
+        // 列表失败与空列表分开：失败给可读原因，不伪装成「没有收集项」。
+        let (collect, collect_note) = match collect::list_existing(dir)
+        {
+            Ok(items) => (items.iter().map(|item| CollectRow { title: item.display_name.clone(), summary: compact_summary(&item.content) }).collect(), None),
+            Err(_) => (Vec::new(), Some("收集项暂不可用".to_string())),
+        };
+        Self { clock: clock_text(Some(crate::tools::time::host_unix_millis()), &Local, p.clock_hour12, p.clock_show_seconds), weather, collect, collect_note }
     }
-    /// 每条行框受格子内容内边距与剩余高度双重限制。只读诊断不绘制任何列表项。
+    /// 每条行框受格子内容内边距与剩余高度双重限制；收集箱按行模型绘制，超出内容盒的行不画（原生暂无滚动）。
     pub(super) fn draw(&self, list: &mut DrawList, component: &str, id: &str, r: Rect, header: f32, color: Color)
     {
         let area = Rect::new(r.x + 10., r.y + header + 6., (r.width - 20.).max(0.), (r.height - header - 12.).max(0.));
@@ -110,7 +135,39 @@ impl Content
         match component
         {
             "official.local-clock" => row(&self.clock, ((area.height - 30.) / 2.).max(0.), 20., 400, TextAlign::Center),
-            "official.collect-box" => row(&self.collect, 0., 13., 400, TextAlign::Start),
+            "official.collect-box" =>
+            {
+                if let Some(note) = &self.collect_note
+                {
+                    row(note, 0., 13., 400, TextAlign::Start);
+                }
+                else if self.collect.is_empty()
+                {
+                    row("暂无收集项", 0., 13., 400, TextAlign::Start);
+                }
+                else
+                {
+                    // 展开态：每条 标题 18 + 摘要最多三行 12×1.5×3，超出内容盒的行不画（原生暂无滚动）。
+                    let mut y = 0f32;
+                    for item in &self.collect
+                    {
+                        if y >= area.height
+                        {
+                            break;
+                        }
+                        let title_h = (area.height - y).min(18.);
+                        list.push(DrawCommand::Caption { rect: Rect::new(area.x, area.y + y, area.width, title_h), text: item.title.clone(), size: 13., weight: 400, color, align: TextAlign::Start });
+                        y += 18.;
+                        if !item.summary.is_empty() && y < area.height
+                        {
+                            let summary_h = (area.height - y).min(12. * 1.5 * 3.);
+                            list.push(DrawCommand::Caption { rect: Rect::new(area.x, area.y + y, area.width, summary_h), text: item.summary.clone(), size: 12., weight: 400, color, align: TextAlign::Start });
+                            y += summary_h;
+                        }
+                        y += 8.; // 条目间距。
+                    }
+                }
+            }
             "official.weather" =>
             {
                 if let Some(w) = self.weather.get(id)
@@ -260,13 +317,57 @@ mod tests
             assert_eq!(clock_text(c.ms, &zone, c.hour12, c.seconds), c.expected, "{}", c.name);
         }
     }
+    /// 收集箱：标题与压缩后的摘要按顺序绘制，超出内容盒的行被高度截断；列表失败与空列表分开显示。
+    #[test]
+    fn collect_box_draws_rows_and_separates_failure_from_empty()
+    {
+        let rows = vec![
+            CollectRow { title: "第一条".into(), summary: compact_summary("第一行\n\n第二行") },
+            CollectRow { title: "第二条".into(), summary: "只在够高时出现".into() },
+        ];
+        let content = Content { clock: String::new(), weather: HashMap::new(), collect: rows, collect_note: None };
+        let r = Rect::new(0., 0., 320., 200.);
+        let mut list = DrawList::new();
+        content.draw(&mut list, "official.collect-box", "id", r, 28., Color::TRANSPARENT);
+        let texts: Vec<&str> = list.commands().iter().filter_map(|command| match command {
+            DrawCommand::Caption { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(texts, vec!["第一条", "第一行\n第二行", "第二条", "只在够高时出现"], "顺序与摘要压缩按行模型");
+        // 高度不足时只画放得下的行：标题 18 必须完整，摘要至少要有 1 行高度。
+        let mut short = DrawList::new();
+        content.draw(&mut short, "official.collect-box", "id", Rect::new(0., 0., 320., 28. + 12. + 14.), 28., Color::TRANSPARENT);
+        let short_texts: Vec<&str> = short.commands().iter().filter_map(|command| match command {
+            DrawCommand::Caption { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(short_texts, vec!["第一条"], "放不下的条目与摘要不画：{short_texts:?}");
+        // 列表失败不伪装成空列表；空列表给「暂无收集项」。
+        let failed = Content { clock: String::new(), weather: HashMap::new(), collect: Vec::new(), collect_note: Some("收集项暂不可用".into()) };
+        let mut failure = DrawList::new();
+        failed.draw(&mut failure, "official.collect-box", "id", r, 28., Color::TRANSPARENT);
+        assert!(failure.commands().iter().any(|command| matches!(command, DrawCommand::Caption { text, .. } if text == "收集项暂不可用")));
+        let empty = Content { clock: String::new(), weather: HashMap::new(), collect: Vec::new(), collect_note: None };
+        let mut blank = DrawList::new();
+        empty.draw(&mut blank, "official.collect-box", "id", r, 28., Color::TRANSPARENT);
+        assert!(blank.commands().iter().any(|command| matches!(command, DrawCommand::Caption { text, .. } if text == "暂无收集项")));
+    }
+
+    /// 摘要压缩去掉空行与行首缩进，最多三行。
+    #[test]
+    fn collect_summary_keeps_three_non_empty_lines()
+    {
+        assert_eq!(compact_summary("  # 标题\n\n\n正文一\n  正文二  \n正文三\n正文四"), "# 标题\n正文一\n正文二");
+        assert_eq!(compact_summary(""), "");
+    }
+
     /// 人工温度只用于图元契约：最小内容高，窄/宽框都保留城市、温度、状况且不越界。
     #[test]
     fn compact_weather_preserves_status_and_bounds()
     {
         for width in [164., 649.]
         {
-            let content = Content { clock: String::new(), collect: String::new(), weather: HashMap::from([("id".into(), Weather { city: "样例，非真实天气".repeat(4), temperature: "23°".into(), condition: "仅供测试".into() })]) };
+            let content = Content { clock: String::new(), collect: Vec::new(), collect_note: None, weather: HashMap::from([("id".into(), Weather { city: "样例，非真实天气".repeat(4), temperature: "23°".into(), condition: "仅供测试".into() })]) };
             let r = Rect::new(0., 0., width, 96.);
             let mut l = DrawList::new();
             content.draw(&mut l, "official.weather", "id", r, 28., Color::TRANSPARENT);
