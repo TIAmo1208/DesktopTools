@@ -222,6 +222,44 @@ fn plugin_snapshot_is_injected_as_input_snapshot()
     assert!(texts.iter().any(|text| *text == "状态 已连接"), "插件应读到自有快照：{texts:?}");
 }
 
+/// 真实插件（仓库里的 AstrBot 状态）六类格子都能渲成帧：证明迁移产物符合原生契约。
+#[test]
+fn real_astrbot_plugin_renders_all_six_tiles()
+{
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugin/AstrBot 状态");
+    let manifest = "[plugin]\nid = plugin.astrbot-status\nrequired_capabilities = loopback-channel\n\n[entries]\ntile = tiles/main.js\n";
+    let session = PluginSession::open(&root, "manifest.ini", manifest).expect("会话应打开");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("时钟有效").as_secs() as i64;
+    let snapshot = serde_json::json!({
+        "schemaVersion": 2,
+        "collectedAt": now - 3,
+        "service": { "online": true, "probe": { "level": "ok", "checkedAt": now - 3 }, "startTime": now - 3_600 },
+        "platforms": { "summary": { "total": 2, "running": 1, "error": 1 }, "items": [{ "id": "qq", "displayName": "QQ 主号", "status": "running", "startedAt": now - 7_200, "errorCount": 0, "lastError": null }] },
+        "resources": { "cpuPercent": 18.4, "memory": { "processMb": 412.6, "systemMb": 15_320.2 }, "threadCount": 62 },
+        "messages": { "total": 1_284, "series": [{ "ts": now - 3_600, "count": 10 }, { "ts": now, "count": 30 }] },
+        "logs": { "tail": [{ "ts": now - 60, "level": "ERROR", "text": "连接关闭" }] }
+    });
+    let expected = [("status", "在线"), ("uptime", "小时"), ("platforms", "QQ 主号"), ("resources", "CPU"), ("messages", "今日"), ("logs", "连接关闭")];
+    for (tile_type, needle) in expected
+    {
+        let request = TileRequest::new("tile-1", tile_type).with_snapshot(super::host::TileSnapshot { host_time_unix_millis: Some(now * 1_000), media: None, plugin: Some(snapshot.clone()) });
+        let frame = render_tile_frame(&session, &request, Rect::new(0.0, 0.0, 360.0, 280.0), &TokenPalette::dark()).unwrap_or_else(|error| panic!("{tile_type} 应渲染成功：{error}"));
+        assert!(!frame.is_rejected(), "{tile_type} 的树不应超限");
+        let texts: Vec<&str> = frame.draw.commands().iter().filter_map(|command| match command {
+            crate::render::draw::DrawCommand::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert!(texts.iter().any(|text| text.contains(needle)), "{tile_type} 应画出 {needle}：{texts:?}");
+    }
+    // 没有快照时只画等待态，不编造读数。
+    let waiting = render_tile_frame(&session, &TileRequest::new("tile-1", "status"), Rect::new(0.0, 0.0, 360.0, 280.0), &TokenPalette::dark()).expect("应渲染成功");
+    let texts: Vec<&str> = waiting.draw.commands().iter().filter_map(|command| match command {
+        crate::render::draw::DrawCommand::Text { text, .. } => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    assert!(texts.iter().any(|text| text.contains("等待 AstrBot 推送")), "未接线时应画等待态：{texts:?}");
+}
+
 /// 真实 DSH 树入口消费 \`input.snapshot\`：注入状态后不再显示等待态。
 #[test]
 fn real_dsh_tile_renders_injected_status()
