@@ -201,6 +201,11 @@ impl PreviewState
         Ok(())
     }
 
+    /// 指针是否落在预览窗上（预览窗是独立顶层窗口，主窗口收不到它的移动消息）。
+    fn is_over(&self, point: windows::Win32::Foundation::POINT) -> bool
+    {
+        self.window.as_ref().map(|window| window.is_over(point)).unwrap_or(false)
+    }
     /// 关闭并销毁预览窗。
     fn hide(&mut self)
     {
@@ -717,7 +722,10 @@ pub fn run_live(fixture: bool) -> Result<Value>
             if scroll_drag.is_none() && (hovered_control.is_some() || preview.is_some())
             {
                 let mut cursor = POINT::default();
-                let inside = unsafe { GetCursorPos(&mut cursor) }.is_ok() && unsafe { WindowFromPoint(cursor) } == hwnd;
+                let over_main = unsafe { GetCursorPos(&mut cursor) }.is_ok() && (unsafe { WindowFromPoint(cursor) }) == hwnd;
+                // 指针停在预览窗上也算没离开：预览是独立窗口，主窗口收不到它的移动消息。
+                let over_preview = preview.as_ref().map(|state| state.is_over(cursor)).unwrap_or(false);
+                let inside = over_main || over_preview;
                 if !inside
                 {
                     hover.hide();

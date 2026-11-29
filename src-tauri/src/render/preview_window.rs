@@ -266,6 +266,11 @@ impl PreviewWindow
         Ok(Self { hwnd, host, geometry })
     }
 
+    /// 指针是否落在这张预览窗上（用于「离开主窗口但停在预览上不要收起」）。
+    pub(super) fn is_over(&self, point: windows::Win32::Foundation::POINT) -> bool
+    {
+        (unsafe { WindowFromPoint(point) }) == self.hwnd
+    }
     /// 关闭并销毁窗口。
     pub(super) fn close(self)
     {
