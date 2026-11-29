@@ -281,15 +281,15 @@ fn repo_preset_plugins_register()
     assert!(theme.theme_ui_tokens.is_some(), "纯数据主题应声明界面令牌");
     assert!(catalog.manifests.contains_key("plugin.theme-qingjian"));
     assert!(catalog.manifests.contains_key("plugin.astrbot-status"));
-    let night_city = catalog.manifests.get("plugin.theme-nightcity").unwrap(); // 换肤和自带格子放在同一个插件里。
+    // 夜之城与封锁橙同样已迁移为纯数据主题：没有入口脚本与样式表，自带的时钟格子随之移除。
+    let night_city = catalog.manifests.get("plugin.theme-nightcity").unwrap();
     assert_eq!(night_city.role, crate::contracts::ComponentRole::Theme);
-    assert_eq!(night_city.script, "主题-夜之城/index.js");
-    assert!(night_city.creatable); // 带入口脚本的主题可以创建格子。
-    assert_eq!(night_city.max_tiles, 2);
-    let blockade = catalog.manifests.get("plugin.theme-blockade").unwrap(); // 封锁橙主题只有样式表与设置条目，不带格子。
+    assert!(night_city.script.is_empty() && night_city.stylesheet.is_empty(), "夜之城应是纯数据主题：{night_city:?}");
+    assert!(!night_city.creatable, "没有入口脚本的主题不能创建格子");
+    assert!(night_city.theme_ui_tokens.is_some());
+    let blockade = catalog.manifests.get("plugin.theme-blockade").unwrap();
     assert_eq!(blockade.role, crate::contracts::ComponentRole::Theme);
-    assert_eq!(blockade.stylesheet, "主题-封锁橙/theme.css");
-    assert_eq!(blockade.script, "主题-封锁橙/index.js");
+    assert!(blockade.script.is_empty() && blockade.stylesheet.is_empty(), "封锁橙应是纯数据主题：{blockade:?}");
     assert!(!blockade.creatable);
 }
 

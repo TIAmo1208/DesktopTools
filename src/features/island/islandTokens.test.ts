@@ -40,12 +40,12 @@ test("直接加载工作区布局的断言页同时加载围栏令牌", () => {
 
 test("主题表现层必须排除浮岛", () => {
     const 插件目录 = fileURLToPath(new URL("../../../plugin/", import.meta.url));
-    // 主题数据化后允许纯数据主题（没有 theme.css）：只检查仍存在的主题样式表。
-    const 主题目录 = readdirSync(插件目录, { withFileTypes: true })
-        .filter((条目) => 条目.isDirectory() && 条目.name.startsWith("主题-"))
+    // 随包主题已迁移为纯数据（没有 theme.css）；仍带样式表的第三方主题必须遵守浮岛门控。
+    const 主题文件夹 = readdirSync(插件目录, { withFileTypes: true }).filter((条目) => 条目.isDirectory() && 条目.name.startsWith("主题-"));
+    assert.ok(主题文件夹.length > 0, "应能在 plugin/ 下找到主题插件");
+    const 主题目录 = 主题文件夹
         .map((条目) => `../../../plugin/${条目.name}/theme.css`)
         .filter((路径) => existsSync(fileURLToPath(new URL(路径, import.meta.url))));
-    assert.ok(主题目录.length > 0, "应能在 plugin/ 下找到主题插件");
     // 控件元素按标签名匹配，避免把 data-selected 之类的属性值当成 select 元素；标题同属装饰性排版。
     const 控件元素 = /(^|[\s>+~])(button|input|select|textarea|h1)(?=$|[\s,:.\[{>+~])/;
     /** 该条选择器是否会作用到浮岛：全屏层、直接写浮岛的选择器，以及没有类或属性前缀的全局写法。 */

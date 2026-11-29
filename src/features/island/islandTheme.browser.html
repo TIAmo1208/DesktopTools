@@ -52,14 +52,14 @@
             // 夹具必须先于产品模块的副作用安装，否则桥与订阅会拿到未替换的运行时。
             // 用胶囊形态：刘海形态会把贴边两角改成直角，圆角断言需要四角同值的形态。
             const 夹具 = 创建夹具({ 偏好补丁: { interfaceAnimations: false, islandForm: "capsule" } });
-            const [岛模块, 令牌模块, React模块, 根模块, 偏好模块, 样式模块, 夜之城模块] = await Promise.all([
+            const [岛模块, 令牌模块, React模块, 根模块, 偏好模块, 样式模块, 夹具模块] = await Promise.all([
                 import("./island.tsx"),
                 import("./islandTokens.ts"),
                 import("react"),
                 import("react-dom/client"),
                 import("../../app/preferences/PreferencesProvider.tsx"),
                 import("../../styles/global.css"),
-                import("../../../plugin/主题-夜之城/theme.css?raw"),
+                import("./主题夹具.css?raw"),
             ]);
             void 样式模块; // 只要求样式表加载完成，不读导出。
             const { IslandPage } = 岛模块;
@@ -67,7 +67,7 @@
             const React = React模块.default;
             const { createRoot } = 根模块;
             const { PreferencesProvider } = 偏好模块;
-            const 夜之城样式 = 夜之城模块.default;
+            const 主题夹具样式 = 夹具模块.default; // 主题数据化后的本地夹具，见 主题夹具.css。
 
             // 独立岛页面标记与主题，与窗口入口保持一致；#root 同时用于核对整页叠加是否命中。
             document.documentElement.dataset.island = "true";
@@ -105,7 +105,7 @@
             const 作用域控件 = 控件探针.querySelector(".island-theme-probe__scoped");
             const 裸控件 = 控件探针.querySelector(".island-theme-probe");
             // 真实主题样式表走 data URL，既不需要额外资产也不用 blob。
-            const 主题地址 = `data:text/css;charset=utf-8,${encodeURIComponent(夜之城样式)}`;
+            const 主题地址 = `data:text/css;charset=utf-8,${encodeURIComponent(主题夹具样式)}`;
             /** 用 link 加载主题：放在 body 里，探针的 head 观察看不到，只能靠 load 事件回读。 */
             const 挂主题链接 = () => {
                 const link = document.createElement("link");
@@ -120,7 +120,7 @@
                 const style = document.createElement("style");
                 style.setAttribute("data-theme-plugin", "");
                 // 哨兵规则与主题深色块同特异性并写在后面，否则会被 :root[data-desktop-theme] 的深色值盖住。
-                style.textContent = `${夜之城样式}\n:root[data-desktop-theme="dark"] .fence-workspace { --fence-surface: rgb(0 255 0 / 58%); }`;
+                style.textContent = `${主题夹具样式}\n:root[data-desktop-theme="dark"] .fence-workspace { --fence-surface: rgb(0 255 0 / 58%); }`;
                 document.head.append(style);
                 return style;
             };

@@ -49,5 +49,62 @@
     },
     "boot": {
         "durationMs": 2600
+    },
+    "decoration": {
+        "texture": {
+            "kind": "scanlines",
+            "color": "#000000",
+            "opacity": 20,
+            "spacing": 3
+        },
+        "light": {
+            "hoverGlow": "#00f0ff",
+            "intensity": 45
+        },
+        "bevel": {
+            "style": "bevel",
+            "size": 6
+        },
+        "typography": {
+            "tabularNumbers": true,
+            "titleLetterSpacing": 2
+        },
+        "overlay": {
+            "kind": "scanlines",
+            "color": "#00f0ff",
+            "opacity": 5
+        }
+    },
+    "uiTokens": {
+        "light": {
+            "background": "#e9edf4",
+            "surface": "#ffffff",
+            "subtle": "#f1f4f9",
+            "border": "#c8d2e2",
+            "text": "#0b1220",
+            "muted": "#586680",
+            "ready": "#007d8f",
+            "active": "#067a58",
+            "action": "#0b1220",
+            "actionHover": "#16223a",
+            "actionText": "#fce300",
+            "error": "#c01238",
+            "errorSurface": "#fdeef1"
+        },
+        "dark": {
+            "background": "#05070d",
+            "surface": "#0d1322",
+            "subtle": "#121a2c",
+            "border": "#1f2c47",
+            "text": "#e8f1ff",
+            "muted": "#8fa3c8",
+            "ready": "#00f0ff",
+            "active": "#00f5a0",
+            "action": "#fce300",
+            "actionHover": "#ffee33",
+            "actionText": "#0a0a05",
+            "error": "#ff3b69",
+            "errorSurface": "#2b0e1a"
+        }
     }
 }

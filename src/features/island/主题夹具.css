@@ -1,0 +1,28 @@
+/* 主题表现层隔离的本地夹具：随包主题已迁移为纯数据（没有 theme.css），
+   这里保留「门控必须排除浮岛」所需的等价规则，供 islandTheme.browser.html 断言使用。 */
+:root {
+    --fence-text: #0b1220ff;
+    --fence-surface: #e9edf49e;
+    --fence-item-text-shadow: none;
+}
+
+:root[data-desktop-theme="dark"] {
+    --fence-text: #e8f1ffff;
+    --fence-surface: #05070d94;
+    --fence-item-text-shadow: 0 1px 2px rgb(0 0 0 / 90%);
+}
+
+/* 裸控件切角：零权重包装保证组件作用域圆角仍然胜出。 */
+:where(html:not([data-island="true"])) select {
+    border-start-start-radius: 6px;
+    border-end-end-radius: 6px;
+}
+
+/* 全屏叠加：只画标记，不铺底，鼠标穿透。 */
+:where(html:not([data-island="true"])) #root::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: 9999;
+    pointer-events: none;
+}
