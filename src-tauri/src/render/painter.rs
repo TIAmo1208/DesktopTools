@@ -207,6 +207,41 @@ impl Painter
                     let brush = self.brush(target, *color)?;
                     unsafe { target.FillGeometry(&poly, &brush, None) };
                 }
+                DrawCommand::FillPolygonGradient { points, from, to, angle } =>
+                {
+                    if points.len() < 3
+                    {
+                        continue;
+                    }
+                    let radians = (angle.rem_euclid(360.) as f64).to_radians();
+                    let (sin, cos) = (radians.sin() as f32, radians.cos() as f32);
+                    let (min_x, max_x, min_y, max_y) = bounds(points);
+                    let mut start = D2D1_ELLIPSE::default().point;
+                    let mut end = D2D1_ELLIPSE::default().point;
+                    let cx = (min_x + max_x) / 2.;
+                    let cy = (min_y + max_y) / 2.;
+                    start.X = cx - (max_x - min_x) / 2. * cos;
+                    start.Y = cy - (max_y - min_y) / 2. * sin;
+                    end.X = cx + (max_x - min_x) / 2. * cos;
+                    end.Y = cy + (max_y - min_y) / 2. * sin;
+                    let from = from.to_unit();
+                    let to = to.to_unit();
+                    let stops = [D2D1_GRADIENT_STOP { position: 0., color: D2D1_COLOR_F { r: from[0], g: from[1], b: from[2], a: from[3] } }, D2D1_GRADIENT_STOP { position: 1., color: D2D1_COLOR_F { r: to[0], g: to[1], b: to[2], a: to[3] } }];
+                    let collection = unsafe { target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)? };
+                    let brush = unsafe { target.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: start, endPoint: end }, None, &collection)? };
+                    let poly = polygon(&self.d2d, points)?;
+                    unsafe { target.FillGeometry(&poly, &brush, None) };
+                }
+                DrawCommand::StrokePolygon { points, width, color } =>
+                {
+                    if points.len() < 3
+                    {
+                        continue;
+                    }
+                    let poly = polygon(&self.d2d, points)?;
+                    let brush = self.brush(target, *color)?;
+                    unsafe { target.DrawGeometry(&poly, &brush, *width, None) };
+                }
                 DrawCommand::StrokeRoundRect { rect, radius, width, color } =>
                 {
                     let brush = self.brush(target, *color)?;
@@ -412,6 +447,23 @@ fn visible_height(layout: &IDWriteTextLayout, height: f32, limit: u16) -> Result
 pub fn round_tenth(size: f32) -> f32 { (size * 10.0).round() / 10.0 }
 
 /// DIP 矩形 → Direct2D 矩形。
+/// 点序列的包围盒（渐变端点用）。
+fn bounds(points: &[(f32, f32)]) -> (f32, f32, f32, f32)
+{
+    let mut min_x = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut min_y = f32::MAX;
+    let mut max_y = f32::MIN;
+    for (x, y) in points
+    {
+        min_x = min_x.min(*x);
+        max_x = max_x.max(*x);
+        min_y = min_y.min(*y);
+        max_y = max_y.max(*y);
+    }
+    (min_x, max_x, min_y, max_y)
+}
+
 /// 由点序列建一条闭合多边形几何。
 fn polygon(factory: &ID2D1Factory, points: &[(f32, f32)]) -> Result<ID2D1PathGeometry>
 {

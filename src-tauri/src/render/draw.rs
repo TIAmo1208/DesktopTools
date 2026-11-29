@@ -88,6 +88,17 @@ pub enum DrawCommand
     {
         rect: Rect, radius: f32, from: Color, to: Color, angle: f32
     },
+    /// 渐变多边形填充（带切角的表面用）；点为绝对坐标、按顺序连线。
+    FillPolygonGradient
+    {
+        points: Vec<(f32, f32)>, from: Color, to: Color, angle: f32
+    },
+    /// 多边形描边（带切角表面的边框）；点按顺序连线、闭合。
+    StrokePolygon
+    {
+        points: Vec<(f32, f32)>, width: f32, color: Color
+    },
+
     /// 任意多边形填充（主题切角等装饰用）；点为绝对坐标、按顺序连线。
     FillPolygon
     {
@@ -235,6 +246,8 @@ impl DrawList
                 DrawCommand::StrokeRoundRect { rect, radius, width, color } => DrawCommand::StrokeRoundRect { rect: shift(rect), radius: *radius, width: *width, color: *color },
                 DrawCommand::FillLinearGradient { rect, radius, from, to, angle } => DrawCommand::FillLinearGradient { rect: shift(rect), radius: *radius, from: *from, to: *to, angle: *angle },
                 DrawCommand::FillPolygon { points, color } => DrawCommand::FillPolygon { points: points.iter().map(|(x, y)| (x + dx, y + dy)).collect(), color: *color },
+                DrawCommand::FillPolygonGradient { points, from, to, angle } => DrawCommand::FillPolygonGradient { points: points.iter().map(|(x, y)| (x + dx, y + dy)).collect(), from: *from, to: *to, angle: *angle },
+                DrawCommand::StrokePolygon { points, width, color } => DrawCommand::StrokePolygon { points: points.iter().map(|(x, y)| (x + dx, y + dy)).collect(), width: *width, color: *color },
                 DrawCommand::Text { rect, text, size, weight, color, align, max_lines } => DrawCommand::Text { rect: shift(rect), text: text.clone(), size: *size, weight: *weight, color: *color, align: *align, max_lines: *max_lines },
                 DrawCommand::Caption { rect, text, size, weight, color, align } => DrawCommand::Caption { rect: shift(rect), text: text.clone(), size: *size, weight: *weight, color: *color, align: *align },
                 DrawCommand::TabularCaption { rect, text, size, weight, color, align } => DrawCommand::TabularCaption { rect: shift(rect), text: text.clone(), size: *size, weight: *weight, color: *color, align: *align },
@@ -406,8 +419,12 @@ mod stack_tests
         let mut list = DrawList::new();
         list.push(DrawCommand::FillLinearGradient { rect: Rect::new(10., 20., 100., 40.), radius: 6., from: Color::rgba(1, 2, 3, 4), to: Color::rgba(5, 6, 7, 8), angle: 45. });
         list.push(DrawCommand::FillPolygon { points: vec![(10., 20.), (30., 20.), (10., 40.)], color: Color::rgba(9, 9, 9, 9) });
+        list.push(DrawCommand::FillPolygonGradient { points: vec![(10., 20.), (30., 20.), (10., 40.)], from: Color::rgba(1, 1, 1, 1), to: Color::rgba(2, 2, 2, 2), angle: 90. });
+        list.push(DrawCommand::StrokePolygon { points: vec![(10., 20.), (30., 20.), (10., 40.)], width: 1., color: Color::rgba(3, 3, 3, 3) });
         let moved = list.translated(5., -7.);
         assert!(matches!(&moved.commands()[0], DrawCommand::FillLinearGradient { rect, .. } if rect.x == 15. && rect.y == 13. && rect.width == 100. && rect.height == 40.), "渐变矩形平移：{:?}", moved.commands()[0]);
         assert!(matches!(&moved.commands()[1], DrawCommand::FillPolygon { points, .. } if points == &vec![(15., 13.), (35., 13.), (15., 33.)]), "多边形顶点平移：{:?}", moved.commands()[1]);
+        assert!(matches!(&moved.commands()[2], DrawCommand::FillPolygonGradient { points, .. } if points == &vec![(15., 13.), (35., 13.), (15., 33.)]), "渐变多边形顶点平移：{:?}", moved.commands()[2]);
+        assert!(matches!(&moved.commands()[3], DrawCommand::StrokePolygon { points, width, .. } if points == &vec![(15., 13.), (35., 13.), (15., 33.)] && *width == 1.), "描边多边形顶点平移：{:?}", moved.commands()[3]);
     }
 }

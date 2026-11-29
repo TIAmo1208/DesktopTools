@@ -584,8 +584,20 @@ pub(super) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
                 l.push(DrawCommand::FillRoundRect { rect: shadow, radius: radius + spread, color: color.with_alpha(alpha * if index == 0 { 0.55 } else { 0.3 }) });
             }
         }
-        // 表面：声明渐变时画渐变，否则用装饰填充色或内置表面色。
-        if let Some((from, to, angle)) = &decor.gradient
+        // 表面：声明切角时用多边形轮廓（圆角用折线近似），否则圆角矩形；渐变优先。
+        if let Some(bevel) = decor.bevel
+        {
+            let outline = surface_outline(r, radius, bevel);
+            if let Some((from, to, angle)) = &decor.gradient
+            {
+                l.push(DrawCommand::FillPolygonGradient { points: outline, from: *from, to: *to, angle: *angle });
+            }
+            else
+            {
+                l.push(DrawCommand::FillPolygon { points: outline, color: decor.fill.unwrap_or(fill) });
+            }
+        }
+        else if let Some((from, to, angle)) = &decor.gradient
         {
             l.push(DrawCommand::FillLinearGradient { rect: r, radius, from: *from, to: *to, angle: *angle });
         }
@@ -607,7 +619,15 @@ pub(super) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
             }
         }
         let inner = Rect::new(r.x + 0.5, r.y + 0.5, (r.width - 1.).max(0.), (r.height - 1.).max(0.));
-        l.push(DrawCommand::StrokeRoundRect { rect: inner, radius: (radius - 0.5).max(0.), width: 1., color: decor.border.unwrap_or(edge) });
+        let border = decor.border.unwrap_or(edge);
+        if let Some(bevel) = decor.bevel
+        {
+            l.push(DrawCommand::StrokePolygon { points: surface_outline(inner, (radius - 0.5).max(0.), bevel), width: 1., color: border });
+        }
+        else
+        {
+            l.push(DrawCommand::StrokeRoundRect { rect: inner, radius: (radius - 0.5).max(0.), width: 1., color: border });
+        }
         if header > 0.
         {
             let size = p.font_size as f32;
@@ -773,7 +793,63 @@ pub(super) fn draw_with_content(s: &WorkspaceSnapshot, p: &ApplicationPreference
 /// 内容 + 图标 + 插件帧三者的公共出口。
 pub(super) fn draw_with_content_with_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&super::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>) -> DrawList
 {
-    join(scene_blocks(s, p, id, g, content, thumbs, plugins, None))
+    let mut list = join(scene_blocks(s, p, id, g, content, thumbs, plugins, None));
+    append_overlay(&mut list, p, g);
+    list
+}
+
+/// 带切角的表面轮廓：左上与右下各削 45° 切角，另外两角用折线近似圆角（顺时针）。
+fn surface_outline(rect: Rect, radius: f32, bevel: f32) -> Vec<(f32, f32)>
+{
+    let (x0, y0, x1, y1) = (rect.x, rect.y, rect.right(), rect.bottom());
+    let r = radius.min(rect.width / 2.).min(rect.height / 2.).max(0.);
+    let b = bevel.min(rect.width / 2.).min(rect.height / 2.).max(0.);
+    let mut points = Vec::with_capacity(20);
+    points.push((x0, y0 + b));
+    points.push((x0 + b, y0));
+    push_arc(&mut points, x1 - r, y0 + r, r, -std::f32::consts::FRAC_PI_2, 0.);
+    points.push((x1, y1 - b));
+    points.push((x1 - b, y1));
+    push_arc(&mut points, x0 + r, y1 - r, r, std::f32::consts::FRAC_PI_2, std::f32::consts::PI);
+    points
+}
+
+/// 把一段圆弧拆成折线点（6 段足够贴合 4–8 DIP 圆角）。
+fn push_arc(points: &mut Vec<(f32, f32)>, cx: f32, cy: f32, radius: f32, from: f32, to: f32)
+{
+    const STEPS: usize = 6;
+    for step in 0..=STEPS
+    {
+        let angle = from + (to - from) * step as f32 / STEPS as f32;
+        points.push((cx + radius * angle.cos(), cy + radius * angle.sin()));
+    }
+}
+
+/// 全屏装饰叠层：画在全部内容之上、不铺底、不参与布局与命中。
+fn append_overlay(list: &mut DrawList, p: &ApplicationPreferences, g: HostGeometry)
+{
+    let Some((color, scanlines)) = super::theme::resolve(p).decor.overlay
+    else
+    {
+        return;
+    };
+    let (width, height) = g.dip_size();
+    if scanlines
+    {
+        let mut y = 0.;
+        let mut count = 0;
+        while y < height && count < 400
+        {
+            list.push(DrawCommand::FillRoundRect { rect: Rect::new(0., y, width, 1.), radius: 0., color });
+            y += 3.;
+            count += 1;
+        }
+    }
+    else
+    {
+        // 晕影没有径向渐变指令，用整面低不透明色近似。
+        list.push(DrawCommand::FillRoundRect { rect: Rect::new(0., 0., width, height), radius: 0., color });
+    }
 }
 
 /// 把块的指令按顺序拼起来。
@@ -865,7 +941,9 @@ fn draw_with_focus_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: 
             block.list.push(DrawCommand::StrokeRoundRect { rect: inner, radius: (radius - 0.5).max(0.), width: 1., color: accent });
         }
     }
-    join(blocks)
+    let mut list = join(blocks);
+    append_overlay(&mut list, p, g);
+    list
 }
 
 /// 实际用于焦点边框的颜色（报告与绘制共用同一个值）。
@@ -1049,7 +1127,7 @@ mod tests
         let folder = root.join("主题-测试");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("manifest.ini"), "[plugin]\nid = plugin.test-decor\nname = 主题-测试\nversion = 1.0.0\nrole = theme\n").unwrap();
-        std::fs::write(folder.join("theme.json"), r##"{ "appearance": {}, "decoration": { "gradient": { "from": "#101820", "to": "#203040", "angle": 90 }, "typography": { "titleWeight": 700 }, "surface": { "border": "#ff8800" } } }"##).unwrap();
+        std::fs::write(folder.join("theme.json"), r##"{ "appearance": {}, "decoration": { "gradient": { "from": "#101820", "to": "#203040", "angle": 90 }, "typography": { "titleWeight": 700 }, "surface": { "border": "#ff8800" }, "bevel": { "style": "bevel", "size": 8 }, "overlay": { "kind": "scanlines", "color": "#00f0ff", "opacity": 5 } } }"##).unwrap();
         let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
             "schemaVersion": 1, "revision": 1, "unclassifiedItems": [],
             "fences": [{ "id": "f", "title": "资料", "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 300, "height": 200 }, "members": ["a"], "layoutMode": "tile", "scrollTop": 0, "collapsed": false, "lastExpandedHeight": 200, "zIndex": 1 }]
@@ -1058,7 +1136,10 @@ mod tests
         let plain = ApplicationPreferences::default();
         let themed = ApplicationPreferences { theme_plugin_id: Some("plugin.test-decor".into()), plugin_directory: root.to_string_lossy().to_string(), ..Default::default() };
         let decorated = draw_snapshot(&scene, &themed, "A", g);
-        assert!(decorated.commands().iter().any(|command| matches!(command, DrawCommand::FillLinearGradient { .. })), "声明渐变后应发渐变指令");
+        assert!(decorated.commands().iter().any(|command| matches!(command, DrawCommand::FillPolygonGradient { .. })), "声明切角后渐变表面应走多边形指令");
+        assert!(decorated.commands().iter().any(|command| matches!(command, DrawCommand::StrokePolygon { .. })), "切角表面的边框应走多边形描边");
+        let overlay = decorated.commands().last().expect("应有叠层指令");
+        assert!(matches!(overlay, DrawCommand::FillRoundRect { rect, .. } if rect.width == 800. && rect.height == 1.), "叠层扫描线横贯整个工作面：{overlay:?}");
         let title_weight = decorated.commands().iter().find_map(|command| match command {
             DrawCommand::Text { text, weight, .. } if text == "资料" => Some(*weight),
             _ => None,
