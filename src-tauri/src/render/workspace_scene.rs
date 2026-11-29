@@ -569,18 +569,56 @@ pub(super) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
     let text = theme.palette.resolve_name("--fence-text").unwrap_or(Color(0xe8eff0ff));
     let item_shadow = theme.item_text_shadow;
     let radius = p.corner_radius.min(8) as f32;
+    let decor = theme.decor.clone(); // 主题装饰：只影响绘制，不参与几何与命中。
     let mut blocks: Vec<Block> = Vec::new();
     let shell = |bounds: WorkspaceRect, title: &str, appearance: Option<&TileAppearance>, collapsed: bool, closed_h: f32, subtitle: Option<&str>| -> (DrawList, Rect, f32) {
         let (r, header) = shell_rects(bounds, g, appearance, collapsed, closed_h);
         let mut l = DrawList::new();
-        l.push(DrawCommand::FillRoundRect { rect: r, radius, color: fill });
+        // 投影：D2D 没有模糊指令，按模糊半径把颜色折成两层偏心垫层（第一版近似）。
+        if let Some((color, blur, offset)) = &decor.shadow
+        {
+            let alpha = (blur / 32.).clamp(0.08, 0.45) * color.to_unit()[3];
+            for (index, spread) in [0f32, 2f32].iter().enumerate()
+            {
+                let shadow = Rect::new(r.x - spread, r.y + offset - spread, r.width + spread * 2., r.height + spread * 2.);
+                l.push(DrawCommand::FillRoundRect { rect: shadow, radius: radius + spread, color: color.with_alpha(alpha * if index == 0 { 0.55 } else { 0.3 }) });
+            }
+        }
+        // 表面：声明渐变时画渐变，否则用装饰填充色或内置表面色。
+        if let Some((from, to, angle)) = &decor.gradient
+        {
+            l.push(DrawCommand::FillLinearGradient { rect: r, radius, from: *from, to: *to, angle: *angle });
+        }
+        else
+        {
+            l.push(DrawCommand::FillRoundRect { rect: r, radius, color: decor.fill.unwrap_or(fill) });
+        }
+        // 扫描线纹理：按行距画 1 DIP 细线，最多 64 条（只装饰表面）。
+        if let Some((color, spacing)) = &decor.texture
+        {
+            let step = spacing.max(1.);
+            let mut y = r.y + step;
+            let mut count = 0;
+            while y < r.bottom() && count < 64
+            {
+                l.push(DrawCommand::FillRoundRect { rect: Rect::new(r.x + 1., y, (r.width - 2.).max(0.), 1.), radius: 0., color: *color });
+                y += step;
+                count += 1;
+            }
+        }
         let inner = Rect::new(r.x + 0.5, r.y + 0.5, (r.width - 1.).max(0.), (r.height - 1.).max(0.));
-        l.push(DrawCommand::StrokeRoundRect { rect: inner, radius: (radius - 0.5).max(0.), width: 1., color: edge });
+        l.push(DrawCommand::StrokeRoundRect { rect: inner, radius: (radius - 0.5).max(0.), width: 1., color: decor.border.unwrap_or(edge) });
         if header > 0.
         {
             let size = p.font_size as f32;
             let label: String = appearance.and_then(|a| a.title.as_deref()).unwrap_or(title).into();
             // 标题内边距 4 DIP、字重 650（页面 `.desktop-tile-header` padding: 2px 4px、h2 font-weight: 650）。
+            if let Some(rule) = decor.title_rule
+            {
+                // 标题下细线：只装饰标题轨道底部，不改变轨道高度。
+                l.push(DrawCommand::FillRoundRect { rect: Rect::new(r.x + 4., r.y + header - 1., (r.width - 8.).max(0.), 1.), radius: 0., color: rule });
+            }
+            let weight = decor.title_weight.unwrap_or(650);
             match subtitle
             {
                 Some(subtitle) if collapsed =>
@@ -589,13 +627,13 @@ pub(super) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
                     let line = size * 1.25;
                     let sub_line = 12. * 1.2;
                     let top = ((header - (line + 6. + sub_line)) / 2.).max(0.);
-                    l.push(DrawCommand::Text { rect: Rect::new(r.x + 4., r.y + top, (r.width - 8.).max(0.), line), text: label, size, weight: 650, color: text, align: TextAlign::Start, max_lines: 1 });
+                    l.push(DrawCommand::Text { rect: Rect::new(r.x + 4., r.y + top, (r.width - 8.).max(0.), line), text: label, size, weight, color: text, align: TextAlign::Start, max_lines: 1 });
                     l.push(DrawCommand::Caption { rect: Rect::new(r.x + 4., r.y + top + line + 6., (r.width - 8.).max(0.), sub_line), text: subtitle.into(), size: 12., weight: 400, color: text.with_alpha(0.78), align: TextAlign::Start });
                 }
                 _ =>
                 {
                     let y = (header - size * 1.5).max(0.) / 2.;
-                    l.push(DrawCommand::Text { rect: Rect::new(r.x + 4., r.y + y, (r.width - 8.).max(0.), header - y), text: label, size, weight: 650, color: text, align: TextAlign::Start, max_lines: 1 });
+                    l.push(DrawCommand::Text { rect: Rect::new(r.x + 4., r.y + y, (r.width - 8.).max(0.), header - y), text: label, size, weight, color: text, align: TextAlign::Start, max_lines: 1 });
                 }
             }
         }
@@ -1001,6 +1039,38 @@ mod tests
         assert_eq!(box1, Rect::new(10.0, 34.0, 180.0, 80.0), "内容盒 = 内边距 10 / 标题 28 + 6 / 底部 6");
         assert!(component_content_box(&scene, &p, "B", g, "c1").is_none(), "其它屏不应给出内容盒");
         assert!(component_content_box(&scene, &p, "A", g, "missing").is_none(), "未知实例不应给出内容盒");
+    }
+
+    /// 主题装饰：渐变与标题字重进入绘制，但命中矩形与无装饰时完全一致（issue #18 约束）。
+    #[test]
+    fn decoration_changes_drawing_but_not_hit_geometry()
+    {
+        let root = std::env::temp_dir().join(format!("desktop-tools-theme-decor-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or_default()));
+        let folder = root.join("主题-测试");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("manifest.ini"), "[plugin]\nid = plugin.test-decor\nname = 主题-测试\nversion = 1.0.0\nrole = theme\n").unwrap();
+        std::fs::write(folder.join("theme.json"), r##"{ "appearance": {}, "decoration": { "gradient": { "from": "#101820", "to": "#203040", "angle": 90 }, "typography": { "titleWeight": 700 }, "surface": { "border": "#ff8800" } } }"##).unwrap();
+        let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "revision": 1, "unclassifiedItems": [],
+            "fences": [{ "id": "f", "title": "资料", "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 300, "height": 200 }, "members": ["a"], "layoutMode": "tile", "scrollTop": 0, "collapsed": false, "lastExpandedHeight": 200, "zIndex": 1 }]
+        })).unwrap();
+        let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
+        let plain = ApplicationPreferences::default();
+        let themed = ApplicationPreferences { theme_plugin_id: Some("plugin.test-decor".into()), plugin_directory: root.to_string_lossy().to_string(), ..Default::default() };
+        let decorated = draw_snapshot(&scene, &themed, "A", g);
+        assert!(decorated.commands().iter().any(|command| matches!(command, DrawCommand::FillLinearGradient { .. })), "声明渐变后应发渐变指令");
+        let title_weight = decorated.commands().iter().find_map(|command| match command {
+            DrawCommand::Text { text, weight, .. } if text == "资料" => Some(*weight),
+            _ => None,
+        });
+        assert_eq!(title_weight, Some(700), "标题字重取装饰声明");
+        let plain_list = draw_snapshot(&scene, &plain, "A", g);
+        assert!(!plain_list.commands().iter().any(|command| matches!(command, DrawCommand::FillLinearGradient { .. })), "无装饰时不发渐变指令");
+        // 命中几何与装饰无关：同一份场景的命中条目矩形完全一致。
+        let plain_hits: Vec<_> = scene_hits(&scene, &plain, "A", g, None, None).iter().map(|entry| (entry.id.clone(), entry.rect)).collect();
+        let themed_hits: Vec<_> = scene_hits(&scene, &themed, "A", g, None, None).iter().map(|entry| (entry.id.clone(), entry.rect)).collect();
+        assert_eq!(plain_hits, themed_hits, "装饰不得改变命中矩形");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// 输入原型用同一条绘制入口：传入内置内容时会画出时钟文字，不传内容时不画。

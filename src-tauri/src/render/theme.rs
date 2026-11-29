@@ -21,6 +21,24 @@ pub(super) struct NativeTheme
     pub palette: TokenPalette,
     pub item_text_shadow: bool,
     pub menu: MenuColors,
+    pub decor: NativeDecor,
+}
+
+/// 已解析的主题装饰：颜色与数值都过了注册校验，绘制方直接消费；缺省即不装饰。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct NativeDecor
+{
+    pub fill: Option<Color>,                  // 表面填充色。
+    pub border: Option<Color>,                // 边框色。
+    pub title_rule: Option<Color>,            // 标题下细线。
+    pub gradient: Option<(Color, Color, f32)>, // 表面渐变（两色 + 角度）。
+    pub shadow: Option<(Color, f32, f32)>,    // 投影（颜色、模糊、垂直偏移）。
+    pub texture: Option<(Color, f32)>,        // 扫描线（颜色含不透明度、行距）。
+    pub overlay: Option<(Color, bool)>,       // 覆盖层（颜色、是否扫描线）。
+    pub title_weight: Option<u16>,            // 标题字重覆盖。
+    pub motion_ms: Option<f32>,               // 装饰过渡时长。
+    pub bevel: Option<f32>,                   // 45° 切角尺寸。
+    pub blur: Option<f32>,                    // 表面模糊半径（暂只记录）。
 }
 
 /// 自绘菜单的一套颜色；主题只声明表面/边框/文字与悬停底色四项，其余沿用内置。
@@ -122,7 +140,54 @@ fn theme_from(p: &ApplicationPreferences, tokens: Option<&crate::component_runti
         }
         menu.hover = set.hover.as_deref().and_then(parse_rgba);
     }
-    NativeTheme { palette, item_text_shadow, menu }
+    let decor = decor_from(tokens.and_then(|tokens| tokens.decoration.as_ref()));
+    NativeTheme { palette, item_text_shadow, menu, decor }
+}
+
+/// 把主题装饰参数解析成绘制用颜色与数值；只做格式之外的默认值与透明度换算。
+fn decor_from(decoration: Option<&crate::contracts::ThemeDecoration>) -> NativeDecor
+{
+    let mut decor = NativeDecor::default();
+    let Some(decoration) = decoration
+    else
+    {
+        return decor;
+    };
+    if let Some(surface) = &decoration.surface
+    {
+        decor.fill = surface.fill.as_deref().and_then(parse_rgba);
+        decor.border = surface.border.as_deref().and_then(parse_rgba);
+        decor.title_rule = surface.title_rule.as_deref().and_then(parse_rgba);
+    }
+    if let Some(gradient) = &decoration.gradient
+        && let (Some(from), Some(to)) = (gradient.from.as_deref().and_then(parse_rgba), gradient.to.as_deref().and_then(parse_rgba))
+    {
+        decor.gradient = Some((from, to, gradient.angle.unwrap_or(0) as f32));
+    }
+    if let Some(shadow) = &decoration.shadow
+        && let Some(color) = shadow.color.as_deref().and_then(parse_rgba)
+    {
+        decor.shadow = Some((color, shadow.blur.unwrap_or(0) as f32, shadow.offset_y.unwrap_or(0) as f32));
+    }
+    if let Some(texture) = &decoration.texture
+        && texture.kind.as_deref() == Some("scanlines")
+    {
+        let color = texture.color.as_deref().and_then(parse_rgba).unwrap_or(Color::rgba(0, 0, 0, 0x40));
+        let alpha = (texture.opacity.unwrap_or(100) as f32 / 100.).clamp(0., 1.) * color.to_unit()[3];
+        decor.texture = Some((color.with_alpha(alpha), (texture.spacing.unwrap_or(4) as f32).clamp(1., 12.)));
+    }
+    if let Some(overlay) = &decoration.overlay
+        && let Some(kind @ ("scanlines" | "vignette")) = overlay.kind.as_deref()
+        && let Some(color) = overlay.color.as_deref().and_then(parse_rgba)
+    {
+        let alpha = (overlay.opacity.unwrap_or(100) as f32 / 100.).clamp(0., 1.) * color.to_unit()[3];
+        decor.overlay = Some((color.with_alpha(alpha), kind == "scanlines"));
+    }
+    decor.title_weight = decoration.typography.as_ref().and_then(|typography| typography.title_weight);
+    decor.motion_ms = decoration.motion.as_ref().and_then(|motion| motion.duration_ms).map(|ms| ms as f32);
+    decor.bevel = decoration.bevel.as_ref().filter(|bevel| bevel.style.as_deref() == Some("bevel")).and_then(|bevel| bevel.size).map(|size| size as f32);
+    decor.blur = decoration.blur.as_ref().and_then(|blur| blur.radius).map(|radius| radius as f32);
+    decor
 }
 
 /// 把一套围栏令牌覆盖到颜色表上；颜色值已由主题注册校验过格式。
@@ -233,6 +298,35 @@ mod tests
         assert_eq!(themed.menu.hover, Some(Color::rgba(0x00, 0x00, 0xff, 0x80)));
         let builtin = theme_from(&ApplicationPreferences::default(), None);
         assert_eq!(builtin.menu.hover, None, "没有主题声明时用强调色 18% 的缺省悬停底");
+    }
+
+    /// 装饰参数解析：颜色、渐变角度、字重、扫描线透明度、切角与动效都落到 NativeDecor。
+    #[test]
+    fn decoration_resolves_into_native_decor()
+    {
+        use crate::contracts::{DecorationBevel, DecorationGradient, DecorationMotion, DecorationSurface, DecorationTexture, DecorationTypography, ThemeDecoration};
+        let decoration = ThemeDecoration {
+            surface: Some(DecorationSurface { fill: Some("#11223344".into()), border: Some("#556677".into()), title_rule: Some("#99aabb".into()) }),
+            texture: Some(DecorationTexture { kind: Some("scanlines".into()), color: Some("#000000".into()), opacity: Some(50), spacing: Some(4) }),
+            gradient: Some(DecorationGradient { from: Some("#ff0000".into()), to: Some("#0000ff".into()), angle: Some(90) }),
+            bevel: Some(DecorationBevel { style: Some("bevel".into()), size: Some(8) }),
+            motion: Some(DecorationMotion { duration_ms: Some(240), easing: Some("ease-out".into()) }),
+            typography: Some(DecorationTypography { title_weight: Some(700), title_letter_spacing: None, tabular_numbers: None }),
+            ..Default::default()
+        };
+        let tokens = crate::component_runtime::ThemeTokenData { fence: Default::default(), menu: Default::default(), decoration: Some(decoration) };
+        let theme = theme_from(&ApplicationPreferences::default(), Some(&tokens));
+        assert_eq!(theme.decor.fill, Some(Color::rgba(0x11, 0x22, 0x33, 0x44)));
+        assert_eq!(theme.decor.border, Some(Color::rgba(0x55, 0x66, 0x77, 0xff)));
+        assert_eq!(theme.decor.title_rule, Some(Color::rgba(0x99, 0xaa, 0xbb, 0xff)));
+        let (from, to, angle) = theme.decor.gradient.expect("应有渐变");
+        assert_eq!((from, to, angle), (Color::rgba(0xff, 0, 0, 0xff), Color::rgba(0, 0, 0xff, 0xff), 90.));
+        let (texture, spacing) = theme.decor.texture.expect("应有纹理");
+        assert_eq!(spacing, 4.);
+        assert!((texture.to_unit()[3] - 0.5).abs() < 0.01, "不透明度 50%：{}", texture.to_unit()[3]);
+        assert_eq!(theme.decor.title_weight, Some(700));
+        assert_eq!(theme.decor.bevel, Some(8.));
+        assert_eq!(theme.decor.motion_ms, Some(240.));
     }
 
     /// 十六进制颜色解析接受 6 位与 8 位，其余一律 None。

@@ -1971,7 +1971,7 @@ mod theme_tests
         palette.set(&ThemeToken::parse("--fence-surface").expect("令牌合法"), Color::rgba(10, 20, 30, 255));
         palette.set(&ThemeToken::parse("--fence-text").expect("令牌合法"), Color::rgba(1, 2, 3, 255));
         let accent = Color::rgba(0x25, 0x63, 0xeb, 0xff);
-        let theme = crate::render::theme::NativeTheme { palette, item_text_shadow: true, menu: crate::render::theme::MenuColors::builtin(true, accent) };
+        let theme = crate::render::theme::NativeTheme { palette, item_text_shadow: true, menu: crate::render::theme::MenuColors::builtin(true, accent), decor: Default::default() };
         let config = IslandConfig { edge: IslandEdge::Top, offset: 0.0, radius: 12.0, notch: false, cards: vec![IslandCard { id: "card".into(), title: "标题".into(), body: String::new(), width: 240.0, height: 72.0 }] };
         let work = Rect::new(0.0, 0.0, 1920.0, 1080.0);
         let geometry = geometry(&config, IslandState::Expanded, work).expect("展开态几何");
