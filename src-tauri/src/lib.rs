@@ -259,6 +259,18 @@ pub fn run()
             workspace.initialize_grid_preferences(app.state::<crate::preferences::SettingsState>().preferences()?.desktop_grid)?;
             app.manage(workspace);
 
+            // 投放自检：不接管桌面、不建可见窗口，只在隐藏窗口上走一次真实 OLE 投放后退出。
+            if std::env::var_os("DESKTOP_DROP_SELFTEST").is_some()
+            {
+                match crate::platform::windows::drop_selftest::run(app.handle())
+                {
+                    Ok(report) => println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default()),
+                    Err(error) => eprintln!("投放自检失败：{error}"),
+                }
+                app.handle().exit(0);
+                return Ok(());
+            }
+
             // 正式逐屏宿主运行时。
             crate::platform::windows::install_host_events(app.handle(), crate::preferences::reader(app.handle()));
             let session_handle = app.handle().clone(); // 锁屏时隐藏按需设置窗口，解锁后不强制打开。

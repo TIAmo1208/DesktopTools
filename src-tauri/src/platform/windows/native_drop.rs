@@ -139,7 +139,12 @@ fn complete(port: &Arc<dyn crate::drop_bridge::DesktopDropPort>, app: &tauri::Ap
         .map_err(|error| error.message)?;
         wait_transfer(pending).unwrap_or_else(|error| crate::contracts::ShellOperationResult { operation_id: 0, completed_at_unix_micros: 0, kind: crate::contracts::ShellOperationKind::Paste, aborted: false, operation_error: Some(E_FAIL.0), reversible: false, permanent: false, effect: Some(if move_effect { "移动" } else { "复制" }.into()), items: Vec::new(), message: format!("文件结果无法完整确认：{error}") })
     };
+    // 提交前冻结读数：端口会消费计划与文件结果。
+    let existing = plan.existing.len();
+    let transfers = plan.transfers.len();
+    let completed_items = completed.items.len();
     let (succeeded, committed, _operation) = port.complete_external(plan, completed);
+    crate::log_info!("原生投放：existing={existing}，transfers={transfers}，完成项={completed_items}，成功={}，已提交布局={}", u8::from(succeeded), u8::from(committed));
     if committed
     {
         crate::log_info!("原生投放：外部项目已进入工作区");
