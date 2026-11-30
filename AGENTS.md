@@ -24,6 +24,7 @@ Desktop Tools 是 Windows 桌面内容工作区（Tauri + React）：前端负�
 | 代码风格与注释             | `docs/agents/代码风格.md`          |
 | 前端实现与生命周期约定     | `docs/agents/前端约定.md`          |
 | 设计确认流程               | `docs/design/设计确认流程.md`      |
+| 桌面层还原方案与夹具       | `docs/design/原生还原方案.md`      |
 | UX/UI 工具调用（Penpot）   | `docs/agents/UI工具调用.md`        |
 | CSS 归属约定               | `docs/design/CSS约定.md`           |
 | 设置界面视觉细则           | `docs/design/设置界面规范.md`      |
