@@ -193,15 +193,28 @@ struct NativeTakeover
     guardian: Option<GuardianProcess>,
     /// 是否已经隐藏桌面项目（Drop 只在隐藏过时恢复）。
     hidden: bool,
+    /// Tauri 托管时的应用句柄：把真实接管状态写回兼容宿主运行时，供命令层读快照。
+    app: Option<tauri::AppHandle>,
 }
 
 impl NativeTakeover
 {
     /// 发现当前 Explorer 桌面层并启动接管型 guardian；握手失败即失败关闭，不裸接管。
-    fn open() -> Result<Self>
+    fn open(app: Option<tauri::AppHandle>) -> Result<Self>
     {
         let (shell, guardian) = crate::host::open_guarded_desktop(crate::recovery::GuardianMode::Takeover).map_err(|message| Error::new(E_FAIL, format!("接管：guardian 未就绪：{message}")))?;
-        Ok(Self { shell, guardian: Some(guardian), hidden: false })
+        Ok(Self { shell, guardian: Some(guardian), hidden: false, app })
+    }
+
+    /// 把接管状态写回兼容宿主运行时；诊断入口没有应用上下文时什么也不做。
+    fn note(&self, committed: bool)
+    {
+        use tauri::Manager;
+        if let Some(app) = self.app.as_ref()
+            && let Some(runtime) = app.try_state::<std::sync::Arc<crate::host::DesktopHostRuntime>>()
+        {
+            runtime.note_native_takeover(committed);
+        }
     }
 
     /// 全部屏首帧成功后才隐藏 Explorer 项目；隐藏失败先回滚再返回错误，不暴露半接管状态。
@@ -216,6 +229,7 @@ impl NativeTakeover
             return Err(Error::new(E_FAIL, "接管：隐藏 Explorer 桌面项目失败"));
         }
         self.hidden = true;
+        self.note(true);
         crate::log_info!("原生接管：Explorer 桌面项目已隐藏，guardian 已就绪");
         Ok(())
     }
@@ -236,6 +250,7 @@ impl NativeTakeover
         if restored && verified
         {
             self.hidden = false;
+            self.note(false);
             crate::log_info!("原生接管：恢复 Explorer，可见={}", u8::from(target));
             return;
         }
@@ -410,8 +425,7 @@ fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, dev
             list.push(command.clone());
         }
     }
-    let (surface, _) = SurfaceHost::prepare(screen.desktop, painter, devices, &list).map_err(Error::from)?;
-    screen.host.publish(screen.desktop, surface, devices)?;
+    screen.host.submit(screen.desktop, painter, devices, &list).map_err(Error::from)?;
     screen.paints += 1;
     screen.dirty = false;
     Ok(())
@@ -566,7 +580,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
     let mut painter = Painter::new()?;
     let mut screens: Vec<Screen> = Vec::with_capacity(monitors.len());
     // 接管守卫声明在 screens 之后：Drop 时先恢复 Explorer，再销毁窗口。
-    let mut takeover_guard = NativeTakeover::open()?;
+    let mut takeover_guard = NativeTakeover::open(app.clone())?;
     for m in monitors.iter()
     {
         let dpi = DpiScale::new(m.dpi);

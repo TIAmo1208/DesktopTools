@@ -3,14 +3,15 @@ use crate::contracts::{DesktopHostMonitor, DesktopHostReadiness};
 use crate::platform::windows::{NativeDesktopHost, ShellDesktopState, clear_page_load_finished, mark_page_load_finished};
 
 /// 验证 guardian 与全部逐屏门槛完成后才允许提交。
-/// 原生呈现路径没有逐屏 WebView 宿主：快照按系统枚举的显示器合成，门槛视为全部就绪。
+/// 原生呈现路径没有逐屏 WebView 宿主：快照按系统枚举的显示器合成，门槛视为全部就绪，
+/// 接管状态取常驻守卫写入的真实值。
 #[test]
 fn native_snapshot_uses_enumerated_monitors()
 {
     let coordinator = TakeoverCoordinator::new(true);
-    let data = DesktopHostRuntimeData { coordinator, hosts: Vec::new(), shell: ShellDesktopState { def_view: 1, explorer_host: 1, list_view: 2, original_items_visible: true }, guardian: None, cleanup_complete: true, rebuild_in_progress: false, environment_stop_event: 0, native_monitors: vec![monitor("DISPLAY1", 1.0), monitor("DISPLAY2", 1.5)] };
+    let data = DesktopHostRuntimeData { coordinator, hosts: Vec::new(), shell: ShellDesktopState { def_view: 1, explorer_host: 1, list_view: 2, original_items_visible: true }, guardian: None, cleanup_complete: true, rebuild_in_progress: false, environment_stop_event: 0, native_monitors: vec![monitor("DISPLAY1", 1.0), monitor("DISPLAY2", 1.5)], native_committed: true };
     let snapshot = snapshot_from(&data);
-    assert_eq!(snapshot.phase, TakeoverPhase::Committed, "原生路径的合成快照视为已提交");
+    assert_eq!(snapshot.phase, TakeoverPhase::Committed, "守卫写入已接手后才报告已提交");
     assert!(snapshot.committed);
     assert_eq!(snapshot.hosts.iter().map(|host| host.monitor.id.as_str()).collect::<Vec<_>>(), ["DISPLAY1", "DISPLAY2"]);
     assert!(snapshot.hosts.iter().all(|host| host.readiness.guardian && host.readiness.page && host.readiness.hit_map), "门槛视为全部就绪");
@@ -38,7 +39,7 @@ fn every_host_must_pass_every_automatic_gate()
     let mut coordinator = TakeoverCoordinator::new(true); // 当前全局接管协调器。
     coordinator.mark_guardian_ready();
     let ready = DesktopHostReadiness { guardian: true, page: true, system_images: true, pixels: true, input: true, hit_map: true }; // 当前完整逐屏门槛。
-    let mut data = DesktopHostRuntimeData { coordinator, hosts: [monitor("DISPLAY1", 1.0), monitor("DISPLAY2", 1.5)].into_iter().enumerate().map(|(index, monitor)| DesktopHostContext { host: NativeDesktopHost { hwnd: index as isize + 1, monitor }, readiness: ready, hit_regions: Vec::new(), input_drag_active: false, last_renderer_heartbeat: std::time::Instant::now(), renderer_reload_requested_at: None, renderer_wait_started: std::time::Instant::now(), renderer_reload_attempts: 0, renderer_failure_reported: false }).collect(), shell: ShellDesktopState { def_view: 1, explorer_host: 1, list_view: 2, original_items_visible: true }, guardian: None, cleanup_complete: false, rebuild_in_progress: false, environment_stop_event: 0, native_monitors: Vec::new() }; // 当前双屏宿主运行状态。
+    let mut data = DesktopHostRuntimeData { coordinator, hosts: [monitor("DISPLAY1", 1.0), monitor("DISPLAY2", 1.5)].into_iter().enumerate().map(|(index, monitor)| DesktopHostContext { host: NativeDesktopHost { hwnd: index as isize + 1, monitor }, readiness: ready, hit_regions: Vec::new(), input_drag_active: false, last_renderer_heartbeat: std::time::Instant::now(), renderer_reload_requested_at: None, renderer_wait_started: std::time::Instant::now(), renderer_reload_attempts: 0, renderer_failure_reported: false }).collect(), shell: ShellDesktopState { def_view: 1, explorer_host: 1, list_view: 2, original_items_visible: true }, guardian: None, cleanup_complete: false, rebuild_in_progress: false, environment_stop_event: 0, native_monitors: Vec::new(), native_committed: false }; // 当前双屏宿主运行状态。
     data.hosts[1].readiness.hit_map = false;
     assert!(!all_hosts_ready(&data));
     data.hosts[1].readiness.hit_map = true;

@@ -140,6 +140,8 @@ struct DesktopHostRuntimeData
     environment_stop_event: isize,
     /// 原生呈现路径的显示器列表：非空表示没有 WebView 宿主窗口，快照按系统枚举合成。
     native_monitors: Vec<crate::contracts::DesktopHostMonitor>,
+    /// 原生常驻桌面的真实接管状态：由接管守卫在隐藏/恢复 Explorer 时写入，合成快照不再假报已提交。
+    native_committed: bool,
 }
 
 /// 持有单显示器透明宿主、接管门槛和 Explorer 恢复契约。
@@ -200,7 +202,7 @@ impl DesktopHostRuntime
         let mut coordinator = TakeoverCoordinator::new(shell.original_items_visible);
         coordinator.mark_guardian_ready();
         // 正式宿主共享运行时。
-        let runtime = Arc::new(Self { data: Mutex::new(DesktopHostRuntimeData { coordinator, hosts: hosts.into_iter().map(|host| DesktopHostContext { host, readiness: DesktopHostReadiness { guardian: true, ..Default::default() }, hit_regions: Vec::new(), input_drag_active: false, last_renderer_heartbeat: Instant::now(), renderer_reload_requested_at: None, renderer_wait_started: Instant::now(), renderer_reload_attempts: 0, renderer_failure_reported: false }).collect(), shell, guardian: Some(guardian), cleanup_complete: false, rebuild_in_progress: false, environment_stop_event: 0, native_monitors: Vec::new() }) });
+        let runtime = Arc::new(Self { data: Mutex::new(DesktopHostRuntimeData { coordinator, hosts: hosts.into_iter().map(|host| DesktopHostContext { host, readiness: DesktopHostReadiness { guardian: true, ..Default::default() }, hit_regions: Vec::new(), input_drag_active: false, last_renderer_heartbeat: Instant::now(), renderer_reload_requested_at: None, renderer_wait_started: Instant::now(), renderer_reload_attempts: 0, renderer_failure_reported: false }).collect(), shell, guardian: Some(guardian), cleanup_complete: false, rebuild_in_progress: false, environment_stop_event: 0, native_monitors: Vec::new(), native_committed: false }) });
         runtime_slot.set(Arc::clone(&runtime)).map_err(|_| "正式宿主运行时重复初始化".to_string())?;
         load_desktop_hosts()?;
         crate::log_info!("宿主：等待全部逐屏页面、系统图像、像素和命中图门槛，宿主数量={}", monitors.len());
@@ -224,8 +226,19 @@ impl DesktopHostRuntime
                 rebuild_in_progress: false,
                 environment_stop_event: 0,
                 native_monitors: monitors,
+                native_committed: false,
             }),
         }))
+    }
+
+    /// 原生常驻桌面隐藏或恢复 Explorer 时写入真实接管状态：合成快照据此报告，不再默认「已提交」。
+    pub fn note_native_takeover(&self, committed: bool)
+    {
+        match self.data.lock()
+        {
+            Ok(mut data) => data.native_committed = committed,
+            Err(error) => error.into_inner().native_committed = committed,
+        }
     }
 
     /// 返回当前正式宿主不可变快照。
@@ -861,13 +874,14 @@ impl DesktopHostRuntime
 /// 从正式宿主运行状态生成不可变快照。
 fn snapshot_from(data: &DesktopHostRuntimeData) -> DesktopHostSnapshot
 {
-    // 原生路径没有逐屏 WebView 宿主：用系统枚举的显示器合成快照，门槛视为全部就绪。
+    // 原生路径没有逐屏 WebView 宿主：显示器来自系统枚举，接管状态取常驻守卫写入的真实值。
     if !data.native_monitors.is_empty()
     {
         let readiness = crate::contracts::DesktopHostReadiness { guardian: true, page: true, system_images: true, pixels: true, input: true, hit_map: true };
+        let phase = if data.native_committed { crate::contracts::TakeoverPhase::Committed } else { crate::contracts::TakeoverPhase::Starting };
         return DesktopHostSnapshot {
-            phase: crate::contracts::TakeoverPhase::Committed,
-            committed: true,
+            phase,
+            committed: data.native_committed,
             hosts: data.native_monitors.iter().cloned().map(|monitor| DesktopHostContextSnapshot { monitor, readiness }).collect(),
         };
     }
