@@ -931,9 +931,16 @@ pub fn set_desktop_items_visible(def_view_raw: isize, visible: bool) -> bool
     }
     let def_view = raw_hwnd(def_view_raw);
 
-    unsafe {
-        let _ = ShowWindowAsync(list_view, if visible { SW_SHOW } else { SW_HIDE });
-        let _ = ShowWindowAsync(def_view, if visible { SW_SHOW } else { SW_HIDE });
+    // 同步 ShowWindow：跨进程 ShowWindowAsync 只是投递请求，Explorer 会把它重新显示回来
+    // （真机复现：读数是隐藏、屏幕上图标仍在）；同步调用才会真正改掉桌面层的可见性。
+    // 图标由 `SHELLDLL_DefView` 这一层绘制，隐藏列表窗口看不到任何变化。
+    for _ in 0..3
+    {
+        unsafe {
+            let _ = ShowWindow(list_view, if visible { SW_SHOW } else { SW_HIDE });
+            let _ = ShowWindow(def_view, if visible { SW_SHOW } else { SW_HIDE });
+        }
+        thread::sleep(Duration::from_millis(80));
     }
     for _ in 0..20
     {
@@ -942,6 +949,10 @@ pub fn set_desktop_items_visible(def_view_raw: isize, visible: bool) -> bool
         if layer_ok && list_ok
         {
             return true;
+        }
+        // 被 Explorer 改回来时再压一次，最多坚持 1 秒。
+        unsafe {
+            let _ = ShowWindow(def_view, if visible { SW_SHOW } else { SW_HIDE });
         }
         thread::sleep(Duration::from_millis(50));
     }
