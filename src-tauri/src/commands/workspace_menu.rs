@@ -204,6 +204,41 @@ pub(crate) fn action_for_choice(plan: &MenuPlan, selected: u32, snapshot: &Works
     Ok(WorkspaceMenuAction::Layout(command))
 }
 
+/// 菜单动作自检：为背景与围栏两类目标列出每个可用项解释出的动作名，供无界面验证。
+/// 不创建窗口、不改布局，只在进程内走同一份 plan 与解释规则。
+pub(crate) fn selftest_report() -> serde_json::Value
+{
+    let monitor = DesktopHostMonitor { id: "selftest".into(), name: "自检".into(), primary: true, x: 0, y: 0, width: 1920, height: 1080, work_x: 0, work_y: 0, work_width: 1920, work_height: 1040, scale_factor: 1.0, dpi: 96 };
+    let mut snapshot = WorkspaceSnapshot::default();
+    let fence = crate::contracts::FenceSnapshot { id: "selftest-fence".into(), title: "自检围栏".into(), monitor_id: monitor.id.clone(), projection_monitor_id: None, projection_bounds: None, bounds: WorkspaceRect { left: 40.0, top: 40.0, width: 320.0, height: 240.0 }, members: Vec::new(), layout_mode: crate::contracts::FenceLayoutMode::Tile, scroll_top: 0.0, collapsed: false, auto_expand: false, last_expanded_height: 240.0, z_index: 1, sort_mode: Default::default() };
+    snapshot.fences.push(fence);
+    let mut report = serde_json::Map::new();
+    for (label, target) in [("background", WorkspaceContextMenuTarget::Background), ("fence", WorkspaceContextMenuTarget::Fence { fence_id: "selftest-fence".into() })]
+    {
+        let Ok(plan) = menu_plan(&snapshot, target)
+        else
+        {
+            report.insert(label.to_string(), serde_json::json!("计划失败"));
+            continue;
+        };
+        let mut entries = Vec::new();
+        for command in plan.commands.iter().filter(|command| command.enabled)
+        {
+            let action = match action_for_choice(&plan, command.id, &snapshot, &monitor, 100.0, 100.0)
+            {
+                Ok(WorkspaceMenuAction::Layout(_)) => "layout",
+                Ok(WorkspaceMenuAction::Refresh) => "refresh",
+                Ok(WorkspaceMenuAction::Weather) => "weather",
+                Ok(WorkspaceMenuAction::None) => "none",
+                Err(_) => "rejected",
+            };
+            entries.push(serde_json::json!({ "label": command.label, "action": action }));
+        }
+        report.insert(label.to_string(), serde_json::Value::Array(entries));
+    }
+    serde_json::Value::Object(report)
+}
+
 #[cfg(test)]
 #[path = "workspace_menu.test.rs"]
 mod tests;

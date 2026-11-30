@@ -31,6 +31,9 @@ pub mod menu;
 pub mod painter;
 pub use content::run_content;
 pub use input::{InputReport, run_input};
+/// 菜单动作自检：无窗口、无桌面改动，只在进程内走菜单计划与动作解释。
+pub fn run_menu_selftest() -> serde_json::Value { crate::commands::workspace_menu::selftest_report() }
+
 pub use island::run_island;
 pub use music_tile::run_music;
 pub use portal_tile::run_portal;
