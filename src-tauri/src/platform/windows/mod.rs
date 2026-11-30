@@ -11,6 +11,7 @@ pub(crate) use desktop_host::{SETTINGS_PROTOCOL, active_theme_stylesheet, dispat
 mod desktop_sources;
 pub(crate) mod drop_content;
 pub mod drop_target;
+pub(crate) mod native_drop;
 pub(crate) mod environment_watch;
 pub(crate) mod file_proof;
 pub(crate) mod foreground;

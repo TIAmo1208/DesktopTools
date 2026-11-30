@@ -82,6 +82,10 @@ struct Screen
     press: Option<((f32, f32), Instant, String)>,
     /// 拖动中：项目集合、指针位置与目标围栏（`None` 表示未归类区域）。
     drag: Option<(Vec<String>, (f32, f32), Option<String>)>,
+    /// 外部投放用的几何槽位：命中图更新后同步，OLE 线程只读。
+    drop_scene: super::super::platform::windows::native_drop::DropSceneHandle,
+    /// 已注册的投放接口：必须持有到窗口销毁。
+    drop_target: Option<windows::Win32::System::Ole::IDropTarget>,
     host: SurfaceHost,
     paints: u64,
     dirty: bool,
@@ -365,6 +369,15 @@ impl Shared
     fn refresh_hits(&self, screen: &mut Screen)
     {
         screen.hits = HitScene::new(scene_hits(&self.s, &self.p, &screen.monitor, screen.desktop, screen.focus.focused_id(), self.plugins.borrow().frames_for(&screen.monitor)), screen.focus.focused_id());
+        // 投放几何与命中同源：命中图更新后整体替换，OLE 线程只读这份快照。
+        if let Ok(mut scene) = screen.drop_scene.lock()
+        {
+            scene.monitor_id = screen.monitor.clone();
+            scene.work_x = screen.work_offset.0;
+            scene.work_y = screen.work_offset.1;
+            scene.scale = f64::from(screen.dpi.scale());
+            scene.regions = screen.hits.regions();
+        }
     }
 
     /// 指针落在哪个收集箱条目上：返回行号（预览按行号取内容，与绘制同一份布局）。
@@ -845,6 +858,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             marquee: None,
             press: None,
             drag: None,
+            drop_scene: std::sync::Arc::new(std::sync::Mutex::new(Default::default())),
+            drop_target: None,
             host,
             paints: 0,
             dirty: true,
@@ -852,6 +867,19 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         });
         // 已交给 Screen：解除守卫，后续失败由 Screen 的 Drop 销毁窗口。
         std::mem::forget(pending);
+        // 外部投放：把资源管理器条目拖进围栏/门户，几何用同一份命中图。
+        if let Some(app) = app.as_ref()
+        {
+            let scene = screens.last().map(|screen| screen.drop_scene.clone());
+            if let (Some(scene), Some(screen)) = (scene, screens.last_mut())
+            {
+                match crate::platform::windows::native_drop::install(hwnd, app.clone(), scene)
+                {
+                    Ok(target) => screen.drop_target = Some(target),
+                    Err(error) => crate::log_warn!("原生常驻：注册外部投放失败：{error}"),
+                }
+            }
+        }
     }
     let mut shared = Shared {
         s,
