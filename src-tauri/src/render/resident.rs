@@ -237,6 +237,25 @@ impl NativeTakeover
         }
     }
 
+    /// 事件驱动的再确认：Explorer 在某些 Shell 变化后会重新显示桌面图标，
+    /// 这里只在「确实又可见」时才再压一次；不是定时轮询。
+    fn reassert_hidden(&mut self)
+    {
+        if !self.hidden || !desktop_items_visible(self.shell.def_view)
+        {
+            return;
+        }
+        let called = set_desktop_items_visible(self.shell.def_view, false);
+        if called && !desktop_items_visible(self.shell.def_view)
+        {
+            crate::log_info!("原生接管：桌面图标重新出现，已按 Shell 事件再隐藏");
+        }
+        else
+        {
+            crate::log_warn!("原生接管：桌面图标重新出现且再次隐藏失败");
+        }
+    }
+
     /// 全部屏首帧成功后才隐藏 Explorer 项目；隐藏失败先回滚再返回错误，不暴露半接管状态。
     fn commit(&mut self) -> Result<()>
     {
@@ -1420,6 +1439,9 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         if push_reload
         {
             reload_scene(&mut shared, &mut screens, layout_fingerprint().ok());
+            // 事件驱动再压一次桌面层：Explorer 会在某些 Shell 变化后把图标重新显示出来，
+            // 按事件确认（不是定时轮询），只在真的又可见时才动手。
+            takeover_guard.reassert_hidden();
         }
         if push_reload || push_repaint
         {
