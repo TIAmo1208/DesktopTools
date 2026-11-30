@@ -221,18 +221,30 @@ impl NativeTakeover
     }
 
     /// 恢复正常桌面项目可见性；目标取当前用户设置，尊重接管期间被改过的开关。
+    /// 恢复失败时**不**关闭 guardian，也不清 `hidden`：让 guardian 在本进程退出时兜底恢复，
+    /// 避免「我们自己恢复失败 + guardian 被正常停止」导致图标一直隐藏。
     fn restore(&mut self)
     {
         if !self.hidden
         {
             return;
         }
-        self.hidden = false;
         let target = desktop_items_setting_visible();
         let restored = set_desktop_items_visible(self.shell.def_view, target);
         redraw_shell_desktop(self.shell);
         let verified = desktop_items_visible(self.shell.def_view) == target;
-        crate::log_info!("原生接管：恢复 Explorer，可见={}，调用成功={}，复核={}", u8::from(target), u8::from(restored), u8::from(verified));
+        if restored && verified
+        {
+            self.hidden = false;
+            crate::log_info!("原生接管：恢复 Explorer，可见={}", u8::from(target));
+            return;
+        }
+        // 保留 hidden，并把 guardian 从析构链上摘下来：它会在主进程退出/崩溃时完成恢复。
+        if let Some(guardian) = self.guardian.take()
+        {
+            std::mem::forget(guardian);
+        }
+        crate::log_error!("原生接管：恢复 Explorer 失败（调用成功={}，复核={}），交由 guardian 在主进程退出时恢复", u8::from(restored), u8::from(verified));
     }
 }
 
@@ -240,6 +252,23 @@ impl Drop for NativeTakeover
 {
     /// 正常退出、失败返回与线程 panic 展开都先恢复 Explorer，再停 guardian。
     fn drop(&mut self) { self.restore(); }
+}
+
+/// 建窗到入表之间的守卫：`attach_hidden`、抬层或合成表面任一步失败都销毁窗口，入表后 `forget` 交所有权。
+struct PendingWindow(HWND);
+
+impl Drop for PendingWindow
+{
+    /// 未入表的窗口在失败路径上被销毁，避免泄漏 HWND。
+    fn drop(&mut self)
+    {
+        unsafe {
+            if IsWindow(Some(self.0)).as_bool()
+            {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
 }
 
 /// 显示器拓扑/DPI 变化：整组窗口需要重建（本轮退出当前实例、由外层重新枚举）。
@@ -452,6 +481,17 @@ pub fn run_resident() -> Result<serde_json::Value> { run_resident_managed(None) 
 /// 外层入口：显示器拓扑/DPI 变化时整组重建（上限 8 次，防止驱动反复抖动时无限重建）。
 fn run_resident_managed(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
 {
+    // OLE 公寓只在这里初始化一次：Shell 枚举（取图标/缩略图）与打开动词都需要它；
+    // 拓扑重建复用同一线程，重复初始化会放大引用计数而与退出时的单次反初始化不配对。
+    let _ = crate::platform::windows::initialize_shell_apartment();
+    let result = run_resident_restarts(app);
+    crate::platform::windows::uninitialize_shell_apartment();
+    result
+}
+
+/// 拓扑重建循环：显示器拓扑/DPI 变化时整组重建（上限 8 次，防止驱动反复抖动时无限重建）。
+fn run_resident_restarts(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
+{
     let mut restarts = 0u32;
     loop
     {
@@ -503,8 +543,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
     }
     let plugins = std::cell::RefCell::new(PluginStage::load(&s, &p, None));
     let content = config_dir().ok().map(|directory| Content::read(&directory, &s, &p));
-    // 真实图标/缩略图：诊断入口在这里补 OLE 公寓；Tauri 线程已初始化，重复调用只增加引用。
-    let _ = crate::platform::windows::initialize_shell_apartment();
+    // 真实图标/缩略图：OLE 公寓由外层一次性初始化（拓扑重建不会重复增加引用计数）。
     let thumbs = match Thumbs::load_facts()
     {
         Ok(facts) => Thumbs::start(facts).ok(),
@@ -611,8 +650,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         paint_screen(&shared, screen, &mut painter, &devices, menu_here, thumbs.as_ref())?;
         shared.paints += 1;
     }
-    takeover_guard.commit()?;
-    // 首帧成功后才显示窗口；不抢激活，显示结果要复核，不能只看 ShowWindow 返回值。
+    // 显示并复核可见性，成功后才隐藏 Explorer 图标：反序会让「窗口没显示出来」变成一段空白桌面。
     for screen in screens.iter()
     {
         unsafe {
@@ -623,13 +661,14 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             return Err(Error::new(E_FAIL, format!("常驻桌面：窗口显示失败，显示器={}", screen.monitor)));
         }
     }
+    takeover_guard.commit()?;
     let start = Instant::now();
     let limit = resident_limit();
     let mut last_clock = Instant::now();
     let mut last_content = Instant::now();
     let mut topology_changed = false;
-    // 已消费的取图代次：落定后整屏标脏，让真实图标替换占位。
-    let mut thumbs_drawn = thumbs.as_ref().map_or(0, Thumbs::settled);
+    // 已消费的取图代次：从 0 起算，首帧之后才落定的结果仍会触发一次重绘替换占位。
+    let mut thumbs_drawn = 0u64;
     let exit;
     loop
     {
