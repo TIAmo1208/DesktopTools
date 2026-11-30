@@ -916,7 +916,11 @@ pub fn desktop_items_setting_visible() -> bool
 /// 将 Shell `fHideIcons` 位转换为用户可见性语义。
 fn shell_flag_state_icons_visible(bitfield: i32) -> bool { bitfield & SHELL_HIDE_ICONS_BIT == 0 }
 
-/// 设置 Explorer 桌面项目列表可见性并等待状态稳定。
+/// 设置 Explorer 桌面项目可见性并等待状态稳定。
+///
+/// 只隐藏 `SysListView32` 时，列表窗口状态确实是隐藏的，但部分 Windows 11 组合上桌面图标仍由
+/// `SHELLDLL_DefView` 自身呈现（真机实测：列表窗口 `IsWindowVisible=false` 且无任何状态翻转，
+/// 图标依然可见）。因此这里连 DefView 一起收起；两者都到达目标状态才算成功。
 pub fn set_desktop_items_visible(def_view_raw: isize, visible: bool) -> bool
 {
     // Explorer 桌面项目列表窗口。
@@ -925,13 +929,17 @@ pub fn set_desktop_items_visible(def_view_raw: isize, visible: bool) -> bool
     {
         return false;
     }
+    let def_view = raw_hwnd(def_view_raw);
 
     unsafe {
         let _ = ShowWindowAsync(list_view, if visible { SW_SHOW } else { SW_HIDE });
+        let _ = ShowWindowAsync(def_view, if visible { SW_SHOW } else { SW_HIDE });
     }
     for _ in 0..20
     {
-        if unsafe { IsWindowVisible(list_view).as_bool() } == visible
+        let layer_ok = unsafe { IsWindowVisible(def_view) }.as_bool() == visible;
+        let list_ok = unsafe { IsWindowVisible(list_view) }.as_bool() == visible;
+        if layer_ok && list_ok
         {
             return true;
         }
