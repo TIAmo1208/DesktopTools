@@ -263,55 +263,6 @@ impl NativeTakeover
     }
 }
 
-/// 图标守护的一次复核结果。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GuardOutcome
-{
-    /// 桌面图标仍隐藏，且 Explorer 桌面层还是接管时那一份。
-    Steady,
-    /// Explorer 把图标重新显示出来了：已再次隐藏。
-    Rehidden,
-    /// Explorer 桌面层换了（重建/重启）：本组窗口已失效，需要整组重握手。
-    ShellChanged,
-}
-
-impl NativeTakeover
-{
-    /// 每秒复核：图标被 Explorer 恢复就再隐藏一次；桌面层句柄变了就要求整组重建。
-    /// 只读句柄比较，不做写操作，失败也只记日志。
-    fn guard(&mut self, hwnds: &[HWND]) -> GuardOutcome
-    {
-        match discover_shell_desktop()
-        {
-            Ok(shell) if shell.def_view == self.shell.def_view && hwnds.iter().all(|hwnd| unsafe { GetParent(*hwnd) }.ok().map(|parent| parent.0 as isize) == Some(self.shell.explorer_host)) => {}
-            Ok(_) =>
-            {
-                crate::log_warn!("原生接管：Explorer 桌面层已重建，本组窗口失效，准备整组重握手");
-                return GuardOutcome::ShellChanged;
-            }
-            Err(error) =>
-            {
-                crate::log_warn!("原生接管：复核 Explorer 桌面层失败，保持当前接管：{error}");
-            }
-        }
-        if !desktop_items_visible(self.shell.def_view)
-        {
-            return GuardOutcome::Steady;
-        }
-        // Explorer 把桌面项目重新显示出来了：再隐藏一次并按结果记账。
-        if set_desktop_items_visible(self.shell.def_view, false)
-        {
-            crate::log_info!("原生接管：Explorer 重新显示了桌面项目，已再次隐藏");
-            GuardOutcome::Rehidden
-        }
-        else
-        {
-            crate::log_warn!("原生接管：Explorer 重新显示桌面项目且再次隐藏失败，交由下一轮复核");
-            GuardOutcome::Rehidden
-        }
-    }
-}
-
 impl Drop for NativeTakeover
 {
     /// 正常退出、失败返回与线程 panic 展开都先恢复 Explorer，再停 guardian。
@@ -600,6 +551,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
     // 接管要把窗口坐标交给 Explorer 的客户区：必须按物理像素工作，不能让系统做 DPI 虚拟化。
     let _ = unsafe { windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let (s, p) = read_scene()?;
+    // 场景计数：用来区分「桌面图标网格是 Explorer 画的」还是「我们自己把同一批引用画了两次」。
+    crate::log_info!("原生常驻：场景 未归类={}，围栏={}，成员合计={}，组件={}，门户={}", s.unclassified_items.len(), s.fences.len(), s.fences.iter().map(|f| f.members.len()).sum::<usize>(), s.components.len(), s.folder_portals.len());
     let monitors = crate::platform::windows::enumerate_desktop_monitors().map_err(|error| Error::new(windows::Win32::Foundation::E_FAIL, error))?;
     if monitors.is_empty()
     {
@@ -734,7 +687,6 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
     let limit = resident_limit();
     let mut last_clock = Instant::now();
     let mut last_content = Instant::now();
-    let mut last_guard = Instant::now();
     let mut topology_changed = false;
     // 已消费的取图代次：从 0 起算，首帧之后才落定的结果仍会触发一次重绘替换占位。
     let mut thumbs_drawn = 0u64;
@@ -1157,17 +1109,6 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             {
                 shared.refresh_hits(screen);
                 screen.dirty = true;
-            }
-        }
-        // 图标守护：Explorer 重建或用户操作会把桌面项目重新显示出来，每秒复核一次。
-        if last_guard.elapsed() >= Duration::from_secs(1)
-        {
-            last_guard = Instant::now();
-            let hwnds: Vec<HWND> = screens.iter().map(|screen| screen.hwnd).collect();
-            if takeover_guard.guard(&hwnds) == GuardOutcome::ShellChanged
-            {
-                exit = "shell-change";
-                break;
             }
         }
         // 时钟按秒刷新：文字变化才重绘，避免每秒空转全量绘制。
