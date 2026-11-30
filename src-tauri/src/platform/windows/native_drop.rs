@@ -217,6 +217,22 @@ mod tests
         assert_eq!(hover(&scene, &POINTL { x: 5000, y: 5000 }, DROPEFFECT(3), MODIFIERKEYS_FLAGS(0)).unwrap(), DROPEFFECT_NONE);
     }
 
+    /// 修饰键与来源允许集合决定最终效果：Ctrl 复制、Shift 移动、Alt 拒绝，来源只允许复制时只能是复制。
+    #[test]
+    fn hover_effect_honours_modifiers_and_source_whitelist()
+    {
+        use windows::Win32::System::Ole::MK_ALT;
+        use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
+        let scene: DropSceneHandle = Arc::new(Mutex::new(DropScene { monitor_id: "m".into(), work_x: 0, work_y: 0, scale: 1.0, regions: vec![region("fence", "fence", 100.0, 100.0, 50)] }));
+        let point = POINTL { x: 150, y: 150 };
+        let both = DROPEFFECT(3); // 来源允许复制 + 移动。
+        assert_eq!(hover(&scene, &point, both, MODIFIERKEYS_FLAGS(0)).unwrap(), DROPEFFECT_MOVE, "同盘默认移动");
+        assert_eq!(hover(&scene, &point, both, MODIFIERKEYS_FLAGS(MK_CONTROL.0)).unwrap(), DROPEFFECT_COPY, "Ctrl 复制");
+        assert_eq!(hover(&scene, &point, both, MODIFIERKEYS_FLAGS(MK_SHIFT.0)).unwrap(), DROPEFFECT_MOVE, "Shift 移动");
+        assert_eq!(hover(&scene, &point, both, MODIFIERKEYS_FLAGS(MK_ALT)).unwrap(), DROPEFFECT_NONE, "Alt 拒绝");
+        assert_eq!(hover(&scene, &point, DROPEFFECT_COPY, MODIFIERKEYS_FLAGS(0)).unwrap(), DROPEFFECT_COPY, "来源只允许复制");
+    }
+
     /// 缩放与工作区原点都参与 DIP 换算。
     #[test]
     fn dip_conversion_uses_work_origin_and_scale()
