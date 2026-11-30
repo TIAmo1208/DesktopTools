@@ -112,6 +112,8 @@ impl Drop for Screen
 struct Shared
 {
     s: WorkspaceSnapshot,
+    /// 本地布局事务刚返回的新快照：这些入口不经过命令层、没有事件可等，先挂在这里由常驻循环当帧采用。
+    pending_adopt: Option<WorkspaceSnapshot>,
     p: ApplicationPreferences,
     content: Option<Content>,
     plugins: std::cell::RefCell<PluginStage>,
@@ -419,8 +421,7 @@ fn focus_survives(scene: &WorkspaceSnapshot, id: &str) -> bool
 impl Shared
 {
     /// 重算命中场景：焦点与插件帧变化后调用，绘制与命中继续同源。
-    fn refresh_hits(&self, screen: &mut Screen)
-    {
+    fn refresh_hits(&self, screen: &mut Screen)    {
         screen.hits = HitScene::new(scene_hits(&self.s, &self.p, &screen.monitor, screen.desktop, screen.focus.focused_id(), self.plugins.borrow().frames_for(&screen.monitor)), screen.focus.focused_id());
         // 投放几何与命中同源：命中图更新后整体替换，OLE 线程只读这份快照。
         if let Ok(mut scene) = screen.drop_scene.lock()
@@ -486,7 +487,7 @@ impl Shared
     }
 
     /// 提交一次拖动：目标围栏走「移入围栏」，未归类区域按落点计算网格位置后移出。
-    fn commit_item_drag(&self, monitor_id: &str, items: Vec<String>, pointer: (f32, f32), target: Option<String>)
+    fn commit_item_drag(&mut self, monitor_id: &str, items: Vec<String>, pointer: (f32, f32), target: Option<String>)
     {
         let Some(app) = self.app.as_ref()
         else
@@ -519,13 +520,18 @@ impl Shared
         use tauri::Manager;
         match app.state::<crate::workspace::WorkspaceState>().apply_on_monitor(Some(monitor_id), command)
         {
-            Ok(_) => crate::log_info!("原生常驻：拖动已提交，显示器={monitor_id}"),
+            Ok(next) =>
+            {
+                // 拖动落位同样立即换进新快照：否则要等每秒指纹轮询才发现布局文件已变。
+                self.pending_adopt = Some(next);
+                crate::log_info!("原生常驻：拖动已提交，显示器={monitor_id}");
+            }
             Err(error) => crate::log_warn!("原生常驻：拖动提交失败：{}", error.message),
         }
     }
 
     /// 把菜单选择解释成领域动作并提交：布局命令走 `WorkspaceState` 的同一事务。
-    fn apply_workspace_menu(&self, plan: &crate::commands::workspace_menu::MenuPlan, command_id: u32)
+    fn apply_workspace_menu(&mut self, plan: &crate::commands::workspace_menu::MenuPlan, command_id: u32)
     {
         let Some(app) = self.app.as_ref()
         else
@@ -547,7 +553,12 @@ impl Shared
                 use tauri::Manager;
                 match app.state::<crate::workspace::WorkspaceState>().apply_on_monitor(Some(&monitor.id), command)
                 {
-                    Ok(_) => crate::log_info!("原生常驻：菜单动作已提交，显示器={}", monitor.id),
+                    Ok(next) =>
+                    {
+                        // 菜单里的布局命令同样立即换进新快照，不等每秒指纹轮询。
+                        self.pending_adopt = Some(next);
+                        crate::log_info!("原生常驻：菜单动作已提交，显示器={}", monitor.id);
+                    }
                     Err(error) => crate::log_warn!("原生常驻：菜单动作提交失败：{}", error.message),
                 }
             }
@@ -642,7 +653,7 @@ impl Shared
 {
     /// 切换围栏折叠：走 `WorkspaceState` 的同一布局事务（会持久化并广播快照事件）。
     /// 诊断入口没有应用上下文时只记日志、不改任何状态。
-    fn toggle_fence_collapsed(&self, fence_id: &str)
+    fn toggle_fence_collapsed(&mut self, fence_id: &str)
     {
         let Some(app) = self.app.as_ref()
         else
@@ -655,7 +666,12 @@ impl Shared
         let state = app.state::<crate::workspace::WorkspaceState>();
         match state.apply_on_monitor(None, crate::contracts::WorkspaceCommand::SetFenceCollapsed { fence_id: fence_id.to_string(), collapsed: !collapsed })
         {
-            Ok(_) => crate::log_info!("原生常驻：围栏折叠已切换，围栏={fence_id}，折叠={}", u8::from(!collapsed)),
+            Ok(next) =>
+            {
+                // 同一帧内换进新快照：折叠状态要立刻上屏，不能等下一次每秒指纹轮询。
+                self.pending_adopt = Some(next);
+                crate::log_info!("原生常驻：围栏折叠已切换，围栏={fence_id}，折叠={}", u8::from(!collapsed));
+            }
             Err(error) => crate::log_warn!("原生常驻：切换围栏折叠失败，围栏={fence_id}，原因={}", error.message),
         }
     }
@@ -955,6 +971,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
     }
     let mut shared = Shared {
         s,
+        pending_adopt: None,
         p,
         content,
         plugins,
@@ -1490,6 +1507,18 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             }
         }
         // Tauri 事件推送：工作区/插件/设置变化重建场景，应用快照变化只重绘。
+        // 本地布局事务（折叠、拖动落位、菜单命令）刚提交的新快照：当帧换进绘制场景，
+        // 这些入口不经过命令层、没有事件可等，不换就会「点了要等一秒才动」。
+        if let Some(next) = shared.pending_adopt.take()
+        {
+            shared.s = next;
+            shared.fingerprint = layout_fingerprint().ok();
+            for screen in screens.iter_mut()
+            {
+                shared.refresh_hits(screen);
+                screen.dirty = true;
+            }
+        }
         let (push_reload, push_repaint) = take_pushes();
         if push_reload
         {
@@ -1548,9 +1577,10 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             if let Some(content) = shared.content.as_ref()
                 && content.update_clock(&shared.p)
             {
+                // 时钟只改文字、不移动任何命中区域：这里不重建命中图，只标脏重绘，
+                // 避免每秒把全屏命中图重算一遍（旧写法每秒对每屏 refresh_hits）。
                 for screen in screens.iter_mut()
                 {
-                    shared.refresh_hits(screen);
                     screen.dirty = true;
                 }
             }
@@ -1591,6 +1621,13 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             let menu_here = shared.menu_screen == Some(index);
             paint_screen(&shared, screen, &mut painter, &devices, menu_here, thumbs.as_ref())?;
             shared.paints += 1;
+        }
+        // 自有输入队列还有未处理项：窗口过程在上一轮泵消息时可能刚投递输入，
+        // 而自有队列不在 MsgWaitForMultipleObjectsEx 的等待条件里，等满 16 ms 才处理就是白等。
+        // 先处理队列，再决定要不要等。
+        if QUEUE.with_borrow(|queue| !queue.is_empty())
+        {
+            continue;
         }
         // 有取图来源时等「结果落定」事件或消息，结果到达只标脏重绘，不轮询。
         match thumbs.as_ref()
