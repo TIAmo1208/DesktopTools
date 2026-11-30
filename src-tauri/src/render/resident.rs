@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::contracts::settings::ApplicationPreferences;
 use crate::contracts::WorkspaceSnapshot;
-use crate::platform::windows::{ShellDesktopState, desktop_items_setting_visible, desktop_items_visible, redraw_shell_desktop, set_desktop_items_visible};
+use crate::platform::windows::{ShellDesktopState, desktop_items_setting_visible, desktop_items_visible, discover_shell_desktop, redraw_shell_desktop, set_desktop_items_visible};
 use crate::recovery::GuardianProcess;
 use windows::{
     Win32::{
@@ -260,6 +260,55 @@ impl NativeTakeover
             std::mem::forget(guardian);
         }
         crate::log_error!("原生接管：恢复 Explorer 失败（调用成功={}，复核={}），交由 guardian 在主进程退出时恢复", u8::from(restored), u8::from(verified));
+    }
+}
+
+/// 图标守护的一次复核结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuardOutcome
+{
+    /// 桌面图标仍隐藏，且 Explorer 桌面层还是接管时那一份。
+    Steady,
+    /// Explorer 把图标重新显示出来了：已再次隐藏。
+    Rehidden,
+    /// Explorer 桌面层换了（重建/重启）：本组窗口已失效，需要整组重握手。
+    ShellChanged,
+}
+
+impl NativeTakeover
+{
+    /// 每秒复核：图标被 Explorer 恢复就再隐藏一次；桌面层句柄变了就要求整组重建。
+    /// 只读句柄比较，不做写操作，失败也只记日志。
+    fn guard(&mut self, hwnds: &[HWND]) -> GuardOutcome
+    {
+        match discover_shell_desktop()
+        {
+            Ok(shell) if shell.def_view == self.shell.def_view && hwnds.iter().all(|hwnd| unsafe { GetParent(*hwnd) }.ok().map(|parent| parent.0 as isize) == Some(self.shell.explorer_host)) => {}
+            Ok(_) =>
+            {
+                crate::log_warn!("原生接管：Explorer 桌面层已重建，本组窗口失效，准备整组重握手");
+                return GuardOutcome::ShellChanged;
+            }
+            Err(error) =>
+            {
+                crate::log_warn!("原生接管：复核 Explorer 桌面层失败，保持当前接管：{error}");
+            }
+        }
+        if !desktop_items_visible(self.shell.def_view)
+        {
+            return GuardOutcome::Steady;
+        }
+        // Explorer 把桌面项目重新显示出来了：再隐藏一次并按结果记账。
+        if set_desktop_items_visible(self.shell.def_view, false)
+        {
+            crate::log_info!("原生接管：Explorer 重新显示了桌面项目，已再次隐藏");
+            GuardOutcome::Rehidden
+        }
+        else
+        {
+            crate::log_warn!("原生接管：Explorer 重新显示桌面项目且再次隐藏失败，交由下一轮复核");
+            GuardOutcome::Rehidden
+        }
     }
 }
 
@@ -513,7 +562,8 @@ fn run_resident_restarts(app: Option<tauri::AppHandle>) -> Result<serde_json::Va
         drain_thread_messages();
         let report = run_resident_once(app.clone())?;
         let reason = report.get("exit_reason").and_then(serde_json::Value::as_str).unwrap_or("");
-        if reason != "display-change"
+        // 显示器拓扑变化与 Explorer 桌面层重建都要整组重握手。
+        if reason != "display-change" && reason != "shell-change"
         {
             return Ok(report);
         }
@@ -522,7 +572,7 @@ fn run_resident_restarts(app: Option<tauri::AppHandle>) -> Result<serde_json::Va
         {
             return Err(Error::new(windows::Win32::Foundation::E_FAIL, "显示器拓扑持续变化，重建超过 8 次"));
         }
-        crate::log_info!("原生常驻：显示器拓扑变化，重建窗口组（第 {} 次）", restarts);
+        crate::log_info!("原生常驻：显示环境变化（{}），重建窗口组（第 {} 次）", reason, restarts);
     }
 }
 
@@ -684,6 +734,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
     let limit = resident_limit();
     let mut last_clock = Instant::now();
     let mut last_content = Instant::now();
+    let mut last_guard = Instant::now();
     let mut topology_changed = false;
     // 已消费的取图代次：从 0 起算，首帧之后才落定的结果仍会触发一次重绘替换占位。
     let mut thumbs_drawn = 0u64;
@@ -1106,6 +1157,17 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             {
                 shared.refresh_hits(screen);
                 screen.dirty = true;
+            }
+        }
+        // 图标守护：Explorer 重建或用户操作会把桌面项目重新显示出来，每秒复核一次。
+        if last_guard.elapsed() >= Duration::from_secs(1)
+        {
+            last_guard = Instant::now();
+            let hwnds: Vec<HWND> = screens.iter().map(|screen| screen.hwnd).collect();
+            if takeover_guard.guard(&hwnds) == GuardOutcome::ShellChanged
+            {
+                exit = "shell-change";
+                break;
             }
         }
         // 时钟按秒刷新：文字变化才重绘，避免每秒空转全量绘制。
