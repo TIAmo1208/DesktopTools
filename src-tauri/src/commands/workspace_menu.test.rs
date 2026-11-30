@@ -18,6 +18,21 @@ fn background_menu_offers_weather_creation_next_to_fence_and_folder_portal()
     assert!(matches!(choice, WorkspaceMenuAction::Weather), "添加天气必须由统一创建入口执行，不在这里构造布局命令");
 }
 
+/// 桌面背景菜单的「刷新桌面项目」返回独立动作，与布局命令区分：它要重读 Shell 事实再协调。
+#[test]
+fn background_menu_reports_refresh_as_its_own_action()
+{
+    let monitor = DesktopHostMonitor { id: "A".into(), name: "主屏".into(), primary: true, x: 0, y: 0, width: 1920, height: 1080, work_x: 0, work_y: 0, work_width: 1920, work_height: 1040, scale_factor: 1.0, dpi: 96 };
+    let snapshot = WorkspaceSnapshot::default();
+    let choice = choose_workspace_menu(&snapshot, &monitor, WorkspaceContextMenuTarget::Background, 10.0, 20.0, |_, _, _, commands| {
+        let refresh = commands.iter().find(|command| command.label == "刷新桌面项目").expect("背景菜单含刷新项");
+        assert!(refresh.enabled, "刷新项始终可用");
+        Ok(Some(refresh.id))
+    })
+    .unwrap();
+    assert!(matches!(choice, WorkspaceMenuAction::Refresh), "刷新不构造布局命令，交给 Shell 协调路径");
+}
+
 /// 验证菜单展示、DPI 坐标和选择解释通过同一入口执行。
 #[test]
 fn menu_selection_preserves_target_and_rejects_disabled_actions()
