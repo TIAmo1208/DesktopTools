@@ -972,28 +972,34 @@ pub(super) fn intersect(a: Rect, b: Rect) -> Option<Rect>
 /// 带焦点态的场景：同一个块的列表，焦点块已经整体排到最后（内容 + 边框一起上移）。
 pub(super) fn draw_with_focus_and_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, plugins: Option<&PluginTiles>) -> DrawList
 {
-    draw_with_focus_inner(s, p, id, g, focus, None, None, plugins)
+    draw_with_focus_inner(s, p, id, g, focus, None, None, plugins, &[])
 }
 
 /// 带焦点、内置内容与插件帧的绘制：输入原型窗口用同一条绘制路径，内容与桌面一致。
 pub(super) fn draw_with_focus_content_and_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, content: Option<&super::content::Content>, plugins: Option<&PluginTiles>) -> DrawList
 {
-    draw_with_focus_inner(s, p, id, g, focus, content, None, plugins)
+    draw_with_focus_inner(s, p, id, g, focus, content, None, plugins, &[])
 }
 
 /// 带焦点、内置内容、真实图标/缩略图与插件帧的绘制：常驻桌面默认路径用这条，避免画出占位图标。
 pub(super) fn draw_with_focus_content_thumbs_and_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, content: Option<&super::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>) -> DrawList
 {
-    draw_with_focus_inner(s, p, id, g, focus, content, thumbs, plugins)
+    draw_with_focus_inner(s, p, id, g, focus, content, thumbs, plugins, &[])
+}
+
+/// 带焦点、内容、真实图标、插件帧与选择集合的绘制：常驻桌面用这条，选中项画强调描边。
+pub(super) fn draw_with_focus_content_thumbs_plugins_selected(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, content: Option<&super::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, selected: &[String]) -> DrawList
+{
+    draw_with_focus_inner(s, p, id, g, focus, content, thumbs, plugins, selected)
 }
 
 /// 带焦点的绘制：插件帧可选，焦点外框与无插件时同一套几何。
 pub(super) fn draw_with_focus(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>) -> DrawList
 {
-    draw_with_focus_inner(s, p, id, g, focus, None, None, None)
+    draw_with_focus_inner(s, p, id, g, focus, None, None, None, &[])
 }
 
-fn draw_with_focus_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, content: Option<&super::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>) -> DrawList
+fn draw_with_focus_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, content: Option<&super::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, selected: &[String]) -> DrawList
 {
     let mut blocks = scene_blocks(s, p, id, g, content, thumbs, plugins, focus);
     let accent = super::input::focus_border_color(&p.desktop_appearance.accent_color);
@@ -1019,7 +1025,32 @@ fn draw_with_focus_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: 
             block.list.push(DrawCommand::StrokeRoundRect { rect: inner, radius: (radius - 0.5).max(0.), width: 1., color: accent });
         }
     }
+    // 选择描边：按身份找成员/项目的可见矩形，join 之后叠在内容之上。
+    let accent = super::input::focus_border_color(&p.desktop_appearance.accent_color);
+    let mut outlines: Vec<Rect> = Vec::new();
+    if !selected.is_empty()
+    {
+        for block in blocks.iter()
+        {
+            if block.kind == super::input::TargetKind::Item && selected.iter().any(|id| id == &block.id)
+            {
+                outlines.push(block.rect);
+            }
+            for (member, rect) in block.members.iter()
+            {
+                if selected.iter().any(|id| id == member)
+                {
+                    outlines.push(*rect);
+                }
+            }
+        }
+    }
     let mut list = join(blocks);
+    for rect in outlines
+    {
+        let inset = 1.0;
+        list.push(DrawCommand::StrokeRoundRect { rect: Rect::new(rect.x + inset, rect.y + inset, (rect.width - inset * 2.).max(0.), (rect.height - inset * 2.).max(0.)), radius: 4., width: 2., color: accent });
+    }
     append_overlay(&mut list, p, g);
     list
 }

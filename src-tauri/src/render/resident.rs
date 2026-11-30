@@ -22,7 +22,7 @@ use windows::{
         Graphics::Gdi::{ScreenToClient, ValidateRect},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Input::KeyboardAndMouse::{GetFocus, ReleaseCapture, SetCapture, SetFocus},
+            Input::KeyboardAndMouse::{GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus},
             WindowsAndMessaging::*,
         },
     },
@@ -33,13 +33,13 @@ use super::{
     content::{CollectSource, Content, WeatherMode, collect_bands, collect_scroll_from_pointer, weather_mode},
     geometry::{DpiScale, HostGeometry, PixelRect},
     host::{Devices, SurfaceHost},
-    input::{FocusAction, FocusState, Hit, HitRegion, HitScene, TargetKind},
+    input::{FocusAction, FocusState, Hit, HitRegion, HitScene, Selection, TargetKind},
     menu::{MenuEntry, MenuEvent, MenuState, MenuStyle},
     painter::Painter,
     preview_hover::{HoverAction, HoverPreview},
     preview_window::{PreviewContent, PreviewState},
     thumbs::Thumbs,
-    workspace_scene::{component_content_box, config_dir, draw_with_focus_content_thumbs_and_plugins, layout_fingerprint, read_scene, scene_hits, PluginStage},
+    workspace_scene::{component_content_box, config_dir, draw_with_focus_content_thumbs_plugins_selected, layout_fingerprint, read_scene, scene_hits, PluginStage},
 };
 
 /// 一轮循环最长等待时间：既保证时钟按秒刷新，也让指针移动及时响应。
@@ -67,6 +67,8 @@ struct Screen
     desktop: HostGeometry,
     dpi: DpiScale,
     focus: FocusState,
+    /// 选择集合：项目与围栏成员共用一份，与焦点分离。
+    selection: Selection,
     hits: HitScene,
     hovered: Option<String>,
     work_dip: super::draw::Rect,
@@ -416,7 +418,7 @@ fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, dev
 {
     let mut list = {
         let plugins = shared.plugins.borrow();
-        draw_with_focus_content_thumbs_and_plugins(&shared.s, &shared.p, &screen.monitor, screen.desktop, screen.focus.focused_id(), shared.content.as_ref(), thumbs, plugins.frames_for(&screen.monitor))
+        draw_with_focus_content_thumbs_plugins_selected(&shared.s, &shared.p, &screen.monitor, screen.desktop, screen.focus.focused_id(), shared.content.as_ref(), thumbs, plugins.frames_for(&screen.monitor), screen.selection.ids())
     };
     if menu_here
         && let Some(menu) = shared.menu.as_ref()
@@ -637,6 +639,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             desktop,
             dpi,
             focus: FocusState::default(),
+            selection: Selection::default(),
             hits: empty_hits,
             hovered: None,
             work_dip: super::draw::Rect::new(0., 0., desktop.dip_size().0, desktop.dip_size().1),
@@ -864,6 +867,13 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     let screen = &mut screens[index];
                     shared.dismiss_transients();
                     let hit = screen.hits.hit(x, y);
+                    // Ctrl 切换加选、Shift 在容器内扩选；两者都不按则单选。
+                    let additive = unsafe { GetKeyState(0x11) } < 0;
+                    let range = unsafe { GetKeyState(0x10) } < 0;
+                    if screen.selection.click(&screen.hits, hit.as_ref(), additive, range)
+                    {
+                        screen.dirty = true;
+                    }
                     if screen.focus.apply(FocusAction::Click, &screen.hits, hit.as_ref()).is_some()
                     {
                         shared.focus_changes += 1;

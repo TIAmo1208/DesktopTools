@@ -363,6 +363,108 @@ impl FocusState
     }
 }
 
+/// 选择集合：项目与围栏成员共用一份，锚点用于范围选择。
+///
+/// 与焦点分离：焦点是「键盘要操作谁」，选择是「哪些对象被选中」。
+/// 点容器标题、组件本体或背景清空选择；点项目/成员单选；Ctrl 切换；Shift 在**同一容器内**按顺序扩选。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Selection
+{
+    /// 选中的稳定身份（项目引用或围栏成员引用），按加入顺序。
+    items: Vec<String>,
+    /// 范围选择的锚点：上一次单选或加选的对象。
+    anchor: Option<String>,
+}
+
+impl Selection
+{
+    /// 当前选中数量。
+    pub fn len(&self) -> usize { self.items.len() }
+
+    /// 是否为空。
+    pub fn is_empty(&self) -> bool { self.items.is_empty() }
+
+    /// 判定某个身份是否被选中。
+    pub fn contains(&self, id: &str) -> bool { self.items.iter().any(|value| value == id) }
+
+    /// 选中身份的只读列表（绘制选择框用）。
+    pub fn ids(&self) -> &[String] { &self.items }
+
+    /// 清空选择与锚点；返回是否发生了变化。
+    pub fn clear(&mut self) -> bool
+    {
+        if self.items.is_empty() && self.anchor.is_none()
+        {
+            return false;
+        }
+        self.items.clear();
+        self.anchor = None;
+        true
+    }
+
+    /// 用一次点击更新选择。
+    ///
+    /// - 点在项目本体或围栏成员上：不按修饰键则单选；`additive`（Ctrl）切换该对象；
+    ///   `range`（Shift）从锚点在同一容器内按顺序扩选到目标。
+    /// - 点在容器标题、组件本体、动作区或背景上：清空选择。
+    pub fn click(&mut self, scene: &HitScene, hit: Option<&Hit>, additive: bool, range: bool) -> bool
+    {
+        let Some(hit) = hit else { return self.clear() };
+        // 只有项目本体与围栏成员参与选择；其余目标（标题、组件、背景、动作区）清空。
+        let target = match (&hit.kind, &hit.region)
+        {
+            (TargetKind::Item, HitRegion::Content) => hit.id.clone(),
+            (_, HitRegion::Member(member)) => member.clone(),
+            _ => return self.clear(),
+        };
+        if range
+            && let Some(anchor) = self.anchor.clone()
+            && let Some(range) = Self::range_within(scene, &anchor, &hit.id, &target)
+        {
+            self.items = range;
+            return true;
+        }
+        if additive
+        {
+            if let Some(index) = self.items.iter().position(|value| value == &target)
+            {
+                self.items.remove(index);
+                if self.anchor.as_deref() == Some(target.as_str())
+                {
+                    self.anchor = self.items.last().cloned();
+                }
+            }
+            else
+            {
+                self.items.push(target.clone());
+                self.anchor = Some(target);
+            }
+            return true;
+        }
+        let changed = self.items.len() != 1 || self.items[0] != target || self.anchor.as_deref() != Some(target.as_str());
+        self.items = vec![target.clone()];
+        self.anchor = Some(target);
+        changed
+    }
+
+    /// 范围选择：锚点与目标必须同属一个容器（同一围栏的成员），按容器内顺序取区间。
+    fn range_within(scene: &HitScene, anchor: &str, _target_id: &str, target: &str) -> Option<Vec<String>>
+    {
+        for entry in scene.entries()
+        {
+            let position = |id: &str| entry.members.iter().position(|(member, _)| member == id);
+            let (Some(from), Some(to)) = (position(anchor), position(target))
+            else
+            {
+                continue;
+            };
+            let (low, high) = if from <= to { (from, to) } else { (to, from) };
+            return Some(entry.members[low..=high].iter().map(|(member, _)| member.clone()).collect());
+        }
+        None
+    }
+}
+
 /// 方向键：只在焦点候选里找，且必须整体在给定方向上。
 ///
 /// 规则（与正式工作区的「当前容器优先」同构，这里是壳级近似）：
@@ -463,6 +565,58 @@ mod tests
     {
         HitEntry::new(id, kind, rect, 0., members.iter().map(|(id, rect)| (id.to_string(), *rect)).collect(), priority, z, Some(clip))
     }
+
+    /// 单选：点项目只选它；点围栏成员选成员本身而不是容器；点标题或背景清空。
+    #[test]
+    fn selection_single_and_clear_paths()
+    {
+        let member = Rect::new(10., 30., 40., 40.);
+        let fence = entry("f", 0., 0., 200., 200., 28., 1000, &[("m1", member), ("m2", Rect::new(60., 30., 40., 40.))]);
+        let item = clipped("item", Rect::new(300., 0., 60., 60.), Rect::new(300., 0., 60., 60.), TargetKind::Item, 70, 1, &[]);
+        let scene = HitScene::new(vec![fence, item], None);
+        let mut selection = Selection::default();
+        let hit_member = scene.hit(20., 40.).expect("命中成员");
+        assert_eq!(hit_member.region, HitRegion::Member("m1".into()));
+        assert!(selection.click(&scene, Some(&hit_member), false, false));
+        assert!(selection.contains("m1"), "选中成员本身");
+        assert!(!selection.contains("f"), "不把容器当选择对象");
+        // 再点同一成员：单选不变，返回未变化。
+        assert!(!selection.click(&scene, Some(&hit_member), false, false));
+        // 点容器标题：清空。
+        selection.click(&scene, scene.hit(5., 5.).as_ref(), false, false);
+        assert!(selection.is_empty(), "标题轨道清空选择");
+        // 点项目本体：选中项目。
+        selection.click(&scene, scene.hit(320., 20.).as_ref(), false, false);
+        assert!(selection.contains("item"));
+        // 点背景：清空。
+        selection.click(&scene, scene.hit(220., 300.).as_ref(), false, false);
+        assert!(selection.is_empty());
+    }
+
+    /// Ctrl 切换加选；Shift 在同一围栏内从锚点扩选。
+    #[test]
+    fn selection_additive_and_range()
+    {
+        let m1 = Rect::new(10., 30., 40., 40.);
+        let m2 = Rect::new(60., 30., 40., 40.);
+        let m3 = Rect::new(110., 30., 40., 40.);
+        let fence = entry("f", 0., 0., 200., 200., 28., 1000, &[("m1", m1), ("m2", m2), ("m3", m3)]);
+        let scene = HitScene::new(vec![fence], None);
+        let mut selection = Selection::default();
+        let at = |x: f32| scene.hit(x, 40.).expect("命中成员");
+        selection.click(&scene, Some(&at(20.)), false, false);
+        assert_eq!(selection.ids(), ["m1"]);
+        // Ctrl 加选 m2。
+        selection.click(&scene, Some(&at(70.)), true, false);
+        assert_eq!(selection.ids(), ["m1", "m2"]);
+        // Ctrl 再点 m1：取消。
+        selection.click(&scene, Some(&at(20.)), true, false);
+        assert_eq!(selection.ids(), ["m2"]);
+        // Shift 从锚点 m2 扩到 m3。
+        selection.click(&scene, Some(&at(120.)), false, true);
+        assert_eq!(selection.ids(), ["m2", "m3"], "同容器内按顺序扩选");
+    }
+
 
     /// F1：条目顺序就是绘制顺序，命中按逆序查找——画在上面的先被点到。
     #[test]
