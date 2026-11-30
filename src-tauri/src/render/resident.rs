@@ -10,6 +10,7 @@
 //! 尚未接入：浮岛与原生通知仍由 Tauri 窗口承载。
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::contracts::settings::ApplicationPreferences;
@@ -204,6 +205,37 @@ fn resident_limit() -> Option<Duration>
         .map(Duration::from_millis)
 }
 
+/// 请求桌面层重新合成：逐屏隐藏宿主窗口、保持一小会儿、再恢复并提回同级最上层。
+///
+/// 桌面图层的合成不跟随跨进程修改的桌面项目可见性。真机实测（2026-11-30）：隐藏
+/// `SHELLDLL_DefView` 后 `IsWindowVisible` 已是 `false`，屏幕上却继续显示隐藏前那一帧图标，
+/// 只有按 Win+D 由 shell 整层重排才更新；而让宿主窗口的可见性真正变化一次会让 Explorer 立即重建
+/// 这一层（隐藏宿主同帧变壁纸、恢复同帧回到围栏）。因此每次改完桌面项目可见性后都抖动一次。
+///
+/// 隐藏必须保持住：立即「隐藏→恢复」会被合并成一次无净变化，桌面层不重建（实测保持 40 ms 无效，
+/// 80 ms 起生效）。这里取 150 ms 留余量，代价是接管首帧后约 0.15 秒的空白桌面，只在接管提交与
+/// 事件驱动的再隐藏时发生，不是轮询。
+fn recompose_desktop_layer(screens: &[Screen])
+{
+    // 抖动期间的隐藏时长：低于实测阈值会被合并掉。
+    const HOLD: Duration = Duration::from_millis(150);
+    for screen in screens
+    {
+        unsafe {
+            let _ = ShowWindow(screen.hwnd, SW_HIDE);
+        }
+    }
+    thread::sleep(HOLD);
+    for screen in screens
+    {
+        unsafe {
+            let _ = ShowWindow(screen.hwnd, SW_SHOWNOACTIVATE);
+            // 重新显示会改变同级次序：按层级约束把宿主提回同级最上层，避免桌面层又盖住合成表面。
+            let _ = SetWindowPos(screen.hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+}
+
 /// 原生接管守卫：guardian 已握手；隐藏 Explorer 桌面项目后由 Drop 恢复。
 struct NativeTakeover
 {
@@ -238,21 +270,23 @@ impl NativeTakeover
     }
 
     /// 事件驱动的再确认：Explorer 在某些 Shell 变化后会重新显示桌面图标，
-    /// 这里只在「确实又可见」时才再压一次；不是定时轮询。
-    fn reassert_hidden(&mut self)
+    /// 这里只在「确实又可见」时才再压一次；不是定时轮询。返回是否真的又压了一次。
+    fn reassert_hidden(&mut self) -> bool
     {
         if !self.hidden || !desktop_items_visible(self.shell.def_view)
         {
-            return;
+            return false;
         }
         let called = set_desktop_items_visible(self.shell.def_view, false);
         if called && !desktop_items_visible(self.shell.def_view)
         {
             crate::log_info!("原生接管：桌面图标重新出现，已按 Shell 事件再隐藏");
+            true
         }
         else
         {
             crate::log_warn!("原生接管：桌面图标重新出现且再次隐藏失败");
+            false
         }
     }
 
@@ -949,6 +983,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         }
     }
     takeover_guard.commit()?;
+    // 隐藏桌面项目不会让桌面层自己重画：抖动一次宿主可见性，屏幕立刻按隐藏后的状态显示。
+    recompose_desktop_layer(&screens);
     let start = Instant::now();
     let limit = resident_limit();
     let mut last_clock = Instant::now();
@@ -1440,8 +1476,11 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         {
             reload_scene(&mut shared, &mut screens, layout_fingerprint().ok());
             // 事件驱动再压一次桌面层：Explorer 会在某些 Shell 变化后把图标重新显示出来，
-            // 按事件确认（不是定时轮询），只在真的又可见时才动手。
-            takeover_guard.reassert_hidden();
+            // 按事件确认（不是定时轮询），只在真的又可见时才动手；再隐藏同样要请求重新合成。
+            if takeover_guard.reassert_hidden()
+            {
+                recompose_desktop_layer(&screens);
+            }
         }
         if push_reload || push_repaint
         {
