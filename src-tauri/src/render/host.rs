@@ -309,8 +309,13 @@ impl SurfaceHost
             });
             return finished(Err(error.into()), restore);
         }
-        // 交换：刚提交的成为前台，旧前台转为下一帧的备用表面。
+        // 交换：刚提交的成为前台，旧前台转为下一帧的备用表面；首帧后补建第二张，此后不再新建。
         self.back = self.current.replace(back);
+        if self.back.is_none()
+        {
+            let spare = stage("CreateSurface", unsafe { devices.composition.CreateSurface(size.0, size.1, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED) })?;
+            self.back = Some(spare);
+        }
         self.geometry = geometry;
         Ok(outcome)
     }
