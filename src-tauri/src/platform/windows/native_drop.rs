@@ -54,17 +54,26 @@ pub(crate) fn install(hwnd: HWND, app: tauri::AppHandle, scene: DropSceneHandle)
     {
         match phase
         {
-            DropPhase::Enter(data, _keys, point, _effect) =>
+            DropPhase::Enter(data, keys, point, allowed) =>
             {
+                crate::log_info!("原生投放诊断：Enter 来源允许效果={}，修饰键={}", allowed.0, keys.0);
                 if filesystem_drop_items(data).is_none_or(|items| items.is_empty())
                 {
                     return Ok(DROPEFFECT_NONE);
                 }
                 hover(&scene, point)
             }
-            DropPhase::Over(_keys, point, _effect) => hover(&scene, point),
+            DropPhase::Over(keys, point, allowed) =>
+            {
+                crate::log_info!("原生投放诊断：Over 来源允许效果={}，修饰键={}", allowed.0, keys.0);
+                hover(&scene, point)
+            }
             DropPhase::Leave => Ok(DROPEFFECT_NONE),
-            DropPhase::Drop(data, keys, point, effect) => drop_files(&port, &app, &scene, data, keys, point, effect),
+            DropPhase::Drop(data, keys, point, effect) =>
+            {
+                crate::log_info!("原生投放诊断：Drop 建议效果={}，修饰键={}", effect.0, keys.0);
+                drop_files(&port, &app, &scene, data, keys, point, effect)
+            }
         }
     });
     let target = create_drop_target(Some(hwnd), handler);
