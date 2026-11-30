@@ -170,6 +170,20 @@ mod tests
         assert_eq!(region_at(&regions, 500.0, 500.0).map(|found| found.id.as_str()), None, "区域外没有目标");
     }
 
+    /// 悬停效果：落在围栏/组件上是复制，落在背景或未归类项目上不可投放。
+    #[test]
+    fn hover_effect_follows_regions()
+    {
+        let scene: DropSceneHandle = Arc::new(Mutex::new(DropScene { monitor_id: "m".into(), work_x: 0, work_y: 0, scale: 1.0, regions: vec![region("background", "workspace-background", 0.0, 0.0, 1), region("fence", "fence", 100.0, 100.0, 50), region("item", "desktop-item", 300.0, 100.0, 70)] }));
+        // 围栏内：可投放。
+        assert_eq!(hover(&scene, &POINTL { x: 150, y: 150 }).unwrap(), DROPEFFECT_COPY);
+        // 未归类项目与背景：不可投放。
+        assert_eq!(hover(&scene, &POINTL { x: 350, y: 150 }).unwrap(), DROPEFFECT_NONE);
+        assert_eq!(hover(&scene, &POINTL { x: 20, y: 20 }).unwrap(), DROPEFFECT_NONE);
+        // 区域外：不可投放。
+        assert_eq!(hover(&scene, &POINTL { x: 5000, y: 5000 }).unwrap(), DROPEFFECT_NONE);
+    }
+
     /// 缩放与工作区原点都参与 DIP 换算。
     #[test]
     fn dip_conversion_uses_work_origin_and_scale()
