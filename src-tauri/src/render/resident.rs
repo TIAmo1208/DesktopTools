@@ -76,6 +76,8 @@ struct Screen
     hovered_control: Option<(String, String)>,
     pressed_control: Option<(String, String)>,
     scroll_drag: Option<(String, f32)>,
+    /// 框选进行中：(起点, 当前点, 起点容器)；起点容器为 `None` 表示桌面。
+    marquee: Option<((f32, f32), (f32, f32), Option<String>)>,
     host: SurfaceHost,
     paints: u64,
     dirty: bool,
@@ -530,6 +532,15 @@ fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, dev
             list.push(command.clone());
         }
     }
+    // 框选矩形：叠在场景之上，随拖动更新。
+    if let Some(((sx, sy), (cx, cy), _)) = screen.marquee
+        && ((cx - sx).abs() >= 4.0 || (cy - sy).abs() >= 4.0)
+    {
+        let accent = super::input::focus_border_color(&shared.p.desktop_appearance.accent_color);
+        let rect = super::draw::Rect::new(sx.min(cx), sy.min(cy), (cx - sx).abs(), (cy - sy).abs());
+        list.push(super::draw::DrawCommand::FillRoundRect { rect, radius: 2., color: accent.with_alpha(0.12) });
+        list.push(super::draw::DrawCommand::StrokeRoundRect { rect, radius: 2., width: 1., color: accent });
+    }
     // 增量：与上一帧比差异包围盒；完全相同时不重绘，变化只画脏区。
     let (changed, region) = match screen.last.as_ref()
     {
@@ -748,6 +759,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             hovered_control: None,
             pressed_control: None,
             scroll_drag: None,
+            marquee: None,
             host,
             paints: 0,
             dirty: true,
@@ -896,6 +908,15 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         }
                         HoverAction::Keep => {}
                     }
+                    // 框选：按住左键拖动超过 4 DIP 才显示选区。
+                    if let Some((start, current, container)) = screen.marquee.clone()
+                    {
+                        if (x - start.0).abs() >= 4.0 || (y - start.1).abs() >= 4.0
+                        {
+                            screen.marquee = Some((start, (x, y), container));
+                            screen.dirty = true;
+                        }
+                    }
                     // 控件悬停（滚动条、天气翻页）：只改内容态，不动几何。
                     if screen.scroll_drag.is_none()
                     {
@@ -985,6 +1006,14 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     {
                         screen.dirty = true;
                     }
+                    // 空白处按下：准备框选；真正生效要等拖动超过阈值。
+                    screen.marquee = match hit.as_ref()
+                    {
+                        None => Some(((x, y), (x, y), None)),
+                        Some(hit) if hit.kind == TargetKind::Background => Some(((x, y), (x, y), None)),
+                        Some(hit) if hit.kind == TargetKind::Fence && hit.region == HitRegion::Content => Some(((x, y), (x, y), Some(hit.id.clone()))),
+                        _ => None,
+                    };
                     if screen.focus.apply(FocusAction::Click, &screen.hits, hit.as_ref()).is_some()
                     {
                         shared.focus_changes += 1;
@@ -1032,6 +1061,16 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 WM_LBUTTONUP =>
                 {
                     let screen = &mut screens[index];
+                    // 框选收尾：按起点容器把选区内的对象加入选择集合。
+                    if let Some(((sx, sy), (cx, cy), container)) = screen.marquee.take()
+                        && ((cx - sx).abs() >= 4.0 || (cy - sy).abs() >= 4.0)
+                    {
+                        let rect = crate::render::draw::Rect::new(sx.min(cx), sy.min(cy), (cx - sx).abs(), (cy - sy).abs());
+                        if screen.selection.select_in_rect(&screen.hits, rect, container.as_deref())
+                        {
+                            screen.dirty = true;
+                        }
+                    }
                     // 天气翻页与滚动条：按下与松开在同一控件才生效（翻页），滚动条按下即开始拖动。
                     if let (Some(content), Some((pressed_instance, pressed_control))) = (shared.content.as_ref(), screen.pressed_control.clone())
                     {

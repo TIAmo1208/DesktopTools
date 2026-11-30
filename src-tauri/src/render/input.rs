@@ -447,6 +447,42 @@ impl Selection
         changed
     }
 
+    /// 框选：按起点容器限定。`container` 给出围栏 id 时只选该围栏的成员；
+    /// 传 `None` 表示从桌面空白起框，只选未归类项目。返回是否发生变化。
+    pub fn select_in_rect(&mut self, scene: &HitScene, rect: Rect, container: Option<&str>) -> bool
+    {
+        let mut picked: Vec<String> = Vec::new();
+        for entry in scene.entries()
+        {
+            match container
+            {
+                Some(fence_id) if entry.kind == TargetKind::Fence && entry.id == fence_id =>
+                {
+                    for (member, member_rect) in entry.members.iter()
+                    {
+                        if intersects(*member_rect, rect)
+                        {
+                            picked.push(member.clone());
+                        }
+                    }
+                }
+                Some(_) => {}
+                None if entry.kind == TargetKind::Item =>
+                {
+                    if intersects(entry.rect, rect)
+                    {
+                        picked.push(entry.id.clone());
+                    }
+                }
+                None => {}
+            }
+        }
+        let changed = picked != self.items;
+        self.anchor = picked.first().cloned();
+        self.items = picked;
+        changed
+    }
+
     /// 范围选择：锚点与目标必须同属一个容器（同一围栏的成员），按容器内顺序取区间。
     fn range_within(scene: &HitScene, anchor: &str, _target_id: &str, target: &str) -> Option<Vec<String>>
     {
@@ -463,6 +499,12 @@ impl Selection
         }
         None
     }
+}
+
+/// 两个矩形是否相交（含边界接触不算，避免框选擦边选中）。
+fn intersects(a: Rect, b: Rect) -> bool
+{
+    a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
 }
 
 /// 方向键：只在焦点候选里找，且必须整体在给定方向上。
@@ -591,6 +633,32 @@ mod tests
         // 点背景：清空。
         selection.click(&scene, scene.hit(220., 300.).as_ref(), false, false);
         assert!(selection.is_empty());
+    }
+
+    /// 框选按起点容器限定：围栏内只选该围栏成员，桌面只选未归类项目。
+    #[test]
+    fn marquee_selection_is_scoped_to_start_container()
+    {
+        let m1 = Rect::new(10., 30., 40., 40.);
+        let m2 = Rect::new(60., 30., 40., 40.);
+        let m3 = Rect::new(110., 30., 40., 40.);
+        let fence = entry("f", 0., 0., 200., 200., 28., 1000, &[("m1", m1), ("m2", m2), ("m3", m3)]);
+        let item = clipped("item", Rect::new(300., 0., 60., 60.), Rect::new(300., 0., 60., 60.), TargetKind::Item, 70, 1, &[]);
+        let scene = HitScene::new(vec![fence, item], None);
+        let mut selection = Selection::default();
+        // 围栏内框住 m1/m2。
+        assert!(selection.select_in_rect(&scene, Rect::new(0., 20., 100., 60.), Some("f")));
+        assert_eq!(selection.ids(), ["m1", "m2"]);
+        assert_eq!(selection.anchor.as_deref(), Some("m1"), "锚点取第一个选中项");
+        // 桌面框住项目。
+        assert!(selection.select_in_rect(&scene, Rect::new(280., -10., 120., 100.), None));
+        assert_eq!(selection.ids(), ["item"]);
+        // 空框：清空选择。
+        assert!(selection.select_in_rect(&scene, Rect::new(900., 900., 10., 10.), None));
+        assert!(selection.is_empty());
+        // 结果相同：报告未变化。
+        selection.select_in_rect(&scene, Rect::new(280., -10., 120., 100.), None);
+        assert!(!selection.select_in_rect(&scene, Rect::new(280., -10., 120., 100.), None));
     }
 
     /// Ctrl 切换加选；Shift 在同一围栏内从锚点扩选。
