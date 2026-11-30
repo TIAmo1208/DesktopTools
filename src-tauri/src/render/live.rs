@@ -316,8 +316,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
             frame.push(DrawCommand::FillRoundRect { rect, radius: 3., color: Color(0x14252eff) });
             frame.push(DrawCommand::Caption { rect: Rect::new(rect.x + 8., rect.y + 6., (rect.width - 16.).max(0.), 26.), text: "点击此处开始（或按 F8）· 点击窗口获得焦点 · 300 秒超时".into(), size: 16., weight: 600, color: Color(0xffffffff), align: super::draw::TextAlign::Start });
         }
-        let (surface, _) = SurfaceHost::prepare(geometry, &mut painter, &devices, &frame).map_err(Error::from)?;
-        host.publish(geometry, surface, &devices)
+        host.submit(geometry, &mut painter, &devices, &frame).map(|_| ()).map_err(Error::from)
     };
     paint(None, probe)?;
     let _ = unsafe { SetTimer(Some(hwnd), TIMER_LEAVE, 200, None) }; // 离开检测轮询。

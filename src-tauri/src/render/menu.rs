@@ -666,8 +666,7 @@ impl MenuWindow
         let list = runtime.state.draw(&runtime.style, &runtime.colors);
         let painter = unsafe { &mut *runtime.painter };
         let devices = unsafe { &mut *runtime.devices };
-        let (surface, _) = SurfaceHost::prepare(runtime.geometry, painter, devices, &list)?;
-        runtime.host.publish(runtime.geometry, surface, devices)?;
+        runtime.host.submit(runtime.geometry, painter, devices, &list)?;
         Ok(())
     }
 
@@ -901,9 +900,8 @@ fn repaint_runtime(runtime: &mut MenuRuntime)
     let list = runtime.state.draw(&runtime.style, &runtime.colors);
     let painter = unsafe { &mut *runtime.painter };
     let devices = unsafe { &mut *runtime.devices };
-    if let Ok((surface, _)) = SurfaceHost::prepare(runtime.geometry, painter, devices, &list)
+    if let Ok(_) = runtime.host.submit(runtime.geometry, painter, devices, &list)
     {
-        let _ = runtime.host.publish(runtime.geometry, surface, devices);
     }
 }
 

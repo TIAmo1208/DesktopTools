@@ -260,7 +260,12 @@ pub struct SurfaceHost
     geometry: HostGeometry,
     _target: IDCompositionTarget,
     visual: IDCompositionVisual,
+    /// 当前发布在视觉树上的表面（上一帧成功提交的结果）。
     current: Option<IDCompositionSurface>,
+    /// 备用绘制表面：下一帧画它，成功后与 `current` 交换，避免每帧新建整屏表面。
+    back: Option<IDCompositionSurface>,
+    /// 缓存表面的尺寸（物理像素）；DPI/尺寸变化时丢弃重画。
+    surface_size: Option<(u32, u32)>,
 }
 
 impl SurfaceHost
@@ -271,26 +276,30 @@ impl SurfaceHost
         let visual = stage("CreateVisual", unsafe { device.CreateVisual() })?;
         let target = stage("CreateTargetForHwnd", unsafe { device.CreateTargetForHwnd(hwnd, true) })?;
         stage("SetRoot", unsafe { target.SetRoot(&visual) })?;
-        Ok(Self { hwnd, geometry, _target: target, visual, current: None })
+        Ok(Self { hwnd, geometry, _target: target, visual, current: None, back: None, surface_size: None })
     }
 
-    /// EndDraw 会把更新排进设备的下一次提交。只写未发布表面，避免另一窗口 Commit 时夹带失败帧。
-    pub(super) fn prepare(geometry: HostGeometry, painter: &mut Painter, devices: &Devices, list: &DrawList) -> FrameResult<(IDCompositionSurface, PaintOutcome)>
+    /// 单帧提交 seam：画到备用表面 → 成功后 `SetContent` + `Commit` 并交换前后台 → 失败保留上一帧。
+    /// 调用方只给绘制列表，不再接触原始合成表面；失败帧一律不提交（硬规则）。
+    pub(super) fn submit(&mut self, geometry: HostGeometry, painter: &mut Painter, devices: &Devices, list: &DrawList) -> FrameResult<PaintOutcome>
     {
         let bounds = surface_bounds(geometry).map_err(FrameFailure::Content)?;
         validate_list(list).map_err(FrameFailure::Content)?;
-        let surface = stage("CreateSurface", unsafe { devices.composition.CreateSurface(bounds.width() as u32, bounds.height() as u32, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED) })?;
-        let outcome = paint_update(&surface, bounds, bounds, geometry.dpi, painter, devices, list)?;
-        Ok((surface, outcome))
-    }
-
-    /// 只发布已完整绘制的候选表面；提交失败则回滚并由诊断入口终止设备使用。
-    pub(super) fn publish(&mut self, geometry: HostGeometry, surface: IDCompositionSurface, devices: &Devices) -> Result<()>
-    {
-        stage("SetContent", unsafe { self.visual.SetContent(&surface) })?;
+        let size = (bounds.width() as u32, bounds.height() as u32);
+        // 尺寸变化或首次提交才建表面：之后前后台各一张，反复复用。
+        if self.surface_size != Some(size)
+        {
+            let surface = stage("CreateSurface", unsafe { devices.composition.CreateSurface(size.0, size.1, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED) })?;
+            self.back = Some(surface);
+            self.current = None;
+            self.surface_size = Some(size);
+        }
+        let back = self.back.clone().ok_or_else(|| FrameFailure::Content(Error::new(E_FAIL, "备用表面缺失")))?;
+        let outcome = paint_update(&back, bounds, bounds, geometry.dpi, painter, devices, list)?;
+        // 只发布完整绘制过的候选表面；提交失败回滚视觉内容，保留上一帧。
+        stage("SetContent", unsafe { self.visual.SetContent(&back) })?;
         if let Err(error) = stage("Commit", unsafe { devices.composition.Commit() })
         {
-            // 移除未提交的替换，不让下一次设备提交发布它。
             let restore = stage("恢复旧 SetContent", unsafe {
                 match self.current.as_ref()
                 {
@@ -298,11 +307,12 @@ impl SurfaceHost
                     None => self.visual.SetContent(None),
                 }
             });
-            return finished(Err(error.into()), restore).map_err(Error::from);
+            return finished(Err(error.into()), restore);
         }
+        // 交换：刚提交的成为前台，旧前台转为下一帧的备用表面。
+        self.back = self.current.replace(back);
         self.geometry = geometry;
-        self.current = Some(surface);
-        Ok(())
+        Ok(outcome)
     }
 }
 
@@ -528,8 +538,7 @@ pub(crate) fn run_protected_desktop() -> std::result::Result<(), String>
         shell.attach_hidden(hwnd, monitor)?;
         let mut host = SurfaceHost::attach(hwnd, geometry, &devices.composition).map_err(|e| e.to_string())?;
         let list = super::workspace_scene::draw_snapshot(&scene, &settings, &monitor.id, geometry);
-        let (surface, _) = SurfaceHost::prepare(geometry, &mut painter, &devices, &list).map_err(|e| Error::from(e).to_string())?;
-        host.publish(geometry, surface, &devices).map_err(|e| e.to_string())?;
+        host.submit(geometry, &mut painter, &devices, &list).map_err(|e| Error::from(e).to_string())?;
         crate::log_info!("原生宿主：已附着未显示，显示器={}，HWND={:?}，Explorer父窗=0x{:X}，布局修订={}，指令数={}", monitor.id, hwnd, shell.explorer_host, scene.revision, list.len());
         hosts.push(host);
     }
@@ -602,8 +611,7 @@ pub(super) fn run_scene(hold: Duration, scene: impl Fn(HostGeometry, &crate::con
         }
         let list = scene(geometry, &monitors[index], index, &family);
         let paint_started = Instant::now();
-        let (surface, outcome) = SurfaceHost::prepare(geometry, &mut painter, &devices, &list)?;
-        host.publish(geometry, surface, &devices)?;
+        let outcome = host.submit(geometry, &mut painter, &devices, &list)?;
         let paint_ms = paint_started.elapsed().as_secs_f64() * 1000.0;
         let (width, height) = geometry.surface_size();
         reports.push(HostReport { monitor: monitor.name.clone(), device: crate::platform::windows::monitor_stable_id(&monitor.id), primary: monitor.primary, work_area: format!("{}x{}+{}+{}", work_area.width(), work_area.height(), work_area.left, work_area.top), surface: format!("{width}x{height}"), dpi: monitor.dpi, scale: monitor.scale_factor, create_ms, paint_ms, surface_path: "BeginDraw(IDXGISurface)+CreateBitmapFromDxgiSurface".to_string(), first_offset: format!("({},{})", outcome.offset.x, outcome.offset.y), first_full_update: outcome.full });
@@ -686,17 +694,15 @@ fn repaint_scene(
             }
         };
         let list = scene(geometry, &monitors[index], index, family);
-        if let Some((surface, _)) = dpi_candidate(SurfaceHost::prepare(geometry, painter, devices, &list))?
-        {
-            host.publish(geometry, surface, devices)?;
-        }
+        // 内容错误保留旧表面，致命错误向上传递。
+        let _ = dpi_candidate(host.submit(geometry, painter, devices, &list))?;
     }
     Ok(())
 }
 
 /// 逐帧诊断：按 `steps` 次重建并发布表面，每次由 `frame` 给出该帧绘制列表。
 ///
-/// 与 [`run_scene`] 共用设备、宿主、DPI 处理与收尾；区别只是每帧重新 `prepare + publish`，
+/// 与 [`run_scene`] 共用设备、宿主、DPI 处理与收尾；区别只是每帧重新 `submit`，
 /// 让调用方（命中和焦点的诊断）能在同一块真实表面上演示状态变化。
 pub(super) fn run_scene_steps(mut frame: impl FnMut(usize, HostGeometry, &crate::contracts::DesktopHostMonitor, usize, &str) -> DrawList, steps: usize, step_hold: Duration) -> Result<DemoReport>
 {
@@ -737,8 +743,7 @@ pub(super) fn run_scene_steps(mut frame: impl FnMut(usize, HostGeometry, &crate:
         }
         let list = frame(0, geometry, &monitors[index], index, &family);
         let paint_started = Instant::now();
-        let (surface, outcome) = SurfaceHost::prepare(geometry, &mut painter, &devices, &list)?;
-        host.publish(geometry, surface, &devices)?;
+        let outcome = host.submit(geometry, &mut painter, &devices, &list)?;
         let paint_ms = paint_started.elapsed().as_secs_f64() * 1000.0;
         let (width, height) = geometry.surface_size();
         reports.push(HostReport { monitor: monitor.name.clone(), device: crate::platform::windows::monitor_stable_id(&monitor.id), primary: monitor.primary, work_area: format!("{}x{}+{}+{}", work_area.width(), work_area.height(), work_area.left, work_area.top), surface: format!("{width}x{height}"), dpi: monitor.dpi, scale: monitor.scale_factor, create_ms, paint_ms, surface_path: "BeginDraw(IDXGISurface)+CreateBitmapFromDxgiSurface".to_string(), first_offset: format!("({},{})", outcome.offset.x, outcome.offset.y), first_full_update: outcome.full });
@@ -771,8 +776,7 @@ pub(super) fn run_scene_steps(mut frame: impl FnMut(usize, HostGeometry, &crate:
         {
             let geometry = host_geometry(host.hwnd)?;
             let list = frame(step, geometry, &monitors[index], index, &family);
-            let (surface, _) = SurfaceHost::prepare(geometry, &mut painter, &devices, &list)?;
-            host.publish(geometry, surface, &devices)?;
+            host.submit(geometry, &mut painter, &devices, &list)?;
         }
     }
 

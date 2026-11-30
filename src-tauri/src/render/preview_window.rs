@@ -263,8 +263,7 @@ impl PreviewWindow
         let geometry = HostGeometry::for_work_area(PixelRect::from_xywh(x_px, y_px, width_px, height_px), dpi);
         let mut host = SurfaceHost::attach(hwnd, geometry, &devices.composition)?;
         let list = draw_card(&card, palette, painter);
-        let (surface, _) = SurfaceHost::prepare(geometry, painter, devices, &list)?;
-        host.publish(geometry, surface, devices)?;
+        host.submit(geometry, painter, devices, &list)?;
         let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
         Ok(Self { hwnd, host, geometry })
     }

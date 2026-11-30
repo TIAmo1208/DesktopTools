@@ -796,8 +796,7 @@ impl IslandWindow
         let painter = unsafe { &mut *runtime.painter };
         let devices = unsafe { &mut *runtime.devices };
         let host_geometry = HostGeometry::for_work_area(PixelRect::new(x, y, x + width, y + height), runtime.dpi);
-        let (surface, _) = SurfaceHost::prepare(host_geometry, painter, devices, &list)?;
-        runtime.host.publish(host_geometry, surface, devices)?;
+        runtime.host.submit(host_geometry, painter, devices, &list)?;
         ISLAND_PUBLISHED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
