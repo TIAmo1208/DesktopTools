@@ -315,6 +315,29 @@ fn open_reference(hit: &Hit) -> Option<&str>
     }
 }
 
+/// 围栏标题带高度（与绘制同源）：`titleMode=hover` 的围栏 header 为 0，点击顶部这条带仍算标题。
+const FENCE_HEADER_BAND: f32 = 28.;
+
+/// 围栏标题带上的单击：切换折叠/展开。命中给出标题区，或 `hover` 标题围栏的顶部 28 DIP 都算。
+fn is_fence_header_click<'a>(scene: &HitScene, hit: Option<&'a Hit>, y: f32) -> Option<&'a str>
+{
+    let hit = hit?;
+    if hit.kind != TargetKind::Fence
+    {
+        return None;
+    }
+    match hit.region
+    {
+        HitRegion::Header => Some(hit.id.as_str()),
+        HitRegion::Content =>
+        {
+            let entry = scene.entries().into_iter().nth(hit.entry)?;
+            (y <= entry.rect.y + FENCE_HEADER_BAND).then_some(hit.id.as_str())
+        }
+        _ => None,
+    }
+}
+
 /// 焦点对象在新场景里是否还存在（组件、围栏、未归类项目、门户任一）。
 fn focus_survives(scene: &WorkspaceSnapshot, id: &str) -> bool
 {
@@ -411,6 +434,29 @@ fn reload_scene(shared: &mut Shared, screens: &mut [Screen], fingerprint: Option
     }
     shared.fingerprint = fingerprint;
     shared.reloads += 1;
+}
+
+impl Shared
+{
+    /// 切换围栏折叠：走 `WorkspaceState` 的同一布局事务（会持久化并广播快照事件）。
+    /// 诊断入口没有应用上下文时只记日志、不改任何状态。
+    fn toggle_fence_collapsed(&self, fence_id: &str)
+    {
+        let Some(app) = self.app.as_ref()
+        else
+        {
+            crate::log_warn!("原生常驻：诊断入口没有应用上下文，忽略围栏折叠");
+            return;
+        };
+        let collapsed = self.s.fences.iter().find(|fence| fence.id == fence_id).map(|fence| fence.collapsed).unwrap_or(false);
+        use tauri::Manager;
+        let state = app.state::<crate::workspace::WorkspaceState>();
+        match state.apply_on_monitor(None, crate::contracts::WorkspaceCommand::SetFenceCollapsed { fence_id: fence_id.to_string(), collapsed: !collapsed })
+        {
+            Ok(_) => crate::log_info!("原生常驻：围栏折叠已切换，围栏={fence_id}，折叠={}", u8::from(!collapsed)),
+            Err(error) => crate::log_warn!("原生常驻：切换围栏折叠失败，围栏={fence_id}，原因={}", error.message),
+        }
+    }
 }
 
 /// 一帧：场景 + 焦点边框 + 该屏菜单；`thumbs` 给桌面项目真实图标，缺图时由绘制回退占位。
@@ -642,7 +688,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             selection: Selection::default(),
             hits: empty_hits,
             hovered: None,
-            work_dip: super::draw::Rect::new(0., 0., desktop.dip_size().0, desktop.dip_size().1),
+            work_dip: crate::render::draw::Rect::new(0., 0., desktop.dip_size().0, desktop.dip_size().1),
             work_offset: (work.left, work.top),
             hovered_control: None,
             pressed_control: None,
@@ -870,6 +916,14 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     // Ctrl 切换加选、Shift 在容器内扩选；两者都不按则单选。
                     let additive = unsafe { GetKeyState(0x11) } < 0;
                     let range = unsafe { GetKeyState(0x10) } < 0;
+                    // 围栏标题单击：走与页面同一条布局事务切换折叠，事件会触发场景重建。
+                    if !additive
+                        && !range
+                        && let Some(fence_id) = is_fence_header_click(&screen.hits, hit.as_ref(), y)
+                    {
+                        shared.toggle_fence_collapsed(fence_id);
+                        continue;
+                    }
                     if screen.selection.click(&screen.hits, hit.as_ref(), additive, range)
                     {
                         screen.dirty = true;
@@ -993,7 +1047,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     if let Some(hit) = screen.hits.hit(x, y)
                         && let Some(reference) = open_reference(&hit).map(str::to_string)
                     {
-                        let anchor = super::draw::Rect::new(x, y, 120., 40.);
+                        let anchor = crate::render::draw::Rect::new(x, y, 120., 40.);
                         shared.menu = MenuState::open(menu_entries(), anchor, &MenuStyle::default(), screen.work_dip).ok();
                         shared.menu_screen = Some(index);
                         shared.menu_reference = Some(reference);
@@ -1281,6 +1335,23 @@ mod tests
         let dpi = DpiScale::new(144);
         let (x, y) = client_dip((300isize) | (200isize << 16), dpi);
         assert!((x - 200.0).abs() < 0.001 && (y - 133.33333).abs() < 0.001, "按 DPI 缩放：{x},{y}");
+    }
+
+    /// 围栏标题带才切换折叠：标题区直接算；`hover` 标题围栏（header 为 0）的顶部 28 DIP 也算；
+    /// 成员、组件、背景以及内容区更深的位置都不算。
+    #[test]
+    fn fence_header_band_is_the_only_collapse_click()
+    {
+        let fence = crate::render::input::HitEntry::new("f", TargetKind::Fence, crate::render::draw::Rect::new(0., 100., 200., 200.), 0., Vec::new(), 50, 1000, None);
+        let item = crate::render::input::HitEntry::new("c", TargetKind::Component, crate::render::draw::Rect::new(300., 0., 100., 100.), 0., Vec::new(), 60, 1000, None);
+        let scene = HitScene::new(vec![fence, item], None);
+        let hit = |kind, region, entry| Hit { id: "f".into(), kind, region, entry };
+        assert_eq!(is_fence_header_click(&scene, Some(&hit(TargetKind::Fence, HitRegion::Header, 0)), 120.), Some("f"));
+        assert_eq!(is_fence_header_click(&scene, Some(&hit(TargetKind::Fence, HitRegion::Content, 0)), 110.), Some("f"), "顶部 28 DIP 视为标题带");
+        assert_eq!(is_fence_header_click(&scene, Some(&hit(TargetKind::Fence, HitRegion::Content, 0)), 180.), None, "内容区深处不算");
+        assert_eq!(is_fence_header_click(&scene, Some(&hit(TargetKind::Fence, HitRegion::Member("m".into()), 0)), 105.), None);
+        assert_eq!(is_fence_header_click(&scene, Some(&hit(TargetKind::Component, HitRegion::Content, 1)), 10.), None);
+        assert_eq!(is_fence_header_click(&scene, None, 10.), None);
     }
 
     /// 双击/回车只打开桌面项目本体或围栏成员，标题轨道与内容区不猜目标。
