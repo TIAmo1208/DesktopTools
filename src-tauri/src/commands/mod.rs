@@ -251,6 +251,25 @@ pub(crate) fn execute_create_weather_tile(app: &tauri::AppHandle, binding: Optio
     Ok(instance_id)
 }
 
+/// 选择目录并创建文件夹门户：注册表菜单、原生自绘菜单与设置页共用这一条入口。
+pub(crate) fn create_folder_portal_from_menu(app: &tauri::AppHandle, monitor_id: String) -> Result<(), String>
+{
+    use tauri::Manager;
+    if !app.state::<crate::preferences::SettingsState>().preferences()?.folder_portal_enabled
+    {
+        return Err("文件夹门户已关闭，请在功能格子设置中启用".to_string());
+    }
+    if let Some(path) = folder_portal::create_from_desktop_menu()?
+    {
+        // 本次创建使用的宿主与领域状态，与命令入口同一份。
+        let workspace = app.state::<WorkspaceState>();
+        let items = app.state::<DesktopItemState>();
+        let runtime = host_runtime(app)?;
+        workspace::execute_apply_workspace_command(app, &workspace, &items, &runtime, monitor_id, WorkspaceCommand::CreateFolderPortal { root_path: path, bounds: crate::contracts::WorkspaceRect { left: 24.0, top: 24.0, width: 360.0, height: 280.0 } }).map_err(|error| error.message)?;
+    }
+    Ok(())
+}
+
 /// 执行 Explorer 注册表菜单回传的动作，复用现有布局事务和事件发布。
 pub(crate) fn execute_registered_desktop_menu(app: &tauri::AppHandle, selected: u32) -> Result<(), String>
 {
@@ -279,15 +298,7 @@ pub(crate) fn execute_registered_desktop_menu(app: &tauri::AppHandle, selected: 
     let action = workspace_menu::choose_workspace_menu(&snapshot, monitor, WorkspaceContextMenuTarget::Background, (f64::from(point.x) - f64::from(monitor.work_x)) / monitor.scale_factor, (f64::from(point.y) - f64::from(monitor.work_y)) / monitor.scale_factor, |_, _, _, _| Ok(Some(selected))).map_err(|error| error.message)?; // 只解释已选择的动作，不获取或弹出菜单。
     if selected == 0x7808
     {
-        if !app.state::<crate::preferences::SettingsState>().preferences()?.folder_portal_enabled
-        {
-            return Err("文件夹门户已关闭，请在功能格子设置中启用".to_string());
-        }
-        if let Some(path) = folder_portal::create_from_desktop_menu()?
-        {
-            workspace::execute_apply_workspace_command(app, &workspace, &items, &runtime, monitor.id.clone(), WorkspaceCommand::CreateFolderPortal { root_path: path, bounds: crate::contracts::WorkspaceRect { left: 24.0, top: 24.0, width: 360.0, height: 280.0 } }).map_err(|error| error.message)?;
-        }
-        return Ok(());
+        return create_folder_portal_from_menu(app, monitor.id.clone());
     }
     match action
     {
@@ -308,6 +319,11 @@ pub(crate) fn execute_registered_desktop_menu(app: &tauri::AppHandle, selected: 
         {
             // 空白菜单没有来源与城市绑定，创建出的格子进入未选来源状态。
             execute_create_weather_tile(app, None, monitor.id.clone())?;
+        }
+        workspace_menu::WorkspaceMenuAction::FolderPortal =>
+        {
+            // 注册动词 0x7808 在上面已提前返回；这里兜住其余走同一解释路径的调用方。
+            create_folder_portal_from_menu(app, monitor.id.clone())?;
         }
     }
     crate::log_info!("桌面菜单：注册动词执行完成，命令={selected}，显示器={}", monitor.id);

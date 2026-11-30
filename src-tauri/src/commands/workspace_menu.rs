@@ -48,6 +48,8 @@ pub(crate) enum WorkspaceMenuAction
     Refresh,
     /// 在菜单目标处创建一个未绑定来源与城市的天气格子。
     Weather,
+    /// 选择目录并创建文件夹门户：与注册表菜单、设置页同一个创建入口。
+    FolderPortal,
     /// 提交单次布局事务。
     Layout(WorkspaceCommand),
 }
@@ -179,6 +181,7 @@ pub(crate) fn action_for_choice(plan: &MenuPlan, selected: u32, snapshot: &Works
             }
             DISSOLVE_FENCE => WorkspaceCommand::DissolveFence { fence_id: fence_id.expect("围栏菜单命令包含目标围栏") },
             CREATE_WEATHER_TILE => return Ok(WorkspaceMenuAction::Weather),
+            CREATE_FOLDER_PORTAL => return Ok(WorkspaceMenuAction::FolderPortal),
             CREATE_FENCE | CREATE_FENCE_WITH_ITEMS =>
             {
                 // 当前 CSS 工作区可容纳的新围栏初始边界。
@@ -229,6 +232,7 @@ pub(crate) fn selftest_report() -> serde_json::Value
                 Ok(WorkspaceMenuAction::Layout(_)) => "layout",
                 Ok(WorkspaceMenuAction::Refresh) => "refresh",
                 Ok(WorkspaceMenuAction::Weather) => "weather",
+                Ok(WorkspaceMenuAction::FolderPortal) => "folder-portal",
                 Ok(WorkspaceMenuAction::None) => "none",
                 Err(_) => "rejected",
             };

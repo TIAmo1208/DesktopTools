@@ -560,6 +560,16 @@ impl Shared
                     Err(message) => crate::log_warn!("原生常驻：创建天气格子失败：{message}"),
                 }
             }
+            Ok(crate::commands::workspace_menu::WorkspaceMenuAction::FolderPortal) =>
+            {
+                // 与注册表菜单、设置页同一条入口：系统目录选择器 → 同一布局事务。
+                // 选择器是模态窗口，这里同步调用；期间常驻循环暂停重绘，与系统菜单行为一致。
+                match crate::commands::create_folder_portal_from_menu(app, monitor.id.clone())
+                {
+                    Ok(()) => crate::log_info!("原生常驻：文件夹门户菜单已处理，显示器={}", monitor.id),
+                    Err(message) => crate::log_warn!("原生常驻：创建文件夹门户失败：{message}"),
+                }
+            }
             Ok(crate::commands::workspace_menu::WorkspaceMenuAction::Refresh) =>
             {
                 // 与页面同一条协调路径：重新枚举 Shell 项目后协调工作区。

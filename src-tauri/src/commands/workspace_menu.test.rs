@@ -18,6 +18,21 @@ fn background_menu_offers_weather_creation_next_to_fence_and_folder_portal()
     assert!(matches!(choice, WorkspaceMenuAction::Weather), "添加天气必须由统一创建入口执行，不在这里构造布局命令");
 }
 
+/// 桌面背景菜单的「新建文件夹门户」必须接到同一创建入口，不能解析成空动作。
+#[test]
+fn background_menu_wires_folder_portal_to_the_creation_entry()
+{
+    let monitor = DesktopHostMonitor { id: "A".into(), name: "主屏".into(), primary: true, x: 0, y: 0, width: 1920, height: 1080, work_x: 0, work_y: 0, work_width: 1920, work_height: 1040, scale_factor: 1.0, dpi: 96 };
+    let snapshot = WorkspaceSnapshot::default();
+    let choice = choose_workspace_menu(&snapshot, &monitor, WorkspaceContextMenuTarget::Background, 10.0, 20.0, |_, _, _, commands| {
+        let portal = commands.iter().find(|command| command.label == "新建文件夹门户").expect("背景菜单含新建文件夹门户");
+        assert!(portal.enabled, "门户入口保持可用");
+        Ok(Some(portal.id))
+    })
+    .unwrap();
+    assert!(matches!(choice, WorkspaceMenuAction::FolderPortal), "必须走选目录加同一布局事务的创建入口，不能解析成空动作");
+}
+
 /// 桌面背景菜单的「刷新桌面项目」返回独立动作，与布局命令区分：它要重读 Shell 事实再协调。
 #[test]
 fn background_menu_reports_refresh_as_its_own_action()

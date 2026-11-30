@@ -172,6 +172,12 @@ pub(crate) fn show_workspace_context_menu_state(app: &AppHandle, state: &Desktop
             super::execute_create_weather_tile(app, None, monitor_id.to_string()).map_err(|message| DesktopItemError::shell_operation_failed(&message))?;
             return workspace.snapshot().map_err(|error| DesktopItemError::shell_operation_failed(&error));
         }
+        super::workspace_menu::WorkspaceMenuAction::FolderPortal =>
+        {
+            // 页面菜单与原生菜单、注册表菜单共用同一条入口：选目录后由创建入口提交并发布新快照。
+            super::create_folder_portal_from_menu(app, monitor_id.to_string()).map_err(|message| DesktopItemError::shell_operation_failed(&message))?;
+            return workspace.snapshot().map_err(|error| DesktopItemError::shell_operation_failed(&error));
+        }
     }; // 进入现有事务路径的命令。
     let before_revision = snapshot.revision; // 判断产品菜单动作是否创建新统一时间线分支的修订号。
     let next = workspace.apply_on_monitor(Some(monitor_id), command).map_err(|error| DesktopItemError::shell_operation_failed(&error))?;
