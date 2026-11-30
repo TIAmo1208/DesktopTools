@@ -57,6 +57,7 @@ pub struct Painter
     brushes: HashMap<u32, ID2D1SolidColorBrush>,         // 颜色 → 画刷（每帧清空）。
     bitmaps: HashMap<usize, ID2D1Bitmap>,                // 图像身份 → 位图（跨帧复用，有上界）。
     layers: Vec<Option<ID2D1Layer>>,                     // 本帧实际压入的栈（None 是裁剪）。
+    layouts: HashMap<u64, (IDWriteTextLayout, f32)>,     // (文本, 字号, 字重, 对齐, 宽高, 行数) → 排版与实测可见高（跨帧复用，有上界）。
 }
 
 impl Painter
@@ -82,7 +83,7 @@ impl Painter
             }
             None => resolve_ui_family(&write)?,
         };
-        Ok(Self { write, family, formats: HashMap::new(), brushes: HashMap::new(), bitmaps: HashMap::new(), layers: Vec::new(), tabular: None })
+        Ok(Self { write, family, formats: HashMap::new(), brushes: HashMap::new(), bitmaps: HashMap::new(), layers: Vec::new(), layouts: HashMap::new(), tabular: None })
     }
 
     /// 测量一段文本在给定宽度下按当前字体排版的自然高度（预览排版用；不改变绘制状态）。
@@ -267,14 +268,7 @@ impl Painter
                     {
                         continue;
                     }
-                    let format = self.format_mode(*size, *weight, *align, true)?;
-                    let utf16: Vec<u16> = text.encode_utf16().collect();
-                    let layout = unsafe { self.write.CreateTextLayout(&utf16, &format, rect.width, rect.height)? };
-                    let typography = self.tabular_typography()?;
-                    if let Ok(layout1) = layout.cast::<IDWriteTextLayout1>()
-                    {
-                        unsafe { layout1.SetTypography(&typography, DWRITE_TEXT_RANGE { startPosition: 0, length: u32::MAX }) };
-                    }
+                    let (layout, _) = self.cached_layout(text, *size, *weight, *align, rect.width, rect.height, u16::MAX, true)?;
                     let brush = self.brush(target, *color)?;
                     // 借用现有 Windows Vector2 类型（D2D1_ELLIPSE.point），不引入新依赖。
                     let mut origin = D2D1_ELLIPSE::default().point;
@@ -288,10 +282,9 @@ impl Painter
                     {
                         continue;
                     }
+                    let (layout, height) = self.cached_layout(text, *size, *weight, *align, rect.width, rect.height, *max_lines, false)?;
                     let format = self.format(*size, *weight, *align)?;
                     let utf16: Vec<u16> = text.encode_utf16().collect();
-                    let layout = unsafe { self.write.CreateTextLayout(&utf16, &format, rect.width, rect.height)? };
-                    let height = visible_height(&layout, rect.height, *max_lines)?;
                     let brush = self.brush(target, *color)?;
                     let clip = to_d2d(Rect::new(rect.x, rect.y, rect.width, height));
                     unsafe {
@@ -378,6 +371,46 @@ impl Painter
     }
 
     /// 取（或创建）文本格式：键与创建值都用四舍五入到 0.1 DIP 的字号。
+    /// 排版缓存：同一段文本在同一字号/字重/对齐/盒宽高/行数下只做一次 DWrite 排版。
+    /// 文本、换行与行数上限任一变化都会换 key；条数超过上界时整体清空（简单 LRU）。
+    fn cached_layout(&mut self, text: &str, size: f32, weight: u16, align: TextAlign, width: f32, height: f32, max_lines: u16, tabular: bool) -> Result<(IDWriteTextLayout, f32)>
+    {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut hasher);
+        size.to_bits().hash(&mut hasher);
+        weight.hash(&mut hasher);
+        (align as u8).hash(&mut hasher);
+        width.to_bits().hash(&mut hasher);
+        height.to_bits().hash(&mut hasher);
+        max_lines.hash(&mut hasher);
+        tabular.hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some((layout, visible)) = self.layouts.get(&key)
+        {
+            return Ok((layout.clone(), *visible));
+        }
+        let format = if tabular { self.format_mode(size, weight, align, true)? } else { self.format(size, weight, align)? };
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let write = self.write.clone();
+        let layout = unsafe { write.CreateTextLayout(&utf16, &format, width, height)? };
+        if tabular
+            && let Ok(layout1) = layout.cast::<IDWriteTextLayout1>()
+        {
+            let typography = self.tabular_typography()?;
+            unsafe {
+                let _ = layout1.SetTypography(&typography, DWRITE_TEXT_RANGE { startPosition: 0, length: u32::MAX });
+            }
+        }
+        let visible = visible_height(&layout, height, max_lines)?;
+        if self.layouts.len() >= 1024
+        {
+            self.layouts.clear();
+        }
+        self.layouts.insert(key, (layout.clone(), visible));
+        Ok((layout, visible))
+    }
+
     fn format(&mut self, size: f32, weight: u16, align: TextAlign) -> Result<IDWriteTextFormat> { self.format_mode(size, weight, align, false) }
     fn format_mode(&mut self, size: f32, weight: u16, align: TextAlign, caption: bool) -> Result<IDWriteTextFormat>
     {
