@@ -210,6 +210,30 @@ impl HitScene
     }
 
     /// 命中：从最上层往下找第一个包含该点的条目（DIP 坐标）。
+    /// 转成原生投放与协调层使用的语义区域：几何取自同一份命中图（单一几何来源），
+    /// 类型名与页面契约一致（`fence` / `component` / `desktop-item` / `workspace-background`）。
+    pub fn regions(&self) -> Vec<crate::contracts::HitRegion>
+    {
+        let mut regions = Vec::new();
+        for entry in self.entries()
+        {
+            let kind = match entry.kind
+            {
+                TargetKind::Fence => "fence",
+                TargetKind::Component | TargetKind::Portal => "component",
+                TargetKind::Item => "desktop-item",
+                TargetKind::Background => "workspace-background",
+            };
+            regions.push(crate::contracts::HitRegion { id: entry.id.clone(), kind: kind.to_string(), left: f64::from(entry.rect.x), top: f64::from(entry.rect.y), width: f64::from(entry.rect.width), height: f64::from(entry.rect.height), priority: entry.priority, target_path: None });
+            // 成员按项目身份单独发布，投放落点判定需要成员级区域。
+            for (member, rect) in entry.members.iter()
+            {
+                regions.push(crate::contracts::HitRegion { id: member.clone(), kind: "desktop-item".to_string(), left: f64::from(rect.x), top: f64::from(rect.y), width: f64::from(rect.width), height: f64::from(rect.height), priority: entry.priority, target_path: None });
+            }
+        }
+        regions
+    }
+
     pub fn hit(&self, x: f32, y: f32) -> Option<Hit>
     {
         for index in self.order.iter().rev()
@@ -633,6 +657,21 @@ mod tests
         // 点背景：清空。
         selection.click(&scene, scene.hit(220., 300.).as_ref(), false, false);
         assert!(selection.is_empty());
+    }
+
+    /// 语义区域桥接：类型名与页面契约一致，围栏成员按项目身份单独发布。
+    #[test]
+    fn regions_mirror_hit_scene_with_contract_kinds()
+    {
+        let member = Rect::new(10., 30., 40., 40.);
+        let fence = entry("f", 0., 0., 200., 200., 28., 1000, &[("m1", member)]);
+        let scene = HitScene::new(vec![fence], None);
+        let regions = scene.regions();
+        assert_eq!(regions[0].kind, "fence");
+        assert_eq!((regions[0].left, regions[0].top, regions[0].width, regions[0].height), (0., 0., 200., 200.));
+        let member_region = regions.iter().find(|region| region.id == "m1").expect("成员区域");
+        assert_eq!(member_region.kind, "desktop-item");
+        assert_eq!((member_region.left, member_region.top, member_region.width, member_region.height), (10., 30., 40., 40.));
     }
 
     /// 框选按起点容器限定：围栏内只选该围栏成员，桌面只选未归类项目。
