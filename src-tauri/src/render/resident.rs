@@ -590,6 +590,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 None,
             )
         }?;
+        // 建窗成功即纳入守卫：后续任一步失败都会销毁它，入表后交 Screen 再解除。
+        let pending = PendingWindow(hwnd);
         // 附着必须在窗口显示前：与保护态同一条 attach_hidden 路径，父级与几何都做校验。
         takeover_guard.shell.attach_hidden(hwnd, m).map_err(|message| Error::new(E_FAIL, format!("接管：附着 Explorer 失败：{message}")))?;
         // 附着后与正式宿主同一口径把窗口提到同级最上：否则会落在 DefView 之下，被桌面背景盖住。
@@ -615,6 +617,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             paints: 0,
             dirty: true,
         });
+        // 已交给 Screen：解除守卫，后续失败由 Screen 的 Drop 销毁窗口。
+        std::mem::forget(pending);
     }
     let mut shared = Shared {
         s,
