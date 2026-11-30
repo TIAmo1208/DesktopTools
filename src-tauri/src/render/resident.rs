@@ -570,6 +570,15 @@ impl Shared
                     Err(message) => crate::log_warn!("原生常驻：创建文件夹门户失败：{message}"),
                 }
             }
+            Ok(crate::commands::workspace_menu::WorkspaceMenuAction::Settings) =>
+            {
+                // 与托盘、注册表菜单同一个窗口入口：按需创建设置窗，关闭即销毁。
+                match crate::app::tray::set_settings_visible(app, true)
+                {
+                    Ok(()) => crate::log_info!("原生常驻：设置窗已打开"),
+                    Err(error) => crate::log_warn!("原生常驻：打开设置窗失败：{error}"),
+                }
+            }
             Ok(crate::commands::workspace_menu::WorkspaceMenuAction::Refresh) =>
             {
                 // 与页面同一条协调路径：重新枚举 Shell 项目后协调工作区。

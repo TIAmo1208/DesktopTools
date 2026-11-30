@@ -325,6 +325,11 @@ pub(crate) fn execute_registered_desktop_menu(app: &tauri::AppHandle, selected: 
             // 注册动词 0x7808 在上面已提前返回；这里兜住其余走同一解释路径的调用方。
             create_folder_portal_from_menu(app, monitor.id.clone())?;
         }
+        workspace_menu::WorkspaceMenuAction::Settings =>
+        {
+            // 与托盘、注册表菜单同一个窗口入口，不另开一套设置窗。
+            crate::app::tray::set_settings_visible(app, true).map_err(|error| error.to_string())?;
+        }
     }
     crate::log_info!("桌面菜单：注册动词执行完成，命令={selected}，显示器={}", monitor.id);
     Ok(())

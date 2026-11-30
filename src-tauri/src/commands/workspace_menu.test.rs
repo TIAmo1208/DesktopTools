@@ -18,6 +18,22 @@ fn background_menu_offers_weather_creation_next_to_fence_and_folder_portal()
     assert!(matches!(choice, WorkspaceMenuAction::Weather), "添加天气必须由统一创建入口执行，不在这里构造布局命令");
 }
 
+/// 桌面背景菜单的「打开设置」必须可用并走设置窗入口，不能是恒灰的死项。
+#[test]
+fn background_menu_opens_settings_through_the_window_entry()
+{
+    let monitor = DesktopHostMonitor { id: "A".into(), name: "主屏".into(), primary: true, x: 0, y: 0, width: 1920, height: 1080, work_x: 0, work_y: 0, work_width: 1920, work_height: 1040, scale_factor: 1.0, dpi: 96 };
+    let snapshot = WorkspaceSnapshot::default();
+    let choice = choose_workspace_menu(&snapshot, &monitor, WorkspaceContextMenuTarget::Background, 10.0, 20.0, |_, _, _, commands| {
+        let settings = commands.iter().find(|command| command.label == "打开设置").expect("背景菜单含打开设置");
+        assert!(settings.enabled, "设置入口不能是恒灰死项");
+        assert_eq!(settings.id, OPEN_SETTINGS, "设置项沿用注册表菜单同一编号");
+        Ok(Some(settings.id))
+    })
+    .unwrap();
+    assert!(matches!(choice, WorkspaceMenuAction::Settings), "必须走设置窗入口，不构造布局命令");
+}
+
 /// 桌面背景菜单的「新建文件夹门户」必须接到同一创建入口，不能解析成空动作。
 #[test]
 fn background_menu_wires_folder_portal_to_the_creation_entry()
@@ -76,7 +92,14 @@ fn menu_selection_preserves_target_and_rejects_disabled_actions()
         assert!(matches!(created, WorkspaceMenuAction::Layout(WorkspaceCommand::CreateFenceWithItems { item_ids, bounds, .. }) if item_ids == ids && bounds.left == 960.0 && bounds.top == 460.0));
     }
     assert!(matches!(choose_workspace_menu(&snapshot, &monitor, WorkspaceContextMenuTarget::Background, 0.0, 0.0, |_, _, _, _| Ok(None)).unwrap(), WorkspaceMenuAction::None));
-    assert!(choose_workspace_menu(&snapshot, &monitor, WorkspaceContextMenuTarget::Background, 0.0, 0.0, |_, _, _, commands| Ok(commands.iter().find(|command| !command.enabled).map(|command| command.id))).is_err());
+    // 背景菜单不允许恒灰占位项：每个条目都必须可用。
+    assert!(
+        choose_workspace_menu(&snapshot, &monitor, WorkspaceContextMenuTarget::Background, 0.0, 0.0, |_, _, _, commands| {
+            assert!(commands.iter().all(|command| command.enabled), "背景菜单不允许恒灰占位项");
+            Ok(None)
+        })
+        .is_ok()
+    );
     assert!(choose_workspace_menu(&snapshot, &monitor, WorkspaceContextMenuTarget::Background, f64::NAN, 0.0, |_, _, _, _| panic!("非法坐标不能打开菜单")).is_err());
     snapshot.fences.push(
         serde_json::from_value(serde_json::json!({
@@ -87,6 +110,10 @@ fn menu_selection_preserves_target_and_rejects_disabled_actions()
         }))
         .unwrap(),
     ); // 菜单打开时固定的目标围栏。
+    // 禁用项仍必须被解释层拒绝：已折叠的围栏没有「折叠围栏」这一项。
+    let mut folded = snapshot.clone(); // 折叠态副本，保持其余布局不变。
+    folded.fences[0].collapsed = true;
+    assert!(choose_workspace_menu(&folded, &monitor, WorkspaceContextMenuTarget::Fence { fence_id: "f".into() }, 0.0, 0.0, |_, _, _, commands| Ok(commands.iter().find(|command| !command.enabled).map(|command| command.id))).is_err());
     let moved = choose_workspace_menu(&snapshot, &monitor, WorkspaceContextMenuTarget::Items { item_ids: vec!["item".into()] }, 0.0, 0.0, |target, _, _, commands| {
         assert!(matches!(target, NativeMenuTarget::Items(ref ids) if ids == &["item"]));
         Ok(Some(commands[0].id))
