@@ -78,6 +78,10 @@ struct Screen
     scroll_drag: Option<(String, f32)>,
     /// 框选进行中：(起点, 当前点, 起点容器)；起点容器为 `None` 表示桌面。
     marquee: Option<((f32, f32), (f32, f32), Option<String>)>,
+    /// 按住左键的起点、时刻与锚点项目：满足 250ms 与 4 DIP 才升级成拖动。
+    press: Option<((f32, f32), Instant, String)>,
+    /// 拖动中：项目集合、指针位置与目标围栏（`None` 表示未归类区域）。
+    drag: Option<(Vec<String>, (f32, f32), Option<String>)>,
     host: SurfaceHost,
     paints: u64,
     dirty: bool,
@@ -415,6 +419,45 @@ impl Shared
         }
     }
 
+    /// 提交一次拖动：目标围栏走「移入围栏」，未归类区域按落点计算网格位置后移出。
+    fn commit_item_drag(&self, monitor_id: &str, items: Vec<String>, pointer: (f32, f32), target: Option<String>)
+    {
+        let Some(app) = self.app.as_ref()
+        else
+        {
+            crate::log_warn!("原生常驻：诊断入口没有应用上下文，忽略拖动");
+            return;
+        };
+        let Some(anchor) = items.first().cloned()
+        else
+        {
+            return;
+        };
+        let command = match target
+        {
+            Some(fence_id) => crate::contracts::WorkspaceCommand::CommitItemDrag { anchor_item_id: anchor, item_ids: items, placements: Vec::new(), target_fence_id: Some(fence_id), before_item_id: None, fence_scrolls: Vec::new() },
+            None =>
+            {
+                let point = crate::contracts::WorkspacePoint { left: f64::from(pointer.0), top: f64::from(pointer.1) };
+                match self.s.grid_drop_placements_at(&items, monitor_id, point, false, None, None)
+                {
+                    Ok(placements) => crate::contracts::WorkspaceCommand::CommitItemDrag { anchor_item_id: anchor, item_ids: items, placements, target_fence_id: None, before_item_id: None, fence_scrolls: Vec::new() },
+                    Err(error) =>
+                    {
+                        crate::log_warn!("原生常驻：拖动落点无效，取消本次拖动：{}", error.message);
+                        return;
+                    }
+                }
+            }
+        };
+        use tauri::Manager;
+        match app.state::<crate::workspace::WorkspaceState>().apply_on_monitor(Some(monitor_id), command)
+        {
+            Ok(_) => crate::log_info!("原生常驻：拖动已提交，显示器={monitor_id}"),
+            Err(error) => crate::log_warn!("原生常驻：拖动提交失败：{}", error.message),
+        }
+    }
+
     /// 把菜单选择解释成领域动作并提交：布局命令走 `WorkspaceState` 的同一事务。
     fn apply_workspace_menu(&self, plan: &crate::commands::workspace_menu::MenuPlan, command_id: u32)
     {
@@ -532,6 +575,20 @@ fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, dev
             list.push(command.clone());
         }
     }
+    // 拖动反馈：目标围栏描边 + 指针旁的状态芯片。
+    if let Some((items, (px, py), target)) = screen.drag.as_ref()
+    {
+        let accent = super::input::focus_border_color(&shared.p.desktop_appearance.accent_color);
+        if let Some(fence_id) = target.as_deref()
+            && let Some(entry) = screen.hits.entries().into_iter().find(|entry| entry.id == fence_id)
+        {
+            list.push(super::draw::DrawCommand::StrokeRoundRect { rect: entry.rect, radius: 6., width: 2., color: accent });
+        }
+        let label = if items.len() > 1 { format!("拖动 {} 项", items.len()) } else { "拖动".to_string() };
+        let chip = super::draw::Rect::new(px + 12., py + 12., 96., 24.);
+        list.push(super::draw::DrawCommand::FillRoundRect { rect: chip, radius: 6., color: super::draw::Color::rgba(0x1C, 0x22, 0x24, 0xE6) });
+        list.push(super::draw::DrawCommand::Text { rect: super::draw::Rect::new(chip.x + 8., chip.y + 4., chip.width - 16., 16.), text: label, size: 12., weight: 400, color: super::draw::Color::rgba(0xFF, 0xFF, 0xFF, 0xFF), align: super::draw::TextAlign::Start, max_lines: 1 });
+    }
     // 框选矩形：叠在场景之上，随拖动更新。
     if let Some(((sx, sy), (cx, cy), _)) = screen.marquee
         && ((cx - sx).abs() >= 4.0 || (cy - sy).abs() >= 4.0)
@@ -572,6 +629,13 @@ fn deactivate(shared: &mut Shared, screen: &mut Screen)
         content.set_pressed(&instance, None);
     }
     screen.scroll_drag = None;
+    // 拖动与按压随失活一起取消，避免松手事件丢失后卡在拖动态。
+    if screen.drag.take().is_some()
+    {
+        let _ = unsafe { ReleaseCapture() };
+    }
+    screen.press = None;
+    screen.marquee = None;
     if shared.menu_screen.is_some()
     {
         shared.menu = None;
@@ -760,6 +824,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             pressed_control: None,
             scroll_drag: None,
             marquee: None,
+            press: None,
+            drag: None,
             host,
             paints: 0,
             dirty: true,
@@ -908,6 +974,30 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         }
                         HoverAction::Keep => {}
                     }
+                    // 拖动：按住超过 250ms 且移动超过 4 DIP 才升级，拖动中实时更新目标围栏。
+                    if let Some((start, pressed_at, anchor)) = screen.press.clone()
+                    {
+                        let moved = (x - start.0).abs() >= 4.0 || (y - start.1).abs() >= 4.0;
+                        if screen.drag.is_some() || (moved && pressed_at.elapsed() >= Duration::from_millis(250))
+                        {
+                            if screen.drag.is_none()
+                            {
+                                // 拖动集合：锚点在选择集合里就拖整份选择，否则只拖它自己。
+                                let items = if screen.selection.contains(&anchor) { screen.selection.ids().to_vec() } else { vec![anchor.clone()] };
+                                let _ = unsafe { SetCapture(screen.hwnd) };
+                                screen.drag = Some((items, (x, y), None));
+                            }
+                            let target = screen.hits.hit(x, y).filter(|hit| hit.kind == TargetKind::Fence).map(|hit| hit.id);
+                            if let Some((items, _, _)) = screen.drag.take()
+                            {
+                                screen.drag = Some((items, (x, y), target));
+                            }
+                            // 拖动期间不再参与框选与悬停。
+                            screen.marquee = None;
+                            screen.dirty = true;
+                            continue;
+                        }
+                    }
                     // 框选：按住左键拖动超过 4 DIP 才显示选区。
                     if let Some((start, current, container)) = screen.marquee.clone()
                     {
@@ -1006,6 +1096,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     {
                         screen.dirty = true;
                     }
+                    // 项目/成员按下：记录按压，250ms 后升级为拖动。
+                    screen.press = hit.as_ref().and_then(open_reference).map(|reference| ((x, y), Instant::now(), reference.to_string()));
                     // 空白处按下：准备框选；真正生效要等拖动超过阈值。
                     screen.marquee = match hit.as_ref()
                     {
@@ -1061,6 +1153,15 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 WM_LBUTTONUP =>
                 {
                     let screen = &mut screens[index];
+                    if let Some((items, pointer, target)) = screen.drag.take()
+                    {
+                        let _ = unsafe { ReleaseCapture() };
+                        screen.press = None;
+                        shared.commit_item_drag(&screen.monitor, items, pointer, target);
+                        screen.dirty = true;
+                        continue;
+                    }
+                    screen.press = None;
                     // 框选收尾：按起点容器把选区内的对象加入选择集合。
                     if let Some(((sx, sy), (cx, cy), container)) = screen.marquee.take()
                         && ((cx - sx).abs() >= 4.0 || (cy - sy).abs() >= 4.0)
