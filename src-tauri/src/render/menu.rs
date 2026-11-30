@@ -666,7 +666,7 @@ impl MenuWindow
         let list = runtime.state.draw(&runtime.style, &runtime.colors);
         let painter = unsafe { &mut *runtime.painter };
         let devices = unsafe { &mut *runtime.devices };
-        runtime.host.submit(runtime.geometry, painter, devices, &list)?;
+        runtime.host.submit(runtime.geometry, painter, devices, &list, None)?;
         Ok(())
     }
 
@@ -900,7 +900,7 @@ fn repaint_runtime(runtime: &mut MenuRuntime)
     let list = runtime.state.draw(&runtime.style, &runtime.colors);
     let painter = unsafe { &mut *runtime.painter };
     let devices = unsafe { &mut *runtime.devices };
-    if let Ok(_) = runtime.host.submit(runtime.geometry, painter, devices, &list)
+    if let Ok(_) = runtime.host.submit(runtime.geometry, painter, devices, &list, None)
     {
     }
 }

@@ -204,6 +204,80 @@ pub struct DrawList
     commands: Vec<DrawCommand>,
 }
 
+/// 两条绘制列表的差异包围盒（DIP）：完全相同时返回 `Some(None)` 表示无需重绘；
+/// 只有带矩形的指令变化时返回变化区的并集；出现栈类指令差异或长度变化时返回整屏。
+pub fn dirty_region(previous: &DrawList, next: &DrawList, viewport: Rect) -> (bool, Option<Rect>)
+{
+    if previous.commands == next.commands
+    {
+        return (false, None);
+    }
+    let mut union: Option<Rect> = None;
+    let mut merge = |rect: Rect| {
+        union = Some(match union
+        {
+            Some(existing) => Rect::new(existing.x.min(rect.x), existing.y.min(rect.y), existing.right().max(rect.right()) - existing.x.min(rect.x), existing.bottom().max(rect.bottom()) - existing.y.min(rect.y)),
+            None => rect,
+        });
+    };
+    for index in 0..previous.commands.len().max(next.commands.len())
+    {
+        let before = previous.commands.get(index);
+        let after = next.commands.get(index);
+        if before == after
+        {
+            continue;
+        }
+        // 任一侧缺失或差异涉及无矩形指令（压栈/裁剪/透明度）：整屏重绘最稳。
+        match (before.and_then(command_rect), after.and_then(command_rect))
+        {
+            (Some(a), Some(b)) =>
+            {
+                merge(a);
+                merge(b);
+            }
+            _ => return (true, Some(viewport)),
+        }
+    }
+    (true, union.or(Some(viewport)))
+}
+
+/// 指令覆盖的矩形；栈类指令没有几何，返回 `None`。
+fn command_rect(command: &DrawCommand) -> Option<Rect>
+{
+    match command
+    {
+        DrawCommand::FillRoundRect { rect, .. }
+        | DrawCommand::FillLinearGradient { rect, .. }
+        | DrawCommand::StrokeRoundRect { rect, .. }
+        | DrawCommand::Text { rect, .. }
+        | DrawCommand::Caption { rect, .. }
+        | DrawCommand::TabularCaption { rect, .. }
+        | DrawCommand::Image { rect, .. } => Some(*rect),
+        DrawCommand::FillPolygon { points, .. } | DrawCommand::FillPolygonGradient { points, .. } | DrawCommand::StrokePolygon { points, .. } => points_rect(points),
+        _ => None,
+    }
+}
+
+/// 多边形的包围盒。
+fn points_rect(points: &[(f32, f32)]) -> Option<Rect>
+{
+    let mut iter = points.iter();
+    let (mut left, mut top, mut right, mut bottom) = match iter.next()
+    {
+        Some((x, y)) => (*x, *y, *x, *y),
+        None => return None,
+    };
+    for (x, y) in iter
+    {
+        left = left.min(*x);
+        top = top.min(*y);
+        right = right.max(*x);
+        bottom = bottom.max(*y);
+    }
+    Some(Rect::new(left, top, right - left, bottom - top))
+}
+
 impl DrawList
 {
     /// 空序列。
@@ -321,7 +395,7 @@ mod stack_tests
     //!
     // 契约与用例放在同一个可审查单元里，不单独开测试文件。
 
-    use super::{Color, DrawCommand, DrawList, Rect, StackError, StackKind};
+    use super::{Color, DrawCommand, DrawList, Rect, StackError, StackKind, TextAlign, dirty_region};
 
     /// 造一条裁剪或透明度的最小指令。
     fn clip() -> DrawCommand { DrawCommand::PushClip { rect: Rect::new(0.0, 0.0, 10.0, 10.0) } }
@@ -426,5 +500,50 @@ mod stack_tests
         assert!(matches!(&moved.commands()[1], DrawCommand::FillPolygon { points, .. } if points == &vec![(15., 13.), (35., 13.), (15., 33.)]), "多边形顶点平移：{:?}", moved.commands()[1]);
         assert!(matches!(&moved.commands()[2], DrawCommand::FillPolygonGradient { points, .. } if points == &vec![(15., 13.), (35., 13.), (15., 33.)]), "渐变多边形顶点平移：{:?}", moved.commands()[2]);
         assert!(matches!(&moved.commands()[3], DrawCommand::StrokePolygon { points, width, .. } if points == &vec![(15., 13.), (35., 13.), (15., 33.)] && *width == 1.), "描边多边形顶点平移：{:?}", moved.commands()[3]);
+    }
+
+    /// 完全相同的两帧：判为无变化，不重绘。
+    #[test]
+    fn dirty_region_reports_no_change_for_identical_lists()
+    {
+        let viewport = Rect::new(0., 0., 100., 100.);
+        let mut a = DrawList::new();
+        a.push(DrawCommand::FillRoundRect { rect: Rect::new(1., 1., 10., 10.), radius: 2., color: Color(0xff0000ff) });
+        let mut b = DrawList::new();
+        b.push(DrawCommand::FillRoundRect { rect: Rect::new(1., 1., 10., 10.), radius: 2., color: Color(0xff0000ff) });
+        assert_eq!(dirty_region(&a, &b, viewport), (false, None));
+    }
+
+    /// 只改一小块文本：脏区就是这两块文字的并集，不是整屏。
+    #[test]
+    fn dirty_region_bounds_only_the_changed_commands()
+    {
+        let viewport = Rect::new(0., 0., 200., 200.);
+        let before = DrawList::new();
+        let mut before = before;
+        before.push(DrawCommand::Text { rect: Rect::new(10., 10., 40., 16.), text: "10:00".into(), size: 13., weight: 400, color: Color(0xffffffff), align: TextAlign::Start, max_lines: 1 });
+        before.push(DrawCommand::Text { rect: Rect::new(10., 40., 40., 16.), text: "不变".into(), size: 13., weight: 400, color: Color(0xffffffff), align: TextAlign::Start, max_lines: 1 });
+        let mut after = DrawList::new();
+        after.push(DrawCommand::Text { rect: Rect::new(10., 10., 40., 16.), text: "10:01".into(), size: 13., weight: 400, color: Color(0xffffffff), align: TextAlign::Start, max_lines: 1 });
+        after.push(DrawCommand::Text { rect: Rect::new(10., 40., 40., 16.), text: "不变".into(), size: 13., weight: 400, color: Color(0xffffffff), align: TextAlign::Start, max_lines: 1 });
+        let (changed, region) = dirty_region(&before, &after, viewport);
+        assert!(changed);
+        assert_eq!(region, Some(Rect::new(10., 10., 40., 16.)), "只覆盖变化的文本块");
+    }
+
+    /// 栈指令变化（裁剪/透明度）无法用矩形表达：退回整屏。
+    #[test]
+    fn dirty_region_falls_back_to_viewport_for_stack_commands()
+    {
+        let viewport = Rect::new(0., 0., 200., 200.);
+        let mut before = DrawList::new();
+        before.push(DrawCommand::PushClip { rect: Rect::new(0., 0., 50., 50.) });
+        before.push(DrawCommand::PopClip);
+        let mut after = DrawList::new();
+        after.push(DrawCommand::PushClip { rect: Rect::new(0., 0., 80., 50.) });
+        after.push(DrawCommand::PopClip);
+        let (changed, region) = dirty_region(&before, &after, viewport);
+        assert!(changed);
+        assert_eq!(region, Some(viewport));
     }
 }

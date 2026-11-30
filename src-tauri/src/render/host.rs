@@ -281,11 +281,22 @@ impl SurfaceHost
 
     /// 单帧提交 seam：画到备用表面 → 成功后 `SetContent` + `Commit` 并交换前后台 → 失败保留上一帧。
     /// 调用方只给绘制列表，不再接触原始合成表面；失败帧一律不提交（硬规则）。
-    pub(super) fn submit(&mut self, geometry: HostGeometry, painter: &mut Painter, devices: &Devices, list: &DrawList) -> FrameResult<PaintOutcome>
+    pub(super) fn submit(&mut self, geometry: HostGeometry, painter: &mut Painter, devices: &Devices, list: &DrawList, dirty: Option<super::draw::Rect>) -> FrameResult<PaintOutcome>
     {
         let bounds = surface_bounds(geometry).map_err(FrameFailure::Content)?;
         validate_list(list).map_err(FrameFailure::Content)?;
         let size = (bounds.width() as u32, bounds.height() as u32);
+        // 增量更新：只重画变化区，直接在当前（已发布）表面上就地更新，不交换表面。
+        if self.surface_size == Some(size)
+            && let Some(front) = self.current.clone()
+            && let Some(update) = dirty.and_then(|rect| patch_pixels(geometry, bounds, rect))
+            && update != bounds
+        {
+            let outcome = paint_update(&front, bounds, update, geometry.dpi, painter, devices, list)?;
+            stage("Commit", unsafe { devices.composition.Commit() })?;
+            self.geometry = geometry;
+            return Ok(outcome);
+        }
         // 尺寸变化或首次提交才建表面：之后前后台各一张，反复复用。
         if self.surface_size != Some(size)
         {
@@ -319,6 +330,18 @@ impl SurfaceHost
         self.geometry = geometry;
         Ok(outcome)
     }
+}
+
+/// DIP 脏区 → 表面坐标像素矩形（与 surface 同一坐标系）；无效或空区返回 `None`。
+fn patch_pixels(geometry: HostGeometry, bounds: PixelRect, dirty: super::draw::Rect) -> Option<PixelRect>
+{
+    let dpi = geometry.dpi;
+    let to_px = |value: f32| dpi.dip_to_px(value);
+    let left = bounds.left + to_px(dirty.x.max(0.0));
+    let top = bounds.top + to_px(dirty.y.max(0.0));
+    let right = (bounds.left + to_px(dirty.right())).min(bounds.right);
+    let bottom = (bounds.top + to_px(dirty.bottom())).min(bounds.bottom);
+    (right > left && bottom > top).then_some(PixelRect::new(left, top, right, bottom))
 }
 
 fn validate_list(list: &DrawList) -> Result<()> { list.validate().map_err(|e| Error::new(E_FAIL, format!("绘制列表栈未配对：{e:?}"))) }
@@ -543,7 +566,7 @@ pub(crate) fn run_protected_desktop() -> std::result::Result<(), String>
         shell.attach_hidden(hwnd, monitor)?;
         let mut host = SurfaceHost::attach(hwnd, geometry, &devices.composition).map_err(|e| e.to_string())?;
         let list = super::workspace_scene::draw_snapshot(&scene, &settings, &monitor.id, geometry);
-        host.submit(geometry, &mut painter, &devices, &list).map_err(|e| Error::from(e).to_string())?;
+        host.submit(geometry, &mut painter, &devices, &list, None).map_err(|e| Error::from(e).to_string())?;
         crate::log_info!("原生宿主：已附着未显示，显示器={}，HWND={:?}，Explorer父窗=0x{:X}，布局修订={}，指令数={}", monitor.id, hwnd, shell.explorer_host, scene.revision, list.len());
         hosts.push(host);
     }
@@ -616,7 +639,7 @@ pub(super) fn run_scene(hold: Duration, scene: impl Fn(HostGeometry, &crate::con
         }
         let list = scene(geometry, &monitors[index], index, &family);
         let paint_started = Instant::now();
-        let outcome = host.submit(geometry, &mut painter, &devices, &list)?;
+        let outcome = host.submit(geometry, &mut painter, &devices, &list, None)?;
         let paint_ms = paint_started.elapsed().as_secs_f64() * 1000.0;
         let (width, height) = geometry.surface_size();
         reports.push(HostReport { monitor: monitor.name.clone(), device: crate::platform::windows::monitor_stable_id(&monitor.id), primary: monitor.primary, work_area: format!("{}x{}+{}+{}", work_area.width(), work_area.height(), work_area.left, work_area.top), surface: format!("{width}x{height}"), dpi: monitor.dpi, scale: monitor.scale_factor, create_ms, paint_ms, surface_path: "BeginDraw(IDXGISurface)+CreateBitmapFromDxgiSurface".to_string(), first_offset: format!("({},{})", outcome.offset.x, outcome.offset.y), first_full_update: outcome.full });
@@ -700,7 +723,7 @@ fn repaint_scene(
         };
         let list = scene(geometry, &monitors[index], index, family);
         // 内容错误保留旧表面，致命错误向上传递。
-        let _ = dpi_candidate(host.submit(geometry, painter, devices, &list))?;
+        let _ = dpi_candidate(host.submit(geometry, painter, devices, &list, None))?;
     }
     Ok(())
 }
@@ -748,7 +771,7 @@ pub(super) fn run_scene_steps(mut frame: impl FnMut(usize, HostGeometry, &crate:
         }
         let list = frame(0, geometry, &monitors[index], index, &family);
         let paint_started = Instant::now();
-        let outcome = host.submit(geometry, &mut painter, &devices, &list)?;
+        let outcome = host.submit(geometry, &mut painter, &devices, &list, None)?;
         let paint_ms = paint_started.elapsed().as_secs_f64() * 1000.0;
         let (width, height) = geometry.surface_size();
         reports.push(HostReport { monitor: monitor.name.clone(), device: crate::platform::windows::monitor_stable_id(&monitor.id), primary: monitor.primary, work_area: format!("{}x{}+{}+{}", work_area.width(), work_area.height(), work_area.left, work_area.top), surface: format!("{width}x{height}"), dpi: monitor.dpi, scale: monitor.scale_factor, create_ms, paint_ms, surface_path: "BeginDraw(IDXGISurface)+CreateBitmapFromDxgiSurface".to_string(), first_offset: format!("({},{})", outcome.offset.x, outcome.offset.y), first_full_update: outcome.full });
@@ -781,7 +804,7 @@ pub(super) fn run_scene_steps(mut frame: impl FnMut(usize, HostGeometry, &crate:
         {
             let geometry = host_geometry(host.hwnd)?;
             let list = frame(step, geometry, &monitors[index], index, &family);
-            host.submit(geometry, &mut painter, &devices, &list)?;
+            host.submit(geometry, &mut painter, &devices, &list, None)?;
         }
     }
 

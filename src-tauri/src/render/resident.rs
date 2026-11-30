@@ -77,6 +77,8 @@ struct Screen
     host: SurfaceHost,
     paints: u64,
     dirty: bool,
+    /// 上一帧成功提交的绘制列表：用来算增量脏区。
+    last: Option<super::draw::DrawList>,
 }
 
 impl Drop for Screen
@@ -425,7 +427,19 @@ fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, dev
             list.push(command.clone());
         }
     }
-    screen.host.submit(screen.desktop, painter, devices, &list).map_err(Error::from)?;
+    // 增量：与上一帧比差异包围盒；完全相同时不重绘，变化只画脏区。
+    let (changed, region) = match screen.last.as_ref()
+    {
+        Some(previous) => super::draw::dirty_region(previous, &list, screen.work_dip),
+        None => (true, None),
+    };
+    if !changed
+    {
+        screen.dirty = false;
+        return Ok(());
+    }
+    screen.host.submit(screen.desktop, painter, devices, &list, region).map_err(Error::from)?;
+    screen.last = Some(list);
     screen.paints += 1;
     screen.dirty = false;
     Ok(())
@@ -633,6 +647,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             host,
             paints: 0,
             dirty: true,
+            last: None,
         });
         // 已交给 Screen：解除守卫，后续失败由 Screen 的 Drop 销毁窗口。
         std::mem::forget(pending);
