@@ -40,7 +40,9 @@ pub(crate) fn run(app: &tauri::AppHandle) -> Result<serde_json::Value, String>
     // 自检诊断：数据对象是否被解析成来源、指针是否落在围栏区域。
     let sources = super::drop_target::filesystem_drop_items(&data).map(|items| items.len()).unwrap_or(0);
     let hit = scene.lock().map(|guard| super::native_drop::region_at(&guard.regions, (bounds.left + bounds.width / 2.0) as f64, (bounds.top + bounds.height / 2.0) as f64).map(|region| region.id.clone())).ok().flatten();
-    let (mut enter, mut over, mut dropped) = (DROPEFFECT_NONE, DROPEFFECT_NONE, DROPEFFECT_NONE);
+    // 模拟同盘拖动来源：允许复制与移动，由我们协商出执行效果。
+    let allowed = DROPEFFECT(3);
+    let (mut enter, mut over, mut dropped) = (allowed, allowed, allowed);
     unsafe {
         let _ = target.DragEnter(&data, MODIFIERKEYS_FLAGS(0), point, &mut enter);
         let _ = target.DragOver(MODIFIERKEYS_FLAGS(0), point, &mut over);
