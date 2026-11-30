@@ -23,6 +23,7 @@ mod resident;
 pub use resident::{run_resident, spawn_native_desktop};
 pub use preview_window::run_preview;
 pub mod island;
+pub mod island_content;
 pub mod music_tile;
 pub mod portal_tile;
 pub mod thumbs;
