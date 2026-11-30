@@ -485,8 +485,27 @@ impl Shared
                     Err(error) => crate::log_warn!("原生常驻：菜单动作提交失败：{}", error.message),
                 }
             }
-            Ok(crate::commands::workspace_menu::WorkspaceMenuAction::Weather) => crate::log_warn!("原生常驻：菜单「添加天气」需要设置窗上下文，原生路径暂不支持"),
-            Ok(crate::commands::workspace_menu::WorkspaceMenuAction::Refresh) => crate::log_warn!("原生常驻：菜单「刷新桌面项目」需要 Shell 协调线程，原生路径暂不支持"),
+            Ok(crate::commands::workspace_menu::WorkspaceMenuAction::Weather) =>
+            {
+                // 与页面同一条创建入口：无来源与城市的天气格子进入未选来源状态。
+                match crate::commands::execute_create_weather_tile(app, None, monitor.id.clone())
+                {
+                    Ok(_) => crate::log_info!("原生常驻：已创建天气格子，显示器={}", monitor.id),
+                    Err(message) => crate::log_warn!("原生常驻：创建天气格子失败：{message}"),
+                }
+            }
+            Ok(crate::commands::workspace_menu::WorkspaceMenuAction::Refresh) =>
+            {
+                // 与页面同一条协调路径：重新枚举 Shell 项目后协调工作区。
+                use tauri::Manager;
+                let items = app.state::<crate::shell::DesktopItemState>();
+                let runtime = app.state::<crate::DesktopHostRuntime>();
+                match items.refresh().and_then(|snapshot| crate::commands::workspace::reconcile_workspace_environment(&app.state::<crate::workspace::WorkspaceState>(), &runtime, &snapshot, true, &[]).map_err(|error| crate::contracts::DesktopItemError::workspace_reconciliation_failed(&error)))
+                {
+                    Ok(_) => crate::log_info!("原生常驻：桌面项目已刷新并协调，显示器={}", monitor.id),
+                    Err(error) => crate::log_warn!("原生常驻：刷新桌面项目失败：{}", error.message),
+                }
+            }
             Ok(crate::commands::workspace_menu::WorkspaceMenuAction::None) => {}
             Err(error) => crate::log_warn!("原生常驻：菜单动作无效：{}", error.message),
         }

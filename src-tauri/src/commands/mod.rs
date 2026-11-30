@@ -17,7 +17,7 @@ pub mod settings;
 pub use plugin_settings::{apply_plugin_install, apply_plugin_installs, cancel_plugin_install, choose_plugin_directory, create_plugin_component, get_plugin_settings, open_plugin_directory, open_plugin_repository, prepare_plugin_install_from_archive, prepare_plugin_install_from_folder, resolved_plugin_directory, save_plugin_settings, uninstall_plugin};
 mod router;
 pub mod weather;
-mod workspace;
+pub(crate) mod workspace;
 pub(crate) mod workspace_menu;
 pub use music::{execute_music_action, get_current_music_session, seek_music_position};
 
