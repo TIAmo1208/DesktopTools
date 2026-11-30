@@ -1,23 +1,28 @@
-//! 常驻原生桌面运行器（阶段 5 骨架）。
+//! 常驻原生桌面运行器（阶段 5）。
 //!
 //! 每台显示器一块透明宿主窗口，共享同一份场景、插件装配与收集箱/天气内容；输入按窗口句柄路由到对应屏，
-//! 焦点、悬停、滚动拖动、右键菜单与悬停预览各自只作用于一屏。默认常驻（关闭窗口即退出），
-//! 验证时用 `DESKTOP_NATIVE_RESIDENT_MS` 到期退出。`--native-surface-resident` 不进入默认启动路径。
+//! 焦点、悬停、滚动拖动、右键菜单与悬停预览各自只作用于一屏。验证时用 `DESKTOP_NATIVE_RESIDENT_MS` 到期退出。
 //!
-//! 尚未接入：浮岛、原生通知、收集箱编辑窗与命令层（常驻入口还没有 Tauri 上下文）、显示器增减/DPI 变化重建。
+//! 呈现路径只有一条：隐藏创建、附着 Explorer 桌面层、全部屏首帧成功后才隐藏系统图标；退出或失败先恢复
+//! Explorer，强杀由 guardian 恢复。`--native-surface-resident` 与正式启动走同一个入口。
+//! Tauri 托管入口已接入应用句柄（编辑窗与命令层可用），并订阅工作区/插件/设置/应用事件重绘。
+//! 显示器拓扑/DPI 变化由外层整组重建（上限 8 次）。
+//! 尚未接入：浮岛与原生通知仍由 Tauri 窗口承载。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::contracts::settings::ApplicationPreferences;
 use crate::contracts::WorkspaceSnapshot;
+use crate::platform::windows::{ShellDesktopState, desktop_items_setting_visible, desktop_items_visible, redraw_shell_desktop, set_desktop_items_visible};
+use crate::recovery::GuardianProcess;
 use windows::{
     Win32::{
-        Foundation::{ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
+        Foundation::{E_FAIL, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
         Graphics::Gdi::{ScreenToClient, ValidateRect},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
+            Input::KeyboardAndMouse::{GetFocus, ReleaseCapture, SetCapture, SetFocus},
             WindowsAndMessaging::*,
         },
     },
@@ -33,7 +38,8 @@ use super::{
     painter::Painter,
     preview_hover::{HoverAction, HoverPreview},
     preview_window::{PreviewContent, PreviewState},
-    workspace_scene::{component_content_box, config_dir, draw_with_focus_content_and_plugins, layout_fingerprint, read_scene, scene_hits, PluginStage},
+    thumbs::Thumbs,
+    workspace_scene::{component_content_box, config_dir, draw_with_focus_content_thumbs_and_plugins, layout_fingerprint, read_scene, scene_hits, PluginStage},
 };
 
 /// 一轮循环最长等待时间：既保证时钟按秒刷新，也让指针移动及时响应。
@@ -71,6 +77,20 @@ struct Screen
     host: SurfaceHost,
     paints: u64,
     dirty: bool,
+}
+
+impl Drop for Screen
+{
+    /// 提前返回或正常结束时都销毁窗口；已销毁或句柄失效时跳过，避免重复销毁。
+    fn drop(&mut self)
+    {
+        unsafe {
+            if IsWindow(Some(self.hwnd)).as_bool()
+            {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
 }
 
 /// 全部屏共享的状态：场景、内容、插件帧、预览与菜单。
@@ -162,6 +182,64 @@ fn resident_limit() -> Option<Duration>
         .and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|value| *value > 0)
         .map(Duration::from_millis)
+}
+
+/// 原生接管守卫：guardian 已握手；隐藏 Explorer 桌面项目后由 Drop 恢复。
+struct NativeTakeover
+{
+    /// 接管前发现的 Explorer 桌面层句柄。
+    shell: ShellDesktopState,
+    /// 接管型 guardian：主进程异常退出时恢复 Explorer。
+    guardian: Option<GuardianProcess>,
+    /// 是否已经隐藏桌面项目（Drop 只在隐藏过时恢复）。
+    hidden: bool,
+}
+
+impl NativeTakeover
+{
+    /// 发现当前 Explorer 桌面层并启动接管型 guardian；握手失败即失败关闭，不裸接管。
+    fn open() -> Result<Self>
+    {
+        let (shell, guardian) = crate::host::open_guarded_desktop(crate::recovery::GuardianMode::Takeover).map_err(|message| Error::new(E_FAIL, format!("接管：guardian 未就绪：{message}")))?;
+        Ok(Self { shell, guardian: Some(guardian), hidden: false })
+    }
+
+    /// 全部屏首帧成功后才隐藏 Explorer 项目；隐藏失败先回滚再返回错误，不暴露半接管状态。
+    fn commit(&mut self) -> Result<()>
+    {
+        let called = set_desktop_items_visible(self.shell.def_view, false);
+        let hidden = !desktop_items_visible(self.shell.def_view);
+        if !called || !hidden
+        {
+            self.hidden = true; // 让 restore 按实际状态回滚。
+            self.restore();
+            return Err(Error::new(E_FAIL, "接管：隐藏 Explorer 桌面项目失败"));
+        }
+        self.hidden = true;
+        crate::log_info!("原生接管：Explorer 桌面项目已隐藏，guardian 已就绪");
+        Ok(())
+    }
+
+    /// 恢复正常桌面项目可见性；目标取当前用户设置，尊重接管期间被改过的开关。
+    fn restore(&mut self)
+    {
+        if !self.hidden
+        {
+            return;
+        }
+        self.hidden = false;
+        let target = desktop_items_setting_visible();
+        let restored = set_desktop_items_visible(self.shell.def_view, target);
+        redraw_shell_desktop(self.shell);
+        let verified = desktop_items_visible(self.shell.def_view) == target;
+        crate::log_info!("原生接管：恢复 Explorer，可见={}，调用成功={}，复核={}", u8::from(target), u8::from(restored), u8::from(verified));
+    }
+}
+
+impl Drop for NativeTakeover
+{
+    /// 正常退出、失败返回与线程 panic 展开都先恢复 Explorer，再停 guardian。
+    fn drop(&mut self) { self.restore(); }
 }
 
 /// 显示器拓扑/DPI 变化：整组窗口需要重建（本轮退出当前实例、由外层重新枚举）。
@@ -287,12 +365,12 @@ fn reload_scene(shared: &mut Shared, screens: &mut [Screen], fingerprint: Option
     shared.reloads += 1;
 }
 
-/// 一帧：场景 + 焦点边框 + 该屏菜单。
-fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, devices: &Devices, menu_here: bool) -> Result<()>
+/// 一帧：场景 + 焦点边框 + 该屏菜单；`thumbs` 给桌面项目真实图标，缺图时由绘制回退占位。
+fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, devices: &Devices, menu_here: bool, thumbs: Option<&Thumbs>) -> Result<()>
 {
     let mut list = {
         let plugins = shared.plugins.borrow();
-        draw_with_focus_content_and_plugins(&shared.s, &shared.p, &screen.monitor, screen.desktop, screen.focus.focused_id(), shared.content.as_ref(), plugins.frames_for(&screen.monitor))
+        draw_with_focus_content_thumbs_and_plugins(&shared.s, &shared.p, &screen.monitor, screen.desktop, screen.focus.focused_id(), shared.content.as_ref(), thumbs, plugins.frames_for(&screen.monitor))
     };
     if menu_here
         && let Some(menu) = shared.menu.as_ref()
@@ -335,9 +413,8 @@ fn deactivate(shared: &mut Shared, screen: &mut Screen)
     screen.dirty = true;
 }
 
-/// Tauri 托管入口（#20 默认路径切换的实现半边）：在独立线程运行常驻桌面，注入应用句柄供后续
-/// 编辑窗与命令层使用。接管 Explorer 需要显式 `DESKTOP_NATIVE_TAKEOVER=1`（guardian 在退出/崩溃时恢复），
-/// 默认不接管，避免在未验收的路径上改动真实桌面。
+/// Tauri 托管入口：在独立线程运行常驻桌面并接管真实桌面，注入应用句柄供编辑窗与命令层使用。
+/// guardian 在退出、失败与崩溃时恢复 Explorer。
 pub fn spawn_native_desktop(app: tauri::AppHandle)
 {
     std::thread::spawn(move || {
@@ -360,24 +437,6 @@ pub fn spawn_native_desktop(app: tauri::AppHandle)
             }
             let _ = app.listen(crate::contracts::APPLICATION_SNAPSHOT_CHANGED_EVENT, |_| request_repaint());
         }
-        let takeover = std::env::var("DESKTOP_NATIVE_TAKEOVER").is_ok_and(|value| value == "1");
-        // guardian 必须活到常驻循环结束：离开作用域时恢复 Explorer 桌面层。
-        let _guardian = if takeover
-        {
-            match crate::host::open_guarded_desktop(crate::recovery::GuardianMode::Takeover)
-            {
-                Ok((_shell, guardian)) => Some(guardian),
-                Err(error) =>
-                {
-                    crate::log_warn!("原生桌面：接管 Explorer 失败，继续不接管运行：{error}");
-                    None
-                }
-            }
-        }
-        else
-        {
-            None
-        };
         match run_resident_managed(Some(app.clone()))
         {
             Ok(report) => crate::log_info!("原生桌面：运行结束 {}", report),
@@ -431,8 +490,11 @@ fn drain_thread_messages()
 }
 
 /// 单次常驻运行：枚举显示器、建窗、跑常驻循环，直到退出条件成立。
+/// `takeover` 为真时隐藏建窗、附着 Explorer、全部屏首帧成功后才隐藏系统图标。
 fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
 {
+    // 接管要把窗口坐标交给 Explorer 的客户区：必须按物理像素工作，不能让系统做 DPI 虚拟化。
+    let _ = unsafe { windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let (s, p) = read_scene()?;
     let monitors = crate::platform::windows::enumerate_desktop_monitors().map_err(|error| Error::new(windows::Win32::Foundation::E_FAIL, error))?;
     if monitors.is_empty()
@@ -441,6 +503,17 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
     }
     let plugins = std::cell::RefCell::new(PluginStage::load(&s, &p, None));
     let content = config_dir().ok().map(|directory| Content::read(&directory, &s, &p));
+    // 真实图标/缩略图：诊断入口在这里补 OLE 公寓；Tauri 线程已初始化，重复调用只增加引用。
+    let _ = crate::platform::windows::initialize_shell_apartment();
+    let thumbs = match Thumbs::load_facts()
+    {
+        Ok(facts) => Thumbs::start(facts).ok(),
+        Err(error) =>
+        {
+            crate::log_warn!("原生常驻：读取桌面项目图标失败，先画占位：{error}");
+            None
+        }
+    };
     let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }?.0);
     let class = w!("DesktopToolsNativeResident");
     // CS_DBLCLKS：系统才会为同一位置的两连击投递 WM_LBUTTONDBLCLK。
@@ -453,14 +526,18 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
     let devices = Devices::new()?;
     let mut painter = Painter::new()?;
     let mut screens: Vec<Screen> = Vec::with_capacity(monitors.len());
+    // 接管守卫声明在 screens 之后：Drop 时先恢复 Explorer，再销毁窗口。
+    let mut takeover_guard = NativeTakeover::open()?;
     for m in monitors.iter()
     {
         let dpi = DpiScale::new(m.dpi);
         let work = PixelRect::from_xywh(m.work_x, m.work_y, m.work_width as i32, m.work_height as i32);
         let desktop = HostGeometry::for_work_area(work, dpi);
+        // 隐藏创建、不激活、不进任务栏：附着前必须不可见。
+        let ex_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP;
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+                ex_style,
                 class,
                 w!("Desktop Tools 原生桌面"),
                 WS_POPUP,
@@ -474,6 +551,12 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 None,
             )
         }?;
+        // 附着必须在窗口显示前：与保护态同一条 attach_hidden 路径，父级与几何都做校验。
+        takeover_guard.shell.attach_hidden(hwnd, m).map_err(|message| Error::new(E_FAIL, format!("接管：附着 Explorer 失败：{message}")))?;
+        // 附着后与正式宿主同一口径把窗口提到同级最上：否则会落在 DefView 之下，被桌面背景盖住。
+        unsafe {
+            SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).map_err(|error| Error::new(E_FAIL, format!("接管：提升宿主层级失败：{error}")))?;
+        }
         let host = SurfaceHost::attach(hwnd, desktop, &devices.composition)?;
         let empty_hits = HitScene::new(Vec::new(), None);
         screens.push(Screen {
@@ -519,16 +602,25 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
     // 全部屏都没有可聚焦对象时不接管空桌面（与单屏版本同一判定）。
     if screens.iter().all(|screen| screen.hits.focus_candidates().is_empty())
     {
-        for screen in screens.iter()
-        {
-            let _ = unsafe { DestroyWindow(screen.hwnd) };
-        }
         return Err(Error::new(windows::Win32::Foundation::E_FAIL, "没有可聚焦对象；不接管空桌面"));
     }
+    // 首帧门禁：同一代场景与命中图上每屏各画一帧，全部成功才提交接管；失败由守卫回滚，不隐藏图标。
+    for (index, screen) in screens.iter_mut().enumerate()
+    {
+        let menu_here = shared.menu_screen == Some(index);
+        paint_screen(&shared, screen, &mut painter, &devices, menu_here, thumbs.as_ref())?;
+        shared.paints += 1;
+    }
+    takeover_guard.commit()?;
+    // 首帧成功后才显示窗口；不抢激活，显示结果要复核，不能只看 ShowWindow 返回值。
     for screen in screens.iter()
     {
         unsafe {
-            let _ = ShowWindow(screen.hwnd, SW_SHOW);
+            let _ = ShowWindow(screen.hwnd, SW_SHOWNOACTIVATE);
+        }
+        if !unsafe { IsWindowVisible(screen.hwnd) }.as_bool()
+        {
+            return Err(Error::new(E_FAIL, format!("常驻桌面：窗口显示失败，显示器={}", screen.monitor)));
         }
     }
     let start = Instant::now();
@@ -536,6 +628,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
     let mut last_clock = Instant::now();
     let mut last_content = Instant::now();
     let mut topology_changed = false;
+    // 已消费的取图代次：落定后整屏标脏，让真实图标替换占位。
+    let mut thumbs_drawn = thumbs.as_ref().map_or(0, Thumbs::settled);
     let exit;
     loop
     {
@@ -652,6 +746,13 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 }
                 WM_LBUTTONDOWN =>
                 {
+                    // 接管态窗口不抢激活：点击时按需把键盘焦点收到本窗口，键盘操作才可能到达。
+                    if unsafe { GetFocus() } != screens[index].hwnd
+                    {
+                        unsafe {
+                            let _ = SetFocus(Some(screens[index].hwnd));
+                        }
+                    }
                     if shared.menu.is_some() && menu_here
                     {
                         let mut choice = None;
@@ -917,6 +1018,16 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 screen.dirty = true;
             }
         }
+        // 取图结果落定：整屏标脏，下一帧画上真实图标/缩略图。
+        if let Some(thumbs) = thumbs.as_ref()
+            && thumbs.settled() != thumbs_drawn
+        {
+            thumbs_drawn = thumbs.settled();
+            for screen in screens.iter_mut()
+            {
+                screen.dirty = true;
+            }
+        }
         // 外部修改布局/偏好：每秒比对字节指纹，变了就重建场景（不动窗口几何）。
         if last_clock.elapsed() >= Duration::from_secs(1)
         {
@@ -988,31 +1099,46 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 continue;
             }
             let menu_here = shared.menu_screen == Some(index);
-            paint_screen(&shared, screen, &mut painter, &devices, menu_here)?;
+            paint_screen(&shared, screen, &mut painter, &devices, menu_here, thumbs.as_ref())?;
             shared.paints += 1;
         }
-        unsafe {
-            let _ = MsgWaitForMultipleObjectsEx(None, PUMP_MS, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        // 有取图来源时等「结果落定」事件或消息，结果到达只标脏重绘，不轮询。
+        match thumbs.as_ref()
+        {
+            Some(thumbs) =>
+            {
+                let wake = HANDLE(thumbs.handle() as *mut _);
+                unsafe {
+                    let _ = MsgWaitForMultipleObjectsEx(Some(&[wake]), PUMP_MS, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                }
+            }
+            None =>
+            {
+                unsafe {
+                    let _ = MsgWaitForMultipleObjectsEx(None, PUMP_MS, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                }
+            }
         }
     }
     let monitor_report: Vec<serde_json::Value> = screens.iter().map(|screen| {
         serde_json::json!({ "id": screen.monitor, "hwnd": screen.hwnd.0 as usize, "size_px": [screen.desktop.surface.width(), screen.desktop.surface.height()], "dpi": screen.dpi.scale() * 96.0, "paints": screen.paints })
     }).collect();
     let elapsed = start.elapsed().as_millis() as u64;
-    for screen in screens.iter()
-    {
-        unsafe {
-            if IsWindow(Some(screen.hwnd)).as_bool()
-            {
-                let _ = DestroyWindow(screen.hwnd);
-            }
-        }
-    }
+    let takeover_committed = takeover_guard.hidden;
+    // 取图读数：hits 表示真实图标/缩略图已用于绘制，不是占位。
+    let thumb_stats = thumbs.as_ref().map(|thumbs| {
+        let stats = thumbs.stats();
+        serde_json::json!({ "hits": stats.hits, "requested": stats.requested, "misses": stats.misses, "settled": stats.settled })
+    });
+    // 先恢复 Explorer 再销毁窗口；强杀时由 guardian 兜底恢复。
+    takeover_guard.restore();
     Ok(serde_json::json!({
         "mode": "resident",
         "monitors": monitor_report,
         "exit_reason": exit,
         "topology_changed": topology_changed,
+        "takeover_committed": takeover_committed,
+        "thumbs": thumb_stats,
         "duration_ms": elapsed,
         "paints": shared.paints,
         "focus_changes": shared.focus_changes,

@@ -269,22 +269,11 @@ pub fn run()
                     let _ = window.hide();
                 }
             });
-            // 呈现路径二选一：#20 的默认路径切换由显式开关启用，默认仍走 WebView 桌面宿主。
-            let native_desktop = std::env::var("DESKTOP_NATIVE_DESKTOP").is_ok_and(|value| value == "1");
-            if native_desktop
-            {
-                // 没有 WebView 宿主窗口，但仍管理一个兼容运行时：布局事务、偏好保存、快照可用。
-                app.manage(DesktopHostRuntime::headless()?);
-                crate::render::spawn_native_desktop(app.handle().clone());
-                crate::log_warn!("原生桌面路径：已启用（无 WebView 宿主与 renderer/environment watchdog；宿主运行时为原生兼容实现）");
-            }
-            else
-            {
-                let desktop_host = DesktopHostRuntime::start(app.handle())?;
-                app.manage(Arc::clone(&desktop_host));
-                DesktopHostRuntime::start_environment_watchdog(app.handle().clone(), Arc::clone(&app.state::<Arc<DesktopHostRuntime>>()));
-                DesktopHostRuntime::start_renderer_watchdog(app.handle().clone(), Arc::clone(&app.state::<Arc<DesktopHostRuntime>>()));
-            }
+            // 呈现路径：当前分支只走原生桌面并接管真实桌面层，不保留 WebView 桌面兼容路径。
+            // 没有 WebView 宿主窗口，仍管理一个兼容宿主运行时供命令层使用：布局事务、偏好保存、快照可用。
+            app.manage(DesktopHostRuntime::headless()?);
+            crate::render::spawn_native_desktop(app.handle().clone());
+            crate::log_info!("原生桌面路径：启动（无 WebView 桌面宿主与 renderer/environment watchdog；宿主运行时为原生兼容实现）");
             crate::platform::windows::island::install(app.handle(), desktop_host_command_handler(app.handle().clone()), crate::preferences::reader(app.handle()), std::sync::Arc::new(crate::app::preferences_writer::AppPreferencesWriter { app: app.handle().clone() }), std::sync::Arc::new(crate::app::desktop_drop::AppDesktopDrop { app: app.handle().clone() })); // 仅偏好开启时懒建独立岛页面；投放收入仍走应用层端口。
             // Shell 变化通知由唯一协调线程消费。
             let changes = app.state::<DesktopItemState>().take_change_receiver().map_err(|error| error.message)?;

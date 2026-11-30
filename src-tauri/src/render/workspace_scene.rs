@@ -972,24 +972,30 @@ pub(super) fn intersect(a: Rect, b: Rect) -> Option<Rect>
 /// 带焦点态的场景：同一个块的列表，焦点块已经整体排到最后（内容 + 边框一起上移）。
 pub(super) fn draw_with_focus_and_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, plugins: Option<&PluginTiles>) -> DrawList
 {
-    draw_with_focus_inner(s, p, id, g, focus, None, plugins)
+    draw_with_focus_inner(s, p, id, g, focus, None, None, plugins)
 }
 
 /// 带焦点、内置内容与插件帧的绘制：输入原型窗口用同一条绘制路径，内容与桌面一致。
 pub(super) fn draw_with_focus_content_and_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, content: Option<&super::content::Content>, plugins: Option<&PluginTiles>) -> DrawList
 {
-    draw_with_focus_inner(s, p, id, g, focus, content, plugins)
+    draw_with_focus_inner(s, p, id, g, focus, content, None, plugins)
+}
+
+/// 带焦点、内置内容、真实图标/缩略图与插件帧的绘制：常驻桌面默认路径用这条，避免画出占位图标。
+pub(super) fn draw_with_focus_content_thumbs_and_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, content: Option<&super::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>) -> DrawList
+{
+    draw_with_focus_inner(s, p, id, g, focus, content, thumbs, plugins)
 }
 
 /// 带焦点的绘制：插件帧可选，焦点外框与无插件时同一套几何。
 pub(super) fn draw_with_focus(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>) -> DrawList
 {
-    draw_with_focus_inner(s, p, id, g, focus, None, None)
+    draw_with_focus_inner(s, p, id, g, focus, None, None, None)
 }
 
-fn draw_with_focus_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, content: Option<&super::content::Content>, plugins: Option<&PluginTiles>) -> DrawList
+fn draw_with_focus_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, content: Option<&super::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>) -> DrawList
 {
-    let mut blocks = scene_blocks(s, p, id, g, content, None, plugins, focus);
+    let mut blocks = scene_blocks(s, p, id, g, content, thumbs, plugins, focus);
     let accent = super::input::focus_border_color(&p.desktop_appearance.accent_color);
     let radius = p.corner_radius.min(8) as f32;
     if let Some(focus) = focus
