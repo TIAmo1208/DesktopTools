@@ -374,6 +374,7 @@ impl IDropSource_Impl for ShellDragSource_Impl
 }
 
 /// Shell 原生菜单显示的语义目标。
+#[derive(Clone, Debug)]
 pub enum NativeMenuTarget
 {
     /// 使用当前完整选择集合构建多选 Shell 菜单。

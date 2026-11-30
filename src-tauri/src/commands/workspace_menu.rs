@@ -1,8 +1,46 @@
 use crate::contracts::{DesktopHostMonitor, DesktopItemError, TILE_MIN_HEIGHT, TILE_MIN_WIDTH, WorkspaceCommand, WorkspaceContextMenuTarget, WorkspacePoint, WorkspaceRect, WorkspaceSnapshot};
 use crate::platform::windows::{NativeMenuCommand, NativeMenuTarget};
 
+/// 第一个动态移动到围栏命令编号。
+const MOVE_TO_FENCE_FIRST: u32 = 0x7000;
+/// 将完整选择集合移出围栏命令编号。
+const REMOVE_FROM_FENCE: u32 = 0x7800;
+/// 切换围栏折叠状态命令编号。
+const TOGGLE_FENCE: u32 = 0x7801;
+/// 切换围栏排列方式命令编号。
+const TOGGLE_FENCE_LAYOUT: u32 = 0x7802;
+/// 解散围栏命令编号。
+const DISSOLVE_FENCE: u32 = 0x7803;
+/// 在菜单锚点创建围栏命令编号。
+const CREATE_FENCE: u32 = 0x7804;
+/// 在菜单锚点创建文件夹门户命令编号。
+const CREATE_FOLDER_PORTAL: u32 = 0x7808;
+/// 新建围栏并收纳完整选择集合的命令编号。
+const CREATE_FENCE_WITH_ITEMS: u32 = 0x780B;
+/// 在菜单锚点创建天气格子的命令编号。
+const CREATE_WEATHER_TILE: u32 = 0x780C;
+/// 重新枚举 Shell 项目并协调工作区命令编号。
+const REFRESH_ITEMS: u32 = 0x7806;
+/// 等待正式设置表面交付后启用的设置命令编号。
+const OPEN_SETTINGS: u32 = 0x7807;
+
+/// 一次右键菜单的计划：菜单项、目标与可用动作；渲染与选择由调用方负责。
+pub(crate) struct MenuPlan
+{
+    /// 原生 Shell 目标（决定是否附带系统动词）。
+    pub native_target: NativeMenuTarget,
+    /// 产品命令列表（按渲染顺序）。
+    pub commands: Vec<NativeMenuCommand>,
+    /// 本次允许选择的命令编号。
+    pub enabled: Vec<u32>,
+    /// 目标项目集合（项目菜单用）。
+    pub item_ids: Vec<String>,
+    /// 目标围栏（围栏菜单用）。
+    pub fence_id: Option<String>,
+}
+
 /// 菜单返回的产品动作，原生 Shell 动词仍由 Windows 执行。
-pub(super) enum WorkspaceMenuAction
+pub(crate) enum WorkspaceMenuAction
 {
     /// 取消或保持布局。
     None,
@@ -17,36 +55,28 @@ pub(super) enum WorkspaceMenuAction
 /// 集中菜单快照、可用项、坐标转换与选择结果解释。
 pub(super) fn choose_workspace_menu(snapshot: &WorkspaceSnapshot, monitor: &DesktopHostMonitor, target: WorkspaceContextMenuTarget, client_x: f64, client_y: f64, select: impl FnOnce(NativeMenuTarget, i32, i32, Vec<NativeMenuCommand>) -> Result<Option<u32>, DesktopItemError>) -> Result<WorkspaceMenuAction, DesktopItemError>
 {
-    /// 第一个动态移动到围栏命令编号。
-    const MOVE_TO_FENCE_FIRST: u32 = 0x7000;
-    /// 将完整选择集合移出围栏命令编号。
-    const REMOVE_FROM_FENCE: u32 = 0x7800;
-    /// 切换围栏折叠状态命令编号。
-    const TOGGLE_FENCE: u32 = 0x7801;
-    /// 切换围栏排列方式命令编号。
-    const TOGGLE_FENCE_LAYOUT: u32 = 0x7802;
-    /// 解散围栏命令编号。
-    const DISSOLVE_FENCE: u32 = 0x7803;
-    /// 在菜单锚点创建围栏命令编号。
-    const CREATE_FENCE: u32 = 0x7804;
-    const CREATE_FOLDER_PORTAL: u32 = 0x7808;
-    /// 新建围栏并收纳完整选择集合的命令编号。
-    const CREATE_FENCE_WITH_ITEMS: u32 = 0x780B;
-    /// 在菜单锚点创建天气格子的命令编号。
-    const CREATE_WEATHER_TILE: u32 = 0x780C;
-    /// 重新枚举 Shell 项目并协调工作区命令编号。
-    const REFRESH_ITEMS: u32 = 0x7806;
-    /// 等待正式设置表面交付后启用的设置命令编号。
-    const OPEN_SETTINGS: u32 = 0x7807;
-
     if !client_x.is_finite() || !client_y.is_finite()
     {
         return Err(DesktopItemError::invalid_selection("菜单锚点坐标无效"));
     }
-    // 菜单锚点的屏幕物理横坐标。
+    // 菜单锚点的屏幕物理坐标（原生 Shell 动词复用同一锚点）。
     let screen_x = monitor.work_x + (client_x * monitor.scale_factor).round() as i32;
-    // 菜单锚点的屏幕物理纵坐标。
     let screen_y = monitor.work_y + (client_y * monitor.scale_factor).round() as i32;
+    let mut plan = menu_plan(snapshot, target)?;
+    // 命令交出去做渲染，计划本身留下解释选择。
+    let commands = std::mem::take(&mut plan.commands);
+    let native_target = plan.native_target.clone();
+    let selected = select(native_target, screen_x, screen_y, commands)?;
+    if let Some(selected) = selected
+    {
+        return action_for_choice(&plan, selected, snapshot, monitor, client_x, client_y);
+    }
+    Ok(WorkspaceMenuAction::None)
+}
+
+/// 构造一次右键菜单的计划；渲染、选择与动作解释都在外面，两边共用同一份规则。
+pub(crate) fn menu_plan(snapshot: &WorkspaceSnapshot, target: WorkspaceContextMenuTarget) -> Result<MenuPlan, DesktopItemError>
+{
     // 当前菜单目标对应的原生 Shell 目标、产品命令和项目选择。
     let (native_target, product_commands, item_ids, fence_id) = match target
     {
@@ -95,15 +125,16 @@ pub(super) fn choose_workspace_menu(snapshot: &WorkspaceSnapshot, monitor: &Desk
         }
         WorkspaceContextMenuTarget::Background => (NativeMenuTarget::Background, vec![NativeMenuCommand { id: CREATE_FENCE, label: "新建围栏".to_string(), enabled: true }, NativeMenuCommand { id: CREATE_FOLDER_PORTAL, label: "新建文件夹门户".to_string(), enabled: true }, NativeMenuCommand { id: CREATE_WEATHER_TILE, label: "添加天气".to_string(), enabled: true }, NativeMenuCommand { id: REFRESH_ITEMS, label: "刷新桌面项目".to_string(), enabled: true }, NativeMenuCommand { id: OPEN_SETTINGS, label: "打开设置".to_string(), enabled: false }], Vec::new(), None),
     };
-    // 原生菜单关闭后返回的可选产品命令编号。
-    let enabled = product_commands.iter().filter(|command| command.enabled).map(|command| command.id).collect::<Vec<_>>(); // 本次菜单允许的动作。
-    let selected = select(native_target, screen_x, screen_y, product_commands)?;
-    let Some(selected) = selected
-    else
-    {
-        return Ok(WorkspaceMenuAction::None);
-    };
-    if !enabled.contains(&selected)
+    let enabled = product_commands.iter().filter(|command| command.enabled).map(|command| command.id).collect::<Vec<_>>();
+    Ok(MenuPlan { native_target, commands: product_commands, enabled, item_ids, fence_id })
+}
+
+/// 把选中的命令编号解释成产品动作；编号不在允许集合里即报错。
+pub(crate) fn action_for_choice(plan: &MenuPlan, selected: u32, snapshot: &WorkspaceSnapshot, monitor: &DesktopHostMonitor, client_x: f64, client_y: f64) -> Result<WorkspaceMenuAction, DesktopItemError>
+{
+    let item_ids = plan.item_ids.clone();
+    let fence_id = plan.fence_id.clone();
+    if !plan.enabled.contains(&selected)
     {
         return Err(DesktopItemError::invalid_selection("菜单返回了不可用的产品动作"));
     }

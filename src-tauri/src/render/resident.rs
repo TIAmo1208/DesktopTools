@@ -109,6 +109,12 @@ struct Shared
     menu: Option<MenuState>,
     menu_screen: Option<usize>,
     menu_reference: Option<String>,
+    /// 当前右键菜单的领域计划：菜单项、目标与可用动作由它决定。
+    menu_plan: Option<crate::commands::workspace_menu::MenuPlan>,
+    /// 菜单锚点（该屏 DIP），动作解释时用于创建围栏/投放位置。
+    menu_anchor: (f32, f32),
+    /// 菜单所在显示器 id：动作解释需要该屏工作区与缩放。
+    menu_monitor: Option<String>,
     fingerprint: Option<(String, String)>,
     paints: u64,
     focus_changes: u64,
@@ -385,6 +391,18 @@ impl Shared
     /// 菜单项执行：把选择落到 Shell 打开。
     fn apply_menu_choice(&mut self, choice: &str, reference: &str)
     {
+        // 领域菜单：编号交给 workspace_menu 的同一条规则解释成动作。
+        if let Some(plan) = self.menu_plan.take()
+        {
+            let Ok(command_id) = choice.parse::<u32>()
+            else
+            {
+                crate::log_warn!("原生常驻：菜单项编号无效，忽略：{choice}");
+                return;
+            };
+            self.apply_workspace_menu(&plan, command_id);
+            return;
+        }
         if choice == "open"
         {
             match crate::platform::windows::open_desktop_items(&[reference.to_string()])
@@ -392,6 +410,40 @@ impl Shared
                 Ok(()) => self.opened += 1,
                 Err(error) => crate::log_warn!("原生常驻：菜单打开失败，引用={reference}，原因={error}"),
             }
+        }
+    }
+
+    /// 把菜单选择解释成领域动作并提交：布局命令走 `WorkspaceState` 的同一事务。
+    fn apply_workspace_menu(&self, plan: &crate::commands::workspace_menu::MenuPlan, command_id: u32)
+    {
+        let Some(app) = self.app.as_ref()
+        else
+        {
+            crate::log_warn!("原生常驻：诊断入口没有应用上下文，忽略菜单动作");
+            return;
+        };
+        let monitor = self.menu_monitor.as_deref().and_then(|id| crate::platform::windows::enumerate_desktop_monitors().ok().and_then(|list| list.into_iter().find(|monitor| monitor.id == id)));
+        let Some(monitor) = monitor
+        else
+        {
+            crate::log_warn!("原生常驻：菜单所在显示器已失效，忽略动作");
+            return;
+        };
+        match crate::commands::workspace_menu::action_for_choice(plan, command_id, &self.s, &monitor, f64::from(self.menu_anchor.0), f64::from(self.menu_anchor.1))
+        {
+            Ok(crate::commands::workspace_menu::WorkspaceMenuAction::Layout(command)) =>
+            {
+                use tauri::Manager;
+                match app.state::<crate::workspace::WorkspaceState>().apply_on_monitor(Some(&monitor.id), command)
+                {
+                    Ok(_) => crate::log_info!("原生常驻：菜单动作已提交，显示器={}", monitor.id),
+                    Err(error) => crate::log_warn!("原生常驻：菜单动作提交失败：{}", error.message),
+                }
+            }
+            Ok(crate::commands::workspace_menu::WorkspaceMenuAction::Weather) => crate::log_warn!("原生常驻：菜单「添加天气」需要设置窗上下文，原生路径暂不支持"),
+            Ok(crate::commands::workspace_menu::WorkspaceMenuAction::Refresh) => crate::log_warn!("原生常驻：菜单「刷新桌面项目」需要 Shell 协调线程，原生路径暂不支持"),
+            Ok(crate::commands::workspace_menu::WorkspaceMenuAction::None) => {}
+            Err(error) => crate::log_warn!("原生常驻：菜单动作无效：{}", error.message),
         }
     }
 
@@ -406,6 +458,7 @@ impl Shared
         self.menu = None;
         self.menu_screen = None;
         self.menu_reference = None;
+        self.menu_plan = None;
     }
 }
 
@@ -470,7 +523,9 @@ fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, dev
         && let Some(menu) = shared.menu.as_ref()
     {
         let colors = super::theme::resolve(&shared.p).menu;
-        for command in menu.draw(&MenuStyle::default(), &colors).commands()
+        // 菜单绘制列表是局部坐标：按菜单原点整体平移后再并入该屏。
+        let origin = menu.rect();
+        for command in menu.draw(&MenuStyle::default(), &colors).translated(origin.x, origin.y).commands()
         {
             list.push(command.clone());
         }
@@ -711,6 +766,9 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         menu: None,
         menu_screen: None,
         menu_reference: None,
+        menu_plan: None,
+        menu_anchor: (0., 0.),
+        menu_monitor: None,
         fingerprint: layout_fingerprint().ok(),
         paints: 0,
         focus_changes: 0,
@@ -795,7 +853,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     if shared.menu.is_some() && menu_here
                     {
                         if let Some(menu) = shared.menu.as_mut()
-                            && let Some(MenuEvent::Highlight(_, _)) = menu.hover(x, y)
+                            && let Some(MenuEvent::Highlight(_, _)) = menu.hover(x - menu.rect().x, y - menu.rect().y)
                         {
                             screens[index].dirty = true;
                         }
@@ -880,18 +938,17 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     if shared.menu.is_some() && menu_here
                     {
                         let mut choice = None;
-                        let inside = shared.menu.as_ref().is_some_and(|menu| menu.contains(x, y));
+                        let inside = shared.menu.as_ref().is_some_and(|menu| { let origin = menu.rect(); menu.contains(x - origin.x, y - origin.y) });
                         if let Some(menu) = shared.menu.as_mut()
-                            && let Some(MenuEvent::Activated(id)) = menu.click(x, y)
+                            && let Some(MenuEvent::Activated(id)) = { let origin = menu.rect(); menu.click(x - origin.x, y - origin.y) }
                         {
                             choice = Some(id);
                         }
                         if let Some(choice) = choice
                         {
-                            if let Some(reference) = shared.menu_reference.clone()
-                            {
-                                shared.apply_menu_choice(&choice, &reference);
-                            }
+                            // 领域菜单不依赖引用：没有引用时用空串，动作解释只看命令编号。
+                            let reference = shared.menu_reference.clone().unwrap_or_default();
+                            shared.apply_menu_choice(&choice, &reference);
                             shared.menu = None;
                             shared.menu_screen = None;
                             shared.menu_reference = None;
@@ -1044,14 +1101,42 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     // 右键：命中项目/成员时在指针处打开覆盖层菜单；点空白或已在菜单外右键则关菜单。
                     let screen = &mut screens[index];
                     shared.dismiss_transients();
-                    if let Some(hit) = screen.hits.hit(x, y)
-                        && let Some(reference) = open_reference(&hit).map(str::to_string)
+                    let hit = screen.hits.hit(x, y);
+                    // 目标：命中项目/成员且已有选择 → 项目集合；命中围栏 → 围栏；其余 → 桌面背景。
+                    let target = match hit.as_ref()
                     {
-                        let anchor = crate::render::draw::Rect::new(x, y, 120., 40.);
-                        shared.menu = MenuState::open(menu_entries(), anchor, &MenuStyle::default(), screen.work_dip).ok();
-                        shared.menu_screen = Some(index);
-                        shared.menu_reference = Some(reference);
-                        screen.dirty = true;
+                        Some(hit) if matches!(hit.region, HitRegion::Member(_)) || hit.kind == TargetKind::Item =>
+                        {
+                            let ids: Vec<String> = if screen.selection.is_empty() { open_reference(hit).map(|value| vec![value.to_string()]).unwrap_or_default() } else { screen.selection.ids().to_vec() };
+                            if ids.is_empty() { crate::contracts::WorkspaceContextMenuTarget::Background } else { crate::contracts::WorkspaceContextMenuTarget::Items { item_ids: ids } }
+                        }
+                        Some(hit) if hit.kind == TargetKind::Fence => crate::contracts::WorkspaceContextMenuTarget::Fence { fence_id: hit.id.clone() },
+                        _ => crate::contracts::WorkspaceContextMenuTarget::Background,
+                    };
+                    let reference = hit.as_ref().and_then(open_reference).map(str::to_string);
+                    match crate::commands::workspace_menu::menu_plan(&shared.s, target)
+                    {
+                        Ok(plan) =>
+                        {
+                            let entries: Vec<MenuEntry> = plan.commands.iter().map(|command| MenuEntry::Item { id: command.id.to_string(), label: command.label.clone(), enabled: command.enabled, danger: false }).collect();
+                            let anchor = crate::render::draw::Rect::new(x, y, 120., 40.);
+                            shared.menu = match MenuState::open(entries, anchor, &MenuStyle::default(), screen.work_dip)
+                            {
+                                Ok(menu) => Some(menu),
+                                Err(error) =>
+                                {
+                                    crate::log_warn!("原生常驻：右键菜单布局失败：{error}");
+                                    None
+                                }
+                            };
+                            shared.menu_screen = Some(index);
+                            shared.menu_reference = reference;
+                            shared.menu_plan = Some(plan);
+                            shared.menu_anchor = (x, y);
+                            shared.menu_monitor = Some(screen.monitor.clone());
+                            screen.dirty = true;
+                        }
+                        Err(error) => crate::log_warn!("原生常驻：构造右键菜单失败：{}", error.message),
                     }
                 }
                 WM_LBUTTONDBLCLK =>
@@ -1095,10 +1180,9 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         }
                         if let Some(choice) = choice
                         {
-                            if let Some(reference) = shared.menu_reference.clone()
-                            {
-                                shared.apply_menu_choice(&choice, &reference);
-                            }
+                            // 领域菜单不依赖引用：没有引用时用空串，动作解释只看命令编号。
+                            let reference = shared.menu_reference.clone().unwrap_or_default();
+                            shared.apply_menu_choice(&choice, &reference);
                             close = true;
                         }
                         if close

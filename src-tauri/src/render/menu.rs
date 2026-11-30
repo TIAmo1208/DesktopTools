@@ -304,6 +304,9 @@ impl MenuState
         self.layout.rows.iter().find(|row| row.rect.contains(x, y)).map(|row| row.index)
     }
 
+    /// 菜单在工作区里的原点与尺寸（绘制列表是局部坐标，调用方按它平移与换算命中）。
+    pub fn rect(&self) -> Rect { self.layout.rect }
+
     /// 菜单局部点是否在菜单内。
     pub fn contains(&self, x: f32, y: f32) -> bool
     {
