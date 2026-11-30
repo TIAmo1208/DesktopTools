@@ -55,6 +55,13 @@ pub(crate) fn run(app: &tauri::AppHandle) -> Result<serde_json::Value, String>
     let _ = workspace.apply_on_monitor(Some(&monitor.id), crate::contracts::WorkspaceCommand::DissolveFence { fence_id: fence });
     let moved = !source.exists(); // 素材被真正移动 = 文件传输确实执行。
     let _ = std::fs::remove_file(&source);
+    // 移动成功后素材落在桌面：自检必须自己收走，不能在用户桌面上留下测试文件。
+    let landed = dirs_desktop().map(|desktop| desktop.join("desktop-tools-drop-selftest.txt"));
+    let leftover = landed.as_ref().is_some_and(|path| path.exists());
+    if let Some(path) = landed.as_ref()
+    {
+        let _ = std::fs::remove_file(path);
+    }
     Ok(serde_json::json!({
         "dragEnter": enter.0,
         "dragOver": over.0,
@@ -63,9 +70,16 @@ pub(crate) fn run(app: &tauri::AppHandle) -> Result<serde_json::Value, String>
         "sourceMoved": moved,
         "sources": sources,
         "regionHit": hit,
+        "leftoverRemoved": leftover,
         "layoutRevisionBefore": before.revision,
         "layoutRevisionAfter": after.revision,
     }))
+}
+
+/// 当前用户的桌面目录：自检清理落到桌面上的素材用。
+fn dirs_desktop() -> Option<std::path::PathBuf>
+{
+    std::env::var_os("USERPROFILE").map(|home| std::path::PathBuf::from(home).join("Desktop"))
 }
 
 /// 用真实文件路径构造数据对象：Shell 项目数组 → `BHID_DataObject`，

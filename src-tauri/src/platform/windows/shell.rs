@@ -232,9 +232,13 @@ impl FileOperationProgressSink_Impl
         if let Ok(mut pending) = self.pending_sources.lock()
             && let Some((_, metadata)) = pending.iter_mut().rev().find(|(candidate, _)| Some(candidate) == identity.as_ref())
         {
-            let name = if new_name.is_null() { metadata.name.clone() } else { unsafe { new_name.to_string() }.ok() }; // 使用 Shell 已协商的目标名称。
+            // Shell 在「目标名与来源同名」时会传空串而不是空指针；空串必须回退到源文件名，
+            // 否则目标路径会退化成目标目录本身，被读成「目录已存在」而拒绝补偿授权，成功也会被误判成失败。
+            let shell_name = if new_name.is_null() { None } else { unsafe { new_name.to_string() }.ok().filter(|name| !name.is_empty()) };
+            let name = shell_name.or_else(|| metadata.name.clone()).filter(|name| !name.is_empty());
             let target_path = destination.as_ref().and_then(|folder| shell_item_name(folder, SIGDN_FILESYSPATH).ok()).zip(name).map(|(parent, name)| std::path::Path::new(&parent).join(name)); // Shell 已协商的准确目标路径。
             let existing = target_path.as_ref().map(|path| path.try_exists()); // 查询失败同样不能授权破坏性补偿。
+            crate::log_debug!("传输预回调：目标路径={:?}，目标存在读数={:?}，标志={:#x}", target_path.as_deref(), existing.as_ref().map(|value| value.as_ref().copied()), flags);
             metadata.existing_target = target_path.filter(|path| matches!(path.try_exists(), Ok(true))).and_then(|path| unsafe { SHCreateItemFromParsingName(&HSTRING::from(path.to_string_lossy().as_ref()), None) }.ok()).map(|item| Box::new(shell_item_metadata(&item))); // 覆盖成功可能不返回新对象，保留操作前的稳定引用。
             if flags & windows::Win32::UI::Shell::TSF_OVERWRITE_EXIST.0 as u32 != 0 || !matches!(existing, Some(Ok(false)))
             {
@@ -1208,7 +1212,7 @@ pub(crate) fn transfer_data_to_directory(owner: &ShellMenuOwner, data_object: &I
                     _ => item.compensation_blocked = Some("缺少完整来源或结果安全证据".into()),
                 }
             }
-            crate::log_debug!("逐项传输完成，来源={}，成功={}，HRESULT={:#010x}，结果={}", item.source_reference, u8::from(item.succeeded), item.result_code, item.result_reference.as_deref().unwrap_or("<无>"));
+            crate::log_debug!("逐项传输完成，来源={}，成功={}，HRESULT={:#010x}，结果={}，阻止原因={}", item.source_reference, u8::from(item.succeeded), item.result_code, item.result_reference.as_deref().unwrap_or("<无>"), item.compensation_blocked.as_deref().unwrap_or("<无>"));
             completed_items.push(item);
             if aborted
             {
