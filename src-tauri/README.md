@@ -21,6 +21,7 @@ src-tauri/
 │  │  ├─ widgets/         # 菜单、浮岛、预览；common/ 为 surface / label 纯函数部件
 │  │  ├─ platform/        # Windows 宿主、合成、输入与窗口生命周期
 │  │  ├─ spec.rs          # 规格表（旧 UI 夹具产物）：布局与动效参数的唯一解析入口
+│  │  ├─ layout.rs        # 布局求解：taffy 承接 flex/grid 盒模型，参数来自规格表（ADR-0059）
 │  │  └─ diag/            # 几何导出、规格表对账与诊断场景
 │  ├─ render_tree/        # 插件渲染树：节点契约、布局、QuickJS 宿主、插件格子一帧与绘制命令适配
 │  ├─ persistence/        # 布局快照和备份
