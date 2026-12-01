@@ -363,8 +363,7 @@ fn host_event_kind(payload: &str) -> Option<String> { serde_json::from_str::<Val
 /// loopback 数据通知由通道订阅驱动，不要求该屏存在时间消费者；其它组件宿主事件仍按时间消费者过滤。
 fn component_host_event_needs_time_consumers(payload: &str) -> bool { !host_event_kind(payload).is_some_and(|kind| crate::component_runtime::loopback::is_event_kind(&kind)) }
 
-/// 需要转发到原生 WebView 的宿主事件白名单；独立岛与逐屏宿主共用同一份。
-/// 新增事件必须同时写入注入桥的 `eventCommands`，否则岛侧 `listen` 会静默丢弃。
+/// 逐屏 WebView 订阅的事件；原生浮岛直接订阅应用事件。
 const FORWARDED_EVENTS: &[&str] = &[crate::contracts::DESKTOP_HOST_SNAPSHOT_CHANGED_EVENT, crate::contracts::WORKSPACE_SNAPSHOT_CHANGED_EVENT, crate::contracts::DESKTOP_ITEM_SNAPSHOT_CHANGED_EVENT, crate::contracts::COMPONENT_RUNTIME_SNAPSHOT_CHANGED_EVENT, crate::contracts::ISLAND_PLUGIN_MESSAGE_EVENT, "music-session-changed", "music-timeline-changed", "preferences-changed", "windows-accent-color-changed", "component-host-event", "desktop-refresh-policy-changed", "folder-portal-changed", "collect-items-changed", "weather-configuration-changed", "weather-forecast-changed", "audio-spectrum-changed", "audio-spectrum-device-changed", "island-messages-changed", "island-drop-active", super::popup_layer::POPUP_RESULT_EVENT, crate::contracts::PLUGIN_SETTINGS_CHANGED_EVENT, crate::contracts::PLUGIN_EVENT_CHANNEL];
 
 /// 将现有宿主事件转交 UI 线程的原生 WebView，页面重载后自动使用新的订阅入口。
@@ -384,7 +383,6 @@ pub(crate) fn install_host_events(app: &AppHandle, read_preferences: crate::pref
             let read_preferences = read_preferences.clone(); // 每次投递独立持有读取器。
             if let Err(error) = handle.run_on_main_thread(move || {
                 let script = format!("window.__DESKTOP_TOOLS_NATIVE__?.dispatch('{name}', {payload});"); // 内部白名单事件名，不执行外部脚本输入。
-                super::island::dispatch_script(&script); // 同一白名单事件投递到独立岛，不新增事件或轮询。
                 // 频谱只在同时开启音乐控件与频谱时才有订阅者，每帧读一次设置即可。
                 let spectrum_active = spectrum_event && read_preferences().is_ok_and(|preferences| preferences.music_enabled && preferences.music_spectrum_enabled);
                 let workspace = task_handle.state::<crate::workspace::WorkspaceState>(); // 按显示器判断音乐控件归属，避免整份快照拷贝。
@@ -1709,13 +1707,6 @@ mod desktop_dev_tests
             assert!(!allowed_desktop_origin(origin, native, None));
         }
         assert!(!allowed_desktop_origin("http://127.0.0.1:14200", native, Some("http://127.0.0.1:1420")));
-        let island = "http://desktop-tools-island.localhost"; // 岛白名单不扩大桌面或设置来源。
-        assert!(allowed_desktop_origin(island, island, None));
-        assert!(!allowed_desktop_origin(island, native, None));
-        for origin in [native, "http://desktop-tools-settings.localhost", "null", ""]
-        {
-            assert!(!allowed_desktop_origin(origin, island, None));
-        }
     }
 
     /// 设置窗口来源必须等于协议名加 `.localhost`，否则 Tauri 不把它当本地 IPC 来源。

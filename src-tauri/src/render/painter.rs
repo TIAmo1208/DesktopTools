@@ -101,6 +101,23 @@ impl Painter
         Ok(metrics.height)
     }
 
+    /// 以绘制 Caption 的真实字族、字号和字符整形测量单行固有宽度，不按字数估算。
+    pub fn measure_caption_width(&mut self, text: &str, size: f32, weight: u16) -> Result<f32>
+    {
+        if text.is_empty()
+        {
+            return Ok(0.0);
+        }
+        let format = self.format_mode(size, weight, TextAlign::Start, true)?;
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let layout = unsafe { self.write.CreateTextLayout(&utf16, &format, f32::MAX, 10000.0)? };
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            layout.GetMetrics(&mut metrics)?;
+        }
+        Ok(metrics.widthIncludingTrailingWhitespace)
+    }
+
     /// 实际使用的字体族（诊断与记录用）。
     pub fn family(&self) -> &str { &self.family }
 

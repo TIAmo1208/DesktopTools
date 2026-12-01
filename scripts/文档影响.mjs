@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url"; // 当前模块路径。
 const 规则 = [
     { 匹配: /^src-tauri\/src\//, 文档: ["CONTEXT.md", "src-tauri/README.md", "docs/adr/"] },
     { 匹配: /^src\/contracts\//, 文档: ["CONTEXT.md", "src/README.md"] },
-    { 匹配: /^src\/features\/island\//, 文档: ["CONTEXT.md", "docs/design/浮岛.md", "docs/adr/0036-浮岛作为独立呈现位.md"] },
+    { 匹配: /^src-tauri\/src\/render\/island(?:\.rs$|\/)/, 文档: ["CONTEXT.md", "docs/design/浮岛.md", "docs/adr/0058-浮岛呈现层迁原生.md"] },
     { 匹配: /^src\/features\/settings\//, 文档: ["docs/design/设置界面规范.md", "docs/design/视觉规范.md"] },
     { 匹配: /^src\/styles\//, 文档: ["docs/design/视觉规范.md", "docs/design/主题变量契约.md"] },
     { 匹配: /^plugin\//, 文档: ["plugin/README.md", "docs/design/主题变量契约.md"] },

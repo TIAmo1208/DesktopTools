@@ -12,8 +12,7 @@ import trashIcon from "../../../../resources/weather-trash.svg?raw";
 import { DesktopTileMenu, type DesktopTileMenuItem } from "../../tiles/DesktopTileMenu";
 import { SettingsAbout } from "../ui";
 import { SettingsSwitch } from "../ui";
-import { islandAnchorPluginCards, islandCardAvailability, moveIslandCard, sortIslandCardManifests, sortIslandCardRows, updateIslandCardOrder } from "./islandSettings";
-import { islandCardCollapseDefault } from "../../island/islandMessageCard"; // 回显与实际初始收起共用同一规则（t105）。
+import { islandCardCollapseDefault, islandAnchorPluginCards, islandCardAvailability, moveIslandCard, sortIslandCardManifests, sortIslandCardRows, updateIslandCardOrder } from "./islandSettings";
 import { IslandWeatherSettings } from "./IslandWeatherSettings";
 import "./IslandSettingsPage.css";
 

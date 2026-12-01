@@ -176,6 +176,7 @@ struct WatchHandle
 }
 
 static RUNNER: Mutex<Option<Runner>> = Mutex::new(None); // 同一进程只允许一组采集线程。
+static LATEST_SPECTRUM: Mutex<Vec<u8>> = Mutex::new(Vec::new()); // 采集产生方持有的最新权威帧；原生呈现只读，不另存副本。
 static DEVICE_EPOCH: AtomicU64 = AtomicU64::new(0); // 每批设备通知递增一次。
 static WATCH_SETTINGS: AtomicBool = AtomicBool::new(false); // 设置面板是否在监听设备变化。
 static WATCH_CAPTURE: AtomicBool = AtomicBool::new(false); // 采集线程是否在监听设备变化。
@@ -430,6 +431,19 @@ fn attach(host: &cpal::Host, preferred: &str, bars: usize) -> Result<Capture, St
     Ok(Capture { id, name, fallback, samples, errors, analyzer: Analyzer::new(sample_rate, bars), _stream: stream })
 }
 
+/// 更新采集产生方持有的最新帧。
+fn replace_spectrum(bins: Vec<u8>) { *LATEST_SPECTRUM.lock().unwrap_or_else(|error| error.into_inner()) = bins; }
+
+/// 更新最新帧，并沿用既有事件交给全部消费者。
+fn publish_spectrum(app: &tauri::AppHandle, bins: Vec<u8>)
+{
+    replace_spectrum(bins.clone());
+    let _ = app.emit(SPECTRUM_EVENT, SpectrumFrame { bins });
+}
+
+/// 原生呈现读取采集产生方的最新权威帧；未启动、停止或设备失效时为空。
+pub(crate) fn spectrum_snapshot() -> Vec<u8> { LATEST_SPECTRUM.lock().unwrap_or_else(|error| error.into_inner()).clone() }
+
 /// 按帧率发布频谱，并在设备通知或兜底检查点按规则重建设备。
 fn run(app: tauri::AppHandle, host: cpal::Host, preferred: String, bars: usize, interval: Duration, capture: Capture, stop: Arc<AtomicBool>)
 {
@@ -455,7 +469,10 @@ fn run(app: tauri::AppHandle, host: cpal::Host, preferred: String, bars: usize, 
                 // 旧设备已失效或目标就是同一设备时先释放旧流；切换到另一台可用设备时先建新流，失败不影响现有出图。
                 if failed || !current_valid || desired.as_deref() == current_id.as_deref()
                 {
-                    drop(capture.take());
+                    if capture.take().is_some() {
+                        // 没有替代设备时不会再产帧，先通知所有消费者清除最后一组非零柱。
+                        publish_spectrum(&app, Vec::new());
+                    }
                 }
                 match attach(&host, &preferred, bars)
                 {
@@ -483,7 +500,7 @@ fn run(app: tauri::AppHandle, host: cpal::Host, preferred: String, bars: usize, 
             let samples = current.samples.lock().unwrap_or_else(|error| error.into_inner()); // 只读引用，避免每帧额外拷贝。
             let bins = current.analyzer.analyze(&samples).to_vec(); // 分析器复用内部缓冲。
             drop(samples);
-            let _ = app.emit(SPECTRUM_EVENT, SpectrumFrame { bins });
+            publish_spectrum(&app, bins);
         }
         let elapsed = started.elapsed();
         if elapsed < interval
@@ -565,6 +582,7 @@ pub fn stop()
         let _ = runner.thread.join();
         crate::log_info!("音频：频谱采集已停止");
     }
+    replace_spectrum(Vec::new()); // 停止后不能让原生呈现继续画最后一帧。
     disable_capture_watch();
 }
 
@@ -619,6 +637,16 @@ mod tests
         assert_eq!(target[0], first);
         assert_eq!(target[FFT_SIZE - 1], first + FFT_SIZE as f32 - 1.0);
         assert!(target.windows(2).all(|pair| pair[1] - pair[0] == 1.0));
+    }
+
+    /// 原生呈现只读采集产生方的同一帧；清空后不能残留上一帧。
+    #[test]
+    fn latest_spectrum_is_owned_by_capture_source()
+    {
+        super::replace_spectrum(vec![0, 64, 255]);
+        assert_eq!(super::spectrum_snapshot(), vec![0, 64, 255]);
+        super::replace_spectrum(Vec::new());
+        assert!(super::spectrum_snapshot().is_empty());
     }
 
     /// 真实回环采集依赖本机音频设备，默认忽略，手动执行验证设备链路可用。

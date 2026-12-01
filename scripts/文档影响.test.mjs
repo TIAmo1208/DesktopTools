@@ -12,7 +12,7 @@ test("Rust 源码改动提示事实文档", () => {
 
 // 浮岛改动提示设计文档与对应 ADR，并去重。
 test("浮岛改动提示设计文档且去重", () => {
-    const 文档 = 影响文档(["src/features/island/island.tsx", "src/features/island/island.css"]);
+    const 文档 = 影响文档(["src-tauri/src/render/island.rs", "src-tauri/src/render/island/expanded.rs"]);
     assert.ok(文档.includes("docs/design/浮岛.md"));
     assert.equal(new Set(文档).size, 文档.length);
 });

@@ -14,6 +14,11 @@
 
 use super::draw::{Color, DrawCommand, DrawList, Rect, TextAlign};
 
+// 浮岛也消费媒体视图；这里仅共享图标、封面与频谱画笔，不接入常驻桌面格。
+use super::draw::ImageRef;
+mod paint;
+pub(crate) use paint::{collapse_icon, cover, spectrum, transport_icon};
+
 use windows::core::Result;
 
 /// 频谱段数上限（设置里的默认段数）。
@@ -76,6 +81,12 @@ pub struct MusicStyle
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MusicView
 {
+    pub has_session: bool,
+    pub source: String,
+    pub enabled: [bool; 3],
+    pub artwork: Option<ImageRef>,
+    pub lyrics: Vec<(String, Option<String>)>,
+    pub current_lyric: Option<usize>,
     pub title: String,
     /// 艺人；空串表示没有艺人信息（降级为只显示标题）。
     pub artist: String,
@@ -93,6 +104,8 @@ pub struct MusicView
 
 impl MusicView
 {
+    /// 只有活动会话已经授权的传输动作可以响应点击。
+    pub fn button_enabled(&self, index: usize) -> bool { self.has_session && self.enabled.get(index).copied().unwrap_or(false) }
     /// 实际绘制段数 = min(配置段数, floor(条带宽 / 3))；配置缺省时才用 24（仅 fixture 缺省）。
     pub fn effective_bands(&self, spectrum: Rect) -> usize
     {
@@ -366,7 +379,7 @@ mod tests
 
     fn view(title: &str, artist: &str, bins: Vec<u8>) -> MusicView
     {
-        MusicView { title: title.into(), artist: artist.into(), playback: "playing".into(), progress: Some(0.5), bins, muted: false, bands: None }
+        MusicView { title: title.into(), artist: artist.into(), playback: "playing".into(), progress: Some(0.5), bins, muted: false, bands: None, ..Default::default() }
     }
 
     /// 宽布局：封面 = min((396−24)×0.4, 148) = 148；右栏 x = 148+12；频谱在信息下方 6 DIP。
@@ -678,7 +691,7 @@ pub fn run_music() -> Result<MusicReport>
     let fence_text = Color::rgba(0xD2, 0xE0, 0xE3, 0xFF);
     let style = MusicStyle { text, fence_text, dark };
     let mut with_track = Vec::new();
-    let playing = MusicView { title: "晴天".into(), artist: "周杰伦".into(), playback: "playing".into(), progress: Some(0.42), bins: (0..SPECTRUM_BANDS).map(|index| (index as u8).wrapping_mul(11)).collect(), muted: false, bands: None };
+    let playing = MusicView { title: "晴天".into(), artist: "周杰伦".into(), playback: "playing".into(), progress: Some(0.42), bins: (0..SPECTRUM_BANDS).map(|index| (index as u8).wrapping_mul(11)).collect(), muted: false, bands: None, ..Default::default() };
     let mut presenter = MusicPresenter::default();
     for (kind, content) in [
         (MusicLayoutKind::Wide, Rect::new(0.0, 0.0, WIDE_WIDTH, WIDE_HEIGHT)),

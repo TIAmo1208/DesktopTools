@@ -27,34 +27,13 @@ pub(crate) fn route_island(command: &str, app: &AppHandle, runtime: &DesktopHost
         })()),
         "begin_island_drag" => Some(island::execute_begin_island_drag(app).map_err(serialize_error).and_then(serialize_result)),
         "island_cursor_inside" => Some(island::execute_island_cursor_inside(app).map_err(serialize_error).and_then(serialize_result)),
-        // 岛页只写这两项：卡顺序与卡内收起态。整份偏好保存仍只属于设置窗口。
         "save_island_card_collapsed" => Some((|| -> Result<Value, Value> {
-            let collapsed: std::collections::BTreeMap<String, bool> = command_argument(&arguments, "islandCardCollapsed", "岛卡收起状态无效").map_err(serialize_error)?;
-            let normalized = crate::contracts::settings::normalize_island_card_flags(collapsed); // 与整份保存共用同一条岛卡标识边界。
-            app.state::<crate::preferences::SettingsState>()
-                .update(|preferences| {
-                    preferences.island_card_collapsed = normalized;
-                    Ok(())
-                })
-                .map_err(serialize_error)
-                .and_then(serialize_result)
+            let collapsed = command_argument(arguments, "islandCardCollapsed", "岛卡收起状态无效").map_err(serialize_error)?;
+            island::save_island_card_collapsed(app.clone(), collapsed).map_err(serialize_error).and_then(serialize_result)
         })()),
         "save_island_card_order" => Some((|| -> Result<Value, Value> {
-            let order: Vec<String> = command_argument(&arguments, "islandCardOrder", "岛卡顺序无效").map_err(serialize_error)?;
-            let normalized = crate::contracts::settings::normalize_island_card_order(order); // 去重、限定前缀与上限。
-            let saved = app
-                .state::<crate::preferences::SettingsState>()
-                .update(|preferences| {
-                    preferences.island_card_order = normalized;
-                    Ok(())
-                })
-                .map_err(serialize_error)?;
-            // 与整份偏好保存一致：卡片移除后立即释放该岛实例的通道，不等下一次组件快照读取。
-            if let Err(error) = super::component::prune_loopback_for_visibility(&app.state::<ComponentRuntimeState>(), &app.state::<WorkspaceState>(), &app.state::<crate::preferences::SettingsState>())
-            {
-                crate::log_warn!("岛卡顺序：保存后释放 loopback 通道失败，错误码={}", error.code);
-            }
-            serialize_result(saved)
+            let order = command_argument(arguments, "islandCardOrder", "岛卡顺序无效").map_err(serialize_error)?;
+            island::save_island_card_order(app.clone(), order).map_err(serialize_error).and_then(serialize_result)
         })()),
         _ => None,
     }

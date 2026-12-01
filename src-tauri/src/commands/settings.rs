@@ -104,7 +104,10 @@ pub(crate) fn execute_apply_preferences(app: &AppHandle, state: &SettingsState, 
     {
         crate::platform::windows::music::request_convergence(); // 唤醒媒体监听线程，关闭时清空歌词、开启时重新取词。
     }
-    crate::platform::windows::island::reconcile(app); // 岛开关与抑制偏好只消费保存后的最新事实。
+    if let Some(runtime) = app.try_state::<std::sync::Arc<crate::render::NativeIslandRuntime>>()
+    {
+        runtime.apply_preferences(saved.clone()); // 保存成功后直接把权威偏好送到原生浮岛；事件广播失败也不丢热更新。
+    }
     if let Err(error) = super::component::prune_loopback_for_visibility(&app.state::<crate::component_runtime::ComponentRuntimeState>(), &app.state::<crate::workspace::WorkspaceState>(), &app.state::<SettingsState>())
     {
         crate::log_warn!("设置：岛可见性变化后释放 loopback 通道失败，错误码={}", error.code); // 不阻断保存，下一次快照读取仍会裁剪。

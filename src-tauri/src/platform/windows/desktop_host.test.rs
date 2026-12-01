@@ -43,12 +43,12 @@ fn loopback_host_events_do_not_require_time_consumers()
     assert!(component_host_event_needs_time_consumers("{"));
 }
 
-/// 浮岛消息事件必须同时进入 Rust 转发白名单与注入桥的事件映射，否则岛侧静默收不到。
+/// 浮岛消息事件必须同时进入 Rust 转发白名单与注入桥的事件映射，否则订阅方收不到。
 #[test]
 fn island_message_event_is_forwarded_and_mapped_to_the_read_command()
 {
     assert!(super::FORWARDED_EVENTS.contains(&"island-messages-changed"), "事件必须由宿主转发到原生 WebView");
-    let script = super::native_bridge_script("http://desktop-tools-island.localhost");
+    let script = super::native_bridge_script("http://desktop-tools-host-0.localhost");
     assert!(script.contains(r#""island-messages-changed": "get_island_messages""#), "注入桥必须把事件映射到只读投影命令");
 }
 
@@ -57,7 +57,7 @@ fn island_message_event_is_forwarded_and_mapped_to_the_read_command()
 fn plugin_message_event_uses_the_true_delivery_path()
 {
     assert!(super::FORWARDED_EVENTS.contains(&crate::contracts::ISLAND_PLUGIN_MESSAGE_EVENT), "插件消息事件必须由宿主转发");
-    let script = super::native_bridge_script("http://desktop-tools-island.localhost");
+    let script = super::native_bridge_script("http://desktop-tools-host-0.localhost");
     assert!(script.contains(r#""island-plugin-message""#), "注入桥必须认识该事件");
     assert!(!script.contains(r#""island-plugin-message": "get_island_messages""#), "插件消息不得走快照恢复命令");
     assert!(script.contains(r#"eventName === "island-plugin-message""#), "必须进入一次性真事件分支");

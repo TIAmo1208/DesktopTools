@@ -16,6 +16,42 @@ use windows::Win32::{
     },
 };
 
+/// 系统截图工具的进程名；Windows 10/11 的截图浮层分属不同进程。
+fn is_screenshot_process(name: &str) -> bool { matches!(name, "screenclipper.exe" | "snippingtool.exe" | "screensketch.exe") }
+
+/// 前台是系统截图工具时隐藏岛，避免截图工具触发的置顶刷新把岛拍进截图。
+pub(crate) fn screenshot_foreground() -> bool
+{
+    use windows::{core::PWSTR, Win32::{Foundation::CloseHandle, System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW}}};
+    let window = unsafe { GetForegroundWindow() };
+    if window.0.is_null()
+    {
+        return false;
+    }
+    let mut process = 0u32;
+    unsafe { GetWindowThreadProcessId(window, Some(&mut process)) };
+    if process == 0
+    {
+        return false;
+    }
+    let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process) }
+    {
+        Ok(handle) => handle,
+        Err(_) => return false,
+    };
+    let mut buffer = [0u16; 512]; // 截图工具可执行文件路径足够放下的缓冲。
+    let mut size = buffer.len() as u32;
+    let named = unsafe { QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut size) };
+    let _ = unsafe { CloseHandle(handle) };
+    if named.is_err()
+    {
+        return false;
+    }
+    let path = String::from_utf16_lossy(&buffer[..size as usize]);
+    let name = path.rsplit('\\').next().unwrap_or_default().to_ascii_lowercase();
+    is_screenshot_process(&name)
+}
+
 /// 一台显示器被当前前台窗口覆盖的事实，不含用户策略。
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -422,7 +458,7 @@ unsafe extern "system" fn keyboard_screenshot_hook(code: i32, wparam: WPARAM, lp
         let shift = if injected { tracked & 2 != 0 } else { async_shift };
         if down && (key == VK_SNAPSHOT.0 as u32 || (key == 0x53 && win && shift))
         {
-            super::island::hide_for_screenshot_hotkey(); // 必须早于截图工具冻结画面。
+            crate::render::island_runtime::hide_for_screenshot(); // 正式原生浮岛必须早于截图工具冻结画面隐藏。
             HOOK_MODIFIERS.store(0, Ordering::Release); // 触发后清零，避免 keyup 丢失时旧位影响下一次按键。
         }
     }

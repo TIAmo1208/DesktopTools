@@ -98,6 +98,8 @@ pub fn run()
             commands::island::set_island_state,
             commands::island::begin_island_drag,
             commands::island::island_cursor_inside,
+            commands::island::save_island_card_collapsed,
+            commands::island::save_island_card_order,
             commands::get_foreground_snapshot,
             commands::settings::get_settings,
             commands::weather::weather_settings,
@@ -227,11 +229,6 @@ pub fn run()
             let handler = settings_command_handler(app.clone()); // 设置来源只保留只读与设置命令。
             crate::platform::windows::dispatch_settings_protocol(request, app, handler, move |response| responder.respond(response)); // wry 在创建 WebView 时调用 with_asynchronous_custom_protocol。
         })
-        .register_asynchronous_uri_scheme_protocol(crate::platform::windows::island::ISLAND_PROTOCOL, |context, request, responder| {
-            let app = context.app_handle().clone(); // 独立岛页面来源。
-            let handler = desktop_host_command_handler(app.clone()); // 与逐屏宿主共用同一条命令边界。
-            crate::platform::windows::island::dispatch_protocol(request, app, handler, move |response| responder.respond(response));
-        })
         .setup(move |app| {
             let bootstrap = app.path().app_data_dir()?; // 启动定位目录，配置目录指针放在这里。
             let config_directory = crate::preferences::prepare_config_directory(&bootstrap)?; // 在后台写入线程启动前完成配置迁移。
@@ -271,8 +268,8 @@ pub fn run()
                 return Ok(());
             }
 
-            // 正式逐屏宿主运行时。
-            crate::platform::windows::install_host_events(app.handle(), crate::preferences::reader(app.handle()));
+            // 原生宿主直接订阅 Tauri 事件，只安装共享前台、锁屏与截图监测。
+            crate::platform::windows::refresh_policy::start_events(app.handle());
             let session_handle = app.handle().clone(); // 锁屏时隐藏按需设置窗口，解锁后不强制打开。
             app.listen("desktop-refresh-policy-changed", move |event| {
                 let locked = serde_json::from_str::<serde_json::Value>(event.payload()).ok().and_then(|value| value.get("locked").and_then(serde_json::Value::as_bool)).unwrap_or(false);
@@ -286,7 +283,9 @@ pub fn run()
             app.manage(DesktopHostRuntime::headless()?);
             crate::render::spawn_native_desktop(app.handle().clone());
             crate::log_info!("原生桌面路径：启动（无 WebView 桌面宿主与 renderer/environment watchdog；宿主运行时为原生兼容实现）");
-            crate::platform::windows::island::install(app.handle(), desktop_host_command_handler(app.handle().clone()), crate::preferences::reader(app.handle()), std::sync::Arc::new(crate::app::preferences_writer::AppPreferencesWriter { app: app.handle().clone() }), std::sync::Arc::new(crate::app::desktop_drop::AppDesktopDrop { app: app.handle().clone() })); // 仅偏好开启时懒建独立岛页面；投放收入仍走应用层端口。
+            let island_runtime = crate::render::spawn_native_island(app.handle().clone()); // 正式路径只启动原生 HWND/DComp 浮岛。
+            app.manage(island_runtime);
+            crate::log_info!("原生浮岛路径：已启动");
             // Shell 变化通知由唯一协调线程消费。
             let changes = app.state::<DesktopItemState>().take_change_receiver().map_err(|error| error.message)?;
             start_desktop_item_change_monitor(app.handle().clone(), changes);
@@ -332,7 +331,7 @@ pub fn run()
             {
                 runtime.cleanup();
             }
-            crate::platform::windows::island::destroy(); // 退出分支均在 UI 线程，重复调用安全。
+            if let Some(island) = app.try_state::<Arc<crate::render::NativeIslandRuntime>>() { island.shutdown(); }
             if let Some(toast) = app.try_state::<Arc<ToastManager>>()
             {
                 toast.inner().cleanup();
@@ -350,7 +349,7 @@ pub fn run()
             {
                 runtime.cleanup();
             }
-            crate::platform::windows::island::destroy(); // 退出分支均在 UI 线程，重复调用安全。
+            if let Some(island) = app.try_state::<Arc<crate::render::NativeIslandRuntime>>() { island.shutdown(); }
             if let Some(toast) = app.try_state::<Arc<ToastManager>>()
             {
                 toast.inner().cleanup();
@@ -377,18 +376,5 @@ fn settings_command_handler(app: tauri::AppHandle) -> crate::command_bridge::Nat
             return Err(serde_json::json!({ "code": "desktop-host-starting", "message": "桌面宿主正在启动" }));
         }; // 设置窗口打开时运行时已经放进应用状态。
         crate::commands::dispatch_native_command(&app, &runtime, crate::commands::NativeCommandSource::Settings, command, arguments)
-    })
-}
-
-/// 桌面宿主与独立岛页面共用的命令处理器。
-fn desktop_host_command_handler(app: tauri::AppHandle) -> crate::command_bridge::NativeCommandHandler
-{
-    Arc::new(move |command, arguments| {
-        let Some(runtime) = app.try_state::<Arc<DesktopHostRuntime>>()
-        else
-        {
-            return Err(serde_json::json!({ "code": "desktop-host-starting", "message": "桌面宿主正在启动" }));
-        }; // 与逐屏宿主同一条命令边界。
-        crate::commands::dispatch_native_command(&app, &runtime, crate::commands::NativeCommandSource::DesktopHost, command, arguments)
     })
 }
