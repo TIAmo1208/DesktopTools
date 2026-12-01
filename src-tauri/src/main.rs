@@ -17,6 +17,20 @@ fn main()
             }
         }
     }
+    // 规格表对账：读夹具规格表（`desktop-tools/specs@1`）与原生几何导出（`desktop-tools/geometry@1`）逐项比对。
+    // 退出码：0 无差异、1 有差异、2 环境或解析失败；跑完即退出，不进入 Tauri 启动路径。
+    if std::env::args_os().skip(1).any(|arg| arg == "--native-spec-diff")
+    {
+        match desktop_tools_lib::render::run_spec_diff(std::env::args().skip(1).collect())
+        {
+            Ok(code) => std::process::exit(code),
+            Err(error) =>
+            {
+                eprintln!("规格表对账失败：{error}");
+                std::process::exit(2);
+            }
+        }
+    }
     // 诊断入口：只跑原生宿主演示，不进入 Tauri 启动路径；不加该参数时行为完全不变。
     // `--plugin-dir=<路径>` 给工作区诊断显式指定插件根（优先于环境变量与偏好，只影响诊断）。
     let plugin_dir = std::env::args_os().skip(1).find_map(|arg| arg.to_str().and_then(|value| value.strip_prefix("--plugin-dir=").map(std::path::PathBuf::from)));

@@ -10,32 +10,81 @@
 //! 诊断入口（都不进默认启动路径、跑完自行退出）：
 //! `--native-surface-demo`、`--native-surface-workspace`、`--native-surface-content`、
 //! `--native-content-overflow-example`、`--native-surface-input`（命中与焦点）、
-//! `--native-surface-resident`（常驻原生桌面骨架，默认不自动退出）。
+//! `--native-surface-resident`（常驻原生桌面骨架，默认不自动退出）、
+//! `--native-geometry-dump`（原生几何导出，见 [`geometry_dump`]）、
+//! `--native-spec-diff`（规格表与几何导出对账，见 [`spec_diff`]）。
 
-mod content;
+#[path = "scene/draw.rs"]
 pub mod draw;
+#[path = "scene/geometry.rs"]
 pub mod geometry;
+#[path = "scene/workspace_scene.rs"]
+mod workspace_scene;
+
+#[path = "platform/painter.rs"]
+pub mod painter;
+#[path = "platform/host.rs"]
 pub mod host;
+#[path = "platform/input.rs"]
 pub mod input;
+#[path = "platform/live.rs"]
 mod live;
-pub use live::run_live;
+#[path = "platform/resident.rs"]
 mod resident;
+#[path = "platform/island_runtime.rs"]
+pub(crate) mod island_runtime;
+#[path = "platform/preview_window.rs"]
+mod preview_window;
+
+#[path = "tiles/content/mod.rs"]
+mod content;
+#[path = "tiles/music/mod.rs"]
+pub mod music_tile;
+#[path = "tiles/portal/mod.rs"]
+pub mod portal_tile;
+#[path = "tiles/portal/session.rs"]
+mod portal_session;
+
+#[path = "diag/geometry_dump.rs"]
+mod geometry_dump;
+#[path = "spec.rs"]
+pub mod spec;
+#[path = "diag/spec_diff.rs"]
+mod spec_diff;
+
+#[path = "widgets/common/mod.rs"]
+pub mod common;
+#[path = "widgets/island/mod.rs"]
+pub mod island;
+#[path = "widgets/island_content.rs"]
+pub mod island_content;
+#[path = "widgets/island_sources.rs"]
+mod island_sources;
+#[path = "widgets/island_messages.rs"]
+mod island_messages;
+#[path = "widgets/island_motion.rs"]
+pub(crate) mod island_motion;
+#[path = "widgets/menu.rs"]
+pub mod menu;
+#[path = "widgets/preview.rs"]
+mod preview;
+#[path = "widgets/preview_hover.rs"]
+mod preview_hover;
+#[path = "widgets/preview_markdown.rs"]
+mod preview_markdown;
+#[path = "widgets/text_metrics.rs"]
+mod text_metrics;
+#[path = "widgets/theme.rs"]
+mod theme;
+#[path = "widgets/thumbs.rs"]
+pub mod thumbs;
+
+pub use geometry_dump::run_geometry_dump;
+pub use spec_diff::run_spec_diff;
+pub use live::run_live;
 pub use resident::{run_resident, spawn_native_desktop};
 pub use preview_window::run_preview;
-pub mod island;
-mod island_sources;
-mod island_messages;
-pub(crate) mod island_runtime;
-pub(crate) mod island_motion;
 pub use island_runtime::{NativeIslandRuntime, spawn_native_island};
-pub mod island_content;
-pub mod music_tile;
-pub mod portal_tile;
-mod portal_session;
-mod text_metrics;
-pub mod thumbs;
-pub mod menu;
-pub mod painter;
 pub use content::run_content;
 pub use input::{InputReport, run_input};
 /// 菜单动作自检：无窗口、无桌面改动，只在进程内走菜单计划与动作解释。
@@ -54,13 +103,6 @@ pub fn preload_ui_font()
     }
 }
 
-mod preview;
-mod preview_hover;
-mod preview_window;
-mod preview_markdown;
-
-mod theme;
-mod workspace_scene;
 pub use workspace_scene::{run_actions, run_workspace};
 
 pub use draw::{Color, DrawCommand, DrawList, TextAlign};
@@ -68,9 +110,9 @@ pub use geometry::{DpiScale, PixelRect, dip_rect_to_pixels};
 pub use host::{HostReport, run_demo};
 
 #[cfg(test)]
-#[path = "geometry.test.rs"]
+#[path = "scene/geometry.test.rs"]
 mod geometry_tests;
 
 #[cfg(test)]
-#[path = "draw.test.rs"]
+#[path = "scene/draw.test.rs"]
 mod draw_tests;

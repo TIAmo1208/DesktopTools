@@ -67,7 +67,7 @@ src/
 
 `DesktopTileBase` 内部统一调用几何与展开 Hook，组合标题显隐、菜单、八向缩放及输入生命周期。调用方只提供几何参数和类型化业务回调；标题从公共 context 读取拖动入口，视口与活动内容读取同一实际折叠状态。`tileGeometry` 保存共享算法和可选 `minimum` 的默认值解析，使用 `contracts/tile` 的公共数据底线；内容层将内容需求与外壳、标题占位换算为外框下限。`tileDragPreview` 保存有界静态视觉；跨屏消息和 OLE 投放仍归工作区。
 
-正式浮岛没有 React 页面入口。`src/` 只保留设置页中的浮岛偏好编辑、卡片顺序、消息卡初始化和插件设置能力；三态内容、几何、命中、动效、音乐/天气/收集箱/消息投影与 OLE 生命周期均由 `src-tauri/src/render/island*` 持有。前端的浮岛页面、浏览器夹具、页面几何命令与像素门禁不再是产品运行或验收入口；旧行为只在只读对照仓 `E:/Project/WebView/DesktopTools_temp/DesktopTools` 查阅。
+正式浮岛没有 React 页面入口。`src/` 只保留设置页中的浮岛偏好编辑、卡片顺序、消息卡初始化和插件设置能力；三态内容、几何、命中、动效、音乐/天气/收集箱/消息投影与 OLE 生命周期均由 `src-tauri/src/render/widgets/island*` 与 `src-tauri/src/render/platform/island_runtime.rs` 持有。前端的浮岛页面、浏览器夹具、页面几何命令与像素门禁不再是产品运行或验收入口；旧行为只在只读对照仓 `E:/Project/WebView/DesktopTools_temp/DesktopTools` 查阅。
 
 `components/PluginSlot` 持有 React 桌面格子使用的脚本加载、作者设置上下文、菜单注册、渲染清理和失败隔离，不导入格子样式；`OfficialComponentHost` 继续持有桌面格子外框。原生浮岛不复用这个 DOM 挂载点。
 
