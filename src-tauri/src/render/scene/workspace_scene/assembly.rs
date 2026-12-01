@@ -2,10 +2,7 @@ use super::*;
 
 pub(in crate::render) fn draw_snapshot(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry) -> DrawList { draw_with_content(s, p, id, g, None, None) }
 /// 带插件帧的绘制：帧集合由装配方准备，绘制只读。
-pub(in crate::render) fn draw_snapshot_with_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>) -> DrawList
-{
-    draw_with_content_with_plugins(s, p, id, g, None, thumbs, plugins)
-}
+pub(in crate::render) fn draw_snapshot_with_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>) -> DrawList { draw_with_content_with_plugins(s, p, id, g, None, thumbs, plugins) }
 
 /// 带取图来源的绘制：真实项目图标/缩略图由 [`Thumbs`] 只读缓存提供，未就绪先画占位。
 pub(in crate::render) fn draw_snapshot_with(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, thumbs: &Thumbs) -> DrawList { draw_with_content(s, p, id, g, None, Some(thumbs)) }
@@ -14,14 +11,14 @@ pub(in crate::render) struct Block
 {
     pub id: String,
     pub kind: crate::render::input::TargetKind,
-    pub rect: Rect,                          // 绘制矩形（未裁剪）。
-    pub header: f32,                         // 标题轨道高度，0 表示没有标题轨道。
-    pub members: Vec<(String, Rect)>,        // 成员绘制矩形（未裁剪）。
-    pub actions: Vec<(String, Rect)>,        // 插件声明的动作区（已按内容盒平移并裁剪，未裁到视口）。
-    pub content_clip: Option<Rect>,          // 围栏内容框；命中用它裁成员。
-    pub priority: i32,                       // 与前端 `data-hit-priority` 一致的优先级。
-    pub z: i32,                              // 与前端计算的 z-index 一致的层级。
-    pub list: DrawList,                      // 该块的绘制指令。
+    pub rect: Rect,                   // 绘制矩形（未裁剪）。
+    pub header: f32,                  // 标题轨道高度，0 表示没有标题轨道。
+    pub members: Vec<(String, Rect)>, // 成员绘制矩形（未裁剪）。
+    pub actions: Vec<(String, Rect)>, // 插件声明的动作区（已按内容盒平移并裁剪，未裁到视口）。
+    pub content_clip: Option<Rect>,   // 围栏内容框；命中用它裁成员。
+    pub priority: i32,                // 与前端 `data-hit-priority` 一致的优先级。
+    pub z: i32,                       // 与前端计算的 z-index 一致的层级。
+    pub list: DrawList,               // 该块的绘制指令。
 }
 
 /// 与 `.desktop-tile` 的 `FENCE_Z_INDEX_BASE` 一致的层级基数（围栏与门户都用它）。
@@ -32,14 +29,11 @@ const TILE_Z_BASE: i32 = 1000;
 /// 唯一排序点：`(z, priority)` 稳定升序。绘制按这个 Vec 顺序拼指令，命中按它的**逆序**查找，
 /// 所以「谁画在上面」与「谁先被点到」永远一致（同层门户在组件之后画 ⇒ 门户先命中）。
 /// 焦点块整体移到末尾：内容与边框一起上移，命中也随之最先命中焦点块。
-pub(in crate::render) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>) -> Vec<Block>
-{
-    scene_blocks_with_music(s,p,id,g,content,thumbs,plugins,focus,None)
-}
+pub(in crate::render) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>) -> Vec<Block> { scene_blocks_with_music(s, p, id, g, content, thumbs, plugins, focus, None) }
 
 /// 只有正在呈现的常驻帧提供采样器；诊断与命中重建不能推进动效状态。
-pub(in crate::render) type MusicPainter<'a> = dyn FnMut(&str, &crate::render::music_tile::MusicLayout, Color, Color) -> (DrawList, [Rect;3]) + 'a;
-fn scene_blocks_with_music(s:&WorkspaceSnapshot,p:&ApplicationPreferences,id:&str,g:HostGeometry,content:Option<&crate::render::content::Content>,thumbs:Option<&Thumbs>,plugins:Option<&PluginTiles>,focus:Option<&str>,mut sample:Option<&mut MusicPainter<'_>>)->Vec<Block>
+pub(in crate::render) type MusicPainter<'a> = dyn FnMut(&str, &crate::render::music_tile::MusicLayout, Color, Color) -> (DrawList, [Rect; 3]) + 'a;
+fn scene_blocks_with_music(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, mut sample: Option<&mut MusicPainter<'_>>) -> Vec<Block>
 {
     use crate::render::input::TargetKind;
     // 原生主题：项目名称文字色与阴影取自主题数据（外壳三色、圆角与装饰由 `shell_tile` 自己解析）。
@@ -71,7 +65,7 @@ fn scene_blocks_with_music(s:&WorkspaceSnapshot,p:&ApplicationPreferences,id:&st
         }
         let a = s.tile_appearances.get(&format!("fence:{}", f.id));
         let collapsed = a.map_or(f.collapsed, |a| a.collapsed);
-        let (mut l, r, header) = shell(f.projection_monitor_id.as_ref().and(f.projection_bounds).unwrap_or(f.bounds), &f.title, a, collapsed, HEADER, None, 76.0);
+        let (mut l, r, header) = shell(f.projection_monitor_id.as_ref().and(f.projection_bounds).unwrap_or(f.bounds), &f.title, a, collapsed, HEADER + 4., None, 76.0);
         let mut members: Vec<(String, Rect)> = Vec::new();
         let mut content_clip = None;
         if !collapsed && r.height > header + 4.
@@ -114,7 +108,11 @@ fn scene_blocks_with_music(s:&WorkspaceSnapshot,p:&ApplicationPreferences,id:&st
         {
             continue;
         }
-        let Some((label, enabled)) = component_view(p, &c.component_id) else { continue };
+        let Some((label, enabled)) = component_view(p, &c.component_id)
+        else
+        {
+            continue;
+        };
         if !enabled
         {
             continue;
@@ -122,7 +120,14 @@ fn scene_blocks_with_music(s:&WorkspaceSnapshot,p:&ApplicationPreferences,id:&st
         let a = s.tile_appearances.get(&format!("component:{}", c.instance_id));
         // 收集箱收起时标题换成最新条目、下面补摘要首行（页面 collapsedTitle/subtitle 同源）。
         let collapsed = a.is_some_and(|a| a.collapsed);
-        let peek = if collapsed && c.component_id == "official.collect-box" { content.and_then(|content| content.collect_peek()) } else { None };
+        let peek = if collapsed && c.component_id == "official.collect-box"
+        {
+            content.and_then(|content| content.collect_peek())
+        }
+        else
+        {
+            None
+        };
         let weather = c.component_id == "official.weather";
         let city_title = if weather { content.and_then(|data| data.weather_title(&c.instance_id)) } else { None };
         let title_text: &str = city_title.or_else(|| peek.map(|(title, _)| title)).unwrap_or(&label);
@@ -131,7 +136,30 @@ fn scene_blocks_with_music(s:&WorkspaceSnapshot,p:&ApplicationPreferences,id:&st
         let music = c.component_id == "official.music-control";
         let hot_header = content.is_some_and(|data| data.music_header.contains_key(&c.instance_id));
         let commands_visible = (music || weather).then(|| hot_header || a.is_some_and(|a| a.button_mode != Default::default() /* 默认仅悬停显示；另一档为固定 */));
-        let (mut l, r, header) = shell_with_commands(p, g, component_bounds(c, a, p), title_text, a, collapsed, if c.component_id == "official.collect-box" { 56. } else { HEADER }, subtitle, commands_visible, detail_enabled, if music { 24.0 } else if c.component_id == "official.collect-box" { 76.0 } else { 50.0 });
+        let (mut l, r, header) = shell_with_commands(
+            p,
+            g,
+            component_bounds(c, a, p),
+            title_text,
+            a,
+            collapsed,
+            if c.component_id == "official.collect-box" { 56. } else { HEADER },
+            subtitle,
+            commands_visible,
+            detail_enabled,
+            if music
+            {
+                24.0
+            }
+            else if c.component_id == "official.collect-box"
+            {
+                76.0
+            }
+            else
+            {
+                50.0
+            },
+        );
         // 插件格子优先：已经渲染好的帧按内容盒平移进格子；没有帧才回落到内置内容。
         let mut actions: Vec<(String, Rect)> = Vec::new(); // 本次绘制的动作区，与帧同一次布局产出。
         let mut content_clip = None; // 有插件帧时把内容盒当可见区，命中按它裁剪。
@@ -144,14 +172,19 @@ fn scene_blocks_with_music(s:&WorkspaceSnapshot,p:&ApplicationPreferences,id:&st
                 layout.pixel_scale = g.dpi.scale();
                 l.push(DrawCommand::PushClip { rect: area });
                 let border = theme.palette.resolve_name("--fence-border").unwrap_or(text);
-                let (frame,buttons) = match sample.as_deref_mut() {
-                    Some(sample) => sample(&c.instance_id,&layout,text,border),
-                    None => (crate::render::music_tile::draw_music(&content.music,&layout,text,border),layout.buttons),
+                let (frame, buttons) = match sample.as_deref_mut()
+                {
+                    Some(sample) => sample(&c.instance_id, &layout, text, border),
+                    None => (crate::render::music_tile::draw_music(&content.music, &layout, text, border), layout.buttons),
                 };
                 l.append(&frame);
-                if let Some((id,index)) = &content.music_focus && id == &c.instance_id && focus == Some(id.as_str()) && content.music.button_enabled(*index) {
+                if let Some((id, index)) = &content.music_focus
+                    && id == &c.instance_id
+                    && focus == Some(id.as_str())
+                    && content.music.button_enabled(*index)
+                {
                     let button = buttons[*index];
-                    l.push(DrawCommand::StrokeRoundRect { rect:Rect::new(button.x-2.,button.y-2.,button.width+4.,button.height+4.),radius:5.,width:2.,color:theme.palette.resolve_name("--color-focus").unwrap_or(text) });
+                    l.push(DrawCommand::StrokeRoundRect { rect: Rect::new(button.x - 2., button.y - 2., button.width + 4., button.height + 4.), radius: 5., width: 2., color: theme.palette.resolve_name("--color-focus").unwrap_or(text) });
                 }
                 l.push(DrawCommand::PopClip);
             }
@@ -176,9 +209,10 @@ fn scene_blocks_with_music(s:&WorkspaceSnapshot,p:&ApplicationPreferences,id:&st
         {
             content.draw(&mut l, &c.component_id, &c.instance_id, r, header, text);
         }
-        if (music || weather) && header == 0. && hot_header {
-            l.push(DrawCommand::FillRoundRect { rect: Rect::new(r.x+2.,r.y+2.,(r.width-4.).max(0.),HEADER),radius:0.,color:theme.palette.resolve_name("--fence-surface").unwrap_or(Color(0x20262894)) });
-            draw_component_header(&mut l,r,HEADER,a.and_then(|a|a.title.as_deref()).unwrap_or(title_text).to_string(),p.font_size as f32,theme.decor.title_weight.unwrap_or(650),text,true,false,g.dpi.scale(),detail_enabled);
+        if (music || weather) && header == 0. && hot_header
+        {
+            l.push(DrawCommand::FillRoundRect { rect: Rect::new(r.x + 2., r.y + 2., (r.width - 4.).max(0.), HEADER), radius: 0., color: theme.palette.resolve_name("--fence-surface").unwrap_or(Color(0x20262894)) });
+            draw_component_header(&mut l, r, HEADER, a.and_then(|a| a.title.as_deref()).unwrap_or(title_text).to_string(), p.font_size as f32, theme.decor.title_weight.unwrap_or(650), text, true, false, g.dpi.scale(), detail_enabled);
         }
         // 组件本体是 `data-hit-kind="component"`、优先级 60；顶层组件没有自己的 z-index，按 0 计。
         blocks.push(Block { id: c.instance_id.clone(), kind: TargetKind::Component, rect: r, header, members: Vec::new(), actions, content_clip, priority: 60, z: 0, list: l });
@@ -225,10 +259,7 @@ fn scene_blocks_with_music(s:&WorkspaceSnapshot,p:&ApplicationPreferences,id:&st
 }
 
 /// 普通绘制（无焦点态）：把块按绘制顺序拼成一条指令列表。
-pub(in crate::render) fn draw_with_content(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::render::content::Content>, thumbs: Option<&Thumbs>) -> DrawList
-{
-    draw_with_content_with_plugins(s, p, id, g, content, thumbs, None)
-}
+pub(in crate::render) fn draw_with_content(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::render::content::Content>, thumbs: Option<&Thumbs>) -> DrawList { draw_with_content_with_plugins(s, p, id, g, content, thumbs, None) }
 
 /// 内容 + 图标 + 插件帧三者的公共出口。
 pub(in crate::render) fn draw_with_content_with_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>) -> DrawList
@@ -280,39 +311,24 @@ fn join(blocks: Vec<Block>) -> DrawList
 }
 
 /// 带焦点态的场景：同一个块的列表，焦点块已经整体排到最后（内容 + 边框一起上移）。
-pub(in crate::render) fn draw_with_focus_and_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, plugins: Option<&PluginTiles>) -> DrawList
-{
-    draw_with_focus_inner(s, p, id, g, focus, None, None, plugins, &[])
-}
+pub(in crate::render) fn draw_with_focus_and_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, plugins: Option<&PluginTiles>) -> DrawList { draw_with_focus_inner(s, p, id, g, focus, None, None, plugins, &[]) }
 
 /// 带焦点、内置内容与插件帧的绘制：输入原型窗口用同一条绘制路径，内容与桌面一致。
-pub(in crate::render) fn draw_with_focus_content_and_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, content: Option<&crate::render::content::Content>, plugins: Option<&PluginTiles>) -> DrawList
-{
-    draw_with_focus_inner(s, p, id, g, focus, content, None, plugins, &[])
-}
+pub(in crate::render) fn draw_with_focus_content_and_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, content: Option<&crate::render::content::Content>, plugins: Option<&PluginTiles>) -> DrawList { draw_with_focus_inner(s, p, id, g, focus, content, None, plugins, &[]) }
 
 /// 带焦点、内置内容、真实图标/缩略图与插件帧的绘制：常驻桌面默认路径用这条，避免画出占位图标。
-pub(in crate::render) fn draw_with_focus_content_thumbs_and_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, content: Option<&crate::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>) -> DrawList
-{
-    draw_with_focus_inner(s, p, id, g, focus, content, thumbs, plugins, &[])
-}
+pub(in crate::render) fn draw_with_focus_content_thumbs_and_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, content: Option<&crate::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>) -> DrawList { draw_with_focus_inner(s, p, id, g, focus, content, thumbs, plugins, &[]) }
 
 /// 带焦点、内容、真实图标、插件帧与选择集合的绘制：常驻桌面用这条，选中项画强调描边。
 
-
 /// 带焦点的绘制：插件帧可选，焦点外框与无插件时同一套几何。
-pub(in crate::render) fn draw_with_focus(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>) -> DrawList
-{
-    draw_with_focus_inner(s, p, id, g, focus, None, None, None, &[])
-}
+pub(in crate::render) fn draw_with_focus(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>) -> DrawList { draw_with_focus_inner(s, p, id, g, focus, None, None, None, &[]) }
 
-fn draw_with_focus_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, content: Option<&crate::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, selected: &[String]) -> DrawList
-{
-    draw_with_focus_content_thumbs_plugins_selected(s,p,id,g,focus,content,thumbs,plugins,selected,None)
-}
+fn draw_with_focus_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, content: Option<&crate::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, selected: &[String]) -> DrawList { draw_with_focus_content_thumbs_plugins_selected(s, p, id, g, focus, content, thumbs, plugins, selected, None) }
 
 /// 常驻与静态验证只在是否传入音乐动画采样器上不同，共用其余完整场景组装。
-pub(in crate::render) fn draw_with_focus_content_thumbs_plugins_selected(s:&WorkspaceSnapshot,p:&ApplicationPreferences,id:&str,g:HostGeometry,focus:Option<&str>,content:Option<&crate::render::content::Content>,thumbs:Option<&Thumbs>,plugins:Option<&PluginTiles>,selected:&[String],sample:Option<&mut MusicPainter<'_>>)->DrawList {
+pub(in crate::render) fn draw_with_focus_content_thumbs_plugins_selected(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, content: Option<&crate::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, selected: &[String], sample: Option<&mut MusicPainter<'_>>) -> DrawList
+{
     let mut blocks = scene_blocks_with_music(s, p, id, g, content, thumbs, plugins, focus, sample);
     let accent = crate::render::input::focus_border_color(&p.desktop_appearance.accent_color);
     let radius = p.corner_radius.min(8) as f32;
@@ -368,7 +384,4 @@ pub(in crate::render) fn draw_with_focus_content_thumbs_plugins_selected(s:&Work
 }
 
 /// 实际用于焦点边框的颜色（报告与绘制共用同一个值）。
-pub(in crate::render) fn focus_border_hex(p: &ApplicationPreferences) -> String
-{
-    crate::render::input::focus_border_color(&p.desktop_appearance.accent_color).to_hex_rgb()
-}
+pub(in crate::render) fn focus_border_hex(p: &ApplicationPreferences) -> String { crate::render::input::focus_border_color(&p.desktop_appearance.accent_color).to_hex_rgb() }

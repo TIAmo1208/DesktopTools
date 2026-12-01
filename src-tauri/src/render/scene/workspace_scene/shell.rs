@@ -18,7 +18,8 @@ pub(in crate::render) fn content_area(r: Rect, header: f32) -> Rect { Rect::new(
 pub(super) fn component_bounds(c: &crate::contracts::ComponentInstanceSnapshot, a: Option<&TileAppearance>, p: &ApplicationPreferences) -> WorkspaceRect
 {
     let mut bounds = c.projection_monitor_id.as_ref().and(c.projection_bounds).unwrap_or(c.bounds);
-    if c.component_id == "official.music-control" {
+    if c.component_id == "official.music-control"
+    {
         bounds.width = bounds.width.max(192.);
         let fixed = !a.is_some_and(|a| a.title_mode == TileTitleMode::Hover);
         let font = p.font_size as f32;
@@ -26,10 +27,17 @@ pub(super) fn component_bounds(c: &crate::contracts::ComponentInstanceSnapshot, 
         let minimum = crate::render::music_tile::music_minimum_content_height(font, p.music_spectrum_enabled, mode == crate::render::music_tile::MusicLayoutKind::Compact);
         bounds.height = bounds.height.max(f64::from(minimum + 24. + if fixed { HEADER } else { 0. }));
     }
-    if c.component_id == "official.weather" {
+    if c.component_id == "official.weather"
+    {
         // 固定档不能缩到该档以下；自动档仍允许缩回当天摘要。
         let mode = (c.state["weatherModeFixed"].as_bool() == Some(true)).then(|| c.state["weatherMode"].as_str()).flatten();
-        let (width, height) = match mode { Some("full") => (430., 320.), Some("daily") => (200., 300.), Some("hourly") => (380., 120.), _ => (168., 68.) };
+        let (width, height) = match mode
+        {
+            Some("full") => (430., 320.),
+            Some("daily") => (200., 300.),
+            Some("hourly") => (380., 120.),
+            _ => (168., 68.),
+        };
         let scale = f64::from(p.font_size) / 13.;
         let header = if a.is_some_and(|a| a.title_mode == TileTitleMode::Hover) { 0. } else { f64::from(HEADER) };
         bounds.width = bounds.width.max((width * scale + 24.).ceil());
@@ -63,26 +71,37 @@ pub(in crate::render) fn portal_content_box(s: &WorkspaceSnapshot, _p: &Applicat
 pub(super) fn portal_style(p: &ApplicationPreferences) -> crate::render::portal_tile::PortalStyle
 {
     let theme = crate::render::theme::resolve(p);
-    crate::render::portal_tile::PortalStyle {
-        text: theme.palette.resolve_name("--fence-text").unwrap_or(Color(0xe8eff0ff)),
-        accent: theme.palette.resolve_name("--fence-focus-border").unwrap_or(Color(0x2563ebff)),
-        dark: p.desktop_appearance.theme != crate::contracts::settings::ApplicationTheme::Light,
-    }
+    crate::render::portal_tile::PortalStyle { text: theme.palette.resolve_name("--fence-text").unwrap_or(Color(0xe8eff0ff)), accent: theme.palette.resolve_name("--fence-focus-border").unwrap_or(Color(0x2563ebff)), dark: p.desktop_appearance.theme != crate::contracts::settings::ApplicationTheme::Light }
 }
 
 /// 音乐与天气视口在边框与外壳内边距之内再内缩 10；绘制、模式与命中共用此盒。
 pub(in crate::render) fn component_area(component: &str, r: Rect, header: f32) -> Rect
 {
-    if matches!(component, "official.music-control" | "official.weather") { Rect::new(r.x + 12., r.y + header + 12., (r.width - 24.).max(0.), (r.height - header - 24.).max(0.)) } else { content_area(r, header) }
+    if matches!(component, "official.music-control" | "official.weather")
+    {
+        Rect::new(r.x + 12., r.y + header + 12., (r.width - 24.).max(0.), (r.height - header - 24.).max(0.))
+    }
+    else
+    {
+        content_area(r, header)
+    }
 }
 
 /// 音乐标题行预留折叠按钮和间隔，与正文命中使用同一外框。
 pub(super) fn collapse_button(r: Rect) -> Rect { Rect::new(r.right() - 30., r.y + 4., 24., 24.) }
 
 /// 标题栏按钮按旧顺序排列：天气详情在最右，折叠在它左侧，相隔 2 DIP。
-pub(super) fn header_buttons(r: Rect, has_details: bool) -> (Rect, Option<Rect>) {
+pub(super) fn header_buttons(r: Rect, has_details: bool) -> (Rect, Option<Rect>)
+{
     let last = collapse_button(r);
-    if has_details { (Rect::new(last.x - 26., last.y, last.width, last.height), Some(last)) } else { (last, None) }
+    if has_details
+    {
+        (Rect::new(last.x - 26., last.y, last.width, last.height), Some(last))
+    }
+    else
+    {
+        (last, None)
+    }
 }
 
 /// 组件标题与可见性：绘制与命中共用一份规则，避免两处漂移。
@@ -124,10 +143,7 @@ pub(super) fn shell_rects(bounds: WorkspaceRect, g: HostGeometry, appearance: Op
 ///
 /// 返回值 =（该块的绘制列表，格子矩形，标题轨道高度）。外壳是每屏都一样的那一半，
 /// 所以外框、标题轨道、内容视口与标题文本的清单键也在这里打，导出侧不再复制外壳几何。
-pub(in crate::render) fn shell_tile(p: &ApplicationPreferences, g: HostGeometry, bounds: WorkspaceRect, title: &str, appearance: Option<&TileAppearance>, collapsed: bool, closed_h: f32, subtitle: Option<&str>, commands_width: f32) -> (DrawList, Rect, f32)
-{
-    shell_with_commands(p, g, bounds, title, appearance, collapsed, closed_h, subtitle, None, None, commands_width)
-}
+pub(in crate::render) fn shell_tile(p: &ApplicationPreferences, g: HostGeometry, bounds: WorkspaceRect, title: &str, appearance: Option<&TileAppearance>, collapsed: bool, closed_h: f32, subtitle: Option<&str>, commands_width: f32) -> (DrawList, Rect, f32) { shell_with_commands(p, g, bounds, title, appearance, collapsed, closed_h, subtitle, None, None, commands_width) }
 
 /// 只有已接入标题命令的组件预留按钮位；默认透明与悬停显形共享同一绘制对象。
 ///
@@ -220,7 +236,7 @@ pub(super) fn shell_with_commands(p: &ApplicationPreferences, g: HostGeometry, b
         {
             _ if commands_visible.is_some() =>
             {
-                draw_component_header(&mut l,r,track,label,size,weight,text,commands_visible == Some(true),collapsed,g.dpi.scale(),detail_enabled);
+                draw_component_header(&mut l, r, track, label, size, weight, text, commands_visible == Some(true), collapsed, g.dpi.scale(), detail_enabled);
             }
             Some(subtitle) if collapsed =>
             {
@@ -238,19 +254,41 @@ pub(super) fn shell_with_commands(p: &ApplicationPreferences, g: HostGeometry, b
                 // 页面同一网格：标题文本盒 = 左内边距 4 起，右侧扣掉「内边距 4 + 间距 2 + 工具列」；
                 // 垂直方向按标题行高在 28 轨道里居中（13px → 6.5 起、19 高）。
                 let line = (size * 1.4615).round().min(track.max(0.0));
-                let x = r.x + 2. + 4.;
-                let right = r.x + 2. + (r.width - 4.).max(0.0) - 4. - 2. - commands_width;
-                let y = r.y + 2. + (track - line).max(0.0) / 2.;
+                // 标题行交给布局求解器：标题占剩余宽、工具列固定宽、间距与内边距取页面值。
+                let title_rect = if commands_width > 0.
+                {
+                    let container = crate::render::layout::RowInput { width: inset.width, height: track, padding: crate::render::spec::Edges { top: 2., right: 4., bottom: 2., left: 4. }, gap: 2., align: crate::render::spec::AlignItems::Center };
+                    let children = [crate::render::layout::RowChild { width: None, height: line }, crate::render::layout::RowChild { width: Some(commands_width), height: 24. }];
+                    match crate::render::layout::flex_row(&container, &children)
+                    {
+                        Ok(rects) if !rects.is_empty() => Rect::new(inset.x + rects[0].x, inset.y + rects[0].y, rects[0].width, line),
+                        _ => default_title_rect(inset, track, line, commands_width),
+                    }
+                }
+                else
+                {
+                    default_title_rect(inset, track, line, 0.)
+                };
                 let style = LabelStyle { size, weight, color: text, line_height: line, max_lines: 1, ellipsis: false, align: TextAlign::Start };
-                draw_label(Rect::new(x, y, (right - x).max(0.0), line), &label, &style, Some(crate::render::geometry_dump::keys::FRAME_HEADER_TITLE), &caption_width).emit(&mut l);
+                draw_label(title_rect, &label, &style, Some(crate::render::geometry_dump::keys::FRAME_HEADER_TITLE), &caption_width).emit(&mut l);
             }
         }
     }
     (l, r, header)
 }
 
+/// 标题文本盒的兜底公式：左内边距 4 起、右侧扣「内边距 4 + 间距 2 + 工具列」，垂直按行高居中。
+fn default_title_rect(inset: Rect, track: f32, line: f32, commands_width: f32) -> Rect
+{
+    let x = inset.x + 4.;
+    let right = inset.x + inset.width - 4. - if commands_width > 0. { 2. + commands_width } else { 0. };
+    let y = inset.y + (track - line).max(0.) / 2.;
+    Rect::new(x, y, (right - x).max(0.), line)
+}
+
 /// 固定与悬浮标题使用相同文本盒与命令槽；只对命令组整体施加透明度。
-pub(super) fn draw_component_header(l:&mut DrawList,r:Rect,track:f32,label:String,size:f32,weight:u16,text:Color,visible:bool,collapsed:bool,scale:f32,detail_enabled:Option<bool>) {
+pub(super) fn draw_component_header(l: &mut DrawList, r: Rect, track: f32, label: String, size: f32, weight: u16, text: Color, visible: bool, collapsed: bool, scale: f32, detail_enabled: Option<bool>)
+{
     let (button, detail) = header_buttons(r, detail_enabled.is_some());
     let height = (size * 1.45).round();
     let style = LabelStyle { size, weight, color: text, line_height: height, max_lines: 1, ellipsis: false, align: TextAlign::Start };
@@ -258,12 +296,13 @@ pub(super) fn draw_component_header(l:&mut DrawList,r:Rect,track:f32,label:Strin
     l.push(DrawCommand::PushOpacity { opacity: if visible { 1. } else { 0. } });
     let commands = Rect::new(button.x, button.y, if detail.is_some() { 50. } else { 24. }, button.height);
     l.push_tagged("frame.header.commands", DrawCommand::PushClip { rect: commands });
-    if let Some(detail) = detail {
+    if let Some(detail) = detail
+    {
         let color = if detail_enabled == Some(true) { text } else { text.with_alpha(0.5) };
-        l.push(DrawCommand::Image { rect: Rect::new(detail.x+4.,detail.y+4.,16.,16.),image:crate::render::music_tile::detail_icon(color,scale) });
+        l.push(DrawCommand::Image { rect: Rect::new(detail.x + 4., detail.y + 4., 16., 16.), image: crate::render::music_tile::detail_icon(color, scale) });
     }
-    l.note_rounded_box("frame.header.collapse",button,3.);
-    l.push(DrawCommand::Image { rect:Rect::new(button.x+4.,button.y+4.,16.,16.),image:crate::render::music_tile::collapse_icon(collapsed,text,scale) });
+    l.note_rounded_box("frame.header.collapse", button, 3.);
+    l.push(DrawCommand::Image { rect: Rect::new(button.x + 4., button.y + 4., 16., 16.), image: crate::render::music_tile::collapse_icon(collapsed, text, scale) });
     l.push(DrawCommand::PopClip);
     l.push(DrawCommand::PopOpacity);
 }
