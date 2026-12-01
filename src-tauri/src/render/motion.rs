@@ -1,83 +1,113 @@
-//! 动效求值：把规格表的时长与缓动曲线变成纯函数，动画时间由调用方（常驻循环）传入。
+//! 动效：曲线与编排交给 `keyframe`，时间由调用方（常驻循环）传入。
 //!
 //! 边界：
-//! - 不建线程、不取时钟、不持有全局状态；同一 `(曲线, 进度)` 必得同一结果；
-//! - 曲线优先取规格表 `transition` / `animation` 的 `cubic-bezier(...)`，关键字按 CSS 定义换算；
-//! - 只算标量（透明度、位移、高度等），怎么用由绘制决定，动画状态不散落在绘制函数里。
+//! - 不建线程、不取时钟、不持有全局状态：`value_at` 是纯函数，同一时刻必得同一结果；
+//! - 曲线优先取规格表 `transition` / `animation` 的 `cubic-bezier(...)` 与关键字，另支持 CSS `steps()`；
+//! - 编排层用 `keyframe` 的 [`AnimationSequence`]：多关键帧、每段独立曲线、中途改目标（`retarget`）；
+//! - 值类型不限标量：`f32`、`[f32; 4]`（矩形）等实现了 `CanTween + Default` 的类型都能用。
+
+use keyframe::{AnimationSequence, EasingFunction, Keyframe};
 
 use crate::render::spec::{MotionSegment, TimingFunction};
 
-/// 关键字缓动对应的三次贝塞尔控制点（CSS Easing Functions 定义）。
-fn control_points(timing: &TimingFunction) -> Option<[f32; 4]>
+/// 缓动曲线：把规格表的 [`TimingFunction`] 变成 `keyframe` 能直接使用的类型。
+#[derive(Clone, Debug, PartialEq)]
+pub enum Curve
 {
-    match timing
+    /// 线性。
+    Linear,
+    /// `ease`。
+    Ease,
+    /// `ease-in`。
+    EaseIn,
+    /// `ease-out`。
+    EaseOut,
+    /// `ease-in-out`。
+    EaseInOut,
+    /// `step-start`。
+    StepStart,
+    /// `step-end`。
+    StepEnd,
+    /// `cubic-bezier(x1, y1, x2, y2)`。
+    CubicBezier([f64; 4]),
+    /// `steps(n)`：按段跳变。
+    Steps
     {
-        TimingFunction::Linear => None, // 线性单独处理，避免求根误差。
-        TimingFunction::Ease => Some([0.25, 0.1, 0.25, 1.0]),
-        TimingFunction::EaseIn => Some([0.42, 0.0, 1.0, 1.0]),
-        TimingFunction::EaseOut => Some([0.0, 0.0, 0.58, 1.0]),
-        TimingFunction::EaseInOut => Some([0.42, 0.0, 0.58, 1.0]),
-        TimingFunction::CubicBezier(points) => Some([points[0] as f32, points[1] as f32, points[2] as f32, points[3] as f32]),
-        _ => None,
+        /// 段数。
+        count: u32,
+    },
+}
+
+impl Curve
+{
+    /// 由规格表的动效时间函数换算；认不出的曲线按线性处理（不阻断绘制）。
+    pub fn from_timing(timing: &TimingFunction) -> Self
+    {
+        match timing
+        {
+            TimingFunction::Linear => Self::Linear,
+            TimingFunction::Ease => Self::Ease,
+            TimingFunction::EaseIn => Self::EaseIn,
+            TimingFunction::EaseOut => Self::EaseOut,
+            TimingFunction::EaseInOut => Self::EaseInOut,
+            TimingFunction::StepStart => Self::StepStart,
+            TimingFunction::StepEnd => Self::StepEnd,
+            TimingFunction::CubicBezier(points) => Self::CubicBezier(*points),
+            TimingFunction::Steps { count, .. } => Self::Steps { count: (*count).max(1) },
+            TimingFunction::Other(_) => Self::Linear,
+        }
     }
 }
 
-/// 求曲线在进度 `t`（0–1）处的值；越界先钳到端点，保证起止值精确。
-pub fn sample(timing: &TimingFunction, t: f32) -> f32
+impl EasingFunction for Curve
 {
-    let t = t.clamp(0.0, 1.0);
-    match timing
+    /// 求曲线在进度 `x` 处的值；越界先钳到端点，保证起止值精确。
+    fn y(&self, x: f64) -> f64
     {
-        TimingFunction::Linear => t,
-        TimingFunction::StepStart =>
+        let x = x.clamp(0.0, 1.0);
+        match self
         {
-            if t > 0.0
+            Self::Linear => x,
+            Self::StepStart =>
             {
-                1.0
+                if x > 0.0
+                {
+                    1.0
+                }
+                else
+                {
+                    0.0
+                }
             }
-            else
+            Self::StepEnd =>
             {
-                0.0
+                if x >= 1.0
+                {
+                    1.0
+                }
+                else
+                {
+                    0.0
+                }
             }
+            Self::Steps { count } => (x * f64::from(*count)).floor() / f64::from(*count),
+            Self::Ease => bezier(x, 0.25, 0.1, 0.25, 1.0),
+            Self::EaseIn => bezier(x, 0.42, 0.0, 1.0, 1.0),
+            Self::EaseOut => bezier(x, 0.0, 0.0, 0.58, 1.0),
+            Self::EaseInOut => bezier(x, 0.42, 0.0, 0.58, 1.0),
+            Self::CubicBezier([x1, y1, x2, y2]) => bezier(x, *x1, *y1, *x2, *y2),
         }
-        TimingFunction::StepEnd =>
-        {
-            if t >= 1.0
-            {
-                1.0
-            }
-            else
-            {
-                0.0
-            }
-        }
-        TimingFunction::Steps { count, .. } => (t * *count as f32).floor() / (*count).max(1) as f32,
-        _ => match control_points(timing)
-        {
-            Some([x1, y1, x2, y2]) => bezier_y(solve_u(t, x1, x2), y1, y2),
-            None => t,
-        },
     }
 }
 
-/// 三次贝塞尔的一维分量：`p1`/`p2` 是控制点，端点固定 0 与 1。
-fn bezier(u: f32, p1: f32, p2: f32) -> f32
+/// 三次贝塞尔求值：先由 x 反解参数 u（二分），再取 y。
+fn bezier(target: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64
 {
-    let inverse = 1.0 - u;
-    3.0 * inverse * inverse * u * p1 + 3.0 * inverse * u * u * p2 + u * u * u
-}
-
-/// 曲线的 y 分量。
-fn bezier_y(u: f32, y1: f32, y2: f32) -> f32 { bezier(u, y1, y2) }
-
-/// 由目标进度反解参数 `u`：二分 24 次，确定性、无需导数，误差远小于 1/255。
-fn solve_u(target: f32, x1: f32, x2: f32) -> f32
-{
-    let (mut low, mut high) = (0.0f32, 1.0f32);
-    for _ in 0..24
+    let (mut low, mut high) = (0.0f64, 1.0f64);
+    for _ in 0..32
     {
         let mid = (low + high) / 2.0;
-        if bezier(mid, x1, x2) < target
+        if cubic(mid, x1, x2) < target
         {
             low = mid;
         }
@@ -86,51 +116,98 @@ fn solve_u(target: f32, x1: f32, x2: f32) -> f32
             high = mid;
         }
     }
-    (low + high) / 2.0
+    cubic((low + high) / 2.0, y1, y2)
 }
 
-/// 一条动效轨道：起止值、延迟、时长与曲线。
-#[derive(Clone, Debug)]
-pub struct Track
+/// 一维三次贝塞尔：端点固定 0 与 1，`p1` / `p2` 是控制点。
+fn cubic(u: f64, p1: f64, p2: f64) -> f64
 {
-    /// 起点值。
-    pub from: f32,
-    /// 终点值。
-    pub to: f32,
+    let inverse = 1.0 - u;
+    3.0 * inverse * inverse * u * p1 + 3.0 * inverse * u * u * p2 + u * u * u
+}
+
+/// 一条可播放的动效：关键帧序列 + 延迟 + 总时长；`value_at` 不改内部状态。
+#[derive(Clone)]
+pub struct Motion<T>
+{
+    /// 归一化到 0–1 的关键帧序列（时长另存，便于按毫秒取进度）。
+    sequence: AnimationSequence<T>,
+    /// 总时长（毫秒）。
+    duration_ms: f64,
     /// 延迟（毫秒）。
-    pub delay_ms: f32,
-    /// 时长（毫秒）；非正数表示瞬间到位。
-    pub duration_ms: f32,
-    /// 缓动曲线。
-    pub timing: TimingFunction,
+    delay_ms: f64,
 }
 
-impl Track
+impl<T> Motion<T>
+where
+    T: keyframe::CanTween + Clone + Default,
 {
-    /// 由规格表的一段动效构造轨道；缺进度参数时用调用方给的默认时长。
-    pub fn from_segment(segment: &MotionSegment, from: f32, to: f32, fallback_ms: f32) -> Self
+    /// 两点补间：`from` → `to`，`curve` 决定曲线形状。
+    pub fn tween(from: T, to: T, duration_ms: f64, curve: Curve) -> Self
     {
-        let duration_ms = if segment.duration_ms > 0.0 { segment.duration_ms as f32 } else { fallback_ms };
-        Self { from, to, delay_ms: segment.delay_ms as f32, duration_ms, timing: segment.timing.clone() }
+        let mut sequence = AnimationSequence::new();
+        sequence.insert(Keyframe::new(from, 0.0, curve.clone())).expect("首帧时间 0 必然可插入");
+        sequence.insert(Keyframe::new(to, 1.0, curve)).expect("末帧时间 1 必然可插入");
+        Self { sequence, duration_ms: duration_ms.max(0.0), delay_ms: 0.0 }
     }
 
-    /// 取 `elapsed_ms` 时刻的值：延迟内保持在起点，结束后精确落在终点。
-    pub fn value_at(&self, elapsed_ms: f32) -> f32
+    /// 多关键帧：`(进度 0–1, 值, 该段曲线)` 与总时长（毫秒）；进度必须递增，否则判参数错误。
+    pub fn keyframes(points: &[(f64, T, Curve)], duration_ms: f64) -> Result<Self, String>
+    {
+        if points.len() < 2
+        {
+            return Err("关键帧至少两帧".to_string());
+        }
+        let mut sequence = AnimationSequence::new();
+        for (offset, value, curve) in points
+        {
+            sequence.insert(Keyframe::new(value.clone(), *offset, curve.clone())).map_err(|error| format!("关键帧插入失败（进度 {offset}）：{error:?}"))?;
+        }
+        Ok(Self { sequence, duration_ms: duration_ms.max(0.0), delay_ms: 0.0 })
+    }
+
+    /// 加延迟（毫秒）。
+    pub fn delayed(mut self, delay_ms: f64) -> Self
+    {
+        self.delay_ms = delay_ms.max(0.0);
+        self
+    }
+
+    /// 总时长（毫秒，不含延迟）。
+    pub fn duration_ms(&self) -> f64 { self.duration_ms }
+
+    /// 取 `elapsed_ms` 时刻的值：延迟内停在首帧，结束后精确停在末帧。
+    pub fn value_at(&self, elapsed_ms: f64) -> T
     {
         if elapsed_ms <= self.delay_ms
         {
-            return self.from;
+            return self.sequence.now();
         }
-        if self.duration_ms <= 0.0
+        let progress = if self.duration_ms <= 0.0
         {
-            return self.to;
+            1.0
         }
-        let progress = ((elapsed_ms - self.delay_ms) / self.duration_ms).clamp(0.0, 1.0);
-        self.from + (self.to - self.from) * sample(&self.timing, progress)
+        else
+        {
+            ((elapsed_ms - self.delay_ms) / self.duration_ms).clamp(0.0, 1.0)
+        };
+        let mut sequence = self.sequence.clone();
+        sequence.advance_to(progress);
+        sequence.now()
     }
 
     /// 是否已经走完（常驻循环据此决定还要不要继续重绘）。
-    pub fn done_at(&self, elapsed_ms: f32) -> bool { elapsed_ms >= self.delay_ms + self.duration_ms.max(0.0) }
+    pub fn done_at(&self, elapsed_ms: f64) -> bool { elapsed_ms >= self.delay_ms + self.duration_ms }
+
+    /// 中途改目标：以 `elapsed_ms` 时刻的值为新起点重起一条；用于布局切换反转、悬停进出打断。
+    pub fn retarget(&self, elapsed_ms: f64, to: T, duration_ms: f64, curve: Curve) -> Self { Self::tween(self.value_at(elapsed_ms), to, duration_ms, curve) }
+
+    /// 由规格表的一段动效构造；零时长回落到调用方给的默认时长。
+    pub fn from_segment(segment: &MotionSegment, from: T, to: T, fallback_ms: f64) -> Self
+    {
+        let duration_ms = if segment.duration_ms > 0.0 { segment.duration_ms } else { fallback_ms };
+        Self::tween(from, to, duration_ms, Curve::from_timing(&segment.timing)).delayed(segment.delay_ms)
+    }
 }
 
 #[cfg(test)]

@@ -40,6 +40,8 @@ image = { version = "0.25", default-features = false, features = ["bmp", "gif", 
 pulldown-cmark = { version = "0.13", default-features = false }
 # 布局引擎：只做 flex/grid 盒模型，绘制仍走既有 DrawList。
 taffy = "=0.16.1"
+# 动效编排：关键帧序列与缓动曲线；时间由常驻循环传入，不建线程。
+keyframe = "=1.1.1"
 resvg = { version = "0.45", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
