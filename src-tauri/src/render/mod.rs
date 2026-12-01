@@ -49,6 +49,8 @@ mod portal_session;
 mod geometry_dump;
 #[path = "layout.rs"]
 pub mod layout;
+#[path = "motion.rs"]
+pub mod motion;
 #[path = "spec.rs"]
 pub mod spec;
 #[path = "diag/spec_diff.rs"]
