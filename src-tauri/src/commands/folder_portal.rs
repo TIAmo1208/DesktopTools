@@ -220,7 +220,9 @@ pub(crate) fn checked_directory(root_path: &str, current_path: &str) -> Result<(
 }
 
 /// 枚举当前门户目录，失败时保留根路径和当前路径供前端显示恢复入口。
-fn read_snapshot(root_path: &str, current_path: &str) -> FolderPortalSnapshot
+///
+/// 原生常驻路径（`render::portal_session`）复用同一函数，保证根目录约束、排序与错误文案一致。
+pub(crate) fn read_snapshot(root_path: &str, current_path: &str) -> FolderPortalSnapshot
 {
     let root_path = root_path.to_string();
     let current_path = current_path.to_string();

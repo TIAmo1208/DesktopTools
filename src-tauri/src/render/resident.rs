@@ -40,7 +40,7 @@ use super::{
     preview_hover::{HoverAction, HoverPreview},
     preview_window::{PreviewContent, PreviewState},
     thumbs::Thumbs,
-    workspace_scene::{component_content_box, config_dir, draw_with_focus_content_thumbs_plugins_selected, layout_fingerprint, read_scene, scene_hits, PluginStage},
+    workspace_scene::{component_content_box, config_dir, draw_with_focus_content_thumbs_plugins_selected, layout_fingerprint, portal_content_box, read_scene, scene_hits, PluginStage},
 };
 
 /// 一轮循环最长等待时间：既保证时钟按秒刷新，也让指针移动及时响应。
@@ -77,6 +77,8 @@ struct Screen
     hovered_control: Option<(String, String)>,
     pressed_control: Option<(String, String)>,
     scroll_drag: Option<(String, f32)>,
+    /// 门户列表当前悬停行：实例 + 行下标；离开门户时清掉。
+    portal_hover: Option<(String, usize)>,
     /// 框选进行中：(起点, 当前点, 起点容器)；起点容器为 `None` 表示桌面。
     marquee: Option<((f32, f32), (f32, f32), Option<String>)>,
     /// 按住左键的起点、时刻与锚点项目：满足 250ms 与 4 DIP 才升级成拖动。
@@ -444,6 +446,28 @@ impl Shared
         self.content.as_ref()?.collect_row_at(list, &component.instance_id, point)
     }
 
+    /// 指针落在哪个门户的哪个目标：返回门户实例、只读视图、布局与命中。
+    fn portal_under(&self, screen: &Screen, point: (f32, f32)) -> Option<(String, super::portal_tile::PortalView, super::portal_tile::PortalLayout, super::portal_tile::PortalHit)>
+    {
+        if !self.p.folder_portal_enabled
+        {
+            return None;
+        }
+        let content = self.content.as_ref()?;
+        // 先按命中图（层级从高到低）找到指针下的门户，再只算它的内容命中。
+        let hit = screen.hits.hit(point.0, point.1)?;
+        if hit.kind != TargetKind::Portal
+        {
+            return None;
+        }
+        let portal = self.s.folder_portals.iter().find(|portal| portal.id == hit.id && portal.monitor_id == screen.monitor)?;
+        let area = portal_content_box(&self.s, &self.p, &screen.monitor, screen.desktop, &portal.id)?;
+        let view = content.portal_view(&portal.id)?;
+        let layout = super::portal_tile::layout(&view, area, content.portal_scroll(&portal.id), self.p.font_size as f32);
+        let hit = super::portal_tile::hit(&layout, &view, point)?;
+        Some((portal.id.clone(), view, layout, hit))
+    }
+
     /// 收集箱某一行的预览内容：Markdown 原文或图片路径。
     fn content_preview(&self, index: usize) -> Option<PreviewContent>
     {
@@ -622,6 +646,17 @@ impl Shared
     }
 }
 
+/// 重读内容时保留绑定不变的门户目录和交互状态。
+fn replace_content(shared: &mut Shared, directory: &std::path::Path)
+{
+    let mut next = Content::read(directory, &shared.s, &shared.p);
+    if let Some(old) = &mut shared.content
+    {
+        next.keep_portals_from(old);
+    }
+    shared.content = Some(next);
+}
+
 /// 外部修改布局/偏好后重建场景数据：读盘、重装插件、重读内容与命中；失败保持旧状态。
 fn reload_scene(shared: &mut Shared, screens: &mut [Screen], fingerprint: Option<(String, String)>)
 {
@@ -632,7 +667,7 @@ fn reload_scene(shared: &mut Shared, screens: &mut [Screen], fingerprint: Option
     };
     shared.s = scene;
     shared.p = preferences;
-    shared.content = config_dir().ok().map(|directory| Content::read(&directory, &shared.s, &shared.p));
+    if let Ok(directory) = config_dir() { replace_content(shared, &directory); }
     shared.plugins = std::cell::RefCell::new(PluginStage::load(&shared.s, &shared.p, None));
     for screen in screens.iter_mut()
     {
@@ -943,6 +978,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             hovered_control: None,
             pressed_control: None,
             scroll_drag: None,
+            portal_hover: None,
             marquee: None,
             press: None,
             drag: None,
@@ -1082,6 +1118,27 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         screen.hovered = hovered;
                         shared.hover_changes += 1;
                     }
+                    // 门户列表悬停：只在行变化时改内容态并重绘。
+                    let next_portal = shared.portal_under(screen, (x, y)).and_then(|(id, _, _, hit)| match hit {
+                        super::portal_tile::PortalHit::Row(index) => Some((id, index)),
+                        _ => None,
+                    });
+                    if next_portal != screen.portal_hover
+                    {
+                        if let Some(content) = shared.content.as_mut()
+                        {
+                            if let Some((id, _)) = screen.portal_hover.take()
+                            {
+                                content.portals_mut().hover(&id, None);
+                            }
+                            if let Some((id, index)) = &next_portal
+                            {
+                                content.portals_mut().hover(id, Some(*index));
+                            }
+                        }
+                        screen.portal_hover = next_portal;
+                        screen.dirty = true;
+                    }
                     // 收集箱行预览：指针停在同一行满 500ms 后显示，移开收起。
                     let row = shared.collect_row_under(screen, (x, y));
                     let target = row.map(|row| format!("collect:{row}"));
@@ -1218,6 +1275,31 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     }
                     let screen = &mut screens[index];
                     shared.dismiss_transients();
+                    // 门户内部点击：先按命中目标处理导航、重试或选中行，不再参与桌面选择与拖动。
+                    if let Some((portal_id, view, _, portal_hit)) = shared.portal_under(screen, (x, y))
+                    {
+                        if let Some(content) = shared.content.as_mut()
+                        {
+                            let sessions = content.portals_mut();
+                            match portal_hit
+                            {
+                                super::portal_tile::PortalHit::Back => sessions.to_parent(&portal_id),
+                                super::portal_tile::PortalHit::Root => sessions.to_root(&portal_id),
+                                super::portal_tile::PortalHit::Crumb(index) =>
+                                {
+                                    if let Some(node) = view.breadcrumb.get(index)
+                                    {
+                                        sessions.to_path(&portal_id, &node.path);
+                                    }
+                                }
+                                super::portal_tile::PortalHit::Retry => sessions.retry(&portal_id),
+                                super::portal_tile::PortalHit::Row(index) => sessions.select(&portal_id, Some(index)),
+                            }
+                        }
+                        screen.portal_hover = None;
+                        screen.dirty = true;
+                        continue;
+                    }
                     let hit = screen.hits.hit(x, y);
                     // Ctrl 切换加选、Shift 在容器内扩选；两者都不按则单选。
                     let additive = unsafe { GetKeyState(0x11) } < 0;
@@ -1334,8 +1416,20 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 }
                 WM_MOUSEWHEEL =>
                 {
-                    let screen = &mut screens[index];
                     let delta = (wp >> 16) as i16;
+                    // 门户列表独立滚动：指针在门户内容盒内时只改该门户的滚动偏移。
+                    if let Some((portal_id, _, layout, _)) = shared.portal_under(&screens[index], (x, y))
+                    {
+                        let step = delta as f32 / 120.0 * 3.0 * layout.row_height;
+                        if let Some(content) = shared.content.as_mut()
+                        {
+                            let next = (content.portal_scroll(&portal_id) - step).clamp(0.0, layout.scroll_max);
+                            content.portals_mut().set_scroll(&portal_id, next);
+                        }
+                        screens[index].dirty = true;
+                        continue;
+                    }
+                    let screen = &mut screens[index];
                     if let Some(content) = shared.content.as_ref()
                     {
                         for component in shared.s.components.iter()
@@ -1419,6 +1513,29 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 }
                 WM_LBUTTONDBLCLK =>
                 {
+                    // 门户行：目录进入下一层，文件按系统默认动词打开（与页面双击同义）。
+                    if let Some((portal_id, view, _, hit)) = shared.portal_under(&screens[index], (x, y))
+                        && let super::portal_tile::PortalHit::Row(row) = hit
+                    {
+                        if view.items.get(row).is_some_and(|item| item.is_dir)
+                        {
+                            if let Some(content) = shared.content.as_mut()
+                            {
+                                content.portals_mut().enter(&portal_id, row);
+                            }
+                            screens[index].dirty = true;
+                        }
+                        else if let Some(content) = shared.content.as_ref()
+                            && let (Some(root), Some(path)) = (content.portal_sessions().root(&portal_id), content.portal_sessions().item_path(&portal_id, row))
+                        {
+                            match crate::commands::folder_portal::open_folder_portal_path(root, path.to_string_lossy().into_owned())
+                            {
+                                Ok(()) => shared.opened += 1,
+                                Err(error) => crate::log_warn!("原生常驻：打开门户文件失败，门户={portal_id}，条目={row}，原因={error}"),
+                            }
+                        }
+                        continue;
+                    }
                     // 双击收集箱条目：打开编辑窗（需要 Tauri 上下文；诊断入口没有时退回 Shell 打开）。
                     let screen = &screens[index];
                     if let Some(row) = shared.collect_row_under(screen, (x, y))
@@ -1563,7 +1680,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             && let Some(directory) = config_dir().ok()
         {
             last_content = Instant::now();
-            shared.content = Some(Content::read(&directory, &shared.s, &shared.p));
+            replace_content(&mut shared, &directory);
             for screen in screens.iter_mut()
             {
                 shared.refresh_hits(screen);

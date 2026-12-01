@@ -489,6 +489,29 @@ fn local_rect(bounds: WorkspaceRect, geometry: HostGeometry, collapsed: Option<f
 /// 格子内容盒：外壳内边距 10、标题轨道下 6、底部 6（绘制与插件帧装配共用）。
 pub(super) fn content_area(r: Rect, header: f32) -> Rect { Rect::new(r.x + 10., r.y + header + 6., (r.width - 20.).max(0.), (r.height - header - 12.).max(0.)) }
 
+/// 门户内容盒：与 [`scene_blocks`] 同一套外壳几何；折叠时没有内容。
+pub(super) fn portal_content_box(s: &WorkspaceSnapshot, _p: &ApplicationPreferences, id: &str, g: HostGeometry, portal_id: &str) -> Option<Rect>
+{
+    let portal = s.folder_portals.iter().find(|portal| portal.id == portal_id && portal.monitor_id == id)?;
+    if portal.appearance.collapsed
+    {
+        return None;
+    }
+    let (r, header) = shell_rects(portal.bounds, g, Some(&portal.appearance), false, HEADER);
+    Some(super::portal_tile::content_box(r, header))
+}
+
+/// 门户绘制颜色：表面文字与强调色都取主题令牌，深浅由桌面主题决定。
+fn portal_style(p: &ApplicationPreferences) -> super::portal_tile::PortalStyle
+{
+    let theme = super::theme::resolve(p);
+    super::portal_tile::PortalStyle {
+        text: theme.palette.resolve_name("--fence-text").unwrap_or(Color(0xe8eff0ff)),
+        accent: theme.palette.resolve_name("--fence-focus-border").unwrap_or(Color(0x2563ebff)),
+        dark: p.desktop_appearance.theme != crate::contracts::settings::ApplicationTheme::Light,
+    }
+}
+
 /// 组件实例的内容盒：与 [`scene_blocks`] 用同一套外壳几何，供装配插件帧用。
 pub(super) fn component_content_box(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, instance_id: &str) -> Option<Rect>
 {
@@ -576,7 +599,7 @@ pub(super) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
     let radius = p.corner_radius.min(8) as f32;
     let decor = theme.decor.clone(); // 主题装饰：只影响绘制，不参与几何与命中。
     let mut blocks: Vec<Block> = Vec::new();
-    let shell = |bounds: WorkspaceRect, title: &str, appearance: Option<&TileAppearance>, collapsed: bool, closed_h: f32, subtitle: Option<&str>| -> (DrawList, Rect, f32) {
+    let shell = |bounds: WorkspaceRect, title: &str, appearance: Option<&TileAppearance>, collapsed: bool, closed_h: f32, subtitle: Option<&str>, portal: bool| -> (DrawList, Rect, f32) {
         let (r, header) = shell_rects(bounds, g, appearance, collapsed, closed_h);
         let mut l = DrawList::new();
         // 投影：D2D 没有模糊指令，按模糊半径把颜色折成两层偏心垫层（第一版近似）。
@@ -655,6 +678,14 @@ pub(super) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
                     l.push(DrawCommand::Text { rect: Rect::new(r.x + 4., r.y + top, (r.width - 8.).max(0.), line), text: label, size, weight, color: text, align: TextAlign::Start, max_lines: 1 });
                     l.push(DrawCommand::Caption { rect: Rect::new(r.x + 4., r.y + top + line + 6., (r.width - 8.).max(0.), sub_line), text: subtitle.into(), size: 12., weight: 400, color: text.with_alpha(0.78), align: TextAlign::Start });
                 }
+                _ if portal =>
+                {
+                    // 门户标题在内缩 2 DIP 后的标题轨道内居中；不改变其他格子的外壳。
+                    let track = header.min((r.height - 4.).max(0.));
+                    let line = (size * 1.4615).round().min(track.max(0.));
+                    let y = r.y + 2. + (track - line).max(0.) / 2.;
+                    l.push(DrawCommand::Text { rect: Rect::new(r.x + 6., y, (r.width - 14.).max(0.), line), text: label, size, weight, color: text, align: TextAlign::Start, max_lines: 1 });
+                }
                 _ =>
                 {
                     let y = (header - size * 1.5).max(0.) / 2.;
@@ -686,7 +717,7 @@ pub(super) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
         }
         let a = s.tile_appearances.get(&format!("fence:{}", f.id));
         let collapsed = a.map_or(f.collapsed, |a| a.collapsed);
-        let (mut l, r, header) = shell(f.projection_monitor_id.as_ref().and(f.projection_bounds).unwrap_or(f.bounds), &f.title, a, collapsed, HEADER, None);
+        let (mut l, r, header) = shell(f.projection_monitor_id.as_ref().and(f.projection_bounds).unwrap_or(f.bounds), &f.title, a, collapsed, HEADER, None, false);
         let mut members: Vec<(String, Rect)> = Vec::new();
         let mut content_clip = None;
         if !collapsed && r.height > header + 4.
@@ -737,7 +768,7 @@ pub(super) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
         let peek = if collapsed && c.component_id == "official.collect-box" { content.and_then(|content| content.collect_peek()) } else { None };
         let title_text: &str = peek.map(|(title, _)| title).unwrap_or(&label);
         let subtitle: Option<&str> = peek.map(|(_, summary)| summary);
-        let (mut l, r, header) = shell(c.projection_monitor_id.as_ref().and(c.projection_bounds).unwrap_or(c.bounds), title_text, a, collapsed, if c.component_id == "official.collect-box" { 56. } else { HEADER }, subtitle);
+        let (mut l, r, header) = shell(c.projection_monitor_id.as_ref().and(c.projection_bounds).unwrap_or(c.bounds), title_text, a, collapsed, if c.component_id == "official.collect-box" { 56. } else { HEADER }, subtitle, false);
         // 插件格子优先：已经渲染好的帧按内容盒平移进格子；没有帧才回落到内置内容。
         let mut actions: Vec<(String, Rect)> = Vec::new(); // 本次绘制的动作区，与帧同一次布局产出。
         let mut content_clip = None; // 有插件帧时把内容盒当可见区，命中按它裁剪。
@@ -769,9 +800,25 @@ pub(super) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
         if p.folder_portal_enabled && portal.monitor_id == id
         {
             let label = Path::new(&portal.root_path).file_name().and_then(|v| v.to_str()).unwrap_or("文件夹门户");
-            let (l, r, header) = shell(portal.bounds, label, Some(&portal.appearance), portal.appearance.collapsed, HEADER, None);
+            let (mut l, r, header) = shell(portal.bounds, label, Some(&portal.appearance), portal.appearance.collapsed, HEADER, None, true);
+            // 门户内容自己画导航、列表与三态；折叠时只保留外壳。
+            let mut content_clip = None;
+            if !portal.appearance.collapsed
+            {
+                let area = super::portal_tile::content_box(r, header);
+                if area.width > 0. && area.height > 0.
+                {
+                    if let Some(content) = content
+                        && let Some(view) = content.portal_view(&portal.id)
+                    {
+                        let layout = super::portal_tile::layout(&view, area, content.portal_scroll(&portal.id), p.font_size as f32);
+                        super::portal_tile::draw(&mut l, &view, &layout, &portal_style(p));
+                    }
+                    content_clip = Some(area);
+                }
+            }
             // 门户同样是 `1000 + 持久 z`、优先级 60（与组件同优先级，靠插入顺序决定先后：门户在后）。
-            blocks.push(Block { id: portal.id.clone(), kind: TargetKind::Portal, rect: r, header, members: Vec::new(), actions: Vec::new(), content_clip: None, priority: 60, z: TILE_Z_BASE + portal.z_index as i32, list: l });
+            blocks.push(Block { id: portal.id.clone(), kind: TargetKind::Portal, rect: r, header, members: Vec::new(), actions: Vec::new(), content_clip, priority: 60, z: TILE_Z_BASE + portal.z_index as i32, list: l });
         }
     }
 

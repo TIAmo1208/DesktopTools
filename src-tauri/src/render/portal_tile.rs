@@ -1,85 +1,102 @@
-//! 文件夹门户外壳与条目网格（**只读**接入现有门户状态，占位方块）。
+//! 文件夹门户内容：导航（上一级 / 根目录 / 折叠面包屑）、目录列表与滚动、加载·空·错误状态。
 //!
-//! 取数：目录名 / 面包屑层级 / 条目名称与类型来自现有 `FolderPortalSnapshot` / `FolderPortalItem`
-//! （`src-tauri/src/commands/folder_portal.rs`），本模块不新开目录扫描、不改读写链路。
+//! 基准是旧 WebView 的 `FolderPortalSurface.tsx` / `FolderPortal.tsx` / `FolderPortal.css`，
+//! 以下数值对应旧页面布局（宽 480×360 内容盒 476×328）：
+//! - 内容盒 = 格子内容视口（`.desktop-tile-viewport`：四周内缩 2、标题轨道下 2）；
+//! - 门户内边距 1，导航轨道 28；上一级 / 根目录按钮 30×25、图标 16；
+//! - 面包屑基准字号 12、节点间距 4、分隔符左右各 4；
+//! - 滚动内容区内边距 8；列表行高 = 名称行高 + 上下内边距 4×2 + 边框 1×2（13px 时 29），
+//!   图标槽 16、名称 13、图标与名称间距 8；
+//! - 状态行字号 13、左右外边距 8、上下外边距 28；错误态附「重试」行内动作。
 //!
-//! 数值出处（`docs/design/文件夹门户.md`）：
-//! - 公共标题轨道 `28px`；导航轨道最低 `28px`；面包屑基准字号 `12px`、节点间距 `4px`；
-//! - 紧凑列表行高最低 `28px`、`16px` 系统图标、`13px` 名称、图标与名称间距 `8px`；
-//! - 平铺：默认项目 `68 × 90px`、横向间距 `6px`、纵向间距 `8px`、系统图像 `48px`、名称最多两行；
-//! - 圆角 `min(8px, --surface-radius)`，当前默认 `6px`。
-//! 未在规范中规定、由本实现自定的值在注释里标「自定」。
+//! 规范未规定、由本实现自定的值标「自定」。图标是旧 CSS 的 folder/file 图形（不是 Shell 图像）。
 
-use super::draw::{Color, DrawCommand, DrawList, Rect, TextAlign};
-use windows::core::Result;
+use super::{
+    draw::{Color, DrawCommand, DrawList, Rect, TextAlign},
+    text_metrics,
+};
 
-/// 标题轨道高（文件夹门户.md「公共标题轨道 28px」）。
-pub const TITLE_BAR_HEIGHT: f32 = 28.0;
-/// 导航（面包屑）轨道高（「导航轨道最低 28px」）。
-pub const NAV_BAR_HEIGHT: f32 = 28.0;
-/// 面包屑字号（「面包屑基准字号 12px」）。
-pub const BREADCRUMB_FONT: f32 = 12.0;
-/// 面包屑节点间距（「节点间距 4px」）。
-pub const BREADCRUMB_GAP: f32 = 4.0;
-/// 平铺项目尺寸（「默认项目尺寸 68×90px」）。
-pub const CELL_WIDTH: f32 = 68.0;
-pub const CELL_HEIGHT: f32 = 90.0;
-/// 平铺间距（「横向间距 6px、纵向间距 8px」）。
-pub const CELL_GAP_X: f32 = 6.0;
-pub const CELL_GAP_Y: f32 = 8.0;
-/// 系统图像尺寸（「系统图像 48px」）。
-pub const THUMB_SIZE: f32 = 48.0;
-/// 条目名称字体（「13px 名称」，平铺名称最多两行）。
-pub const ITEM_FONT: f32 = 13.0;
-/// 名称最多行数（「名称最多两行」）。
-pub const ITEM_MAX_LINES: u16 = 2;
-/// 内容内边距（自定：规范要求「外壳和带边框子项的容器保留至少 1px 内边距」，这里取 8 DIP 便于网格留白）。
+/// 导航轨道最低高（`文件夹门户.md`「导航轨道最低 28px」）。
+pub const NAV_HEIGHT: f32 = 28.0;
+/// 门户内边距（`.folder-portal { padding: 1px }`）。
+pub const PORTAL_PADDING: f32 = 1.0;
+/// 滚动内容区内边距（`.folder-portal__content { padding: 8px }`）。
 pub const CONTENT_PADDING: f32 = 8.0;
-/// 表面圆角（「min(8px, --surface-radius)」，当前默认 6px）。
-pub const SURFACE_RADIUS: f32 = 6.0;
-/// 最小可渲染宽：两侧内距 + 一个单元格（84 DIP）。
-pub const MIN_WIDTH: f32 = CELL_WIDTH + CONTENT_PADDING * 2.0;
-/// 最小可渲染高：标题 28 + 导航 28 + 上下内距 8×2 + 一整行单元格 90 = 162 DIP。
-/// 之前漏掉内距写成 146，导致 84×146 会排出 0 行的越界布局。
-pub const MIN_HEIGHT: f32 = TITLE_BAR_HEIGHT + NAV_BAR_HEIGHT + CONTENT_PADDING * 2.0 + CELL_HEIGHT;
-/// 溢出提示带高（**诊断算法选择**：16.8 = 字号 12 × 1.4，规范未规定）。
-pub const HINT_HEIGHT: f32 = 16.8;
-/// 面包屑箭头宽（**诊断算法选择**，规范只要求「节点间距 4px」）。
-pub const ARROW_WIDTH: f32 = 10.0;
-/// 字宽估算系数（**诊断算法选择**：中文按字号 0.6、即 12px → 7.2；原生侧没有真实排版宽度）。
-pub const CHAR_WIDTH: f32 = 7.2;
-/// 名称与缩略图之间的上间距（**诊断算法选择**，规范未规定）。
-pub const NAME_GAP: f32 = 4.0;
-/// 名称行高系数（**诊断算法选择**：13 × 1.25；规范只说「最多两行」）。
-pub const LINE_HEIGHT_FACTOR: f32 = 1.25;
+/// 导航横向内边距（`.folder-portal__breadcrumb { padding: 2px 4px }`）。
+pub const NAV_PADDING_X: f32 = 4.0;
+/// 导航按钮尺寸：16 图标 + 左右内边距 6 + 边框 1×2，高 19 行高 + 上下内边距 4 + 边框 2。
+pub const NAV_BUTTON_WIDTH: f32 = 30.0;
+pub const NAV_BUTTON_HEIGHT: f32 = 25.0;
+/// 导航按钮间距（`.folder-portal__breadcrumb { gap: 2px }`）。
+pub const NAV_GAP: f32 = 2.0;
+/// 面包屑字号（`.folder-portal__breadcrumb ol { font-size: 12px }`）。
+pub const CRUMB_FONT: f32 = 12.0;
+/// 面包屑行高（浏览器 `normal` 在 12px 下为 17）。
+pub const CRUMB_LINE_HEIGHT: f32 = 17.0;
+/// 面包屑节点间距（`.folder-portal__breadcrumb ol { padding-left: 4px }`、分隔符左右各 4）。
+pub const CRUMB_GAP: f32 = 4.0;
+/// 祖先节点按钮的横向内边距（`li button { padding: 0 2px }`）。
+pub const CRUMB_BUTTON_PADDING: f32 = 2.0;
+/// 列表项图标与名称间距（`.folder-portal__items li { gap: 8px }`）。
+pub const ITEM_GAP: f32 = 8.0;
+/// 图标槽尺寸（`.folder-portal__icon { width: 16px; height: 16px }`）。
+pub const ITEM_ICON: f32 = 16.0;
+/// 文件夹图形高（`.folder-portal__icon--folder { height: 12px; margin-top: 3px }`）。
+pub const ITEM_FOLDER_HEIGHT: f32 = 12.0;
+pub const ITEM_FOLDER_TOP: f32 = 3.0;
+/// 列表行内边距（`.folder-portal__items li { padding: 4px 6px }`）。
+pub const ITEM_PADDING_X: f32 = 6.0;
+pub const ITEM_PADDING_Y: f32 = 4.0;
+/// 列表行最小高（`文件夹门户.md`「最小行高 28」）。
+pub const ITEM_MIN_HEIGHT: f32 = 28.0;
+/// 列表行圆角（`li { border-radius: 3px }`）。
+pub const ITEM_RADIUS: f32 = 3.0;
+/// 状态行外边距（`.folder-portal__state { margin: 28px 8px }`）。
+pub const STATE_MARGIN_Y: f32 = 28.0;
+pub const STATE_MARGIN_X: f32 = 8.0;
+/// 名称行高系数（浏览器 `normal` 在 13px 下为 19，即 1.4615）。
+pub const LINE_HEIGHT_RATIO: f32 = 1.4615;
+/// 旧 CSS 的文件夹 / 文件图形底色与描边（不是主题令牌，也不是 Shell 图像）。
+const FOLDER_FILL: Color = Color::rgba(0xF5, 0xD6, 0x8A, 0xFF);
+const FOLDER_STROKE: Color = Color::rgba(0xE8, 0xBD, 0x62, 0xFF);
+const FILE_FILL: Color = Color::rgba(0xF5, 0xF8, 0xF9, 0xFF);
+const FILE_STROKE: Color = Color::rgba(0xA7, 0xB5, 0xBB, 0xFF);
+/// 接口主题的次要色与错误色（`src/styles/global.css` 的 `--color-muted` / `--color-error`）。
+const MUTED_DARK: Color = Color::rgba(0xA9, 0xB2, 0xBB, 0xFF);
+const MUTED_LIGHT: Color = Color::rgba(0x68, 0x74, 0x81, 0xFF);
+const ERROR_DARK: Color = Color::rgba(0xFD, 0xA2, 0x9B, 0xFF);
+const ERROR_LIGHT: Color = Color::rgba(0xB4, 0x23, 0x18, 0xFF);
 
-/// 门户读取状态（对应现有实现的空 / 读取中 / 就绪）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 一次门户读取的状态；错误与空目录必须可区分（旧 UI 的空态与错误态是两条分支）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PortalState
 {
-    /// 目录读取中（现有语义：占位文案）。
+    /// 首次读取未返回：只有状态行，没有列表。
+    #[default]
     Loading,
     /// 读取完成但没有条目。
     Empty,
     /// 有内容。
     Ready,
+    /// 目录不可访问：错误正文 + 重试。
+    Error,
 }
 
 impl PortalState
 {
-    /// 状态文案（空 / 读取中）。
+    /// 单行状态文案；错误态正文单独从 [`PortalView::error`] 取。
     pub fn label(self) -> &'static str
     {
         match self
         {
-            Self::Loading => "正在读取…",
-            Self::Empty => "文件夹为空",
-            Self::Ready => "",
+            Self::Loading => "正在读取目录…",
+            Self::Empty => "此文件夹为空",
+            Self::Ready | Self::Error => "",
         }
     }
 }
 
-/// 一个条目（名称 + 是否目录）。
+/// 一个目录条目（名称 + 是否目录）；排序由目录读取侧保证（目录优先、名称升序）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PortalItem
 {
@@ -87,335 +104,485 @@ pub struct PortalItem
     pub is_dir: bool,
 }
 
-/// 只读的门户视图数据。
+/// 一个面包屑节点：显示名与可导航的绝对路径。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Breadcrumb
+{
+    pub label: String,
+    pub path: String,
+}
+
+/// 只读的门户视图（会话状态在 [`super::portal_session`]，这里只给绘制与命中共用的一份快照）。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PortalView
 {
-    pub folder: String,
-    /// 面包屑层级（根 → 当前）；空表示未绑定。
-    pub breadcrumb: Vec<String>,
+    /// 绑定根目录（绝对路径）。
+    pub root: String,
+    /// 当前浏览目录（绝对路径）。
+    pub current: String,
+    /// 根 → 当前的面包屑。
+    pub breadcrumb: Vec<Breadcrumb>,
+    /// 当前目录条目（目录读取侧已排序）。
     pub items: Vec<PortalItem>,
     pub state: PortalState,
+    /// 错误正文（仅错误态）。
+    pub error: Option<String>,
+    /// 当前选中行；不持久化。
+    pub selected: Option<usize>,
+    /// 当前悬停行；不持久化。
+    pub hover: Option<usize>,
 }
 
-impl Default for PortalState
-{
-    fn default() -> Self
-    {
-        Self::Loading
-    }
-}
-
-/// 布局档位（与音乐格保持同一套「呈现目标」判等口径）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PortalLayoutKind
-{
-    /// 宽布局：项目更大、每行更多列。
-    Wide,
-    /// 紧凑布局：项目按最小单元排布。
-    Compact,
-}
-
-/// 绘制样式（进入去重键）。
+/// 绘制颜色；调用方从主题与接口主题解析后传入。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PortalStyle
 {
     pub text: Color,
-    pub fence_text: Color,
+    pub accent: Color,
     pub dark: bool,
+}
+
+impl PortalStyle
+{
+    /// 接口次要色（禁用的「上一级」与分隔符）。
+    pub fn muted(&self) -> Color { if self.dark { MUTED_DARK } else { MUTED_LIGHT } }
+    /// 错误正文色。
+    pub fn error(&self) -> Color { if self.dark { ERROR_DARK } else { ERROR_LIGHT } }
+}
+
+/// 面包屑节点的绘制与命中信息。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CrumbNode
+{
+    /// 显示文本（折叠节点是 `…`）。
+    pub label: String,
+    /// 在完整面包屑里的下标；折叠节点没有（不可导航）。
+    pub index: Option<usize>,
+    /// 文本绘制盒。
+    pub text: Rect,
+    /// 祖先节点的按钮盒（当前节点没有按钮）。
+    pub button: Option<Rect>,
+}
+
+/// 一条可见列表行的几何。
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowLayout
+{
+    /// 在 `view.items` 里的下标。
+    pub index: usize,
+    /// 行盒（不裁到视口；导出与命中都按布局盒）。
+    pub rect: Rect,
+    /// 图标槽。
+    pub icon: Rect,
+    /// 名称盒。
+    pub name: Rect,
 }
 
 /// 一次布局的产物（内容盒局部 DIP）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct PortalLayout
 {
-    pub kind: PortalLayoutKind,
-    pub title: Rect,
-    pub breadcrumb: Rect,
-    /// 网格可用区域。
-    pub grid: Rect,
-    /// 每行可放列数。
-    pub columns: usize,
-    /// 可完整显示的行数。
-    pub rows: usize,
-    /// 是否降级：放不下「整行 + 提示带」，保留整行但放弃溢出提示。
-    pub degraded: bool,
-    /// 溢出提示区（有独立带宽；`reserve_hint=false` 时高为 0）。
-    pub hint: Rect,
-    /// 能完整显示的条目数（`columns × rows`）。
-    pub visible: usize,
+    /// 门户内容盒（= 格子内容视口）。
+    pub content: Rect,
+    /// 导航轨道。
+    pub nav: Rect,
+    /// 上一级按钮。
+    pub back: Rect,
+    /// 根目录按钮。
+    pub root: Rect,
+    /// 面包屑节点（绘制顺序）。
+    pub crumbs: Vec<CrumbNode>,
+    /// 独立滚动区域。
+    pub scroll_area: Rect,
+    /// 列表盒；加载中与错误态没有列表（`None`），空目录是 0 高。
+    pub items: Option<Rect>,
+    /// 与滚动区相交的行。
+    pub rows: Vec<RowLayout>,
+    /// 状态文本盒；就绪态没有。
+    pub state: Option<Rect>,
+    /// 错误态的「重试」按钮。
+    pub retry: Option<Rect>,
+    /// 覆盖式滚动条（轨道、滑块）。
+    pub scrollbar: Option<(Rect, Rect)>,
+    /// 实际采用的滚动偏移（已钳位）。
+    pub scroll: f32,
+    /// 可滚动范围。
+    pub scroll_max: f32,
+    /// 行高（随字号变化）。
+    pub row_height: f32,
+    /// 名称行高。
+    pub line_height: f32,
+    /// 名称与状态字号（界面字号偏好）。
+    pub font_size: f32,
 }
 
-/// 按「数据 + 内容盒」决定布局：**先按无提示带算容量**，只有 Ready 且确实溢出才预留提示带；
-/// 若「整行 + 提示带」放不下，则**分开降级**——保留整行容量、放弃提示（`degraded = true`），
-/// 而不是为了提示把网格压到 0 行。
-pub fn layout_for(kind: PortalLayoutKind, content: Rect, state: PortalState, total_items: usize) -> std::result::Result<PortalLayout, String>
+impl Default for PortalLayout
 {
-    let base = layout_checked(kind, content, false)?;
-    let overflows = state == PortalState::Ready && total_items > base.visible;
-    if !overflows
+    /// 空布局：内容盒与各轨道都是零矩形；`layout_with` 会按真实内容重新填。
+    fn default() -> Self
     {
-        return Ok(base);
-    }
-    match layout_checked(kind, content, true)
-    {
-        Ok(with_hint) => Ok(with_hint),
-        // 放不下「整行 + 提示」：退回无带布局，标记降级（不画溢出提示）。
-        Err(_) =>
-        {
-            let mut degraded = base;
-            degraded.degraded = true;
-            Ok(degraded)
-        }
+        let zero = Rect::new(0.0, 0.0, 0.0, 0.0);
+        Self { content: zero, nav: zero, back: zero, root: zero, crumbs: Vec::new(), scroll_area: zero, items: None, rows: Vec::new(), state: None, retry: None, scrollbar: None, scroll: 0.0, scroll_max: 0.0, row_height: 0.0, line_height: 0.0, font_size: 0.0 }
     }
 }
 
-/// 计算布局并做最小尺寸校验（与音乐格同一套门禁思路）。
-pub fn layout_checked(kind: PortalLayoutKind, content: Rect, reserve_hint: bool) -> std::result::Result<PortalLayout, String>
+/// 门户上的一次命中：导航、行内动作或列表行。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortalHit
 {
-    if !content.width.is_finite() || !content.height.is_finite() || !content.x.is_finite() || !content.y.is_finite()
+    /// 上一级（根目录时禁用）。
+    Back,
+    /// 返回根目录。
+    Root,
+    /// 面包屑某一段（完整面包屑下标）。
+    Crumb(usize),
+    /// 列表行。
+    Row(usize),
+    /// 错误态「重试」。
+    Retry,
+}
+
+/// 名称行高：浏览器 `normal` 按字号换算并取整（13 → 19）。
+pub fn line_height(font_size: f32) -> f32 { (font_size.max(1.0) * LINE_HEIGHT_RATIO).round() }
+
+/// 目录行高：名称行高 + 上下内边距 + 边框，且不低于规范的最小行高。
+pub fn row_height(font_size: f32) -> f32 { (line_height(font_size).max(ITEM_ICON) + ITEM_PADDING_Y * 2.0 + 2.0).max(ITEM_MIN_HEIGHT) }
+
+/// 门户内容盒：格子内容视口（四周内缩 2，标题轨道下 2）。折叠与悬浮标题由调用方传入的 header 决定。
+pub fn content_box(tile: Rect, header: f32) -> Rect
+{
+    let top = (header + 2.0).min(tile.height.max(0.0));
+    Rect::new(tile.x + 2.0, tile.y + top, (tile.width - 4.0).max(0.0), (tile.height - top - 2.0).max(0.0))
+}
+
+/// 默认测量：与旧页面同一套字体栈的真实宽度。
+pub fn layout(view: &PortalView, content: Rect, scroll: f32, font_size: f32) -> PortalLayout { layout_with(view, content, scroll, font_size, |text, size, weight| text_metrics::caption_width(text, size, weight)) }
+
+/// 可注入测量的布局：单测用固定测量，几何导出与常驻用真实测量。
+pub fn layout_with(view: &PortalView, content: Rect, scroll: f32, font_size: f32, mut measure: impl FnMut(&str, f32, u16) -> f32) -> PortalLayout
+{
+    let mut layout = PortalLayout { content, row_height: row_height(font_size), line_height: line_height(font_size), font_size, scroll, ..Default::default() };
+    if content.width <= 0.0 || content.height <= 0.0
     {
-        return Err("门户内容盒含 NaN / 无穷，拒绝布局".to_string());
+        return layout;
     }
-    if content.width < 0.0 || content.height < 0.0
+    let inner = Rect::new(content.x + PORTAL_PADDING, content.y + PORTAL_PADDING, (content.width - PORTAL_PADDING * 2.0).max(0.0), (content.height - PORTAL_PADDING * 2.0).max(0.0));
+    let nav_height = NAV_HEIGHT.min(inner.height);
+    let nav = Rect::new(inner.x, inner.y, inner.width, nav_height);
+    layout.nav = nav;
+    // 导航按钮在轨道内垂直居中；图标按内容盒左上摆放（与旧按钮的内边距一致）。
+    let button_y = nav.y + (nav_height - NAV_BUTTON_HEIGHT) / 2.0;
+    let back = Rect::new(nav.x + NAV_PADDING_X, button_y, NAV_BUTTON_WIDTH, NAV_BUTTON_HEIGHT);
+    let root = Rect::new(back.right() + NAV_GAP, button_y, NAV_BUTTON_WIDTH, NAV_BUTTON_HEIGHT);
+    layout.back = back;
+    layout.root = root;
+    // 面包屑：超过三段折叠为「首 / … / 末两段」（旧实现按段数折叠，不按宽度）。
+    let display: Vec<(usize, &Breadcrumb)> = if view.breadcrumb.len() > 3
     {
-        return Err(format!("门户内容盒为负（{:.1}x{:.1}），拒绝布局", content.width, content.height));
+        let last = view.breadcrumb.len();
+        vec![(0, &view.breadcrumb[0]), (usize::MAX, &view.breadcrumb[0]), (last - 2, &view.breadcrumb[last - 2]), (last - 1, &view.breadcrumb[last - 1])]
     }
-    // 高度门禁含上下内距与（需要时）独立提示带：基准 162，带提示时 +16.8。
-    let minimum_height = MIN_HEIGHT + if reserve_hint { HINT_HEIGHT } else { 0.0 };
-    if content.width < MIN_WIDTH || content.height < minimum_height
+    else
     {
-        return Err(format!("门户内容盒 {:.0}x{:.0} DIP 太小（至少 {MIN_WIDTH:.0}x{minimum_height:.1}）", content.width, content.height));
-    }
-    let title = Rect::new(content.x, content.y, content.width, TITLE_BAR_HEIGHT);
-    let breadcrumb = Rect::new(content.x, title.bottom(), content.width, NAV_BAR_HEIGHT);
-    // 溢出提示独占底部一带：网格高度先扣掉提示带，提示区与名称不再相交。
-    let hint_height = if reserve_hint { HINT_HEIGHT } else { 0.0 };
-    let grid_height = (content.bottom() - breadcrumb.bottom() - CONTENT_PADDING * 2.0 - hint_height).max(0.0);
-    let grid = Rect::new(content.x + CONTENT_PADDING, breadcrumb.bottom() + CONTENT_PADDING, (content.width - CONTENT_PADDING * 2.0).max(0.0), grid_height);
-    let hint = Rect::new(content.x + CONTENT_PADDING, content.bottom() - CONTENT_PADDING - HINT_HEIGHT, (content.width - CONTENT_PADDING * 2.0).max(0.0), hint_height);
-    let (cell_w, gap_x) = match kind
-    {
-        PortalLayoutKind::Wide => (CELL_WIDTH, CELL_GAP_X),
-        PortalLayoutKind::Compact => (CELL_WIDTH, CELL_GAP_X),
+        view.breadcrumb.iter().enumerate().collect()
     };
-    let columns = (((grid.width + gap_x) / (cell_w + gap_x)).floor() as usize).max(1);
-    let rows = (((grid.height + CELL_GAP_Y) / (CELL_HEIGHT + CELL_GAP_Y)).floor() as usize).max(0);
-    if rows == 0
+    let crumb_left = root.right() + NAV_GAP + NAV_PADDING_X;
+    let crumb_right = (nav.right() - NAV_PADDING_X).max(crumb_left);
+    let separator = measure("›", CRUMB_FONT, 400);
+    let mut x = crumb_left;
+    let mut nodes: Vec<CrumbNode> = Vec::new();
+    for (position, (index, crumb)) in display.iter().enumerate()
     {
-        return Err("网格放不下一整行，拒绝布局（不排 0 行）".to_string());
-    }
-    Ok(PortalLayout { kind, title, breadcrumb, grid, hint, columns, rows, visible: columns * rows, degraded: false })
-}
-
-/// 网格单元矩形（按行优先排列，左上起；行间距 8、列间距 6）。
-pub fn grid_cells(layout: &PortalLayout, count: usize) -> Vec<Rect>
-{
-    let shown = count.min(layout.visible);
-    (0..shown)
-        .map(|index| {
-            let column = index % layout.columns;
-            let row = index / layout.columns;
-            Rect::new(layout.grid.x + column as f32 * (CELL_WIDTH + CELL_GAP_X), layout.grid.y + row as f32 * (CELL_HEIGHT + CELL_GAP_Y), CELL_WIDTH, CELL_HEIGHT)
-        })
-        .collect()
-}
-
-/// 超出可视区的条目数（>0 时绘制「还有 N 项」标记）。
-pub fn overflow_count(layout: &PortalLayout, total: usize) -> usize
-{
-    total.saturating_sub(layout.visible)
-}
-
-/// 绘制：标题、面包屑、网格占位方块与名称（单行两行截断）。
-pub fn draw(view: &PortalView, layout: &PortalLayout, style: PortalStyle) -> DrawList
-{
-    let mut list = DrawList::new();
-    let text = style.text;
-    let muted = style.fence_text.with_alpha(0.72);
-    let surface = if style.dark { Color::rgba(0x24, 0x2A, 0x2C, 0xFF) } else { Color::rgba(0xFF, 0xFF, 0xFF, 0xFF) };
-    // 标题：目录名（空则显示「文件夹」）。
-    let title = if view.folder.trim().is_empty() { "文件夹".to_string() } else { view.folder.clone() };
-    list.push(DrawCommand::Text { rect: Rect::new(layout.title.x + CONTENT_PADDING, layout.title.y + (TITLE_BAR_HEIGHT - ITEM_FONT * 1.4) / 2.0, (layout.title.width - CONTENT_PADDING * 2.0).max(0.0), ITEM_FONT * 1.4), text: title, size: ITEM_FONT, weight: 500, color: text, align: TextAlign::Start, max_lines: 1 });
-    // 面包屑：先算箭头与节点可用宽，再决定发哪些绘制指令；末节点留固定配额，绝不越过内容右边界。
-    if !view.breadcrumb.is_empty()
-    {
-        let padding = CONTENT_PADDING;
-        let left = layout.breadcrumb.x + padding;
-        let right = layout.breadcrumb.x + layout.breadcrumb.width - padding;
-        let mut nodes: Vec<String> = view.breadcrumb.clone();
-        let node_width = |text: &str| (text.chars().count() as f32 * CHAR_WIDTH).min((right - left).max(0.0));
-        // 估算超宽时折叠中间层级（首 / … / 末），末节点至少留 LAST_NODE_QUOTA。
-        let total: f32 = nodes.iter().map(|node| node_width(node)).sum::<f32>() + (nodes.len().saturating_sub(1)) as f32 * (ARROW_WIDTH + BREADCRUMB_GAP);
-        if total > right - left && nodes.len() > 2
+        let ellipsis = *index == usize::MAX;
+        let current = !ellipsis && *index + 1 == view.breadcrumb.len();
+        let label = if ellipsis { "…".to_string() } else { crumb.label.clone() };
+        let text_width = measure(&label, CRUMB_FONT, 400);
+        // 空间不足时按剩余宽度压缩节点（旧实现是整条面包屑 overflow hidden，不换行）。
+        let available = (crumb_right - x).max(0.0);
+        if available < 4.0
         {
-            nodes = vec![nodes.first().cloned().unwrap_or_default(), "…".to_string(), nodes.last().cloned().unwrap_or_default()];
+            break;
         }
-        const LAST_NODE_QUOTA: f32 = 24.0;
-        let mut x = left;
-        for (index, node) in nodes.iter().enumerate()
+        let node_width = if ellipsis || current { text_width } else { text_width + CRUMB_BUTTON_PADDING * 2.0 }.min(available);
+        let text_top = nav.y + (nav_height - CRUMB_LINE_HEIGHT) / 2.0;
+        let button = (!ellipsis && !current).then(|| Rect::new(x, nav.y + (nav_height - CRUMB_LINE_HEIGHT - 3.0) / 2.0, node_width, CRUMB_LINE_HEIGHT + 3.0));
+        let text_x = if button.is_some() { x + CRUMB_BUTTON_PADDING } else { x };
+        let text = Rect::new(text_x, text_top, (node_width - (text_x - x)).max(0.0).min(text_width + 0.1), CRUMB_LINE_HEIGHT);
+        nodes.push(CrumbNode { label, index: (!ellipsis).then_some(*index), text, button });
+        x += node_width;
+        if position + 1 < display.len()
         {
-            let remaining = (right - x).max(0.0);
-            if remaining < LAST_NODE_QUOTA.min(ARROW_WIDTH + BREADCRUMB_GAP + 1.0)
+            x += CRUMB_GAP;
+            if x + separator + CRUMB_GAP > crumb_right
             {
                 break;
             }
-            if index > 0
-            {
-                let arrow = ARROW_WIDTH.min(remaining);
-                list.push(DrawCommand::Text { rect: Rect::new(x, layout.breadcrumb.y + 6.0, arrow, BREADCRUMB_FONT * 1.2), text: "›".to_string(), size: BREADCRUMB_FONT, weight: 400, color: muted, align: TextAlign::Start, max_lines: 1 });
-                x += arrow + BREADCRUMB_GAP;
-            }
-            if x >= right
-            {
-                break;
-            }
-            let is_last = index + 1 == nodes.len();
-            let budget = (right - x).max(0.0);
-            // 末节点留配额：非末节点最多用到 budget − LAST_NODE_QUOTA，避免把末节点挤没。
-            let width = if is_last { budget.min(node_width(node)) } else { (budget - LAST_NODE_QUOTA).max(0.0).min(node_width(node)) };
-            if width <= 0.0
-            {
-                break;
-            }
-            list.push(DrawCommand::Text { rect: Rect::new(x, layout.breadcrumb.y + 6.0, width, BREADCRUMB_FONT * 1.2), text: node.clone(), size: BREADCRUMB_FONT, weight: 400, color: muted, align: TextAlign::Start, max_lines: 1 });
-            x += width + BREADCRUMB_GAP;
+            x += separator + CRUMB_GAP;
         }
     }
-    // 空 / 读取中：居中占位文案，不画网格。
-    if view.state != PortalState::Ready
+    layout.crumbs = nodes;
+    // 滚动区：导航轨道之下，含内边距 8 的列表内容。
+    let scroll_area = Rect::new(inner.x, nav.bottom(), inner.width, (inner.bottom() - nav.bottom()).max(0.0));
+    layout.scroll_area = scroll_area;
+    let list_x = scroll_area.x + CONTENT_PADDING;
+    let list_y = scroll_area.y + CONTENT_PADDING;
+    let list_width = (scroll_area.width - CONTENT_PADDING * 2.0).max(0.0);
+    let list_height = (scroll_area.height - CONTENT_PADDING * 2.0).max(0.0);
+    let total_height = view.items.len() as f32 * layout.row_height;
+    let scroll_max = (total_height - list_height).max(0.0);
+    layout.scroll_max = scroll_max;
+    layout.scroll = scroll.clamp(0.0, scroll_max);
+    // 状态行：状态盒宽 = 滚动区内部宽 - 左右外边距；空态与加载态一行，错误态按正文折行。
+    let state_width = (scroll_area.width - CONTENT_PADDING * 2.0 - STATE_MARGIN_X * 2.0).max(0.0);
+    match view.state
     {
-        list.push(DrawCommand::Text { rect: Rect::new(layout.grid.x, layout.grid.y + layout.grid.height / 2.0 - ITEM_FONT, layout.grid.width, ITEM_FONT * 1.4), text: view.state.label().to_string(), size: ITEM_FONT, weight: 400, color: muted, align: TextAlign::Center, max_lines: 1 });
-        return list;
-    }
-    // 网格：占位方块 + 名称（最多两行）。
-    let cells = grid_cells(layout, view.items.len());
-    for (cell, item) in cells.iter().zip(view.items.iter())
-    {
-        let thumb = Rect::new(cell.x + (CELL_WIDTH - THUMB_SIZE) / 2.0, cell.y, THUMB_SIZE, THUMB_SIZE);
-        list.push(DrawCommand::FillRoundRect { rect: thumb, radius: SURFACE_RADIUS, color: surface });
-        list.push(DrawCommand::StrokeRoundRect { rect: Rect::new(thumb.x + 0.5, thumb.y + 0.5, THUMB_SIZE - 1.0, THUMB_SIZE - 1.0), radius: SURFACE_RADIUS, width: 1.0, color: muted.with_alpha(0.5) });
-        list.push(DrawCommand::Text { rect: Rect::new(cell.x, thumb.bottom() + 4.0, CELL_WIDTH, ITEM_FONT * 1.25 * f32::from(ITEM_MAX_LINES)), text: item.name.clone(), size: ITEM_FONT, weight: 400, color: text, align: TextAlign::Center, max_lines: ITEM_MAX_LINES });
-    }
-    // 超出可视区：提示画在**独立提示带**（layout.hint）里，与网格各行不重叠。
-    let overflow = overflow_count(layout, view.items.len());
-    if overflow > 0 && layout.hint.height > 0.0
-    {
-        list.push(DrawCommand::Text { rect: layout.hint, text: format!("还有 {overflow} 项"), size: BREADCRUMB_FONT, weight: 400, color: muted, align: TextAlign::Center, max_lines: 1 });
-    }
-    list
-}
-
-/// 「一次数据更新 → 一次绘制」：按「呈现目标」判等（数据 + 布局 + 样式）。
-#[derive(Default)]
-pub struct PortalPresenter
-{
-    last: Option<(PortalView, PortalLayout, PortalStyle)>,
-    draws: usize,
-    skipped: usize,
-    /// 真正构造 DrawList 的次数（判等通过才 +1）。
-    built: usize,
-}
-
-impl PortalPresenter
-{
-    /// 提交一帧；三者全等则不绘制（返回 `None`）。
-    /// 提交一帧「数据 + 布局 + 样式」；**判等通过才执行 `build` 生成 DrawList**。
-    pub fn submit(&mut self, view: &PortalView, layout: &PortalLayout, style: &PortalStyle, build: impl FnOnce() -> DrawList) -> Option<DrawList>
-    {
-        if let Some((last_view, last_layout, last_style)) = self.last.as_ref()
+        PortalState::Ready =>
         {
-            if last_view == view && last_layout == layout && last_style == style
+            layout.items = Some(Rect::new(list_x, list_y, list_width, total_height));
+            for (index, item) in view.items.iter().enumerate()
             {
-                self.skipped += 1;
-                return None;
+                let y = list_y + index as f32 * layout.row_height - layout.scroll;
+                if y + layout.row_height <= scroll_area.y || y >= scroll_area.bottom()
+                {
+                    continue;
+                }
+                let row = Rect::new(list_x, y, list_width, layout.row_height);
+                // 图标槽：行内边距 + 边框内，按名称行高居中；文件夹图形高 12，另加 3 的上外边距。
+                let icon_height = if item.is_dir { ITEM_FOLDER_HEIGHT } else { ITEM_ICON };
+                let offset = (layout.line_height - icon_height - if item.is_dir { ITEM_FOLDER_TOP } else { 0.0 }) / 2.0 + if item.is_dir { ITEM_FOLDER_TOP } else { 0.0 };
+                let icon = Rect::new(row.x + 1.0 + ITEM_PADDING_X, row.y + 1.0 + ITEM_PADDING_Y + offset, ITEM_ICON, icon_height);
+                let name_x = row.x + 1.0 + ITEM_PADDING_X + ITEM_ICON + ITEM_GAP;
+                let name_width = (row.right() - 1.0 - ITEM_PADDING_X - name_x).max(0.0);
+                let name = Rect::new(name_x, row.y + 1.0 + ITEM_PADDING_Y, name_width.min(measure(&item.name, font_size, 400)), layout.line_height);
+                layout.rows.push(RowLayout { index, rect: row, icon, name });
             }
         }
-        let list = build();
-        self.built += 1;
-        self.last = Some((view.clone(), layout.clone(), *style));
-        self.draws += 1;
-        Some(list)
+        PortalState::Empty | PortalState::Loading =>
+        {
+            let state = Rect::new(list_x + STATE_MARGIN_X, list_y + STATE_MARGIN_Y, state_width, layout.line_height);
+            layout.state = Some(state);
+            if view.state == PortalState::Empty
+            {
+                layout.items = Some(Rect::new(list_x, state.bottom() + STATE_MARGIN_Y, list_width, 0.0));
+            }
+        }
+        PortalState::Error =>
+        {
+            let message = view.error.as_deref().unwrap_or("无法访问绑定目录");
+            let text_height = text_metrics::wrapped_height(message, font_size, 400, state_width).max(layout.line_height);
+            let button_height = layout.line_height + 6.0;
+            let state = Rect::new(list_x + STATE_MARGIN_X, list_y + STATE_MARGIN_Y, state_width, text_height + font_size + button_height);
+            layout.state = Some(state);
+            let button_width = measure("重试", font_size, 400) + 14.0;
+            layout.retry = Some(Rect::new(state.x, state.y + text_height + font_size, button_width, button_height));
+        }
     }
-
-    /// 真正构造出 `DrawList` 的次数。
-    pub fn built(&self) -> usize
+    // 覆盖式滚动条：列表超出可视区才画，4 DIP 宽。
+    if scroll_max > 0.0 && scroll_area.height > 0.0
     {
-        self.built
+        let thumb_height = (scroll_area.height * scroll_area.height / (total_height.max(1.0))).max(16.0).min(scroll_area.height);
+        let travel = scroll_area.height - thumb_height;
+        let progress = (layout.scroll / scroll_max).clamp(0.0, 1.0);
+        let track = Rect::new(scroll_area.right() - 4.0, scroll_area.y, 4.0, scroll_area.height);
+        layout.scrollbar = Some((track, Rect::new(track.x, scroll_area.y + travel * progress, 4.0, thumb_height)));
     }
+    layout
+}
 
-    pub fn draws(&self) -> usize
+/// 命中：导航按钮 → 行内动作 → 列表行；指针必须在内容盒内。
+pub fn hit(layout: &PortalLayout, view: &PortalView, point: (f32, f32)) -> Option<PortalHit>
+{
+    let (x, y) = point;
+    if !layout.content.contains(x, y)
     {
-        self.draws
+        return None;
     }
-
-    pub fn skipped(&self) -> usize
+    if layout.back.contains(x, y)
     {
-        self.skipped
+        return (view.breadcrumb.len() > 1).then_some(PortalHit::Back);
+    }
+    if layout.root.contains(x, y)
+    {
+        return Some(PortalHit::Root);
+    }
+    for node in &layout.crumbs
+    {
+        if let (Some(index), Some(button)) = (node.index, node.button)
+            && button.contains(x, y)
+            && index + 1 < view.breadcrumb.len()
+        {
+            return Some(PortalHit::Crumb(index));
+        }
+    }
+    if let Some(retry) = layout.retry
+        && retry.contains(x, y)
+    {
+        return Some(PortalHit::Retry);
+    }
+    if !layout.scroll_area.contains(x, y)
+    {
+        return None;
+    }
+    layout.rows.iter().find(|row| row.rect.contains(x, y)).map(|row| PortalHit::Row(row.index))
+}
+
+/// 绘制：导航、滚动列表或状态行；所有会进几何契约的元素就地打清单键。
+pub fn draw(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle)
+{
+    if layout.content.width <= 0.0 || layout.content.height <= 0.0
+    {
+        return;
+    }
+    list.push(DrawCommand::PushClip { rect: layout.content });
+    draw_nav(list, view, layout, style);
+    list.push(DrawCommand::PushClip { rect: layout.scroll_area });
+    match view.state
+    {
+        PortalState::Loading | PortalState::Empty | PortalState::Error => draw_state(list, view, layout, style),
+        PortalState::Ready => draw_items(list, view, layout, style),
+    }
+    list.push(DrawCommand::PopClip);
+    // 覆盖式滚动条只在已滚动时出现：旧实现是 WebView 的覆盖滚动条，静止时不占画面（自定）。
+    if layout.scroll > 0.0
+        && let Some((_, thumb)) = layout.scrollbar
+    {
+        list.push(DrawCommand::FillRoundRect { rect: thumb, radius: 2.0, color: style.text.with_alpha(0.45) });
+    }
+    list.push(DrawCommand::PopClip);
+}
+
+/// 导航：上一级、根目录、面包屑；禁用态用接口次要色，分隔符 70% 不透明。
+fn draw_nav(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle)
+{
+    let can_back = view.breadcrumb.len() > 1;
+    let muted = style.muted();
+    let back_color = if can_back { style.text } else { muted };
+    // 图标按按钮内容盒左上摆放：内边距 6 / 2、边框 1。
+    draw_back_icon(list, Rect::new(layout.back.x + 7.0, layout.back.y + 3.0, ITEM_ICON, ITEM_ICON), back_color);
+    draw_root_icon(list, Rect::new(layout.root.x + 7.0, layout.root.y + 3.0, ITEM_ICON, ITEM_ICON), style.text);
+    for node in &layout.crumbs
+    {
+        list.push(DrawCommand::Caption { rect: node.text, text: node.label.clone(), size: CRUMB_FONT, weight: 400, color: style.text, align: TextAlign::Start });
+    }
+    // 分隔符：每个节点之后（末节点除外）；按节点盒右边界推位置，避免与折叠节点错位。
+    let separator = text_metrics::caption_width("›", CRUMB_FONT, 400);
+    for (position, node) in layout.crumbs.iter().enumerate()
+    {
+        if position + 1 == layout.crumbs.len()
+        {
+            break;
+        }
+        let x = if let Some(button) = node.button { button.right() } else { node.text.right() } + CRUMB_GAP;
+        if x >= layout.nav.right() - NAV_PADDING_X
+        {
+            break;
+        }
+        list.push(DrawCommand::Caption { rect: Rect::new(x, node.text.y, separator.min(layout.nav.right() - NAV_PADDING_X - x), CRUMB_LINE_HEIGHT), text: "›".into(), size: CRUMB_FONT, weight: 400, color: style.text.with_alpha(0.7), align: TextAlign::Start });
     }
 }
 
-/// 一次门户诊断的报告。
-#[derive(Clone, Debug, serde::Serialize)]
-pub struct PortalReport
+/// 列表：行底色（悬停 / 选中）、图标槽、名称；行盒与名称盒都按布局导出。
+fn draw_items(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle)
 {
-    pub pid: u32,
-    pub with_items: Vec<String>,
-    pub empty_state: Vec<String>,
-    pub draws_with_items: usize,
-    pub skipped_with_items: usize,
-    pub exit_code: i32,
+    for row in &layout.rows
+    {
+        let selected = view.selected == Some(row.index);
+        let hovered = view.hover == Some(row.index);
+        if selected
+        {
+            let border = mix(style.accent, Color::rgba(0xFF, 0xFF, 0xFF, 0xFF), 0.7);
+            list.push(DrawCommand::FillRoundRect { rect: row.rect, radius: ITEM_RADIUS, color: style.accent.with_alpha(0.32) });
+            list.push(DrawCommand::StrokeRoundRect { rect: Rect::new(row.rect.x + 0.5, row.rect.y + 0.5, row.rect.width - 1.0, row.rect.height - 1.0), radius: ITEM_RADIUS, width: 1.0, color: border });
+        }
+        else if hovered
+        {
+            list.push(DrawCommand::FillRoundRect { rect: row.rect, radius: ITEM_RADIUS, color: style.accent.with_alpha(0.18) });
+        }
+        let item = &view.items[row.index];
+        let (fill, stroke) = if item.is_dir { (FOLDER_FILL, FOLDER_STROKE) } else { (FILE_FILL, FILE_STROKE) };
+        list.push(DrawCommand::FillRoundRect { rect: row.icon, radius: 0.0, color: fill });
+        list.push(DrawCommand::StrokeRoundRect { rect: Rect::new(row.icon.x + 0.5, row.icon.y + 0.5, (row.icon.width - 1.0).max(0.0), (row.icon.height - 1.0).max(0.0)), radius: 0.0, width: 1.0, color: stroke });
+        // 名称单行绘制使用整行剩余宽度。
+        let paint = Rect::new(row.name.x, row.name.y, (row.rect.right() - 1.0 - ITEM_PADDING_X - row.name.x).max(0.0), row.name.height);
+        list.push(DrawCommand::Caption { rect: paint, text: item.name.clone(), size: layout.font_size, weight: 400, color: style.text, align: TextAlign::Start });
+    }
 }
 
-/// 跑一次门户诊断：只摆数据、算布局、生成绘制列表并统计，不建窗、不写盘。
-pub fn run_portal() -> Result<PortalReport>
+/// 状态：加载 / 空 / 错误。错误态整块打状态键（含正文与重试按钮的容器），并画行内「重试」。
+fn draw_state(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle)
 {
-    let style = PortalStyle { text: Color::rgba(0xE8, 0xEF, 0xF0, 0xFF), fence_text: Color::rgba(0xD2, 0xE0, 0xE3, 0xFF), dark: true };
-    let view = PortalView {
-        folder: "设计稿".into(),
-        breadcrumb: vec!["桌面".into(), "项目".into(), "设计稿".into()],
-        items: (0..10).map(|index| PortalItem { name: format!("很长的文件名示例-{index}.png"), is_dir: index % 3 == 0 }).collect(),
-        state: PortalState::Ready,
+    let Some(state) = layout.state
+    else
+    {
+        return;
     };
-    let mut presenter = PortalPresenter::default();
-    let mut with_items = Vec::new();
-    for (kind, content) in [
-        (PortalLayoutKind::Wide, Rect::new(0.0, 0.0, 396.0, 300.0)),
-        (PortalLayoutKind::Compact, Rect::new(0.0, 0.0, 240.0, 260.0)),
-    ]
+    let size = layout.font_size;
+    match view.state
     {
-        // 容量先按无提示带算；只有 Ready 且确实溢出才预留提示带（放不下时降级为不画提示）。
-        let layout = layout_for(kind, content, view.state, view.items.len()).map_err(|reason| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, reason))?;
-        // 只在判等通过时才生成绘制列表（不再先 draw 后 submit）。
-        let list = presenter.submit(&view, &layout, &style, || draw(&view, &layout, style));
-        let changed = list.is_some();
-        let commands = list.as_ref().map(|list| list.commands().len()).unwrap_or(0);
-        with_items.push(format!(
-            "{kind:?}: content={:.0}x{:.0} columns={} rows={} visible={} cells={} overflow={} degraded={} commands={} changed={changed}",
-            content.width,
-            content.height,
-            layout.columns,
-            layout.rows,
-            layout.visible,
-            grid_cells(&layout, view.items.len()).len(),
-            overflow_count(&layout, view.items.len()),
-            layout.degraded,
-            commands
-        ));
+        PortalState::Error =>
+        {
+            let message = view.error.as_deref().unwrap_or("无法访问绑定目录");
+            list.push(DrawCommand::Text { rect: state, text: message.to_string(), size, weight: 400, color: style.error(), align: TextAlign::Start, max_lines: 0 });
+            if let Some(retry) = layout.retry
+            {
+                list.push(DrawCommand::Text { rect: retry, text: "重试".into(), size, weight: 400, color: style.error(), align: TextAlign::Center, max_lines: 1 });
+            }
+        }
+        _ =>
+        {
+            list.push(DrawCommand::Text { rect: state, text: view.state.label().to_string(), size, weight: 400, color: style.text, align: TextAlign::Start, max_lines: 1 });
+        }
     }
-    let compact = layout_for(PortalLayoutKind::Compact, Rect::new(0.0, 0.0, 240.0, 260.0), view.state, view.items.len()).map_err(|reason| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, reason))?;
-    let drawn_again = presenter.submit(&view, &compact, &style, || draw(&view, &compact, style)).is_some();
-    let skipped_again = presenter.submit(&view, &compact, &style, || draw(&view, &compact, style)).is_none();
-    with_items.push(format!("重复提交同一「数据+布局+样式」：再绘制={drawn_again} 第二次跳过={skipped_again}"));
-    let mut empty_state = Vec::new();
-    for state in [PortalState::Empty, PortalState::Loading]
+
+}
+
+/// 上一级图标（旧 SVG `m9 14-5-5 5-5` + `M4 9h10a6 6 0 0 1 6 6v1` 的 16 DIP 版本）。
+fn draw_back_icon(list: &mut DrawList, area: Rect, color: Color)
+{
+    let unit = area.width / 24.0;
+    let point = |x: f32, y: f32| (area.x + x * unit, area.y + y * unit);
+    stroke_polyline(list, &[point(9.0, 14.0), point(4.0, 9.0), point(9.0, 4.0)], 2.0 * unit, color);
+    stroke_polyline(list, &[point(4.0, 9.0), point(12.0, 9.0), point(15.0, 9.4), point(17.5, 10.8), point(19.2, 13.0), point(20.0, 15.6), point(20.0, 17.0)], 2.0 * unit, color);
+}
+
+/// 根目录图标（旧 SVG 屋顶 + 墙体 + 门三段折线）。
+fn draw_root_icon(list: &mut DrawList, area: Rect, color: Color)
+{
+    let unit = area.width / 24.0;
+    let point = |x: f32, y: f32| (area.x + x * unit, area.y + y * unit);
+    stroke_polyline(list, &[point(3.0, 9.0), point(12.0, 2.0), point(21.0, 9.0)], 2.0 * unit, color);
+    stroke_polyline(list, &[point(5.0, 8.0), point(5.0, 20.0), point(19.0, 20.0), point(19.0, 8.0)], 2.0 * unit, color);
+    stroke_polyline(list, &[point(9.0, 20.0), point(9.0, 14.0), point(15.0, 14.0), point(15.0, 20.0)], 2.0 * unit, color);
+}
+
+/// 把折线画成 1.33 DIP 的描边：每段生成一个四边形，不引入新的绘制指令类型。
+fn stroke_polyline(list: &mut DrawList, points: &[(f32, f32)], width: f32, color: Color)
+{
+    let half = (width / 2.0).max(0.3);
+    for pair in points.windows(2)
     {
-        let view = PortalView { folder: "空文件夹".into(), breadcrumb: vec!["桌面".into()], items: Vec::new(), state };
-        let list = draw(&view, &compact, style);
-        let texts: Vec<String> = list.commands().iter().filter_map(|command| match command { DrawCommand::Text { text, .. } => Some(text.clone()), _ => None }).collect();
-        empty_state.push(format!("{state:?}: texts={texts:?} commands={}", list.commands().len()));
+        let (x1, y1) = pair[0];
+        let (x2, y2) = pair[1];
+        let (dx, dy) = (x2 - x1, y2 - y1);
+        let length = (dx * dx + dy * dy).sqrt();
+        if length < f32::EPSILON
+        {
+            continue;
+        }
+        let (nx, ny) = (-dy / length * half, dx / length * half);
+        list.push(DrawCommand::FillPolygon { points: vec![(x1 + nx, y1 + ny), (x2 + nx, y2 + ny), (x2 - nx, y2 - ny), (x1 - nx, y1 - ny)], color });
     }
-    Ok(PortalReport { pid: std::process::id(), with_items, empty_state, draws_with_items: presenter.draws(), skipped_with_items: presenter.skipped(), exit_code: 0 })
+}
+
+/// 两个颜色按比例混合：`t = 0` 取 `a`，`t = 1` 取 `b`（只混 RGB，alpha 取 `a`）。
+fn mix(a: Color, b: Color, t: f32) -> Color
+{
+    let channel = |shift: u32| {
+        let av = ((a.0 >> shift) & 0xFF) as f32;
+        let bv = ((b.0 >> shift) & 0xFF) as f32;
+        (av + (bv - av) * t).round() as u32
+    };
+    Color((channel(24) << 24) | (channel(16) << 16) | (channel(8) << 8) | (a.0 & 0xFF))
 }
 
 #[cfg(test)]
@@ -423,244 +590,149 @@ mod tests
 {
     use super::*;
 
-    fn style() -> PortalStyle
-    {
-        PortalStyle { text: Color::rgba(0xE8, 0xEF, 0xF0, 0xFF), fence_text: Color::rgba(0xD2, 0xE0, 0xE3, 0xFF), dark: true }
-    }
+    /// 固定测量：全角 1em、ASCII 0.55em，避免单测依赖系统字体。
+    fn measure(text: &str, size: f32, _weight: u16) -> f32 { text.chars().map(|character| if (character as u32) > 0x2E80 { size } else { size * 0.55 }).sum() }
 
-    fn view(items: usize, state: PortalState) -> PortalView
-    {
-        PortalView { folder: "设计稿".into(), breadcrumb: vec!["桌面".into(), "项目".into()], items: (0..items).map(|index| PortalItem { name: format!("文件-{index}.png"), is_dir: false }).collect(), state }
-    }
+    fn view(state: PortalState, items: usize) -> PortalView { PortalView { root: "C:\\资料".into(), current: "C:\\资料".into(), breadcrumb: vec![Breadcrumb { label: "资料".into(), path: "C:\\资料".into() }], items: (0..items).map(|index| PortalItem { name: format!("素材文件 {index}.pdf"), is_dir: index % 4 == 0 }).collect(), state, error: None, selected: None, hover: None } }
 
-    /// 网格：列数 = floor((宽+6)/(68+6))，行数 = floor((高+8)/(90+8))，行列间距 6/8。
+    /// 内容盒与导航按旧视口几何：480×360 的格子 → 内容 476×328、导航 3,31·474×28。
     #[test]
-    fn grid_geometry_follows_spec()
+    fn geometry_matches_reference_boxes()
     {
-        let content = Rect::new(0.0, 0.0, 396.0, 300.0);
-        let layout = layout_checked(PortalLayoutKind::Wide, content, true).expect("应放行");
-        assert_eq!(layout.title.height, 28.0, "标题轨道 28");
-        assert_eq!(layout.breadcrumb.height, 28.0, "导航轨道最低 28");
-        // 网格宽 = 396 - 8*2 = 380 → (380+6)/74 = 5 列；高 = 300-56-16 = 228 → (228+8)/98 = 2 行。
-        assert_eq!(layout.columns, 5);
-        assert_eq!(layout.rows, 2);
-        let cells = grid_cells(&layout, 10);
-        assert_eq!(cells.len(), 10, "可视 5×2=10 个");
-        assert_eq!(cells[1].x - cells[0].x, CELL_WIDTH + CELL_GAP_X, "列间距 6");
-        assert_eq!(cells[5].y - cells[0].y, CELL_HEIGHT + CELL_GAP_Y, "行间距 8");
-        assert_eq!(cells[0].width, CELL_WIDTH);
-        assert_eq!(cells[0].height, CELL_HEIGHT);
+        let tile = Rect::new(0.0, 0.0, 480.0, 360.0);
+        let content = content_box(tile, 28.0);
+        assert_eq!(content, Rect::new(2.0, 30.0, 476.0, 328.0), "门户内容盒 = 内容视口");
+        let layout = layout_with(&view(PortalState::Ready, 18), content, 0.0, 13.0, measure);
+        assert_eq!(layout.nav, Rect::new(3.0, 31.0, 474.0, 28.0), "导航轨道");
+        assert_eq!(layout.back, Rect::new(7.0, 32.5, 30.0, 25.0), "上一级按钮");
+        assert_eq!(layout.root, Rect::new(39.0, 32.5, 30.0, 25.0), "根目录按钮");
+        assert_eq!(layout.scroll_area, Rect::new(3.0, 59.0, 474.0, 298.0), "独立滚动区");
+        assert_eq!(layout.row_height, 29.0, "13px 行高 19 + 内边距 8 + 边框 2");
+        let items = layout.items.expect("有内容必须有列表盒");
+        assert_eq!(items, Rect::new(11.0, 67.0, 458.0, 522.0), "列表盒（18 × 29）");
+        let first = &layout.rows[0];
+        assert_eq!(first.rect, Rect::new(11.0, 67.0, 458.0, 29.0), "首行");
+        assert_eq!(first.icon, Rect::new(18.0, 77.0, 16.0, 12.0), "首条是目录：文件夹图形 16×12");
+        assert_eq!(first.name.x, 42.0, "名称起点 = 行起点 + 1 + 6 + 16 + 8");
+        assert_eq!(first.name.height, 19.0, "名称行高");
+        assert_eq!(layout.rows[1].icon, Rect::new(18.0, 102.5, 16.0, 16.0), "文件图形 16×16 垂直居中");
     }
 
-    /// 超出可视区：只画可视数量，并给出「还有 N 项」标记。
+    /// 窄尺寸与旧契约一致：260×300 → 内容 256×268。
     #[test]
-    fn overflow_is_truncated_with_marker()
+    fn narrow_content_box_matches_reference()
     {
-        let layout = layout_checked(PortalLayoutKind::Wide, Rect::new(0.0, 0.0, 396.0, 300.0), true).expect("应放行");
-        let data = view(13, PortalState::Ready);
-        assert_eq!(grid_cells(&layout, data.items.len()).len(), layout.visible, "只画可视条目");
-        assert_eq!(overflow_count(&layout, data.items.len()), 13 - layout.visible);
-        let list = draw(&data, &layout, style());
-        let texts: Vec<String> = list.commands().iter().filter_map(|command| match command { DrawCommand::Text { text, .. } => Some(text.clone()), _ => None }).collect();
-        assert!(texts.iter().any(|text| text.starts_with("还有 ")), "缺少溢出标记：{texts:?}");
+        let content = content_box(Rect::new(0.0, 0.0, 260.0, 300.0), 28.0);
+        assert_eq!(content, Rect::new(2.0, 30.0, 256.0, 268.0));
+        let layout = layout_with(&view(PortalState::Ready, 18), content, 0.0, 13.0, measure);
+        assert_eq!(layout.items.expect("列表盒"), Rect::new(11.0, 67.0, 238.0, 522.0));
     }
 
-    /// 长文件名：名称最多两行（`max_lines = 2`），不换列也不越出单元格。
+    /// 空目录：状态行一行高，列表节点仍在（0 高）且位于状态行下方。
     #[test]
-    fn long_names_are_two_lines_and_inside_cells()
+    fn empty_state_keeps_zero_height_list()
     {
-        let layout = layout_checked(PortalLayoutKind::Wide, Rect::new(0.0, 0.0, 396.0, 300.0), true).expect("应放行");
-        let mut data = view(2, PortalState::Ready);
-        data.items[0].name = "非常非常非常非常非常非常非常非常长的文件名.png".into();
-        let list = draw(&data, &layout, style());
-        let name_text = list.commands().iter().find_map(|command| match command {
-            DrawCommand::Text { rect, max_lines, text, .. } if text.contains("非常") => Some((*rect, *max_lines)),
-            _ => None,
-        });
-        let (rect, max_lines) = name_text.expect("应画名称");
-        assert_eq!(max_lines, ITEM_MAX_LINES, "名称最多两行");
-        let cell = grid_cells(&layout, 2)[0];
-        assert!(rect.x >= cell.x - 0.01 && rect.right() <= cell.right() + 0.01, "名称不得越出单元格");
+        let content = content_box(Rect::new(0.0, 0.0, 480.0, 360.0), 28.0);
+        let layout = layout_with(&view(PortalState::Empty, 0), content, 0.0, 13.0, measure);
+        let state = layout.state.expect("空目录有状态行");
+        assert_eq!(state, Rect::new(19.0, 95.0, 442.0, 19.0));
+        assert_eq!(layout.items.map(|items| (items.x, items.y, items.width, items.height)), Some((11.0, 142.0, 458.0, 0.0)));
+        assert!(layout.rows.is_empty());
     }
 
-    /// 空态与读取中：居中占位文案，不画网格方块。
+    /// 加载中与错误：加载只有状态行且没有列表；错误有正文、重试按钮与整块状态盒。
     #[test]
-    fn empty_and_loading_states_show_placeholder()
+    fn loading_and_error_are_distinguishable()
     {
-        let layout = layout_checked(PortalLayoutKind::Compact, Rect::new(0.0, 0.0, 240.0, 260.0), true).expect("应放行");
-        for (state, expected) in [(PortalState::Empty, "文件夹为空"), (PortalState::Loading, "正在读取…")]
-        {
-            let data = view(0, state);
-            let list = draw(&data, &layout, style());
-            let texts: Vec<String> = list.commands().iter().filter_map(|command| match command { DrawCommand::Text { text, .. } => Some(text.clone()), _ => None }).collect();
-            assert!(texts.iter().any(|text| text == expected), "{state:?} 缺少占位文案：{texts:?}");
-            assert!(!list.commands().iter().any(|command| matches!(command, DrawCommand::FillRoundRect { .. })), "空/读取中不画方块");
-        }
+        let content = content_box(Rect::new(0.0, 0.0, 480.0, 360.0), 28.0);
+        let loading = layout_with(&view(PortalState::Loading, 0), content, 0.0, 13.0, measure);
+        assert!(loading.items.is_none(), "加载中没有列表");
+        assert_eq!(loading.retry, None);
+        assert_eq!(loading.state.expect("加载状态行").height, 19.0);
+        let mut error_view = view(PortalState::Error, 0);
+        error_view.error = Some("拒绝访问".into());
+        let error = layout_with(&error_view, content, 0.0, 13.0, measure);
+        assert!(error.items.is_none(), "错误态没有列表");
+        let state = error.state.expect("错误状态盒");
+        assert_eq!((state.x, state.y, state.width, state.height), (19.0, 95.0, 442.0, 57.0), "错误盒高 = 正文 19 + 段距 13 + 按钮 25");
+        let retry = error.retry.expect("错误态必须有重试");
+        assert_eq!((retry.x, retry.y, retry.height), (19.0, 127.0, 25.0));
+        assert!(retry.width >= 38.0, "重试按钮至少容纳两字：{}", retry.width);
     }
 
-    /// 边界：过小盒拒绝；正常盒内所有元素都在内容盒内。
+    /// 折叠面包屑：超过三段时显示 首 + … + 末两段；当前段不可导航，祖先段可导航。
     #[test]
-    fn tiny_boxes_rejected_and_elements_contained()
+    fn breadcrumb_folds_middle_segments()
     {
-        assert!(layout_checked(PortalLayoutKind::Compact, Rect::new(0.0, 0.0, 60.0, 60.0), true).is_err(), "过小盒必须拒绝");
-        assert!(layout_checked(PortalLayoutKind::Wide, Rect::new(0.0, 0.0, 80.0, 150.0), true).is_err(), "宽不足（< 68+8×2）必须拒绝");
-        let content = Rect::new(10.0, 20.0, 396.0, 300.0);
-        let layout = layout_checked(PortalLayoutKind::Wide, content, true).expect("应放行");
-        for (label, rect) in [("title", layout.title), ("breadcrumb", layout.breadcrumb), ("grid", layout.grid)]
-        {
-            assert!(rect.x >= content.x - 0.01 && rect.right() <= content.right() + 0.01, "{label} 横向越界");
-            assert!(rect.y >= content.y - 0.01 && rect.bottom() <= content.bottom() + 0.01, "{label} 纵向越界");
-        }
-        for cell in grid_cells(&layout, 10)
-        {
-            assert!(cell.right() <= layout.grid.right() + 0.01 && cell.bottom() <= layout.grid.bottom() + 0.01, "单元格越出网格：{cell:?}");
-        }
+        let content = content_box(Rect::new(0.0, 0.0, 480.0, 360.0), 28.0);
+        let mut deep = view(PortalState::Ready, 1);
+        deep.breadcrumb = ["资料", "项目", "设计稿", "界面"].into_iter().map(|label| Breadcrumb { label: label.into(), path: format!("C:\\资料\\{label}") }).collect();
+        let layout = layout_with(&deep, content, 0.0, 13.0, measure);
+        let labels: Vec<&str> = layout.crumbs.iter().map(|node| node.label.as_str()).collect();
+        assert_eq!(labels, ["资料", "…", "设计稿", "界面"]);
+        assert_eq!(layout.crumbs[1].button, None, "省略号不导航");
+        assert_eq!(layout.crumbs[2].button.is_some(), true, "祖先段可导航");
+        assert_eq!(layout.crumbs[3].index, Some(3));
+        let hit = hit(&layout, &deep, (layout.crumbs[2].button.expect("祖先按钮").x + 1.0, layout.crumbs[2].button.expect("祖先按钮").y + 1.0));
+        assert_eq!(hit, Some(PortalHit::Crumb(2)));
     }
 
-    /// F1：判等通过才构造 DrawList —— 同一呈现目标连提三次，实际构造次数 = 1、跳过 2。
+    /// 滚动：18 行、可视 282 DIP → 可滚动范围 240；偏移钳位到上界；行随偏移上移。
     #[test]
-    fn presenter_builds_only_on_change()
+    fn scroll_range_and_rows_follow_offset()
     {
-        let mut presenter = PortalPresenter::default();
-        let style = style();
-        let wide = layout_checked(PortalLayoutKind::Wide, Rect::new(0.0, 0.0, 396.0, 300.0), true).expect("应放行");
-        let compact = layout_checked(PortalLayoutKind::Compact, Rect::new(0.0, 0.0, 240.0, 260.0), true).expect("应放行");
-        let data = view(3, PortalState::Ready);
-        let build = |view: &PortalView, layout: &PortalLayout| draw(view, layout, style);
-        assert!(presenter.submit(&data, &wide, &style, || build(&data, &wide)).is_some());
-        assert!(presenter.submit(&data, &wide, &style, || build(&data, &wide)).is_none());
-        assert!(presenter.submit(&data, &wide, &style, || build(&data, &wide)).is_none());
-        assert_eq!(presenter.built(), 1, "同值三次只构造一次 DrawList");
-        assert_eq!((presenter.draws(), presenter.skipped()), (1, 2));
-        // 布局变化。
-        assert!(presenter.submit(&data, &compact, &style, || build(&data, &compact)).is_some());
-        assert_eq!(presenter.built(), 2, "布局变化必须构造一次");
-        // 条目变化。
-        let mut more = data.clone();
-        more.items.push(PortalItem { name: "新文件.txt".into(), is_dir: false });
-        assert!(presenter.submit(&more, &compact, &style, || build(&more, &compact)).is_some());
-        assert_eq!(presenter.built(), 3, "条目变化必须构造一次");
-        // 样式变化。
-        let mut light = style;
-        light.dark = false;
-        assert!(presenter.submit(&more, &compact, &light, || build(&more, &compact)).is_some());
-        assert_eq!(presenter.built(), 4, "样式变化必须构造一次");
+        let content = content_box(Rect::new(0.0, 0.0, 260.0, 300.0), 28.0);
+        let layout = layout_with(&view(PortalState::Ready, 18), content, 0.0, 13.0, measure);
+        assert_eq!(layout.scroll_max, 522.0 - 222.0, "18×29 − (268−2−28−16)");
+        let scrolled = layout_with(&view(PortalState::Ready, 18), content, 87.0, 13.0, measure);
+        assert_eq!(scrolled.scroll, 87.0);
+        assert_eq!(scrolled.rows[0].index, 2, "滚动后第 0–1 行完全滚出可视区，第 2 行仍与视口相交");
+        assert_eq!(scrolled.rows[0].rect.y, 67.0 + 2.0 * 29.0 - 87.0, "行随滚动上移");
+        let clamped = layout_with(&view(PortalState::Ready, 18), content, 9999.0, 13.0, measure);
+        assert_eq!(clamped.scroll, clamped.scroll_max, "超过上界钳位");
+        assert!(clamped.scrollbar.is_some(), "超出可视区必须有滚动条");
     }
 
-    /// F2：最小尺寸含上下 8 DIP 内距 —— 84×146 拒绝、84×162 通过；NaN / 无穷 / 负值一律拒绝。
+    /// 命中：导航按钮、重试与行；行必须在滚动区内。
     #[test]
-    fn minimum_size_includes_padding_and_rejects_non_finite()
+    fn hit_targets_are_separated()
     {
-        assert_eq!(MIN_WIDTH, 84.0, "宽 = 68 + 8×2");
-        assert_eq!(MIN_HEIGHT, 162.0, "高 = 28 + 28 + 8×2 + 90");
-        let rejected = layout_checked(PortalLayoutKind::Compact, Rect::new(0.0, 0.0, 84.0, 146.0), false);
-        assert!(rejected.is_err(), "84×146 必须拒绝（容纳不下一整行）");
-        // 带提示带时阈值再 +16.8：84×162 放不下提示带，84×178.8 才够。
-        assert!(layout_checked(PortalLayoutKind::Compact, Rect::new(0.0, 0.0, 84.0, 162.0), true).is_err(), "带提示带 84×162 必须拒绝（需 178.8）");
-        assert_eq!(layout_checked(PortalLayoutKind::Compact, Rect::new(0.0, 0.0, 84.0, 178.8), true).expect("84×178.8 应通过").rows, 1);
-        let accepted = layout_checked(PortalLayoutKind::Compact, Rect::new(0.0, 0.0, 84.0, 162.0), false);
-        let layout = accepted.expect("84×162 应通过");
-        assert_eq!(layout.rows, 1, "最小合法尺寸恰好一行");
-        assert!(layout.grid.height >= CELL_HEIGHT, "网格必须容得下一整行");
-        // 非有限值与负值。
-        assert!(layout_checked(PortalLayoutKind::Compact, Rect::new(0.0, 0.0, f32::NAN, 300.0), true).is_err(), "NaN 宽必须拒绝");
-        assert!(layout_checked(PortalLayoutKind::Compact, Rect::new(0.0, 0.0, 396.0, f32::INFINITY), true).is_err(), "无穷高必须拒绝");
-        assert!(layout_checked(PortalLayoutKind::Compact, Rect::new(0.0, 0.0, -10.0, 300.0), true).is_err(), "负宽必须拒绝");
+        let content = content_box(Rect::new(0.0, 0.0, 480.0, 360.0), 28.0);
+        let mut root = view(PortalState::Ready, 3);
+        let layout = layout_with(&root, content, 0.0, 13.0, measure);
+        assert_eq!(hit(&layout, &root, (layout.back.x + 1.0, layout.back.y + 1.0)), None, "根目录时上一级禁用");
+        assert_eq!(hit(&layout, &root, (layout.root.x + 1.0, layout.root.y + 1.0)), Some(PortalHit::Root));
+        assert_eq!(hit(&layout, &root, (layout.rows[0].rect.x + 4.0, layout.rows[0].rect.y + 4.0)), Some(PortalHit::Row(0)));
+        root.breadcrumb.push(Breadcrumb { label: "子目录".into(), path: "C:\\资料\\子目录".into() });
+        let layout = layout_with(&root, content, 0.0, 13.0, measure);
+        assert_eq!(hit(&layout, &root, (layout.back.x + 1.0, layout.back.y + 1.0)), Some(PortalHit::Back));
+        let mut error_view = view(PortalState::Error, 0);
+        error_view.error = Some("拒绝访问".into());
+        let error = layout_with(&error_view, content, 0.0, 13.0, measure);
+        let retry = error.retry.expect("错误态有重试");
+        assert_eq!(hit(&error, &error_view, (retry.x + 2.0, retry.y + 2.0)), Some(PortalHit::Retry));
     }
 
-    /// F3：溢出提示在独立提示带内，不与第二行名称相交；面包屑在 84 宽下不越右边界。
+    /// 绘制：显示目录条目，不画旧实现不存在的溢出提示。
     #[test]
-    fn hint_band_and_breadcrumb_stay_inside()
+    fn draw_shows_entries_without_overflow_hint()
     {
-        let style = style();
-        // 240×260：两行网格 + 提示带。
-        let layout = layout_checked(PortalLayoutKind::Compact, Rect::new(0.0, 0.0, 240.0, 260.0), true).expect("应放行");
-        let data = view(13, PortalState::Ready);
-        let list = draw(&data, &layout, style);
-        let mut hint: Option<Rect> = None;
-        let mut name_rects: Vec<Rect> = Vec::new();
-        for command in list.commands()
-        {
-            if let DrawCommand::Text { rect, text, .. } = command
+        let content = content_box(Rect::new(0.0, 0.0, 480.0, 360.0), 28.0);
+        let data = view(PortalState::Ready, 3);
+        let layout = layout_with(&data, content, 0.0, 13.0, measure);
+        let style = PortalStyle { text: Color::rgba(0xE8, 0xEF, 0xF0, 0xFF), accent: Color::rgba(0x25, 0x63, 0xEB, 0xFF), dark: true };
+        let mut list = DrawList::new();
+        draw(&mut list, &data, &layout, &style);
+        let texts: Vec<String> = list
+            .commands()
+            .iter()
+            .filter_map(|command| match command
             {
-                if text.starts_with("还有 ") { hint = Some(*rect); }
-                else if text.starts_with("文件-") { name_rects.push(*rect); }
-            }
-        }
-        let hint = hint.expect("溢出时应有提示");
-        assert!(hint.height > 0.0, "提示必须有独立高度");
-        for name in &name_rects
-        {
-            let overlap = (hint.y.min(name.bottom()) - name.y.max(hint.y)).max(0.0);
-            assert!(overlap <= 0.01, "提示不得与名称相交：hint={hint:?} name={name:?}");
-        }
-        assert!(hint.y >= layout.grid.bottom() - 0.01, "提示带在网格之下");
-        // 84 宽：面包屑不得越出内容右边界。
-        let narrow = layout_checked(PortalLayoutKind::Compact, Rect::new(0.0, 0.0, 84.0, 162.0), false).expect("84×162（无提示带）应通过");
-        let mut deep = view(2, PortalState::Ready);
-        deep.breadcrumb = vec!["桌面".into(), "项目".into(), "设计稿".into(), "很长的目录名字".into()];
-        let list = draw(&deep, &narrow, style);
-        let right = narrow.breadcrumb.right() - CONTENT_PADDING;
-        for command in list.commands()
-        {
-            if let DrawCommand::Text { rect, .. } = command
-            {
-                assert!(rect.right() <= right + 0.01, "文本越出内容右边界：{rect:?} > {right:.1}");
-                assert!(rect.width > 0.0, "零宽文本不应发出绘制指令：{rect:?}");
-            }
-        }
-    }
-
-    /// 提示带只为「真溢出」预留：240×260 下 3 / 6 / 10 条的成对读数（可视数 / 溢出数）。
-    #[test]
-    fn hint_reserved_only_on_real_overflow()
-    {
-        let content = Rect::new(0.0, 0.0, 240.0, 260.0);
-        // (条目数, 可视数, 溢出数)：3 = 装不满、6 = 恰好装满、10 = 真溢出。
-        for (items, visible, overflow) in [(3usize, 6usize, 0usize), (6, 6, 0), (10, 3, 7)]
-        {
-            let layout = layout_for(PortalLayoutKind::Compact, content, PortalState::Ready, items).expect("应放行");
-            assert_eq!((layout.visible, overflow_count(&layout, items)), (visible, overflow), "{items} 条读数不符");
-            assert!(!layout.degraded, "{items} 条不应降级");
-            assert_eq!(layout.hint.height > 0.0, overflow > 0, "{items} 条的提示带预留不符");
-        }
-        // 真溢出：提示带压掉一行，绘制只发可视条目 + 「还有 N 项」。
-        let layout = layout_for(PortalLayoutKind::Compact, content, PortalState::Ready, 10).expect("应放行");
-        let data = view(10, PortalState::Ready);
-        let list = draw(&data, &layout, style());
-        let texts: Vec<&str> = list.commands().iter().filter_map(|command| match command { DrawCommand::Text { text, .. } => Some(text.as_str()), _ => None }).collect();
-        assert_eq!(grid_cells(&layout, data.items.len()).len(), 3, "只画可视的 3 条");
-        assert!(texts.contains(&"还有 7 项"), "缺少溢出标记：{texts:?}");
-    }
-
-    /// 空列表与读取中不预留提示带：即便条目数多于容量。
-    #[test]
-    fn empty_and_loading_never_reserve_hint()
-    {
-        let content = Rect::new(0.0, 0.0, 240.0, 260.0);
-        for state in [PortalState::Empty, PortalState::Loading]
-        {
-            let layout = layout_for(PortalLayoutKind::Compact, content, state, 10).expect("应放行");
-            assert_eq!(layout.hint.height, 0.0, "{state:?} 不应预留提示带");
-            assert_eq!(layout.visible, 6, "{state:?} 保持两行容量");
-            assert!(!layout.degraded);
-        }
-    }
-
-    /// 最小盒（84×162）：单条显式放行；放不下提示带时降级保留整行，而不是拒绝或排 0 行。
-    #[test]
-    fn minimal_box_releases_and_degrades_without_hint()
-    {
-        let content = Rect::new(0.0, 0.0, 84.0, 162.0);
-        let single = layout_for(PortalLayoutKind::Compact, content, PortalState::Ready, 1).expect("84×162 单条应放行");
-        assert_eq!((single.columns, single.rows, single.visible), (1, 1, 1));
-        assert_eq!(single.hint.height, 0.0, "未溢出不留提示带");
-        assert!(!single.degraded);
-        assert!(layout_for(PortalLayoutKind::Compact, Rect::new(0.0, 0.0, 84.0, 146.0), PortalState::Ready, 1).is_err(), "84×146 必须拒绝");
-        // 2 条：整行 + 提示带（需 178.8）放不下 → 降级保留整行。
-        let degraded = layout_for(PortalLayoutKind::Compact, content, PortalState::Ready, 2).expect("放不下提示带应降级放行");
-        assert!(degraded.degraded, "应标记降级");
-        assert_eq!((degraded.rows, degraded.visible), (1, 1), "仍保留一整行");
-        assert_eq!(degraded.hint.height, 0.0, "降级时不留提示带");
+                DrawCommand::Text { text, .. } | DrawCommand::Caption { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.contains(&data.items[0].name));
+        assert!(!texts.iter().any(|text| text.contains("还有")), "旧 UI 没有溢出提示：{texts:?}");
     }
 }

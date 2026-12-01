@@ -80,14 +80,19 @@ fn main()
                 }
             }
         }
-        // 门户诊断：自包含数据 → 外壳/面包屑/网格 + 一次更新一次绘制，不建窗。
+        // 门户诊断：自包含数据 → 导航 / 滚动 / 三态断言 + 一次更新一次绘制，不建窗。
         if mode == "--native-surface-portal"
         {
-            let json = match desktop_tools_lib::render::run_portal().map(|report| serde_json::to_string_pretty(&report))
+            let report = match desktop_tools_lib::render::run_portal()
             {
-                Ok(Ok(json)) => json,
-                Ok(Err(error)) => { eprintln!("门户诊断报告序列化失败：{error}"); std::process::exit(1) }
+                Ok(report) => report,
                 Err(error) => { eprintln!("门户诊断失败：{error}"); std::process::exit(1) }
+            };
+            let exit = report.exit_code;
+            let json = match serde_json::to_string_pretty(&report)
+            {
+                Ok(json) => json,
+                Err(error) => { eprintln!("门户诊断报告序列化失败：{error}"); std::process::exit(1) }
             };
             if let Some(path) = std::env::var_os("DESKTOP_NATIVE_SURFACE_REPORT")
             {
@@ -98,7 +103,7 @@ fn main()
                 }
             }
             println!("{json}");
-            std::process::exit(0);
+            std::process::exit(exit);
         }
         // 音乐格诊断：自包含数据 → 布局 + 绘制列表 + 一次更新一次绘制，不建窗。
         if mode == "--native-surface-music"

@@ -26,6 +26,8 @@ pub mod island;
 pub mod island_content;
 pub mod music_tile;
 pub mod portal_tile;
+mod portal_session;
+mod text_metrics;
 pub mod thumbs;
 pub mod menu;
 pub mod painter;
@@ -36,7 +38,7 @@ pub fn run_menu_selftest() -> serde_json::Value { crate::commands::workspace_men
 
 pub use island::run_island;
 pub use music_tile::run_music;
-pub use portal_tile::run_portal;
+pub use portal_session::run_portal;
 pub use menu::run_menu;
 /// 诊断入口在装配前把偏好里的界面字体交给绘制器：主题只改数据，字体经偏好生效（ADR-0053 阶段 4）。
 pub fn preload_ui_font()
