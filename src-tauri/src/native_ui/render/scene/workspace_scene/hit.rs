@@ -1,0 +1,125 @@
+use super::*;
+
+/// 指针落在哪个可交互控件上：收集箱滚动条滑块、天气翻页按钮（只返回可用控件）。
+/// 诊断与常驻运行器共用；命中几何与绘制都从同一个内容盒算出。
+pub(in crate::native_ui::render) fn control_at(s: &WorkspaceSnapshot, p: &ApplicationPreferences, monitor: &str, desktop: HostGeometry, content: &crate::native_ui::render::content::Content, point: (f32, f32)) -> Option<(String, String)>
+{
+    s.components.iter().filter(|c| c.projection_monitor_id.as_deref().unwrap_or(&c.monitor_id) == monitor).find_map(|c| component_control_at(s, p, desktop, c, content, point).map(|control| (c.instance_id.clone(), control)))
+}
+
+/// 常驻只检查最上层命中的实例，覆盖天气的其他格子不能把点击透传给天气。
+pub(in crate::native_ui::render) fn component_control_at(s: &WorkspaceSnapshot, p: &ApplicationPreferences, desktop: HostGeometry, component: &crate::contracts::ComponentInstanceSnapshot, content: &crate::native_ui::render::content::Content, point: (f32, f32)) -> Option<String>
+{
+    let instance = &component.instance_id;
+    let appearance = s.tile_appearances.get(&format!("component:{instance}"));
+    let collapsed = appearance.is_some_and(|a| a.collapsed);
+    let (r, header) = shell_rects(component_bounds(component, appearance, p), desktop, appearance, collapsed, HEADER);
+    if component.component_id == "official.weather" && p.weather_enabled {
+        let hot = content.music_header.contains_key(instance);
+        if (header > 0. || hot) && point.1 < r.y + 2. + HEADER {
+            if hot || appearance.is_some_and(|a| a.button_mode != Default::default()) {
+                let (collapse, detail) = header_buttons(r, true);
+                if collapse.contains(point.0, point.1) { return Some("weather-collapse".into()); }
+                if detail.is_some_and(|r| r.contains(point.0, point.1)) && content.weather_detail_url(instance).is_some() { return Some("weather-detail".into()); }
+            }
+            return None;
+        }
+    }
+    let area = component_area(&component.component_id, r, header);
+    if collapsed || !area.contains(point.0, point.1) { return None; }
+    if component.component_id == "official.collect-box"
+    {
+        if let Some((_, thumb)) = content.collect_scrollbar(area, &component.instance_id)
+            && thumb.contains(point.0, point.1)
+        {
+            return Some("scrollbar".to_string());
+        }
+        return None;
+    }
+    if component.component_id == "official.weather"
+    {
+        if let Some(step) = content.weather_hourly_button_at(&component.instance_id, area, point)
+        {
+            let control = if step < 0 { "page-prev" } else { "page-next" };
+            return Some(control.to_string());
+        }
+        return None;
+    }
+    None
+}
+
+/// 只在顶层命中确属音乐实例时查询。把会话代次和明确动作编码进按下凭据，换播放器或播放状态时释放不会误控。
+pub(in crate::native_ui::render) fn music_control_at(s: &WorkspaceSnapshot, p: &ApplicationPreferences, g: HostGeometry, instance: &str, content: &crate::native_ui::render::content::Content, point: (f32, f32), painted: Option<[Rect;3]>) -> Option<String>
+{
+    let c = s.components.iter().find(|c| c.instance_id == instance && c.component_id == "official.music-control")?;
+    let appearance = s.tile_appearances.get(&format!("component:{instance}"));
+    let collapsed = appearance.is_some_and(|a| a.collapsed);
+    let (r, header) = shell_rects(component_bounds(c, appearance, p), g, appearance, collapsed, HEADER);
+    let visible = header > 0. || content.music_header.contains_key(instance);
+    if visible && collapse_button(r).contains(point.0, point.1) { return Some("music-collapse".into()); }
+    if visible && point.1 < r.y + 2. + HEADER { return None; }
+    let area = component_area(&c.component_id, r, header);
+    if collapsed || !area.contains(point.0, point.1) { return None; }
+    // 跨模式时按钮可能正处于平移途中；只命中最后呈现的位置，而不是尚未抵达的目标。
+    let i = painted?.iter().position(|button| button.contains(point.0, point.1))?;
+    content.music_control(i)
+}
+
+/// 松开左键是否触发控件：只有按下与松开在同一实例的同一控件上才触发；翻页按钮给步长。
+pub(in crate::native_ui::render) fn release_step(pressed: Option<(&str, &str)>, over: Option<(&str, &str)>) -> Option<isize>
+{
+    let (pressed_instance, pressed_control) = pressed?;
+    let (over_instance, over_control) = over?;
+    if pressed_instance != over_instance || pressed_control != over_control
+    {
+        return None;
+    }
+    match over_control
+    {
+        "page-prev" => Some(-1),
+        "page-next" => Some(1),
+        _ => None, // 滚动条在按下时就开始拖动，松开不再动作。
+    }
+}
+
+/// 命中场景：直接由 [`scene_blocks`] 的**同一个顺序**生成，不再单独排序。
+pub(in crate::native_ui::render) fn scene_hits(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, plugins: Option<&PluginTiles>) -> Vec<crate::native_ui::render::input::HitEntry>
+{
+    use crate::native_ui::render::input::{HitEntry, TargetKind};
+    let (width, height) = g.dip_size();
+    let viewport = Rect::new(0., 0., width, height);
+    let mut entries: Vec<HitEntry> = Vec::new();
+    // 背景：整块表面、最低优先级，对应前端 `workspace-background`（priority 1）。
+    entries.push(HitEntry::new("workspace-background", TargetKind::Background, viewport, 0., Vec::new(), 1, i32::MIN, Some(viewport)));
+    for block in scene_blocks(s, p, id, g, None, None, plugins, focus)
+    {
+        // 成员与格子的命中范围都要和可见区域（内容框 / 视口）求交，不用未裁剪矩形。
+        let members = block
+            .members
+            .into_iter()
+            .filter_map(|(id, rect)| {
+                let clip = match (block.content_clip, Some(viewport)) {
+                    (Some(content), Some(viewport)) => intersect(content, viewport),
+                    (None, Some(viewport)) => Some(viewport),
+                    _ => None,
+                };
+                let clip = clip.unwrap_or(viewport);
+                intersect(rect, clip).map(|visible| (id, visible))
+            })
+            .collect();
+        // 动作区在生成时已按内容盒裁剪，这里只需再和视口求交。
+        let actions = block.actions.into_iter().filter_map(|(action, rect)| intersect(rect, viewport).map(|visible| (action, visible))).collect();
+        entries.push(HitEntry::new(block.id, block.kind, block.rect, block.header, members, block.priority, block.z, Some(viewport)).with_actions(actions));
+    }
+    entries
+}
+
+/// 两个矩形的交集；没有交叠时返回 None。
+pub(in crate::native_ui::render) fn intersect(a: Rect, b: Rect) -> Option<Rect>
+{
+    let left = a.x.max(b.x);
+    let top = a.y.max(b.y);
+    let right = a.right().min(b.right());
+    let bottom = a.bottom().min(b.bottom());
+    if right > left && bottom > top { Some(Rect::new(left, top, right - left, bottom - top)) } else { None }
+}

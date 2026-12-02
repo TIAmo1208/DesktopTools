@@ -7,7 +7,7 @@ fn main()
     // 自己解析 `--out=` / `--screen=` / `--state=`，跑完即退出，不进入 Tauri 启动路径。
     if std::env::args_os().skip(1).any(|arg| arg == "--native-geometry-dump")
     {
-        match desktop_tools_lib::render::run_geometry_dump(std::env::args().skip(1).collect())
+        match desktop_tools_lib::native_ui::render::run_geometry_dump(std::env::args().skip(1).collect())
         {
             Ok(()) => std::process::exit(0),
             Err(error) =>
@@ -21,7 +21,7 @@ fn main()
     // 退出码：0 无差异、1 有差异、2 环境或解析失败；跑完即退出，不进入 Tauri 启动路径。
     if std::env::args_os().skip(1).any(|arg| arg == "--native-spec-diff")
     {
-        match desktop_tools_lib::render::run_spec_diff(std::env::args().skip(1).collect())
+        match desktop_tools_lib::native_ui::render::run_spec_diff(std::env::args().skip(1).collect())
         {
             Ok(code) => std::process::exit(code),
             Err(error) =>
@@ -37,17 +37,17 @@ fn main()
     if let Some(mode) = std::env::args_os().skip(1).find(|arg| arg == "--native-surface-demo" || arg == "--native-surface-workspace" || arg == "--native-surface-actions" || arg == "--native-surface-content" || arg == "--native-content-overflow-example" || arg == "--native-surface-input" || arg == "--native-surface-input-live" || arg == "--native-surface-input-fixture" || arg == "--native-surface-menu" || arg == "--native-surface-island" || arg == "--native-surface-music" || arg == "--native-surface-portal" || arg == "--native-surface-preview" || arg == "--native-surface-preview-image" || arg == "--native-surface-resident" || arg == "--native-menu-selftest")
     {
         // 原生窗口的文字用偏好里的界面字体（主题 fontFamily 经偏好生效）；读不到偏好就用系统默认。
-        desktop_tools_lib::render::preload_ui_font();
+        desktop_tools_lib::native_ui::render::preload_ui_font();
         // 常驻原生桌面骨架：铺满主屏工作区、常驻消息循环；`DESKTOP_NATIVE_RESIDENT_MS` 仅供验证时自动退出。
         // 菜单动作自检：只走进程内的菜单计划与解释，不开窗口、不动桌面。
         if mode == "--native-menu-selftest"
         {
-            println!("{}", serde_json::to_string_pretty(&desktop_tools_lib::render::run_menu_selftest()).unwrap_or_default());
+            println!("{}", serde_json::to_string_pretty(&desktop_tools_lib::native_ui::render::run_menu_selftest()).unwrap_or_default());
             return;
         }
         if mode == "--native-surface-resident"
         {
-            match desktop_tools_lib::render::run_resident()
+            match desktop_tools_lib::native_ui::render::run_resident()
             {
                 Ok(report) => println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default()),
                 Err(error) =>
@@ -62,7 +62,7 @@ fn main()
         // 预览窗诊断：Markdown 块或图片首帧 → 独立置顶浮层（不接宿主悬停，只验证窗口与排版）。
         if mode == "--native-surface-preview" || mode == "--native-surface-preview-image"
         {
-            let result = desktop_tools_lib::render::run_preview(mode == "--native-surface-preview-image").map(|report| serde_json::to_string_pretty(&report));
+            let result = desktop_tools_lib::native_ui::render::run_preview(mode == "--native-surface-preview-image").map(|report| serde_json::to_string_pretty(&report));
             match result
             {
                 Ok(Ok(json)) => println!("{json}"),
@@ -82,7 +82,7 @@ fn main()
         // 动作区诊断：真实插件帧 → 原生命中 → `input.events` 重渲染，不建窗。
         if mode == "--native-surface-actions"
         {
-            match desktop_tools_lib::render::run_actions(plugin_dir.as_deref())
+            match desktop_tools_lib::native_ui::render::run_actions(plugin_dir.as_deref())
             {
                 Ok(report) =>
                 {
@@ -111,7 +111,7 @@ fn main()
         // 门户诊断：自包含数据 → 导航 / 滚动 / 三态断言 + 一次更新一次绘制，不建窗。
         if mode == "--native-surface-portal"
         {
-            let report = match desktop_tools_lib::render::run_portal()
+            let report = match desktop_tools_lib::native_ui::render::run_portal()
             {
                 Ok(report) => report,
                 Err(error) => { eprintln!("门户诊断失败：{error}"); std::process::exit(1) }
@@ -136,7 +136,7 @@ fn main()
         // 音乐格诊断：自包含数据 → 布局 + 绘制列表 + 一次更新一次绘制，不建窗。
         if mode == "--native-surface-music"
         {
-            let json = match desktop_tools_lib::render::run_music().map(|report| serde_json::to_string_pretty(&report))
+            let json = match desktop_tools_lib::native_ui::render::run_music().map(|report| serde_json::to_string_pretty(&report))
             {
                 Ok(Ok(json)) => json,
                 Ok(Err(error)) => { eprintln!("音乐格诊断报告序列化失败：{error}"); std::process::exit(1) }
@@ -156,7 +156,7 @@ fn main()
         // 浮岛诊断：三态几何 + 区域裁剪穿透 + 悬停消抖，不接管桌面。
         if mode == "--native-surface-island"
         {
-            let json = match desktop_tools_lib::render::run_island().map(|report| serde_json::to_string_pretty(&report))
+            let json = match desktop_tools_lib::native_ui::render::run_island().map(|report| serde_json::to_string_pretty(&report))
             {
                 Ok(Ok(json)) => json,
                 Ok(Err(error)) => { eprintln!("原生浮岛诊断报告序列化失败：{error}"); std::process::exit(1) }
@@ -176,7 +176,7 @@ fn main()
         // 菜单诊断：自包含场景里打开菜单并走键盘/鼠标/失活路径，报告结构与输入诊断同构。
         if mode == "--native-surface-menu"
         {
-            let json = match desktop_tools_lib::render::run_menu().map(|report| serde_json::to_string_pretty(&report))
+            let json = match desktop_tools_lib::native_ui::render::run_menu().map(|report| serde_json::to_string_pretty(&report))
             {
                 Ok(Ok(json)) => json,
                 Ok(Err(error)) => { eprintln!("原生菜单诊断报告序列化失败：{error}"); std::process::exit(1) }
@@ -198,11 +198,11 @@ fn main()
         {
             let result = if mode != "--native-surface-input"
             {
-                desktop_tools_lib::render::run_live(mode == "--native-surface-input-fixture").map(|r| serde_json::to_string_pretty(&r))
+                desktop_tools_lib::native_ui::render::run_live(mode == "--native-surface-input-fixture").map(|r| serde_json::to_string_pretty(&r))
             }
             else
             {
-                desktop_tools_lib::render::run_input().map(|r| serde_json::to_string_pretty(&r))
+                desktop_tools_lib::native_ui::render::run_input().map(|r| serde_json::to_string_pretty(&r))
             };
             let json = match result
             {
@@ -231,15 +231,15 @@ fn main()
         }
         let report = if mode == "--native-surface-content" || mode == "--native-content-overflow-example"
         {
-            desktop_tools_lib::render::run_content(mode == "--native-content-overflow-example")
+            desktop_tools_lib::native_ui::render::run_content(mode == "--native-content-overflow-example")
         }
         else if mode == "--native-surface-workspace"
         {
-            desktop_tools_lib::render::run_workspace(plugin_dir.as_deref())
+            desktop_tools_lib::native_ui::render::run_workspace(plugin_dir.as_deref())
         }
         else
         {
-            desktop_tools_lib::render::run_demo(std::time::Duration::from_secs(5))
+            desktop_tools_lib::native_ui::render::run_demo(std::time::Duration::from_secs(5))
         };
         match report
         {

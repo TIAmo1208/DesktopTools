@@ -52,7 +52,7 @@ Rust 在 Shell STA 中获取门户当前目录的背景菜单，初始化动态�
 
 ## 当前实现与未验证项
 
-`src/features/tiles/DesktopTileMenu.tsx` 已有 `children` 和 `onSelect`，可复用二级菜单；`src-tauri/src/platform/windows/shell.rs` 的 `folder_background_menu` 仍受 `#[cfg(test)]` 限制，不是产品已有的任意目录背景菜单能力。按中英文标签推断创建类型的做法不能用于产品。
+`src/features/tiles/DesktopTileMenu.tsx` 已有 `children` 和 `onSelect`，可复用二级菜单；`src-tauri/src/backend/platform/windows/shell.rs` 的 `folder_background_menu` 仍受 `#[cfg(test)]` 限制，不是产品已有的任意目录背景菜单能力。按中英文标签推断创建类型的做法不能用于产品。
 
 此次依据只读代码核查与微软文档研究，未在真实环境运行新建流程。菜单项与创建类型的可靠映射、动态菜单生命周期、自绘兼容性、图标提取、模板解析、向导类型、Unicode 名称、取消、冲突及目录监听去重均尚未验证。
 

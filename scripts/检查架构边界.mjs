@@ -18,6 +18,26 @@ const RUST_FORBIDDEN = {
     weather: ["app"],
 };
 
+/**
+ * 把物理路径段或 `crate::` 路径段归到逻辑模块名。
+ * 归档后实现分居 `backend/*` 与 `native_ui/*`，规则仍按逻辑模块判定，不因目录调整失效。
+ */
+const rustLogicalModule = (segments) =>
+{
+    // 去掉文件名后缀与 `mod` 段，只留目录层级。
+    const parts = [...segments];
+    if (parts.at(-1) === "mod") parts.pop();
+    const [first, second, third] = parts;
+    if (first === "contracts" || first === "file_proof" || first === "preferences") return first;
+    if (first === "native_ui") return second ?? "native_ui";
+    if (first !== "backend") return first ?? "";
+    if (second === "features") return third ?? "features";
+    if (second === "app") return third === "host" || third === "recovery" ? third : "app";
+    if (second === "platform") return "platform";
+    if (second === "infrastructure") return third ?? "infrastructure";
+    return second ?? "backend"; // commands / command_bridge / drop_bridge
+};
+
 /** 递归列出相对路径下的文件。 */
 const walk = (root, dir, accept) => {
     const entries = [];
@@ -69,11 +89,11 @@ const collectSettingsEdges = (root) => {
 const collectRustEdges = (root) => {
     const violations = [];
     for (const file of walk(root, RUST_ROOT, (path) => path.endsWith(".rs") && !path.endsWith(".test.rs"))) {
-        const from = file.match(/^src-tauri\/src\/([a-z_]+)\//)?.[1];
+        const relative = file.slice(RUST_ROOT.length + 1).replace(/\.rs$/, "");
+        const from = rustLogicalModule(relative.split("/"));
         if (!from || !RUST_FORBIDDEN[from]) continue;
         const source = readFileSync(join(root, file), "utf8");
-        const targets = new Set([...source.matchAll(/use crate::([a-z_]+)/g)].map((match) => match[1]));
-        for (const match of source.matchAll(/crate::([a-z_]+)::/g)) targets.add(match[1]);
+        const targets = new Set([...source.matchAll(/crate::([a-zA-Z_][a-zA-Z0-9_:]*)/g)].map((match) => rustLogicalModule(match[1].split("::").filter(Boolean))));
         for (const to of targets) if (RUST_FORBIDDEN[from].includes(to)) violations.push({ from, to, file: file.replace(/\\/g, "/") });
     }
     return violations;

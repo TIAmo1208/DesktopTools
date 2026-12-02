@@ -164,7 +164,7 @@ function 检查分节(根, 文档, 违规列表) {
 const 数值规则 = [
     {
         名称: "loopback 缓冲条数",
-        来源: "src-tauri/src/component_runtime/loopback.rs",
+        来源: "src-tauri/src/backend/features/component_runtime/loopback.rs",
         正则: /BUFFER_LIMIT:\s*usize\s*=\s*(\d+)/g,
         文档: "CONTEXT.md",
         关键词: "原始缓冲",
@@ -173,7 +173,7 @@ const 数值规则 = [
     },
     {
         名称: "loopback 单条 body 上限",
-        来源: "src-tauri/src/component_runtime/loopback.rs",
+        来源: "src-tauri/src/backend/features/component_runtime/loopback.rs",
         正则: /BODY_LIMIT:\s*usize\s*=\s*(\d+)\s*\*\s*(\d+)/g,
         文档: "CONTEXT.md",
         关键词: "原始缓冲",
@@ -182,7 +182,7 @@ const 数值规则 = [
     },
     {
         名称: "loopback 缓冲保留秒数",
-        来源: "src-tauri/src/component_runtime/loopback.rs",
+        来源: "src-tauri/src/backend/features/component_runtime/loopback.rs",
         正则: /RETENTION_SECONDS:\s*i64\s*=\s*(\d+)/g,
         文档: "CONTEXT.md",
         关键词: "原始缓冲",
@@ -191,7 +191,7 @@ const 数值规则 = [
     },
     {
         名称: "浮岛展开内容列宽",
-        来源: "src-tauri/src/render/widgets/island/mod.rs",
+        来源: "src-tauri/src/native_ui/render/widgets/island/mod.rs",
         正则: /const EXPANDED_COLUMN_WIDTH: f32 = (\d+(?:\.\d+)?);/g,
         文档: "docs/design/浮岛.md",
         关键词: "固定视口",
@@ -200,7 +200,7 @@ const 数值规则 = [
     },
     {
         名称: "浮岛三态表面不透明度",
-        来源: "src-tauri/src/render/widgets/island/mod.rs",
+        来源: "src-tauri/src/native_ui/render/widgets/island/mod.rs",
         正则: /IslandState::(?:Collapsed|Compact|Expanded) => 0\.(\d{2}),/g,
         文档: "CONTEXT.md",
         关键词: "表面不透明度",

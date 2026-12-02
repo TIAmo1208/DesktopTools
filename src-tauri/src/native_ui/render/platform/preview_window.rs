@@ -1,0 +1,496 @@
+//! 原生悬停预览窗（#19）：Markdown 块与图片首帧的浮层呈现。
+//!
+//! 形态：独立置顶透明窗口（`WS_POPUP` + `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP`），
+//! 不激活宿主、不抢焦点；内容盒最大 `520 × 420 DIP`（视觉规范的图片浮层尺寸），定位默认贴指针右下 `16 DIP`，
+//! 越界先翻到另一侧再钳回工作区。
+//!
+//! 降级（ADR-0054 式明确降级）：不可滚动、不可选择复制、链接不可点；GIF/WebP 只画首帧，逐帧播放留后续。
+//! 诊断：`--native-surface-preview`（Markdown）与 `--native-surface-preview-image`（图片）。
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::contracts::settings::ApplicationPreferences;
+
+use super::draw::{Color, DrawCommand, DrawList, Rect, TextAlign, fit_center};
+use super::geometry::{DpiScale, HostGeometry, PixelRect};
+use super::host::{ComApartment, Devices, SurfaceHost};
+use super::painter::Painter;
+use super::preview::{PreviewFrame, decode_first_frame};
+use super::preview_hover::HoverPreview;
+use super::preview_markdown::{PreviewBlock, blocks};
+use windows::{
+    Win32::{
+        Foundation::{E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{HiDpi::*, WindowsAndMessaging::{GetForegroundWindow, GetWindowLongPtrW, IsWindow, IsWindowVisible, GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, *}},
+    },
+    core::{Error, Result, w},
+};
+
+/// 预览内容盒最大宽度（视觉规范：图片浮层的 `520 × 420 DIP`）。
+pub(super) const MAX_WIDTH: f32 = 520.;
+/// 预览内容盒最大高度。
+pub(super) const MAX_HEIGHT: f32 = 420.;
+/// 卡片与指针的距离。
+pub(super) const GAP: f32 = 16.;
+/// 内容内边距（视觉规范：同类浮层取 16）。
+const PADDING: f32 = 16.;
+
+/// 预览里的一段文字或装饰线。
+pub(super) enum PreviewItem
+{
+    Text { rect: Rect, text: String, size: f32, weight: u16, tone: PreviewTone },
+    Rule { rect: Rect },
+}
+
+/// 文字颜色档位；绘制时映射到围栏令牌。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PreviewTone
+{
+    Text,
+    Muted,
+    Title,
+    Code,
+}
+
+/// 预览内容来源；正式接入时由悬停命中的条目提供。
+pub(super) enum PreviewContent
+{
+    Markdown(String),
+    Image(std::path::PathBuf),
+}
+
+/// 浮层位置：贴指针右下；右侧/下方越界先翻到另一侧，再钳回工作区；尺寸超出按工作区收窄。
+pub(super) fn card_rect(work: Rect, pointer: (f32, f32), width: f32, height: f32) -> Rect
+{
+    let width = width.min(work.width).max(0.);
+    let height = height.min(work.height).max(0.);
+    let mut x = pointer.0 + GAP;
+    if x + width > work.right()
+    {
+        x = pointer.0 - GAP - width;
+    }
+    let mut y = pointer.1 + GAP;
+    if y + height > work.bottom()
+    {
+        y = pointer.1 - GAP - height;
+    }
+    let x = x.clamp(work.x, (work.right() - width).max(work.x));
+    let y = y.clamp(work.y, (work.bottom() - height).max(work.y));
+    Rect::new(x, y, width, height)
+}
+
+/// 把 Markdown 块排成可绘制项：块间距固定，行高由调用方给的测量函数决定，超出 `max_height` 的块不再排。
+///
+/// 测量作参数而不是直接读绘制器：排版可在单测里用假测量验证，绘制器只在窗口里承担真实测量。
+pub(super) fn layout_markdown(blocks: &[PreviewBlock], width: f32, max_height: f32, measure: &mut dyn FnMut(&str, f32, u16, f32) -> f32) -> Vec<PreviewItem>
+{
+    let inner_width = (width - PADDING * 2.).max(1.);
+    let mut items = Vec::new();
+    let mut y = PADDING; // 相对内容盒。
+    for block in blocks
+    {
+        let (text, size, weight, tone, before, after) = match block
+        {
+            PreviewBlock::Heading { level, text } =>
+            {
+                let size = match level
+                {
+                    1 => 18.,
+                    2 => 16.,
+                    _ => 14.,
+                };
+                (text.clone(), size, 600, PreviewTone::Title, if *level == 1 { 0. } else { 6. }, 8.)
+            }
+            PreviewBlock::Paragraph { text } => (text.clone(), 13., 400, PreviewTone::Text, 0., 8.),
+            PreviewBlock::ListItem { marker, text } => (format!("{marker}{text}"), 13., 400, PreviewTone::Text, 0., 4.),
+            PreviewBlock::Code { text } => (text.clone(), 12., 400, PreviewTone::Code, 0., 8.),
+            PreviewBlock::Quote { text } => (text.clone(), 12., 400, PreviewTone::Muted, 0., 8.),
+            PreviewBlock::Image { alt } => (format!("［图片］{alt}"), 12., 400, PreviewTone::Muted, 0., 8.),
+            PreviewBlock::Rule =>
+            {
+                if y + 9. <= max_height - PADDING
+                {
+                    items.push(PreviewItem::Rule { rect: Rect::new(PADDING, y + 4., inner_width, 1.) });
+                }
+                y += 9.;
+                continue;
+            }
+        };
+        y += before;
+        if y >= max_height - PADDING
+        {
+            break;
+        }
+        let height = measure(&text, size, weight, inner_width);
+        let available = (max_height - PADDING - y).max(0.);
+        if height > available
+        {
+            if available >= size
+            {
+                items.push(PreviewItem::Text { rect: Rect::new(PADDING, y, inner_width, available), text, size, weight, tone });
+            }
+            break;
+        }
+        items.push(PreviewItem::Text { rect: Rect::new(PADDING, y, inner_width, height), text, size, weight, tone });
+        y += height + after;
+    }
+    items
+}
+
+/// 已解码并排好版的预览卡。
+pub(super) struct Card
+{
+    width: f32,
+    height: f32,
+    markdown: Option<Vec<PreviewBlock>>,
+    image: Option<Arc<crate::backend::platform::windows::shell_image::ShellImage>>,
+}
+
+/// 生成卡片：Markdown 先排版再定高，图片按 contain 放入最大内容盒。
+pub(super) fn build_card(content: &PreviewContent, painter: &mut Painter) -> Result<Card>
+{
+    match content
+    {
+        PreviewContent::Markdown(text) =>
+        {
+            let blocks = blocks(text);
+            let width = MAX_WIDTH;
+            let mut measure = |text: &str, size: f32, weight: u16, width: f32| painter.measure(text, size, weight, width).unwrap_or(size * 1.5);
+            let items = layout_markdown(&blocks, width, MAX_HEIGHT, &mut measure);
+            let bottom = items
+                .iter()
+                .map(|item| match item
+                {
+                    PreviewItem::Text { rect, .. } | PreviewItem::Rule { rect } => rect.bottom(),
+                })
+                .fold(0f32, f32::max);
+            let height = (bottom + PADDING).clamp(60., MAX_HEIGHT);
+            Ok(Card { width, height, markdown: Some(blocks), image: None })
+        }
+        PreviewContent::Image(path) =>
+        {
+            let frame = decode_first_frame(path).map_err(|error| Error::new(E_FAIL, error))?;
+            Ok(Card { width: MAX_WIDTH, height: MAX_HEIGHT, markdown: None, image: Some(Arc::new(shell_image(&frame))) })
+        }
+    }
+}
+
+/// 预乘 BGRA 帧 → 绘制用的 Shell 图像（`data_url` 只服务 WebView，这里留空）。
+fn shell_image(frame: &PreviewFrame) -> crate::backend::platform::windows::shell_image::ShellImage
+{
+    crate::backend::platform::windows::shell_image::ShellImage { width: frame.width as i32, height: frame.height as i32, bgra: frame.bgra.clone(), data_url: String::new() }
+}
+
+/// 画一帧预览：表面、边框与内容。
+fn draw_card(card: &Card, palette: &crate::native_ui::render_tree::TokenPalette, painter: &mut Painter) -> DrawList
+{
+    let surface = palette.resolve_name("--fence-surface").unwrap_or(Color::rgba(0x20, 0x26, 0x28, 0xF2));
+    let border = palette.resolve_name("--fence-border").unwrap_or(Color::rgba(0xD2, 0xE0, 0xE3, 0x3D));
+    let text = palette.resolve_name("--fence-text").unwrap_or(Color::rgba(0xE8, 0xEF, 0xF0, 0xFF));
+    let muted = palette.resolve_name("--fence-muted").unwrap_or(Color::rgba(0xA8, 0xB4, 0xB6, 0xFF));
+    let mut list = DrawList::new();
+    let rect = Rect::new(0., 0., card.width, card.height);
+    list.push(DrawCommand::FillRoundRect { rect, radius: 8., color: surface });
+    list.push(DrawCommand::StrokeRoundRect { rect: Rect::new(0.5, 0.5, card.width - 1., card.height - 1.), radius: 7.5, width: 1., color: border });
+    if let Some(image) = &card.image
+    {
+        let cell = Rect::new(PADDING, PADDING, card.width - PADDING * 2., card.height - PADDING * 2.);
+        list.push(DrawCommand::Image { rect: fit_center((image.width.max(0) as u32, image.height.max(0) as u32), cell), image: super::draw::ImageRef::new(Arc::clone(image)) });
+        return list;
+    }
+    let Some(blocks) = &card.markdown
+    else
+    {
+        return list;
+    };
+    let mut measure = |text: &str, size: f32, weight: u16, width: f32| painter.measure(text, size, weight, width).unwrap_or(size * 1.5);
+    for item in layout_markdown(blocks, card.width, card.height, &mut measure)
+    {
+        match item
+        {
+            PreviewItem::Text { rect, text: label, size, weight, tone } =>
+            {
+                let color = match tone
+                {
+                    PreviewTone::Muted | PreviewTone::Code => muted,
+                    PreviewTone::Text | PreviewTone::Title => text,
+                };
+                list.push(DrawCommand::Text { rect, text: label, size, weight, color, align: TextAlign::Start, max_lines: 0 });
+            }
+            PreviewItem::Rule { rect } => list.push(DrawCommand::FillRoundRect { rect, radius: 0., color: border }),
+        }
+    }
+    list
+}
+
+unsafe extern "system" fn proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
+{
+    if message == WM_DPICHANGED
+    {
+        return LRESULT(0); // 预览不跟随 DPI 变化重排，直接忽略。
+    }
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+/// 一张已显示的预览浮层。
+pub(super) struct PreviewWindow
+{
+    hwnd: HWND,
+    host: SurfaceHost,
+    geometry: HostGeometry,
+}
+
+impl PreviewWindow
+{
+    /// 建窗、附着合成表面并画一帧；窗口不接收焦点。
+    pub(super) fn show(content: &PreviewContent, work: Rect, pointer: (f32, f32), dpi: DpiScale, offset_px: (i32, i32), palette: &crate::native_ui::render_tree::TokenPalette, devices: &Devices, painter: &mut Painter) -> Result<Self>
+    {
+        let card = build_card(content, painter)?;
+        let rect = card_rect(work, pointer, card.width, card.height);
+        let class = w!("DesktopToolsNativePreview");
+        let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }?.0);
+        let wc = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, hInstance: instance, lpszClassName: class, lpfnWndProc: Some(proc), ..Default::default() };
+        // 重复注册同类名会失败（已经注册过），忽略即可。
+        let _ = unsafe { RegisterClassExW(&wc) };
+        let width_px = dpi.dip_to_px(rect.width).max(1);
+        let height_px = dpi.dip_to_px(rect.height).max(1);
+        let x_px = offset_px.0 + dpi.dip_to_px(rect.x);
+        let y_px = offset_px.1 + dpi.dip_to_px(rect.y);
+        let hwnd = unsafe { CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TRANSPARENT, class, w!("预览"), WS_POPUP, x_px, y_px, width_px, height_px, None, None, Some(instance), None) }?;
+        unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), x_px, y_px, width_px, height_px, SWP_NOACTIVATE)? };
+        let geometry = HostGeometry::for_work_area(PixelRect::from_xywh(x_px, y_px, width_px, height_px), dpi);
+        let mut host = SurfaceHost::attach(hwnd, geometry, &devices.composition)?;
+        let list = draw_card(&card, palette, painter);
+        host.submit(geometry, painter, devices, &list, None)?;
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        Ok(Self { hwnd, host, geometry })
+    }
+
+    /// 指针是否落在这张预览窗上（透明窗不参与命中测试，按屏幕矩形判断）。
+    pub(super) fn is_over_cursor(&self) -> bool
+    {
+        let mut cursor = POINT::default();
+        let mut rect = RECT::default();
+        if unsafe { GetCursorPos(&mut cursor) }.is_err() || unsafe { GetWindowRect(self.hwnd, &mut rect) }.is_err()
+        {
+            return false;
+        }
+        cursor.x >= rect.left && cursor.x < rect.right && cursor.y >= rect.top && cursor.y < rect.bottom
+    }
+    /// 诊断用：窗口句柄（十进制），以及输入穿透/不激活/可见/是否仍存在。
+    pub(super) fn diagnostics(&self) -> serde_json::Value
+    {
+        let style = unsafe { GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) } as u32;
+        serde_json::json!({
+            "hwnd": self.hwnd.0 as usize,
+            "ex_style": style,
+            "input_transparent": style & WS_EX_TRANSPARENT.0 != 0,
+            "no_activate": style & WS_EX_NOACTIVATE.0 != 0,
+            "tool_window": style & WS_EX_TOOLWINDOW.0 != 0,
+            "visible": unsafe { IsWindowVisible(self.hwnd) }.as_bool(),
+        })
+    }
+
+    /// 关闭并销毁窗口。
+    pub(super) fn close(self)
+    {
+        let _ = unsafe { DestroyWindow(self.hwnd) };
+        drop(self.host);
+    }
+}
+
+/// 诊断：在独立窗口里画一张预览卡（Markdown 或图片），约 6 秒后关闭。
+pub fn run_preview(image: bool) -> Result<serde_json::Value>
+{
+    let _apartment = ComApartment::enter()?;
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let monitor = crate::backend::platform::windows::enumerate_desktop_monitors().map_err(|message| Error::new(E_FAIL, message))?.into_iter().find(|monitor| monitor.primary).ok_or_else(|| Error::new(E_FAIL, "没有主屏"))?;
+    let dpi = DpiScale::new(monitor.dpi);
+    let work = Rect::new(0., 0., dpi.px_to_dip(monitor.work_width as i32), dpi.px_to_dip(monitor.work_height as i32));
+    let preferences = match super::workspace_scene::read_scene()
+    {
+        Ok((_, preferences)) => preferences,
+        Err(_) => crate::contracts::settings::ApplicationPreferences::default(),
+    };
+    let palette = super::theme::resolve(&preferences).palette;
+    let mut devices = Devices::new()?;
+    let mut painter = Painter::new()?;
+    let content = if image
+    {
+        let path = std::env::temp_dir().join(format!("desktop-tools-preview-window-{}.png", std::process::id()));
+        let width = 320u32;
+        let height = 200u32;
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height
+        {
+            for x in 0..width
+            {
+                pixels.extend_from_slice(&[(x % 256) as u8, (y % 256) as u8, 160, 255]);
+            }
+        }
+        let file = std::fs::File::create(&path).map_err(|error| Error::new(E_FAIL, error.to_string()))?;
+        let mut encoder = png::Encoder::new(file, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header().map_err(|error| Error::new(E_FAIL, error.to_string()))?.write_image_data(&pixels).map_err(|error| Error::new(E_FAIL, error.to_string()))?;
+        PreviewContent::Image(path)
+    }
+    else
+    {
+        PreviewContent::Markdown("# 预览标题\n\n正文示例：**强调**摊平、列表与代码块。\n\n- 第一项\n- 第二项\n\n```\nlet a = 1;\n```\n\n> 引用\n\n---\n\n结尾段落。".to_string())
+    };
+    let pointer = (work.width / 2., work.height / 2.);
+    let foreground_before = unsafe { GetForegroundWindow() }; // 显示前的前台窗口（打开预览不得改变它）。
+    let window = PreviewWindow::show(&content, work, pointer, dpi, (monitor.work_x, monitor.work_y), &palette, &devices, &mut painter)?;
+    let style = window.diagnostics();
+    std::thread::sleep(std::time::Duration::from_millis(200)); // 等显示消息处理完再看前台与可见性。
+    let foreground_after = unsafe { GetForegroundWindow() };
+    let card = build_card(&content, &mut painter)?;
+    let rect = card_rect(work, pointer, card.width, card.height);
+    std::thread::sleep(std::time::Duration::from_secs(6));
+    let foreground_unchanged = foreground_before == foreground_after;
+    if !foreground_unchanged || style["input_transparent"] != true || style["no_activate"] != true || style["visible"] != true
+    {
+        window.close();
+        return Err(Error::new(E_FAIL, "预览窗抢焦点、非穿透、非不激活或不可见"));
+    }
+    let handle = window.diagnostics();
+    let report = serde_json::json!({
+        "kind": if image { "image" } else { "markdown" },
+        "card": { "x": rect.x, "y": rect.y, "width": rect.width, "height": rect.height },
+        "blocks": card.markdown.as_ref().map_or(0, |blocks| blocks.len()),
+        "font": painter.family(),
+        "foreground_unchanged": foreground_unchanged,
+        "style": style,
+    });
+    window.close();
+    // 销毁后句柄必须失效（残留窗口会让下次预览叠层）。
+    if unsafe { IsWindow(Some(HWND(handle["hwnd"].as_u64().unwrap_or(0) as _))) }.as_bool()
+    {
+        return Err(Error::new(E_FAIL, "预览窗销毁后仍存在"));
+    }
+    if image
+    {
+        if let PreviewContent::Image(path) = &content
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    drop(devices);
+    Ok(report)
+}
+
+/// 预览窗空闲存活上限：60 秒（issue #19 的 30–60 秒区间上限；可配尚未数据化）。
+pub(super) const PREVIEW_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// 空闲销毁判定：距显示时刻达到上限即过期（纯函数，便于单测边界）。
+pub(super) fn preview_idle_expired(shown_at: Instant, now: Instant) -> bool { now.duration_since(shown_at) >= PREVIEW_IDLE }
+
+/// 悬停预览的运行期状态：独立设备链，避免与主窗口的绘制器互相借用。
+pub(super) struct PreviewState
+{
+    devices: Devices,
+    painter: Painter,
+    palette: crate::native_ui::render_tree::TokenPalette,
+    window: Option<PreviewWindow>,
+    shown_at: Instant, // 最近一次显示时刻，用于空闲销毁。
+}
+impl PreviewState
+{
+    pub(super) fn new(preferences: &ApplicationPreferences) -> Result<Self>
+    {
+        Ok(Self { devices: Devices::new()?, painter: Painter::new()?, palette: super::theme::resolve(preferences).palette, window: None, shown_at: Instant::now() })
+    }
+
+    /// 显示一张预览卡；已有预览先关，单实例。
+    pub(super) fn show(&mut self, content: &PreviewContent, work: Rect, pointer: (f32, f32), dpi: DpiScale, offset_px: (i32, i32)) -> Result<()>
+    {
+        self.hide();
+        self.window = Some(PreviewWindow::show(content, work, pointer, dpi, offset_px, &self.palette, &self.devices, &mut self.painter)?);
+        self.shown_at = Instant::now();
+        Ok(())
+    }
+
+    /// 指针是否落在预览窗上（透明窗按屏幕矩形判断）。
+    pub(super) fn is_over_cursor(&self) -> bool { self.window.as_ref().map(|window| window.is_over_cursor()).unwrap_or(false) }
+
+    /// 空闲是否超过预览窗存活上限。
+    pub(super) fn idle_expired(&self) -> bool { self.window.is_some() && preview_idle_expired(self.shown_at, Instant::now()) }
+    /// 关闭并销毁预览窗。
+    pub(super) fn hide(&mut self)
+    {
+        if let Some(window) = self.window.take()
+        {
+            window.close();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+
+    /// 预览空闲销毁：差 1 秒不过期，满 60 秒过期。
+    #[test]
+    fn preview_idle_expires_after_sixty_seconds()
+    {
+        let shown = Instant::now();
+        assert!(!preview_idle_expired(shown, shown + std::time::Duration::from_secs(59)));
+        assert!(preview_idle_expired(shown, shown + std::time::Duration::from_secs(60)));
+    }
+
+    /// 浮层默认贴指针右下；右侧/下方越界翻到另一侧，再钳回工作区。
+    #[test]
+    fn card_rect_flips_and_clamps_inside_work_area()
+    {
+        let work = Rect::new(0., 0., 1920., 1080.);
+        let inside = card_rect(work, (100., 100.), 520., 420.);
+        assert_eq!((inside.x, inside.y), (116., 116.), "默认右下偏移 16");
+        let right = card_rect(work, (1500., 100.), 520., 420.);
+        assert_eq!(right.right(), 1500. - 16., "右侧越界翻到左边");
+        let bottom = card_rect(work, (100., 1000.), 520., 420.);
+        assert_eq!(bottom.bottom(), 1000. - 16., "下方越界翻到上方");
+        let corner = card_rect(work, (1919., 1079.), 520., 420.);
+        assert!(corner.x >= work.x && corner.right() <= work.right() + 0.01 && corner.y >= work.y && corner.bottom() <= work.bottom() + 0.01, "角上仍完整落在工作区：{corner:?}");
+        let oversized = card_rect(work, (1919., 1079.), 4096., 4096.);
+        assert_eq!((oversized.width, oversized.height), (work.width, work.height), "超出工作区按工作区收窄");
+    }
+
+    /// 排版按块顺序往下排，规则线单独成条；超出高度的块不再排，文本只在剩余高度内画。
+    #[test]
+    fn layout_stacks_blocks_and_stops_at_height()
+    {
+        let blocks = vec![
+            PreviewBlock::Heading { level: 1, text: "标题".into() },
+            PreviewBlock::Paragraph { text: "段落".into() },
+            PreviewBlock::Rule,
+            PreviewBlock::Paragraph { text: "尾部".into() },
+        ];
+        let mut measure = |_: &str, size: f32, _weight: u16, _width: f32| size * 1.5; // 假测量：每段一行。
+        let items = layout_markdown(&blocks, 520., 420., &mut measure);
+        assert_eq!(items.len(), 4, "标题、段落、规则线、尾部段落都排进来");
+        let rects: Vec<Rect> = items
+            .iter()
+            .map(|item| match item
+            {
+                PreviewItem::Text { rect, .. } | PreviewItem::Rule { rect } => *rect,
+            })
+            .collect();
+        assert_eq!(rects[0].y, 16., "首个块从内边距开始");
+        for pair in rects.windows(2)
+        {
+            assert!(pair[1].y >= pair[0].bottom(), "块按顺序下移：{pair:?}");
+        }
+        assert_eq!(rects[2].height, 1., "分隔线是 1 DIP 的横线");
+        let short = layout_markdown(&blocks, 520., 60., &mut measure);
+        assert_eq!(short.len(), 1, "高度不够时只排放得下的块：{}", short.len());
+        assert!(rects.iter().all(|rect| rect.bottom() <= 420. - 16. + 0.01 || rect.height < 14.), "块不越出内容盒");
+    }
+}
+
+// HoverPreview 与窗口共用同一份窗口实现（见 preview_hover.rs）。
+#[allow(dead_code)]
+fn _shared(_: HoverPreview) {}

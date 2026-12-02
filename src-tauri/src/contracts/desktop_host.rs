@@ -187,3 +187,22 @@ impl DesktopHostError
 
 /// 正式宿主快照变化事件名称。
 pub const DESKTOP_HOST_SNAPSHOT_CHANGED_EVENT: &str = "desktop-host-snapshot-changed";
+
+/// 校验前端发布的完整语义命中图。
+pub(crate) fn validate_hit_regions(hit_regions: &[HitRegion], viewport_width: f64, viewport_height: f64) -> Result<(), DesktopHostError>
+{
+    if hit_regions.is_empty()
+    {
+        return Err(DesktopHostError::invalid_readiness("交互命中图为空"));
+    }
+    for region in hit_regions
+    {
+        // 当前区域需要逐项校验的坐标与尺寸。
+        let values = [region.left, region.top, region.width, region.height];
+        if region.id.is_empty() || region.kind.is_empty() || values.iter().any(|value| !value.is_finite()) || region.left < 0.0 || region.top < 0.0 || region.width <= 0.0 || region.height <= 0.0 || region.left + region.width > viewport_width + 1.0 || region.top + region.height > viewport_height + 1.0
+        {
+            return Err(DesktopHostError::invalid_readiness(format!("交互命中图包含越界或无效区域: {} [{:.1}, {:.1}, {:.1}, {:.1}]", region.id, region.left, region.top, region.width, region.height)));
+        }
+    }
+    Ok(())
+}
