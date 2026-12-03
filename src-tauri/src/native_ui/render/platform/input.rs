@@ -100,6 +100,8 @@ pub struct HitEntry
     pub header: f32,
     /// 内容区里的成员矩形（工作区局部 DIP），按绘制顺序。
     pub members: Vec<(String, Rect)>,
+    /// 只为部分可见成员保留原始绘制框；不能用于放大该成员的命中区。
+    pub(super) clipped_member_frames: Vec<(String, Rect)>,
     /// 插件声明的动作区（动作标识, 工作区局部 DIP），与插件绘制来自同一次布局并按同一内容盒平移。
     pub actions: Vec<(String, Rect)>,
     pub z: i32,
@@ -115,7 +117,7 @@ impl HitEntry
     /// 直接给出全部命中所需字段；`clip` 是该格子可见区域（视口与内容框的交集）。
     pub fn new(id: impl Into<String>, kind: TargetKind, rect: Rect, header: f32, members: Vec<(String, Rect)>, priority: i32, z: i32, clip: Option<Rect>) -> Self
     {
-        Self { id: id.into(), kind, rect, header, members, actions: Vec::new(), z, priority, clip: clip.unwrap_or(rect) }
+        Self { id: id.into(), kind, rect, header, members, clipped_member_frames:Vec::new(), actions: Vec::new(), z, priority, clip: clip.unwrap_or(rect) }
     }
 
     /// 带上插件声明的动作区；矩形必须已经按内容盒平移并裁剪到可见部分。
@@ -619,6 +621,7 @@ mod tests
             rect: Rect::new(x, y, w, h),
             header,
             members: members.iter().map(|(id, rect)| (id.to_string(), *rect)).collect(),
+            clipped_member_frames:Vec::new(),
             actions: Vec::new(),
             z,
             priority: 50,

@@ -37,34 +37,49 @@ fn target_at(input: DropInput, snapshot: &WorkspaceSnapshot, dragged: &[String])
     Ok(Some(DropTarget { monitor_id: input.monitor_id, revision: snapshot.revision, fence_id, portal_id: portal.map(|portal| portal.id.clone()), portal_path, before_item_id, position, free: false, insertion, scrolls: input.scrolls }))
 }
 
-/// 提交内部布局投放，不请求正被 DoDragDrop 占用的 Shell STA。
-pub(crate) fn commit_internal(app: &AppHandle, snapshot: WorkspaceSnapshot, input: DropInput, item_ids: Vec<String>, pointer_offset: &WorkspacePoint, free: bool, source_positions: &[WorkspacePoint]) -> Result<bool, String>
-{
+/// 桌面原生源没有可用几何时，仅可选择领域已有的自动网格排布；多项自由落位不得猜排列。
+pub(crate) fn commit_layout_drop(app:&AppHandle,snapshot:WorkspaceSnapshot,input:DropInput,item_ids:Vec<String>,pointer_offset:&WorkspacePoint,free:bool,source_positions:Option<&[WorkspacePoint]>) -> Result<bool,String> {
+    let Some(next)=apply_layout_drop(&app.state::<WorkspaceState>(),snapshot,input,item_ids,pointer_offset,free,source_positions)? else{return Ok(false)};
+    let _ = app.state::<crate::backend::platform::shell::DesktopItemState>().clear_redo_history();
+    let _ = app.emit(crate::contracts::WORKSPACE_SNAPSHOT_CHANGED_EVENT, &next);
+    Ok(true)
+}
+/// 以释放处的修订和目标确认真实布局事务；成功持久化后再由应用层广播。
+pub(crate) fn apply_layout_drop(state:&WorkspaceState,snapshot:WorkspaceSnapshot,input:DropInput,item_ids:Vec<String>,pointer_offset:&WorkspacePoint,free:bool,source_positions:Option<&[WorkspacePoint]>)->Result<Option<WorkspaceSnapshot>,String>{
     let Some(anchor_item_id) = item_ids.first().cloned()
     else
     {
-        return Ok(false);
+        return Ok(None);
     }; // 空来源不能构造布局事务。
     let Some(mut target) = target_at(input, &snapshot, &item_ids)?
     else
     {
         crate::log_info!("拖放：内部释放未提交，同围栏无插入意图或目标不可用，布局版本={}", snapshot.revision);
-        return Ok(false);
+        return Ok(None);
     }; // 遮挡或失效目标拒绝投放。
     crate::log_info!("拖放：内部释放目标，围栏={:?}，插入后继={:?}，桌面插入={:?}", target.fence_id, target.before_item_id, target.insertion);
-    target.position = WorkspacePoint { left: (target.position.left - pointer_offset.left).max(0.0), top: (target.position.top - pointer_offset.top).max(0.0) };
+    target.position = grabbed_position(target.position,pointer_offset);
     let placements = if target.fence_id.is_some()
     {
         Vec::new()
     }
     else
     {
-        snapshot.grid_drop_placements_at(&item_ids, &target.monitor_id, target.position, free, target.insertion.as_ref(), Some(source_positions)).map_err(|error| error.message)?
+        desktop_placements(&snapshot,&item_ids,&target.monitor_id,target.position,free,target.insertion.as_ref(),source_positions)?
     }; // 完整组按原有自由或网格规则落位。
-    let next = app.state::<WorkspaceState>().apply_on_monitor_at_revision(Some(&target.monitor_id), crate::contracts::WorkspaceCommand::CommitItemDrag { anchor_item_id, item_ids, placements, target_fence_id: target.fence_id, before_item_id: target.before_item_id, fence_scrolls: target.scrolls }, Some(snapshot.revision)).map_err(|error| error.message)?; // 持久化成功才报告内部提交。
-    let _ = app.state::<crate::backend::platform::shell::DesktopItemState>().clear_redo_history();
-    let _ = app.emit(crate::contracts::WORKSPACE_SNAPSHOT_CHANGED_EVENT, &next);
-    Ok(true)
+    let next = state.apply_on_monitor_at_revision(Some(&target.monitor_id), crate::contracts::WorkspaceCommand::CommitItemDrag { anchor_item_id, item_ids, placements, target_fence_id: target.fence_id, before_item_id: target.before_item_id, fence_scrolls: target.scrolls }, Some(snapshot.revision)).map_err(|error| error.message)?; // 持久化成功才报告内部提交。
+    Ok(Some(next))
+}
+
+/// Web 提供的几何（包括错误的空数组）始终原样严格校验，None 仅来自原生无几何路径。
+pub(crate) fn desktop_placements(s:&WorkspaceSnapshot,ids:&[String],monitor:&str,point:WorkspacePoint,free:bool,insertion:Option<&(String,String)>,source:Option<&[WorkspacePoint]>)->Result<Vec<crate::contracts::WorkspaceItemPlacement>,String>{
+    if free && ids.len()>1 && source.is_none(){return Err("多项自由落位缺少按下时的源排列".into());}
+    s.grid_drop_placements_at(ids,monitor,point,free,insertion,source).map_err(|e|e.message)
+}
+
+/// 释放指针和按下时的抓取点均为逻辑 DIP；裁剪与跨 DPI 不改变源框中的相对位置。
+pub(crate) fn grabbed_position(pointer:WorkspacePoint, offset:&WorkspacePoint)->WorkspacePoint {
+    WorkspacePoint {left:(pointer.left-offset.left).max(0.),top:(pointer.top-offset.top).max(0.)}
 }
 
 /// 在任何文件传输前拆分准确来源并完成布局容量预检。
@@ -413,7 +428,7 @@ impl crate::backend::drop_bridge::DesktopDropPort for AppDesktopDrop
 
     fn content_target(&self, snapshot: &WorkspaceSnapshot, region: &HitRegion, monitor_id: &str) -> Result<Option<String>, String> { content_target(&self.app, snapshot, region, monitor_id) }
 
-    fn commit_internal(&self, snapshot: WorkspaceSnapshot, input: DropInput, item_ids: Vec<String>, pointer_offset: &WorkspacePoint, free: bool, source_positions: &[WorkspacePoint]) -> Result<bool, String> { commit_internal(&self.app, snapshot, input, item_ids, pointer_offset, free, source_positions) }
+    fn commit_internal(&self, snapshot: WorkspaceSnapshot, input: DropInput, item_ids: Vec<String>, pointer_offset: &WorkspacePoint, free: bool, source_positions: Option<&[WorkspacePoint]>) -> Result<bool, String> { commit_layout_drop(&self.app, snapshot, input, item_ids, pointer_offset, free, source_positions) }
 
     fn prepare_external(&self, snapshot: WorkspaceSnapshot, input: DropInput, sources: Vec<String>, copy_all: bool) -> Result<Option<ExternalDrop>, String> { prepare_external(&self.app, snapshot, input, sources, copy_all) }
 
@@ -423,3 +438,5 @@ impl crate::backend::drop_bridge::DesktopDropPort for AppDesktopDrop
 
     fn report_content_error(&self, error: String) { report_content_error(&self.app, error) }
 }
+
+#[cfg(test)] #[path="native_drop_review_tests.rs"] mod native_drop_review_tests;

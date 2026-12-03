@@ -56,94 +56,81 @@ pub(crate) fn install(hwnd: HWND, app: tauri::AppHandle, scene: DropSceneHandle)
     use tauri::Manager;
     let factory = app.try_state::<crate::backend::drop_bridge::DesktopDropFactory>().ok_or("原生投放端口工厂未注册")?;
     let port = factory(app.clone());
-    let handler: DropHandler = Rc::new(move |phase: DropPhase<'_>| -> windows::core::Result<DROPEFFECT>
-    {
-        match phase
-        {
-            DropPhase::Enter(data, keys, point, allowed) =>
-            {
-                crate::log_info!("原生投放诊断：Enter 来源允许效果={}，修饰键={}", allowed.0, keys.0);
-                if filesystem_drop_items(data).is_none_or(|items| items.is_empty())
-                {
-                    return Ok(DROPEFFECT_NONE);
-                }
-                let effect = hover(&scene, point, allowed, keys)?;
-                crate::log_info!("原生投放：Enter 允许={}，协商={}", allowed.0, effect.0);
-                Ok(effect)
-            }
-            DropPhase::Over(keys, point, allowed) => hover(&scene, point, allowed, keys),
-            DropPhase::Leave => Ok(DROPEFFECT_NONE),
-            DropPhase::Drop(data, keys, point, effect) =>
-            {
-                crate::log_info!("原生投放诊断：Drop 建议效果={}，修饰键={}", effect.0, keys.0);
-                drop_files(&port, &app, &scene, data, keys, point, effect)
-            }
+    let query=port.clone();let receive=port.clone();let local=port.clone();
+    let handler=phase_handler(scene,move|region,monitor| {
+        let snapshot=query.snapshot()?;
+        if snapshot.folder_portals.iter().any(|p|p.id==region.id && p.monitor_id==monitor){return Ok(Target::Portal);}
+        Ok(match query.content_target(&snapshot,region,monitor)?.as_deref(){Some(super::drop_content::COLLECT)=>Target::Collect,Some(super::drop_content::MEDIA)=>Target::Music,_=>Target::Reject})
+    },move|region,monitor,paths| {
+        // 格子空白无文档名；不能把组件类型当收集项文件名。
+        receive.receive_content(region,monitor,None,crate::backend::features::collect::IncomingContent::Files(paths),"copy".into(),None).map(|v|v.processed>0)
+    },move|input,session,free| {
+        let snap=local.snapshot()?;
+        local.commit_internal(snap,input,session.item_ids.clone(),&session.pointer_offset,free,session.source_positions.as_deref())
+    },move|data,input,sources,keys,effect| {
+        let ok=complete(&port,&app,data,input,sources,keys.0 & MK_CONTROL.0!=0,effect==DROPEFFECT_MOVE)?;
+        if !ok{return Ok(DROPEFFECT_NONE);}
+        if effect==DROPEFFECT_MOVE {
+            use windows::Win32::UI::Shell::{CFSTR_LOGICALPERFORMEDDROPEFFECT,CFSTR_PERFORMEDDROPEFFECT};
+            let _=super::shell::set_drop_effect(data,CFSTR_PERFORMEDDROPEFFECT,DROPEFFECT_NONE);
+            let _=super::shell::set_drop_effect(data,CFSTR_LOGICALPERFORMEDDROPEFFECT,DROPEFFECT_MOVE);
         }
+        Ok(effect)
     });
     let target = create_drop_target(Some(hwnd), handler);
     unsafe { windows::Win32::System::Ole::RegisterDragDrop(hwnd, &target) }.map_err(|error| format!("注册原生投放目标失败：{error}"))?;
     Ok(target)
 }
 
-/// 悬停效果：指针落在围栏、组件、空白桌面或既有项目上才显示可投放。
-fn hover(scene: &DropSceneHandle, point: &POINTL, allowed: DROPEFFECT, keys: MODIFIERKEYS_FLAGS) -> windows::core::Result<DROPEFFECT>
-{
-    let guard = scene.lock().map_err(|_| windows::core::Error::new(E_FAIL, "投放几何不可用"))?;
-    let (x, y) = to_dip(&guard, point);
-    if !region_at(&guard.regions, x, y).is_some_and(accepts)
-    {
-        return Ok(DROPEFFECT_NONE);
-    }
-    // 与页面路径同一套协商：同盘默认移动、Ctrl 复制、Shift 移动、Alt 拒绝。
-    Ok(super::drop_target::negotiated_effect(allowed, keys, DROPEFFECT_MOVE, false))
-}
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub(crate) enum Target {Layout,Portal,Collect,Music,Reject}
 
-/// 释放：预检 → 真实文件传输（可选）→ 提交布局；任一步失败都不留半成品。
-fn drop_files(port: &Arc<dyn crate::backend::drop_bridge::DesktopDropPort>, app: &tauri::AppHandle, scene: &DropSceneHandle, data: &windows::Win32::System::Com::IDataObject, keys: MODIFIERKEYS_FLAGS, point: &POINTL, effect: DROPEFFECT) -> windows::core::Result<DROPEFFECT>
-{
-    use windows::Win32::System::Ole::DROPEFFECT_MOVE;
-    let Some(sources) = filesystem_drop_items(data).filter(|items| !items.is_empty())
-    else
-    {
-        return Ok(DROPEFFECT_NONE);
-    };
-    let input = {
-        let guard = scene.lock().map_err(|_| windows::core::Error::new(E_FAIL, "投放几何不可用"))?;
-        let (x, y) = to_dip(&guard, point);
-        if !region_at(&guard.regions, x, y).is_some_and(accepts)
-        {
-            return Ok(DROPEFFECT_NONE);
-        }
-        // 释放时冻结的业务输入：显示器、指针与当前几何。
-        crate::backend::drop_bridge::DropInput { monitor_id: guard.monitor_id.clone(), pointer: crate::contracts::WorkspacePoint { left: x, top: y }, regions: guard.regions.clone(), scrolls: Vec::new() }
-    };
-    let copy_all = keys.0 & MK_CONTROL.0 != 0;
-    // 执行效果同样按来源允许集合协商：只有协商出移动才真的移动文件。
-    let move_effect = super::drop_target::negotiated_effect(effect, keys, DROPEFFECT_MOVE, false) == DROPEFFECT_MOVE;
-    match complete(port, app, data, input, sources, copy_all, move_effect)
-    {
-        Ok(succeeded) =>
-        {
-            if !succeeded
-            {
-                return Ok(DROPEFFECT_NONE);
-            }
-            if move_effect
-            {
-                // 移动必须回报给来源：先声明实际执行，再声明逻辑结果，否则来源认为未完成而回滚。
-                use windows::Win32::UI::Shell::{CFSTR_LOGICALPERFORMEDDROPEFFECT, CFSTR_PERFORMEDDROPEFFECT};
-                let _ = super::shell::set_drop_effect(data, CFSTR_PERFORMEDDROPEFFECT, DROPEFFECT_NONE);
-                let _ = super::shell::set_drop_effect(data, CFSTR_LOGICALPERFORMEDDROPEFFECT, DROPEFFECT_MOVE);
-                return Ok(DROPEFFECT_MOVE);
-            }
-            Ok(DROPEFFECT_COPY)
-        }
-        Err(error) =>
-        {
-            crate::log_warn!("原生投放：处理失败：{error}");
-            Ok(DROPEFFECT_NONE)
-        }
-    }
+/// Enter 时冻结来源格式，Over 只用几何和能力；Drop 复核真实来源、目标及授权再执行。
+pub(crate) fn phase_handler(
+    scene:DropSceneHandle,
+    query:impl Fn(&crate::contracts::HitRegion,&str)->Result<Target,String>+'static,
+    receive:impl Fn(crate::contracts::HitRegion,String,Vec<String>)->Result<bool,String>+'static,
+    commit:impl Fn(crate::backend::drop_bridge::DropInput,&super::drop_target::SourceDragSession,bool)->Result<bool,String>+'static,
+    layout:impl Fn(&windows::Win32::System::Com::IDataObject,crate::backend::drop_bridge::DropInput,Vec<String>,MODIFIERKEYS_FLAGS,DROPEFFECT)->Result<DROPEFFECT,String>+'static,
+)->DropHandler {
+    use std::cell::RefCell;
+    // 每个 OLE 目标同一时刻只有一段 Enter/Over/Drop；Leave 即清理，跨目标重新查询。
+    let offer=RefCell::new(None);let source_mask=std::cell::Cell::new(DROPEFFECT_NONE);let internal=std::cell::Cell::new(false);let cached=RefCell::new(None::<(String,String,Target)>);
+    Rc::new(move |phase| {
+        let (data,keys,point,allowed)=match phase {
+            DropPhase::Leave=>{internal.set(false);offer.replace(None);cached.replace(None);return Ok(DROPEFFECT_NONE);},
+            DropPhase::Enter(d,k,p,a)=>{source_mask.set(a);internal.set(super::drop_target::source_drag_session(d).is_some_and(|s|!s.portal_source && s.collect_names.is_none()));cached.replace(None);offer.replace(filesystem_drop_items(d).filter(|v|!v.is_empty()).map(|v|super::drop_content::file_targets(&v)));(None,k,p,a)},
+            DropPhase::Over(k,p,a)=>(None,k,p,a), DropPhase::Drop(d,k,p,a)=>(Some(d),k,p,a),
+        };
+        // 源端各阶段只可收窄本会话授权；修饰键只选动作，不扩大授权。下一次 Enter 重新开始。
+        let allowed=allowed & source_mask.get();source_mask.set(allowed);
+        if allowed==DROPEFFECT_NONE || offer.borrow().is_none(){return Ok(DROPEFFECT_NONE);}
+        let (region,monitor,x,y,regions)={let g=scene.lock().map_err(|_|windows::core::Error::new(E_FAIL,"投放几何不可用"))?;
+            let (x,y)=to_dip(&g,point);let Some(r)=region_at(&g.regions,x,y).filter(|r|accepts(r))else{return Ok(DROPEFFECT_NONE)};
+            (r.clone(),g.monitor_id.clone(),x,y,data.is_some().then(||g.regions.clone()))};
+        let target=if region.kind!="component"{Target::Layout}else{
+            let prev=cached.borrow().as_ref().filter(|(id,m,_)|id==&region.id && m==&monitor).map(|t|t.2);
+            if let (None,Some(t))=(data,prev){t}else{let t=query(&region,&monitor).unwrap_or(Target::Reject);cached.replace(Some((region.id.clone(),monitor.clone(),t)));t}
+        };
+        let preferred=match target {Target::Layout|Target::Portal=>DROPEFFECT_MOVE,Target::Collect|Target::Music=>DROPEFFECT_COPY,Target::Reject=>return Ok(DROPEFFECT_NONE)};
+        let effect=super::drop_target::negotiated_effect(if matches!(target,Target::Layout|Target::Portal){allowed}else{allowed&DROPEFFECT_COPY},keys,preferred,internal.get() && target==Target::Layout && keys.0 & MK_CONTROL.0==0);
+        if effect==DROPEFFECT_NONE{return Ok(effect);}
+        let required=match target {Target::Music=>Some(super::drop_content::MEDIA),Target::Collect=>Some(super::drop_content::COLLECT),_=>None};
+        if let Some(r)=required && !offer.borrow().as_ref().is_some_and(|v|v.contains(&r)){return Ok(DROPEFFECT_NONE);}
+        let Some(data)=data else{return Ok(effect)};
+        let Some(paths)=filesystem_drop_items(data).filter(|v|!v.is_empty())else{return Ok(DROPEFFECT_NONE)};
+        let result=if let Some(r)=required {
+            if !super::drop_content::file_targets(&paths).contains(&r){return Ok(DROPEFFECT_NONE);}
+            receive(region,monitor,paths).map(|ok|if ok{DROPEFFECT_COPY}else{DROPEFFECT_NONE})
+        } else {
+            let input=crate::backend::drop_bridge::DropInput{monitor_id:monitor,pointer:crate::contracts::WorkspacePoint{left:x,top:y},regions:regions.unwrap_or_default(),scrolls:Vec::new()};
+            if internal.get() && target==Target::Layout && keys.0 & MK_CONTROL.0==0 && effect==DROPEFFECT_MOVE {
+                let Some(s)=super::drop_target::source_drag_session(data).filter(|s|!s.portal_source && s.collect_names.is_none()) else {return Ok(DROPEFFECT_NONE)};
+                commit(input,&s,keys.0 & windows::Win32::System::Ole::MK_ALT!=0).map(|ok|{if ok{s.layout_committed.store(true,std::sync::atomic::Ordering::Release);}DROPEFFECT_NONE}) // 只改布局，不通知来源删除文件。
+            }else{layout(data,input,paths,keys,effect)}
+        };
+        match result {Ok(e)=>Ok(e),Err(err)=>{crate::log_warn!("原生投放：释放拒绝：{err}");Ok(DROPEFFECT_NONE)}}
+    })
 }
 
 /// 与页面路径一致的编排：预检、按目标做真实文件传输、再提交布局。
@@ -207,36 +194,6 @@ mod tests
         assert_eq!(region_at(&regions, 15.0, 15.0).map(|found| found.id.as_str()), Some("fence"));
         assert!(region_at(&regions, 15.0, 15.0).is_some_and(accepts), "围栏接受投放");
         assert_eq!(region_at(&regions, 500.0, 500.0).map(|found| found.id.as_str()), None, "区域外没有目标");
-    }
-
-    /// 悬停效果：围栏、既有项目与空白桌面都可投放；只有区域外不可投放。
-    #[test]
-    fn hover_effect_follows_regions()
-    {
-        let scene: DropSceneHandle = Arc::new(Mutex::new(DropScene { monitor_id: "m".into(), work_x: 0, work_y: 0, scale: 1.0, regions: vec![region("background", "workspace-background", 0.0, 0.0, 1), region("fence", "fence", 100.0, 100.0, 50), region("item", "desktop-item", 300.0, 100.0, 70)] }));
-        // 围栏内：可投放。
-        assert_eq!(hover(&scene, &POINTL { x: 150, y: 150 }, DROPEFFECT(3), MODIFIERKEYS_FLAGS(0)).unwrap(), DROPEFFECT_MOVE, "同盘来源允许移动时协商出移动");
-        // 既有项目与空白桌面：同样可投放（工作区层按网格插入处理）。
-        assert_eq!(hover(&scene, &POINTL { x: 350, y: 150 }, DROPEFFECT(3), MODIFIERKEYS_FLAGS(0)).unwrap(), DROPEFFECT_MOVE);
-        assert_eq!(hover(&scene, &POINTL { x: 20, y: 20 }, DROPEFFECT(3), MODIFIERKEYS_FLAGS(0)).unwrap(), DROPEFFECT_MOVE);
-        // 区域外：不可投放。
-        assert_eq!(hover(&scene, &POINTL { x: 5000, y: 5000 }, DROPEFFECT(3), MODIFIERKEYS_FLAGS(0)).unwrap(), DROPEFFECT_NONE);
-    }
-
-    /// 修饰键与来源允许集合决定最终效果：Ctrl 复制、Shift 移动、Alt 拒绝，来源只允许复制时只能是复制。
-    #[test]
-    fn hover_effect_honours_modifiers_and_source_whitelist()
-    {
-        use windows::Win32::System::Ole::MK_ALT;
-        use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
-        let scene: DropSceneHandle = Arc::new(Mutex::new(DropScene { monitor_id: "m".into(), work_x: 0, work_y: 0, scale: 1.0, regions: vec![region("fence", "fence", 100.0, 100.0, 50)] }));
-        let point = POINTL { x: 150, y: 150 };
-        let both = DROPEFFECT(3); // 来源允许复制 + 移动。
-        assert_eq!(hover(&scene, &point, both, MODIFIERKEYS_FLAGS(0)).unwrap(), DROPEFFECT_MOVE, "同盘默认移动");
-        assert_eq!(hover(&scene, &point, both, MODIFIERKEYS_FLAGS(MK_CONTROL.0)).unwrap(), DROPEFFECT_COPY, "Ctrl 复制");
-        assert_eq!(hover(&scene, &point, both, MODIFIERKEYS_FLAGS(MK_SHIFT.0)).unwrap(), DROPEFFECT_MOVE, "Shift 移动");
-        assert_eq!(hover(&scene, &point, both, MODIFIERKEYS_FLAGS(MK_ALT)).unwrap(), DROPEFFECT_NONE, "Alt 拒绝");
-        assert_eq!(hover(&scene, &point, DROPEFFECT_COPY, MODIFIERKEYS_FLAGS(0)).unwrap(), DROPEFFECT_COPY, "来源只允许复制");
     }
 
     /// 缩放与工作区原点都参与 DIP 换算。

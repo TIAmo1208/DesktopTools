@@ -297,15 +297,18 @@ impl FileOperationProgressSink_Impl
     }
 }
 
+use crate::backend::platform::shell::DragLifetime;
+
 /// 使用系统默认光标驱动 OLE 拖放生命周期。
 #[implement(IDropSource)]
 struct ShellDragSource
 {
+    lifetime: Arc<DragLifetime>,
     drop_started: Arc<AtomicBool>, // QueryContinueDrag 确认投放后关闭释放丢失检查。
 }
 
 /// 仅观察原生按键和捕获，不访问或转移 Shell COM 对象。
-fn watch_source_drag_release(source_thread: u32, drop_started: Arc<AtomicBool>) -> Result<(Sender<()>, JoinHandle<()>), String>
+fn watch_source_drag_release(source_thread: u32, drop_started: Arc<AtomicBool>, lifetime: Arc<DragLifetime>) -> Result<(Sender<()>, JoinHandle<()>), String>
 {
     let (stop, receiver) = mpsc::channel(); // OLE 返回后立即结束检查。
     let worker = thread::Builder::new()
@@ -320,13 +323,13 @@ fn watch_source_drag_release(source_thread: u32, drop_started: Arc<AtomicBool>) 
                 {
                     continue;
                 }
-                if unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0
+                if !lifetime.cancelled() && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0
                 {
                     released_at = None;
                     continue;
                 }
                 let released = *released_at.get_or_insert_with(Instant::now);
-                if released.elapsed() < Duration::from_millis(250)
+                if !lifetime.cancelled() && released.elapsed() < Duration::from_millis(250)
                 {
                     continue;
                 }
@@ -361,7 +364,7 @@ impl IDropSource_Impl for ShellDragSource_Impl
     /// 根据 Escape 和鼠标按键决定继续、取消或完成 OLE 拖动。
     fn QueryContinueDrag(&self, escape_pressed: BOOL, key_state: MODIFIERKEYS_FLAGS) -> HRESULT
     {
-        if escape_pressed.as_bool()
+        if escape_pressed.as_bool() || self.lifetime.cancelled()
         {
             return DRAGDROP_S_CANCEL;
         }
@@ -1260,34 +1263,39 @@ pub(crate) fn transfer_paths_to_directory(owner: &ShellMenuOwner, effect: DROPEF
 }
 
 /// 使用 Shell IDataObject 启动跨 Desktop Tools、Explorer 和其他程序的 OLE 拖放。
-pub fn start_desktop_item_drag(data_object: IDataObject, references: &[String], pointer_offset: crate::contracts::WorkspacePoint, portal_source: bool, collect_names: Option<Vec<String>>) -> Result<ShellOperationResult, String>
+pub fn start_desktop_item_drag(data_object: IDataObject, references: &[String], pointer_offset: crate::contracts::WorkspacePoint, portal_source: bool, collect_names: Option<Vec<String>>, source_positions: Option<Vec<crate::contracts::WorkspacePoint>>, lifetime: Arc<DragLifetime>) -> Result<ShellOperationResult, String>
 {
     validate_reference_selection(references)?;
     let collect_source = collect_names.is_some(); // 收集条目始终保留，不能协商移动或链接。
     let drop_started = Arc::new(AtomicBool::new(false)); // 目标已经开始 Drop 后不得取消真实文件操作。
-    let drop_source: IDropSource = ShellDragSource { drop_started: Arc::clone(&drop_started) }.into(); // 使用系统默认光标的 OLE 拖动源。
+    let drop_source: IDropSource = ShellDragSource { lifetime: lifetime.clone(), drop_started: Arc::clone(&drop_started) }.into(); // 使用系统默认光标的 OLE 拖动源。
     let allowed = if collect_source { DROPEFFECT_COPY } else { DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK }; // 原桌面和门户契约保持不变。
     let mut effect = DROPEFFECT_NONE; // DoDragDrop 返回的最终系统效果。
-    let session = super::drop_target::SourceDragGuard::register(&data_object, references, pointer_offset, portal_source, collect_names).map_err(|error| format!("登记系统拖动会话失败：{error}"))?; // 原生目标只认可本次完整数据对象。
+    let session = super::drop_target::SourceDragGuard::register(&data_object, references, pointer_offset, portal_source, collect_names, source_positions).map_err(|error| format!("登记系统拖动会话失败：{error}"))?; // 原生目标只认可本次完整数据对象。
     let source_thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }; // COM 与 OLE 所属 STA。
-    let (stop_release_watch, release_watch) = watch_source_drag_release(source_thread, Arc::clone(&drop_started))?; // 松键检查不依赖可能失去消息的源循环。
-    SHELL_DRAG_ACTIVE.store(true, Ordering::Release);
-    crate::log_info!("拖放：OLE 源会话开始，项目数量={}", references.len());
-    let status = if unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(windows::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON.0 as i32) } < 0
+    let (stop_release_watch, release_watch) = watch_source_drag_release(source_thread, Arc::clone(&drop_started), lifetime.clone())?; // 松键检查不依赖可能失去消息的源循环。
+    // 启动前置条件与占位**只走一处**（`run_source_drag_session`）：闸门先于占位、CAS 抢占、
+    // RAII 还原；这里不复制同一套逻辑，避免两处顺序不一致又退回自拒。
+    let pressed = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(windows::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON.0 as i32) } < 0;
+    let outcome = run_source_drag_session(pressed && lifetime.begin(), references.len(), || unsafe { DoDragDrop(&data_object, &drop_source, allowed, &mut effect) });
+    crate::log_info!("拖放：OLE 源会话准备，项目数量={}", references.len());
+    let status = match outcome
     {
-        unsafe { DoDragDrop(&data_object, &drop_source, allowed, &mut effect) }
-    }
-    else
-    {
-        DRAGDROP_S_CANCEL
-    }; // 异步交接期间已经松开鼠标则取消，不能在新位置补做一次投放。
+        Ok(effect) => effect,
+        Err(blocker) =>
+        {
+            // 异步交接期间已经松开鼠标、已有在途拖放、没有来源，或抢占失败：都不能在新位置补做一次投放。
+            crate::log_warn!("拖放：未启动系统拖放（{blocker:?}）");
+            DRAGDROP_S_CANCEL
+        }
+    };
     drop_started.store(true, Ordering::Release);
     let _ = stop_release_watch.send(()); // 不让检查线程延续到下一个用户操作。
     if release_watch.join().is_err()
     {
         crate::log_error!("拖放：释放检查线程异常结束");
     }
-    SHELL_DRAG_ACTIVE.store(false, Ordering::Release);
+    // 占位的还原由 `run_source_drag_session` 的 RAII 守卫负责，这里不再手动清除。
     crate::log_info!("拖放：OLE 源会话结束，状态={status:?}，系统效果={}，内部布局已提交={}", effect.0, session.layout_committed());
     if status.is_err() && !session.layout_committed()
     {
@@ -1605,6 +1613,91 @@ pub(crate) fn drag_data_object(hwnd: HWND, references: &[String], portal_source:
     Ok(data_object)
 }
 
+/// 收集拖出 + 实际行像素：按图像自身物理尺寸与真实抓取点写入系统拖动图。
+///
+/// 与 [`collect_data_object`] 同数据表示，只多一张拖动图；数据对象不支持该格式时只记 HRESULT，不影响拖放本身。
+pub(crate) fn collect_data_object_image(references: &[String], text: &str, image: &super::shell_image::ShellImage, grab: (i32, i32)) -> Result<IDataObject, String>
+{
+    let data = collect_data_object(references, text)?;
+    // 岛冻图失败必须**不生成拖放凭据**：否则会悄悄退回文件图标，等于冒充行图。
+    initialize_drag_image_at(&data, references, Some(image), grab)?;
+    Ok(data)
+}
+
+/// 按给定尺寸与抓取点初始化系统拖动图；`image` 为 `None` 时保持原来的 48×48 居中语义。
+///
+/// 图像按自身像素尺寸建位图（不缩放不居中），像素在拷贝时从预乘转成直通——文档要求
+/// `InitializeFromBitmap` 收非预乘位图，否则 alpha 会被再乘一次且不报错。
+fn initialize_drag_image_at(data_object: &IDataObject, references: &[String], image: Option<&super::shell_image::ShellImage>, grab: (i32, i32)) -> Result<(), String>
+{
+    let drag_image_result = (|| -> Result<(), String> {
+        use windows::Win32::UI::Shell::{CLSID_DragDropHelper, IDragSourceHelper, SHDRAGIMAGE};
+        let bitmap = if let Some(image) = image
+        {
+            image.drag_bitmap_sized()?
+        }
+        else
+        {
+            return Ok(());
+        }; // 无图路径不建位图（普通拖动保持原语义）。
+        let size = windows::Win32::Foundation::SIZE { cx: bitmap_width(image), cy: bitmap_height(image) };
+        let initialized = (|| -> windows::core::Result<()> {
+            let helper: IDragSourceHelper = unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_ALL)? };
+            let drag = SHDRAGIMAGE { sizeDragImage: size, ptOffset: windows::Win32::Foundation::POINT { x: grab.0, y: grab.1 }, hbmpDragImage: bitmap.0, crColorKey: windows::Win32::Foundation::COLORREF(0xffffffff) };
+            unsafe { helper.InitializeFromBitmap(&drag, data_object) }
+        })();
+        match initialized
+        {
+            Ok(()) =>
+            {
+                // 成功：句柄归拖动图管理器，调用方不再 DeleteObject（否则与系统双释放）。
+                std::mem::forget(bitmap);
+                Ok(())
+            }
+            Err(error) => Err(format!("初始化系统拖动图像失败：HRESULT={:#010x}，{error}", error.code().0)),
+        }
+    })();
+    let _ = references;
+    match &drag_image_result
+    {
+        Ok(()) => {}
+        Err(error) => crate::log_warn!("拖放：拖动图像未建立：{error}（尺寸取图像物理像素，抓取点为按下点偏移）"),
+    }
+    drag_image_result
+}
+
+/// 拖动图宽（图像自身像素宽）。
+fn bitmap_width(image: Option<&super::shell_image::ShellImage>) -> i32 { image.map_or(48, |image| image.width.max(1)) }
+/// 拖动图高（图像自身像素高）。
+fn bitmap_height(image: Option<&super::shell_image::ShellImage>) -> i32 { image.map_or(48, |image| image.height.max(1)) }
+
+/// 一次源拖放会话的完整生命周期：闸门 → 原子占位 → 调用方给的启动器 → **一定还原**。
+///
+/// - 闸门要求：单在途、左键仍按住、来源非空；
+/// - 占位用 CAS，避免 check→store 竞态；抢不到直接拒绝；
+/// - 还原走 RAII，启动器提前返回或 panic 都不会把 `SHELL_DRAG_ACTIVE` 留在 true。
+pub(crate) fn run_source_drag_session<T, F>(pressed: bool, sources: usize, launcher: F) -> std::result::Result<T, super::drop_target::DragStartBlocker>
+where
+    F: FnOnce() -> T,
+{
+    if let Err(blocker) = super::drop_target::drag_start_gate(shell_drag_active(), pressed, sources)
+    {
+        return Err(blocker);
+    }
+    if SHELL_DRAG_ACTIVE.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err()
+    {
+        return Err(super::drop_target::DragStartBlocker::InFlight);
+    }
+    /// 会话守卫：离开作用域即清除占位，只有抢到的那一笔才会构造它。
+    struct Restore;
+    impl Drop for Restore
+    {
+        fn drop(&mut self) { SHELL_DRAG_ACTIVE.store(false, Ordering::Release); }
+    }
+    let _restore = Restore;
+    Ok(launcher())
+}
+
 /// 所有原生来源共用系统持有的拖动图像，页面不绘制跟随图像。
 fn initialize_drag_image(data_object: &IDataObject, references: &[String], cached_image: Option<&super::shell_image::ShellImage>)
 {
@@ -1625,12 +1718,23 @@ fn initialize_drag_image(data_object: &IDataObject, references: &[String], cache
             let helper: IDragSourceHelper = unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_ALL)? }; // Windows 拖动图像服务。
             let image = SHDRAGIMAGE { sizeDragImage: size, ptOffset: windows::Win32::Foundation::POINT { x: 24, y: 24 }, hbmpDragImage: bitmap.0, crColorKey: windows::Win32::Foundation::COLORREF(0xffffffff) }; // 使用位图 Alpha 而不是色键。
             unsafe { helper.InitializeFromBitmap(&image, data_object) }
-        })(); // helper 将图像复制到数据对象，不借用源位图。
-        initialized.map_err(|error| format!("初始化系统拖动图像失败：{error}"))
+        })(); // 成功即把位图交给拖动图管理器；失败才由调用方回收。
+        match initialized
+        {
+            Ok(()) =>
+            {
+                // 与两处权威实现一致（Gecko nsDragService、Chromium os_exchange_data_provider_win）：
+                // 只有 InitializeFromBitmap 失败时才 DeleteObject，成功路径句柄已交给拖动图管理器。
+                std::mem::forget(bitmap);
+                Ok(())
+            }
+            Err(error) => Err(format!("初始化系统拖动图像失败：HRESULT={:#010x}，{error}", error.code().0)),
+        }
     })();
     if let Err(error) = drag_image_result
     {
-        crate::log_warn!("拖放：{error}");
+        // 失败要把真实 HRESULT 记全：目标数据对象不支持该格式时，靠这条定位是哪种格式没被接受。
+        crate::log_warn!("拖放：拖动图像未建立：{error}（目标格式 CFSTR_SHELLIMAGELIST / CFSTR_PNG，48×48 位图，Alpha 语义）");
     }
 }
 
@@ -2228,3 +2332,7 @@ unsafe fn icon_data_url(icon: HICON) -> Option<String>
 #[cfg(test)]
 #[path = "shell.test.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "shell_drag_review_tests.rs"]
+mod drag_review_tests;

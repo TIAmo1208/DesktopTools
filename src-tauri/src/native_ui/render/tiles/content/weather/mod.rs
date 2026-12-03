@@ -243,13 +243,16 @@ impl Weather
     fn empty(condition: &str) -> Self { Self { font: 13., source: Source::Qweather, fixed: None, title: None, detail: None, footer: None, failure: None, temperature: temperature_text(None), condition: condition.into(), code: None, today_range: None, hours: Vec::new(), days: Vec::new(), last_mode: std::cell::Cell::new(WeatherMode::Summary), hourly_error: None, daily_error: None } }
     pub(super) fn read(state: &WeatherState, config: &Value, font: u8) -> Self
     {
-        let fixed = (config["weatherModeFixed"].as_bool() == Some(true)).then(|| match config["weatherMode"].as_str() {
+        let mut weather=Self::read_data(state, config); weather.set_display(config,font); weather
+    }
+    fn set_display(&mut self, config:&Value,font:u8) {
+        self.fixed = (config["weatherModeFixed"].as_bool() == Some(true)).then(|| match config["weatherMode"].as_str() {
             Some("hourly") => WeatherMode::Hourly,
             Some("daily") => WeatherMode::Daily,
             Some("full") => WeatherMode::Full,
             _ => WeatherMode::Summary,
         });
-        Self { font: f32::from(font), fixed, ..Self::read_data(state, config) }
+        self.font=f32::from(font);
     }
 
     fn read_data(state: &WeatherState, config: &Value) -> Self
@@ -269,17 +272,15 @@ impl Weather
         {
             return Self::empty("城市暂不可用");
         };
-        let Ok(tz) = city.tz.parse::<chrono_tz::Tz>()
-        else
-        {
-            return Self::empty("城市时区不可用");
-        };
+        let forecast=state.forecast(source,city.clone());
+        Self::project(source,&city,forecast.as_ref().map_err(String::as_str))
+    }
+    /// 首读与事件采纳共用字段、城市时区、归属及错误投影。
+    fn project(source:Source, city:&crate::backend::features::weather::City, forecast:Result<&Value,&str>)->Self {
+        let Ok(tz)=city.tz.parse::<chrono_tz::Tz>() else {return Self::empty("城市时区不可用")};
         let title = format!("{} · {}", city.name, [&city.adm2, &city.adm1, &city.country].into_iter().find(|s| !s.is_empty()).map(String::as_str).unwrap_or(""));
-        let detail = (source == Source::Qweather && !city.fx_link.is_empty()).then(|| city.fx_link.clone());
-        let mut weather = match state.forecast(source, city) {
-            Ok(value) => Self::from_forecast(&value, tz),
-            Err(message) => Self { failure: Some(message), ..Self::empty("暂不可用") },
-        };
+        let detail=(source==Source::Qweather && !city.fx_link.is_empty()).then(||city.fx_link.clone());
+        let mut weather=match forecast {Ok(value)=>Self::from_forecast(value,tz),Err(message)=> Self{failure:Some(message.into()),..Self::empty("暂不可用")}};
         weather.title = Some(title);
         weather.detail = detail;
         weather.source = source; // 图形种类按实际来源解释同一组数字（和风/彩云含义不同）。
@@ -336,24 +337,41 @@ impl Weather
     }
 }
 
-/// 小时预报标题行的翻页按钮（上一条、下一条）：贴内容盒右侧，各 24×24 DIP，间距 4。
-pub(in crate::native_ui::render) fn weather_hourly_buttons(area: Rect) -> (Rect, Rect)
-{
-    let next = Rect::new(area.right() - 24., area.y + 7., 24., 24.);
-    let prev = Rect::new(next.x - 28., next.y, 24., 24.);
-    (prev, next)
-}
-
-/// 小时预报分页：可见格数 = (宽 + 8) / 64 取整、夹在 1–12，且不超过总数；页数向上取整。
-pub(in crate::native_ui::render) fn hourly_paging(width: f32, hours: usize) -> (usize, usize)
+/// 可见小时列等宽，间隔 8 DIP；偏移使用实际像素距离而非页码。
+fn hour_stride(width: f32, hours: usize) -> f32
 {
     let visible = (((width + 8.) / 64.).floor() as usize).clamp(1, 12).min(hours.max(1));
-    let pages = (hours.max(1) + visible - 1) / visible;
-    (visible, pages)
+    (width + 8.) / visible as f32
+}
+fn hour_limit(width:f32,hours:usize)->f32 { (hour_stride(width,hours)*hours as f32-8.-width).max(0.) }
+
+impl weather_layout::Layout {
+    fn bar(&self, hours:usize, offset:f32)->Option<(Rect,Rect)> {
+        let r=self.hourly?; let limit=hour_limit(r.width,hours);
+        if limit<0.01 || r.width<=0. { return None; }
+        // 整条 24 DIP 可抓取，细线画在点击带底部，不占用额外文字行高。
+        let track=Rect::new(r.x,r.bottom()-24.,r.width,24.);
+        let width=(r.width*r.width/(r.width+limit)).max(24.).min(track.width);
+        Some((track,Rect::new(track.x+(track.width-width)*offset.clamp(0.,limit)/limit,track.y,width,track.height)))
+    }
 }
 
 impl Content
 {
+    /// 只收权威预报包；同一份数据投影一次，仅让当前仍绑定到该来源+城市的块失效。
+    pub(in crate::native_ui::render) fn apply_weather_event(&mut self, scene:&WorkspaceSnapshot, font:u8, forecast:&Value)->bool {
+        use crate::backend::features::weather::{City,validate_city_for_source};
+        let (Ok(source),Ok(city))=(serde_json::from_value::<Source>(forecast["source"].clone()),serde_json::from_value::<City>(forecast["city"].clone())) else {return false};
+        if validate_city_for_source(source,&city).is_err(){return false;}
+        let mut projection=None; let mut changed=false;
+        for c in scene.components.iter().filter(|c|c.component_id=="official.weather" && c.state["weatherSource"].as_str()==Some(source.key()) && c.state["weatherCityId"].as_str()==Some(&city.id)) {
+            let mut next=projection.get_or_insert_with(||Weather::project(source,&city,Ok(forecast))).clone();
+            next.set_display(&c.state,font);
+            if let Some(old)=self.weather.get(&c.instance_id){next.last_mode.set(old.last_mode.get());if old==&next {continue;}}
+            self.weather.insert(c.instance_id.clone(),next); self.bump_instance(&c.instance_id); changed=true;
+        }
+        changed
+    }
     /// 城市来自同一已验证绑定，获取预报失败不影响标题与详情。
     pub(in crate::native_ui::render) fn weather_title(&self, instance: &str) -> Option<&str> { self.weather.get(instance)?.title.as_deref() }
     pub(in crate::native_ui::render) fn weather_detail_url(&self, instance: &str) -> Option<&str> { self.weather.get(instance)?.detail.as_deref() }
@@ -378,62 +396,30 @@ impl Content
         self.weather.get(instance).and_then(|w| weather_layout::Layout::new(area, w).hourly).is_some_and(|r| r.contains(point.0, point.1))
     }
 
-    /// 小时翻页按钮命中：点在可用按钮上返回步长（-1/1），禁用态与按钮外返回 None。
-    pub(in crate::native_ui::render) fn weather_hourly_button_at(&self, instance: &str, area: Rect, point: (f32, f32)) -> Option<isize>
-    {
-        let w = self.weather.get(instance)?;
-        let layout = weather_layout::Layout::new(area, w);
-        // 摘要档的紧凑小时条没有翻页按钮，命中也不提供翻页。
-        if layout.compact { return None; }
-        let module = layout.hourly?;
-        let (_, pages) = hourly_paging(module.width, w.hours.len());
-        if pages <= 1
-        {
-            return None;
-        }
-        let page = self.weather_page(instance, module.width);
-        let (prev, next) = weather_hourly_buttons(module);
-        if page + 1 < pages && next.contains(point.0, point.1)
-        {
-            return Some(1);
-        }
-        if page > 0 && prev.contains(point.0, point.1)
-        {
-            return Some(-1);
-        }
-        None
+    /// 命中、拖动与绘制使用同一轨道和滑块。
+    pub(in crate::native_ui::render) fn weather_scrollbar(&self, instance:&str, area:Rect)->Option<(Rect,Rect)> {
+        let w=self.weather.get(instance)?;
+        weather_layout::Layout::new(area,w).bar(w.hours.len(),self.weather_offset(instance))
     }
-
-    /// 某实例当前小时预报页（越界时按页数收束）。
-    pub(in crate::native_ui::render) fn weather_page(&self, instance: &str, width: f32) -> usize
-    {
-        let hours = self.weather.get(instance).map_or(0, |weather| weather.hours.len());
-        let (_, pages) = hourly_paging(width, hours);
-        self.weather_pages.borrow().get(instance).copied().unwrap_or(0).min(pages.saturating_sub(1))
+    fn weather_offset(&self, instance:&str)->f32 { self.weather_offsets.borrow().get(instance).copied().unwrap_or(0.) }
+    fn set_weather_offset(&self, instance:&str,area:Rect, value:impl FnOnce(f32,f32)->f32)->bool {
+        let Some(w)=self.weather.get(instance) else {return false};
+        let Some(r)=weather_layout::Layout::new(area,w).hourly else {return false};
+        let limit=hour_limit(r.width,w.hours.len()); let old=self.weather_offset(instance).clamp(0.,limit);
+        let next=value(old,limit).clamp(0.,limit); if old==next {return false;}
+        self.weather_offsets.borrow_mut().insert(instance.into(),next); self.bump_instance(instance); true
     }
-
-    /// 翻页：`step` 正负决定方向，越界钳位后返回新页。
-    pub(in crate::native_ui::render) fn step_weather_page(&self, instance: &str, area: Rect, step: isize) -> usize
-    {
-        self.bump_instance(instance); // 翻页后该块必须重建。
-        let Some(module) = self.weather.get(instance).and_then(|w| weather_layout::Layout::new(area,w).hourly) else { return 0; };
-        let width = module.width;
-        let hours = self.weather.get(instance).map_or(0, |weather| weather.hours.len());
-        let (_, pages) = hourly_paging(width, hours);
-        let current = self.weather_page(instance, width) as isize;
-        let next = (current + step).clamp(0, pages.saturating_sub(1) as isize) as usize;
-        self.weather_pages.borrow_mut().insert(instance.to_string(), next);
-        next
-    }
+    pub(in crate::native_ui::render) fn set_weather_scroll_fraction(&self,instance:&str,area:Rect,fraction:f32)->bool { self.set_weather_offset(instance,area,|_,limit|fraction*limit) }
+    pub(in crate::native_ui::render) fn scroll_weather(&self,instance:&str,area:Rect,delta:f32)->bool { self.set_weather_offset(instance,area,|old,_|old+delta) }
 
     pub(super) fn draw_weather(&self, list: &mut DrawList, area: Rect, id: &str, color: Color)
     {
         if let Some(w) = self.weather.get(id)
         {
             let layout = weather_layout::Layout::new(area,w);
-            let page = layout.hourly.map_or(0, |r| self.weather_page(id,r.width));
+            let offset = self.weather_offset(id);
             let (hover,press) = self.hover_press(id);
-            layout.paint(list,w,color,page,hover.as_deref(),press.as_deref());
+            layout.paint(list,w,color,offset,hover.as_deref(),press.as_deref());
         }
     }
 }

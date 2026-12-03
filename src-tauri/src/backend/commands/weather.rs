@@ -107,3 +107,76 @@ pub fn create_weather_tile(app: tauri::AppHandle, source: Source, city_id: Strin
     };
     crate::backend::commands::execute_create_weather_tile(&app, Some((source, city_id)), monitor)
 }
+
+/// 提交城市前确认目标仍是天气格、且当前来源仍是登记来源：弹层期间被移除或改源的格子不能被旧弹层改回。
+fn native_weather_target_is_current(snapshot: &crate::contracts::WorkspaceSnapshot, instance_id: &str, source: Source) -> bool
+{
+    snapshot.components.iter().any(|component| component.instance_id == instance_id && component.component_id == "official.weather" && component.state["weatherSource"].as_str() == Some(source.key()))
+}
+
+/// 将弹层结果提交到登记时的天气格，窗口平台不依赖命令层。
+pub(crate) fn commit_native_weather_city(app: &tauri::AppHandle, instance_id: &str, source: Source, city: City)
+{
+    // 先核验再写城市列表：弹层期间格子可能被移除或改成别的来源，旧弹层不得把它改回去。
+    let workspace = app.state::<crate::backend::features::workspace::WorkspaceState>();
+    let Ok(snapshot) = workspace.snapshot()
+    else
+    {
+        return;
+    };
+    if !native_weather_target_is_current(&snapshot, instance_id, source)
+    {
+        crate::log_warn!("弹层：添加城市的目标格子已移除或来源已变，丢弃结果");
+        return;
+    }
+    if let Err(error) = crate::backend::commands::add_weather_city(app, source, &city)
+    {
+        crate::log_warn!("弹层：添加城市失败：{error}");
+        return;
+    }
+    let Some(component) = snapshot.components.iter().find(|component| component.instance_id == instance_id)
+    else
+    {
+        return;
+    };
+    let state_version = component.state_version;
+    let mut state = component.state.clone();
+    let Some(object) = state.as_object_mut()
+    else
+    {
+        return;
+    };
+    object.insert("weatherSource".to_string(), serde_json::json!(source.key()));
+    object.insert("weatherCityId".to_string(), serde_json::json!(city.id));
+    let command = crate::contracts::WorkspaceCommand::UpdateComponentState { instance_id: instance_id.to_owned(), state_version, state };
+    match workspace.apply_on_monitor(None, command)
+    {
+        Ok(next) =>
+        {
+            let _ = crate::backend::commands::workspace::publish_workspace_snapshot(app, &next);
+        }
+        Err(error) => crate::log_warn!("弹层：写回天气城市失败：{}", error.message),
+    }
+}
+
+#[cfg(test)]
+mod native_weather_tests {
+    use super::*;
+    /// 提交前核验：目标必须仍是 official.weather，且当前 weatherSource 等于登记来源。
+    #[test]
+    fn native_weather_target_must_still_be_the_weather_tile_with_the_same_source()
+    {
+        let scene = |component_id: &str, source: &str| -> crate::contracts::WorkspaceSnapshot {
+            serde_json::from_value(serde_json::json!({
+                "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [],
+                "components": [{ "instanceId": "w1", "componentId": component_id, "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 360, "height": 280 }, "stateVersion": 1, "state": { "weatherSource": source } }],
+            })).expect("天气场景应可反序列化")
+        };
+        let source = Source::Qweather;
+        assert!(native_weather_target_is_current(&scene("official.weather", "qweather"), "w1", source), "目标与来源都没变：可写");
+        assert!(!native_weather_target_is_current(&scene("official.weather", "foreca"), "w1", source), "用户改成别的来源：丢弃旧弹层结果");
+        assert!(!native_weather_target_is_current(&scene("official.local-clock", "qweather"), "w1", source), "格子已不是天气格：丢弃");
+        let empty: crate::contracts::WorkspaceSnapshot = serde_json::from_value(serde_json::json!({ "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [], "components": [] })).unwrap();
+        assert!(!native_weather_target_is_current(&empty, "w1", source), "格子已移除：丢弃");
+    }
+}

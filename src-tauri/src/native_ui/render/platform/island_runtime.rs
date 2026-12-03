@@ -43,9 +43,11 @@ enum Signal
     Policy(ForegroundSnapshot),
     Source(SourceEvent),
     CardChanged(&'static str),
-    CardLoaded(&'static str, (String,String), Result<CardBody,String>),
+    CardLoaded(&'static str, (String,String), u64, Result<CardBody,String>),
     SpectrumReady(Arc<Mutex<Option<Vec<u8>>>>),
     MusicChanged(Arc<std::sync::atomic::AtomicBool>),
+    /// 权威天气事件到达：岛侧取自己那份预报并贴到卡上（不读盘）。
+    WeatherReady,
     Drop(usize),
     Screenshot(bool),
     SetState(Result<String, String>, mpsc::SyncSender<Result<(), String>>),
@@ -54,6 +56,15 @@ enum Signal
     Shutdown,
 }
 
+/// 每个读取批捕获开始时代次；权威事件、换绑或配置变化只作废先前的读，不永久封锁同城。
+#[derive(Default)]
+struct WeatherReadEpoch(u64);
+impl WeatherReadEpoch {
+    fn invalidate(&mut self){self.0=self.0.wrapping_add(1);}
+    fn accepts(&self,started:u64,binding:&(String,String),p:&ApplicationPreferences)->bool {
+        self.0==started && p.island_enabled && binding.0==p.island_weather_source && binding.1==p.island_weather_city_id
+    }
+}
 struct RuntimeDropPort
 {
     inner: crate::backend::app::desktop_drop::AppDesktopDrop,
@@ -164,6 +175,57 @@ impl Lifecycle
     }
 }
 
+/// 岛运行期的唤醒发送端：天气事件由后台调度线程产生，需要一个进程级入口把岛叫醒。
+///
+/// 只保存 `Sender`（不是裸句柄），岛退出时撤销；没有岛时 `wake_island` 是空操作。
+static ISLAND_WAKE: std::sync::Mutex<Option<mpsc::Sender<Signal>>> = std::sync::Mutex::new(None);
+
+/// 叫醒岛循环；没有运行中的岛时静默返回。
+pub(crate) fn wake_island()
+{
+    if let Ok(wake) = ISLAND_WAKE.lock()
+        && let Some(sender) = wake.as_ref()
+    {
+        let _ = sender.send(Signal::WeatherReady);
+    }
+}
+
+/// 测试用：装一个假的岛唤醒端，让"岛在运行"这条分支可被断言；返回撤销用的一次性句柄。
+#[cfg(test)]
+pub(crate) fn install_test_island_wake()
+{
+    let (sender, receiver) = mpsc::channel();
+    // 保留接收端：发送端若在测试期间被丢弃，"岛在运行"会误判为假。
+    static KEEP: std::sync::Mutex<Option<std::sync::mpsc::Receiver<Signal>>> = std::sync::Mutex::new(None);
+    if let Ok(mut keep) = KEEP.lock()
+    {
+        *keep = Some(receiver);
+    }
+    if let Ok(mut wake) = ISLAND_WAKE.lock()
+    {
+        *wake = Some(sender);
+    }
+}
+
+/// 测试用：撤销假的岛唤醒端。
+#[cfg(test)]
+pub(crate) fn clear_test_island_wake() { clear_island_wake(); }
+
+/// 岛是否正在运行：天气分发据此决定要不要把 payload 放进岛侧槽位。
+pub(crate) fn island_running() -> bool
+{
+    ISLAND_WAKE.lock().map(|wake| wake.is_some()).unwrap_or(false)
+}
+
+/// 撤销唤醒发送端（岛退出时调用，避免对已关闭的通道发消息）。
+fn clear_island_wake()
+{
+    if let Ok(mut wake) = ISLAND_WAKE.lock()
+    {
+        *wake = None;
+    }
+}
+
 pub struct NativeIslandRuntime
 {
     sender: mpsc::Sender<Signal>,
@@ -224,6 +286,10 @@ pub(crate) fn hide_for_screenshot()
 pub fn spawn_native_island(app: AppHandle) -> Arc<NativeIslandRuntime>
 {
     let (sender, receiver) = mpsc::channel();
+    if let Ok(mut wake) = ISLAND_WAKE.lock()
+    {
+        *wake = Some(sender.clone());
+    }
     let runtime = Arc::new(NativeIslandRuntime { sender: sender.clone(), join: Mutex::new(None) });
     *active().lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&runtime));
     let spectrum = Arc::new(Mutex::new(None));
@@ -243,7 +309,8 @@ pub fn spawn_native_island(app: AppHandle) -> Arc<NativeIslandRuntime>
                         if !music_dirty.swap(true,std::sync::atomic::Ordering::AcqRel) { let _=sender.send(Signal::MusicChanged(music_dirty.clone())); }
                     }
                     SourceEvent::Refresh if name == "collect-items-changed" => { let _=sender.send(Signal::CardChanged("official.collect-box")); }
-                    SourceEvent::Refresh if matches!(name.as_str(),"weather-configuration-changed"|"weather-forecast-changed") => { let _=sender.send(Signal::CardChanged("official.weather")); }
+                    // 预报**数据**事件不再转发：权威 payload 走 `Signal::WeatherReady` 直接贴，避免二次读盘。
+                    SourceEvent::Refresh if name == "weather-configuration-changed" => { let _=sender.send(Signal::CardChanged("official.weather")); }
                     other => { let _ = sender.send(Signal::Source(other)); }
                 }
             }
@@ -320,7 +387,7 @@ pub(super) fn build_config(projection: &IslandProjection, local_messages: &super
         let body = match &card.body
         {
             CardBody::Music => Body::Music(Music::projected(&projection.music)),
-            CardBody::Weather(value) => Body::weather(value, chrono::Utc::now()),
+            CardBody::Weather(value) => Body::weather(&value, chrono::Utc::now()),
             CardBody::Collect { items, collapsed_count } => Body::Collect { items: items.clone(), limit: *collapsed_count },
             CardBody::Messages => Body::Messages(rows.clone()),
             CardBody::Plugin(plugin) => Body::Plugin(if plugin.summary.is_empty() { plugin.name.clone() } else { plugin.summary.clone() }),
@@ -369,9 +436,10 @@ fn open_surface(app: &AppHandle, sender: &mpsc::Sender<Signal>, projection: &Isl
     Ok(Surface { _drop: drop, window })
 }
 
-fn start_collect_drag(app: &AppHandle, name: String)
+fn start_collect_drag(app: &AppHandle, name: String, image:super::draw::ImageRef, grab:(i32,i32))
 {
-    let Ok(prepared) = crate::backend::commands::desktop_item::execute_prepare_collect_drag(app, vec![name])
+    let result=crate::backend::commands::desktop_item::execute_prepare_collect_drag_with_image(app,vec![name],image.arc(),grab);
+    let Ok(prepared) = result
     else
     {
         return;
@@ -406,9 +474,9 @@ fn persist(app: &AppHandle, local_messages: &mut super::island_messages::IslandM
             let _ = island_sources::open_notice(app, local_messages, &key);
             return;
         }
-        RuntimeAction::DragCollect(name) =>
+        RuntimeAction::DragCollect(name,image,grab) =>
         {
-            start_collect_drag(app, name);
+            start_collect_drag(app, name,image,grab);
             return;
         }
         RuntimeAction::Landing { edge, offset } => crate::preferences::PreferencesWriter::apply_island_landing(settings.inner(), &edge, offset).ok().flatten(),
@@ -508,6 +576,8 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
     let mut projection = island_sources::project(&app)?;
     let mut pending_cards = std::collections::BTreeSet::new();
     let mut card_reading = false;
+    /// 已由权威天气事件采纳的绑定：同绑定的在途磁盘读返回后不得覆盖它。
+    let mut weather_epoch = WeatherReadEpoch::default();
     // 不记忆的卡只保留本次运行的选择，不能被频谱或通知刷新回默认态。
     let mut session_folds = std::collections::HashMap::<String, bool>::new();
     let mut recovery = None;
@@ -617,7 +687,12 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
             Ok(Signal::Preferences(p)) =>
             {
                 // 快速连续点击时，队首回包可能早于最后一次同步保存；不要倒退到旧偏好。
+                let changed=|p:&ApplicationPreferences|p.island_weather_source!=projection.preferences.island_weather_source || p.island_weather_city_id!=projection.preferences.island_weather_city_id || p.island_enabled!=projection.preferences.island_enabled || p.island_card_order!=projection.preferences.island_card_order;
+                let notified_change=changed(&p); // 即使已快速切回 A，中间 B 的通知也要作废旧 A 批次。
                 let p = app.state::<crate::preferences::SettingsState>().preferences().unwrap_or(p);
+                if notified_change || changed(&p) {
+                    weather_epoch.invalidate();pending_cards.insert("official.weather");
+                }
                 let previous = std::mem::replace(&mut projection.preferences, p);
                 refresh_card_folds(&mut projection, &previous, &mut session_folds);
                 refresh = true;
@@ -628,17 +703,30 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
                 policy_event = true;
             }
             Ok(Signal::SpectrumReady(_)) => unreachable!("频谱槽已在出队时取走"),
+            Ok(Signal::WeatherReady) => {
+                // 同一份权威预报：只贴到匹配绑定与活动卡，不重读磁盘、不重建整包。
+                for forecast in super::resident::take_island_weather_forecasts() {
+                    let Some(value) = projection.apply_weather_event(&forecast).cloned() else { continue };
+                    weather_epoch.invalidate();
+                    if let Some(s) = surface.as_ref()
+                        && let Err(error) = s.window.replace_card_body("official.weather", Body::weather(&value, chrono::Utc::now()))
+                    {
+                        if device_lost(&error) { recovery = Some(error); } else { crate::log_warn!("浮岛天气卡更新失败：{error}"); }
+                    }
+                }
+            }
             Ok(Signal::MusicChanged(pending)) => {
                 pending.store(false,std::sync::atomic::Ordering::Release);
                 projection.music = island_sources::project_music();
                 refresh = true; // 音乐事件不重读天气、收集目录与缩略图。
             }
-            Ok(Signal::CardChanged(id)) => { if projection.cards.iter().any(|c|c.id==id) { pending_cards.insert(id); } }
-            Ok(Signal::CardLoaded(id,binding,loaded)) => {
+            Ok(Signal::CardChanged(id)) => { if id=="official.weather" {weather_epoch.invalidate();} if projection.cards.iter().any(|c|c.id==id) { pending_cards.insert(id); } }
+            Ok(Signal::CardLoaded(id,binding,started,loaded)) => {
                 card_reading=false;
+                // 不清 pending_cards：在途时到达的配置变化仍须启动下一批读取。
                 let p=&projection.preferences;
                 if id=="official.weather" && (binding.0!=p.island_weather_source || binding.1!=p.island_weather_city_id) {pending_cards.insert(id);}
-                if !pending_cards.contains(id) && let Some(card)=projection.cards.iter_mut().find(|c|c.id==id) {
+                if (id!="official.weather" || weather_epoch.accepts(started,&binding,p)) && !pending_cards.contains(id) && let Some(card)=projection.cards.iter_mut().find(|c|c.id==id) {
                     match loaded {Ok(mut data)=>{
                         let body=match &mut data {
                             CardBody::Weather(value)=>Some(Body::weather(value,chrono::Utc::now())),
@@ -735,6 +823,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
             {
                 Ok(next) =>
                 {
+                    weather_epoch.invalidate(); // 此次完整重投影已包含当前绑定的初读。
                     let previous = std::mem::replace(&mut projection, next).preferences;
                     refresh_card_folds(&mut projection, &previous, &mut session_folds);
                     let ids = projection.cards.iter().filter_map(|c| if matches!(c.body, CardBody::Plugin(_)) { Some(c.id.as_str()) } else { None }).collect::<Vec<_>>();
@@ -756,12 +845,13 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
             {}
         }
         if !card_reading && let Some(id)=pending_cards.pop_first() && projection.cards.iter().any(|c|c.id==id) {
+            let started=weather_epoch.0;
             card_reading=true; let app=app.clone();let p=projection.preferences.clone();let sender=sender.clone();
             std::thread::spawn(move||{
                 let read=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| if id=="official.weather" {
                     Ok(CardBody::Weather(island_sources::project_weather(&app,&p).unwrap_or_else(||serde_json::json!({}))))
                 } else {island_sources::project_collect(&app,p.island_collect_collapsed_count as usize).map(|(items,collapsed_count)| CardBody::Collect{items,collapsed_count})})).unwrap_or_else(|_|Err("卡片读取中断".into()));
-                let _=sender.send(Signal::CardLoaded(id,(p.island_weather_source,p.island_weather_city_id),read));
+                let _=sender.send(Signal::CardLoaded(id,(p.island_weather_source,p.island_weather_city_id),started,read));
             });
         }
         if screenshot
@@ -901,4 +991,20 @@ mod tests
         x.fullscreen = None;
         assert_eq!(l.reconcile(x, false, true), LifecycleAction::ReassertTopmost);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn island_weather_rejects_only_old_reads_even_after_rebinding_to_same_city(){
+    let mut epoch=WeatherReadEpoch::default();
+    let a=("foreca".to_string(),"A".to_string()); let b=("foreca".to_string(),"B".to_string());
+    let mut p=ApplicationPreferences{island_enabled:true,island_weather_source:a.0.clone(),island_weather_city_id:a.1.clone(),..Default::default()};
+    let first=epoch.0;epoch.invalidate();let mut visible="event A"; // 同绑定先收到权威新值。
+    if epoch.accepts(first,&a,&p){visible="stale A";}assert_eq!(visible,"event A");
+    epoch.invalidate();let configured=epoch.0; // 同城配置变化后新发起的读取可以清空旧天气。
+    if epoch.accepts(configured,&a,&p){visible="credentials removed";}assert_eq!(visible,"credentials removed");
+    let old_a=epoch.0;p.island_weather_city_id=b.1.clone();epoch.invalidate();let old_b=epoch.0;
+    assert!(!epoch.accepts(old_a,&a,&p));assert!(epoch.accepts(old_b,&b,&p));
+    p.island_weather_city_id=a.1.clone();epoch.invalidate(); // A→B→A
+    assert!(!epoch.accepts(old_a,&a,&p) && !epoch.accepts(old_b,&b,&p));assert!(epoch.accepts(epoch.0,&a,&p));
 }

@@ -5,6 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 pub(crate) mod cleanup;
 mod drop;
+#[cfg(test)] mod drop_matrix;
 mod items;
 mod references;
 mod transfer;

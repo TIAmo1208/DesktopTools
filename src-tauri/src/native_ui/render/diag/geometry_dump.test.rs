@@ -332,6 +332,23 @@ fn collect_box_collapsed_header_matches_contract()
 
 /// 围栏悬停态：工具列可见（不透明度 1），三枚 24×24 按钮落在契约矩形上；展开态保持透明。
 #[test]
+fn weather_hourly_fixture_has_painted_and_hittable_scrollbar() {
+    let prefs=fixture_preferences("dark");
+    let (list,hits)=draw_fixture_screen("weather","就绪",454,372,&prefs,host_geometry(1.)).unwrap();
+    for key in [keys::WEATHER_HOURLY_TRACK,keys::WEATHER_HOURLY_THUMB] {
+        assert!((0..list.commands().len()).any(|i|list.tag_at(i)==Some(key)),"缺少绘制 {key}");
+        assert!(hits.iter().any(|hit|hit.key==key),"缺少命中 {key}");
+    }
+    // 命中还必须包住实际墨迹；不把 4 DIP 的细线当整块点击带。
+    for hit in hits.iter().filter(|hit|hit.key.starts_with("weather.hourly.")) {
+        let cmd=list.commands().iter().enumerate().find(|(i,_)|list.tag_at(*i)==Some(hit.key.as_str())).unwrap().1;
+        let DrawCommand::FillRoundRect{rect,..}=cmd else {panic!("滚动条必须实际绘制")};
+        assert_eq!((hit.rect.x,hit.rect.width),(rect.x,rect.width));
+        assert!(hit.rect.height>=24. && hit.rect.y<=rect.y && hit.rect.bottom()>=rect.bottom());
+    }
+}
+
+#[test]
 fn fence_hover_fixture_shows_the_three_button_toolbar()
 {
     use crate::native_ui::render::draw::{DrawCommand, Rect};

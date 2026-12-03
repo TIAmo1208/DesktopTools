@@ -5,7 +5,7 @@
 //! 「绑定根目录约束、目录优先排序、不可访问时报错」三件语义与页面路径一致。
 //!
 //! 状态迁移约定：
-//! - 导航（上一级 / 根目录 / 面包屑 / 进入子目录）会重置滚动与选中，并同步重读目录；
+//! - 导航重置滚动与选中；常驻输入只置加载并通知后台，独立诊断可同步读取。
 //! - 「重试」只重读当前目录，不清空当前路径；
 //! - 外部目录变化由内容刷新（60 秒）触发一次重读，不做定时轮询。
 
@@ -29,6 +29,7 @@ mod tests;
 pub(super) struct PortalSessions
 {
     sessions: BTreeMap<String, Session>,
+    on_read: Option<fn()>, // 常驻输入只排队，独立诊断同步读取。
     /// 会话内部代数：导航/滚动/选中/悬停/视图任何变化都自增，块缓存据此判断门户块是否重建。
     generation: u64,
 }
@@ -91,7 +92,7 @@ impl Session
     }
 
     /// 切换当前目录：路径必须仍在绑定根目录内（读取侧还会再校验一次）；导航重置浏览位置。
-    fn navigate(&mut self, path: PathBuf)
+    fn navigate(&mut self, path: PathBuf, notify:Option<fn()>)
     {
         let root = Path::new(&self.root);
         if !path.starts_with(root)
@@ -102,7 +103,11 @@ impl Session
         self.scroll = 0.0;
         self.selected = None;
         self.hover = None;
-        self.reload();
+        self.request_read(notify);
+    }
+
+    fn request_read(&mut self,notify:Option<fn()>) {
+        if let Some(notify)=notify {self.state=PortalState::Loading;self.error=None;self.items.clear();notify();} else {self.reload();}
     }
 
     /// 只读视图：面包屑 + 条目 + 状态与交互。
@@ -111,6 +116,8 @@ impl Session
 
 impl PortalSessions
 {
+    pub(super) fn defer_reads(&mut self,notify:fn())->&mut Self {self.on_read=Some(notify);self}
+
     /// 首次读取：只为启用的门户建会话。
     pub(super) fn read(portals: &[FolderPortalInstance], enabled: bool) -> Self
     {
@@ -214,7 +221,7 @@ impl PortalSessions
             {
                 continue; // 换绑了：用新根重新读。
             }
-            session.navigate(std::path::PathBuf::from(current));
+            session.navigate(std::path::PathBuf::from(current),None);
         }
         sessions
     }
@@ -322,7 +329,7 @@ impl PortalSessions
         if let Some(session) = self.sessions.get_mut(id)
         {
             let root = PathBuf::from(&session.root);
-            session.navigate(root);
+            session.navigate(root,self.on_read);
         }
     }
 
@@ -346,7 +353,7 @@ impl PortalSessions
             return;
         }
         let parent = parent.to_path_buf();
-        session.navigate(parent);
+        session.navigate(parent,self.on_read);
     }
 
     /// 跳转到面包屑某一段。
@@ -354,7 +361,7 @@ impl PortalSessions
     {
         if let Some(session) = self.sessions.get_mut(id)
         {
-            session.navigate(PathBuf::from(path));
+            session.navigate(PathBuf::from(path),self.on_read);
         }
     }
 
@@ -376,7 +383,7 @@ impl PortalSessions
             return;
         }
         let path = Path::new(&session.current).join(&item.name);
-        session.navigate(path);
+        session.navigate(path,self.on_read);
     }
 
     /// 错误态重试：重读当前目录并回到列表顶部。
@@ -387,7 +394,7 @@ impl PortalSessions
             session.scroll = 0.0;
             session.selected = None;
             session.hover = None;
-            session.reload();
+            session.request_read(self.on_read);
         }
     }
 
@@ -483,13 +490,39 @@ fn scoped_portal_refresh_keeps_deep_directory_until_root_changes()
         let scene: crate::contracts::WorkspaceSnapshot = serde_json::from_value(serde_json::json!({ "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [], "components": [], "folderPortals": [portal] })).expect("门户场景");
         let preferences = crate::contracts::settings::ApplicationPreferences { folder_portal_enabled: true, ..Default::default() };
         let mut content = Content::read(&root, &scene, &preferences);
-        content.portals_mut().to_path("p1", &deep.canonicalize().unwrap().to_string_lossy());
-        // 目录内容事件：深目录里新出现一个文件。
-        std::fs::write(deep.join("new.md"), "y").unwrap();
+        // 正式输入不应等待文件系统，未采纳后台结果前只能看见 Loading。
+        content.portals_mut().defer_reads(||{}).to_path("p1", &deep.canonicalize().unwrap().to_string_lossy());
+        assert_eq!(content.portal_view("p1").unwrap().state,PortalState::Loading);
+        // 真 Shell 复制与软件采纳分段计时；只操作本测试独占目录。
+        use crate::backend::platform::windows as shell;
+        let source=root.join("new.md");std::fs::write(&source,b"portal-fixture").unwrap();
+        let started=std::time::Instant::now();
+        shell::initialize_shell_apartment().unwrap();
+        let owner=shell::ShellMenuOwner::create().unwrap();
+        let transfer=shell::transfer_paths_to_directory(&owner,windows::Win32::System::Ole::DROPEFFECT_COPY,deep.to_str(),&[source.to_string_lossy().into_owned()]);
+        drop(owner);shell::uninitialize_shell_apartment();
+        let result=transfer.expect("Shell 复制入当前临时子目录");assert!(!result.aborted);assert_eq!(std::fs::read(deep.join("new.md")).unwrap(),b"portal-fixture");assert!(source.is_file());
+        let shell_us=started.elapsed().as_micros();
         let targets = content.portal_navigation_targets();
-        let mut partial = Content::read_kinds_with_portals(&root, &scene, &preferences, RELOAD_PORTAL, &targets);
+        // 可控地让本次目录工作在途：同一输入线程必须能切视图，无需等磁盘或人工睡眠。
+        let mut partial = std::thread::scope(|scope| {
+            let (entered,waiting)=std::sync::mpsc::sync_channel(0);
+            let (resume,released)=std::sync::mpsc::sync_channel(0);
+            let (dir,workspace,prefs,paths)=(&root,&scene,&preferences,&targets);
+            let worker=scope.spawn(move || { entered.send(()).unwrap();released.recv().unwrap(); Content::read_kinds_with_portals(dir,workspace,prefs,RELOAD_PORTAL,paths) });
+            waiting.recv().unwrap();let old=content.portal_view("p1").unwrap().view;
+            content.portals_mut().toggle_view("p1");assert_ne!(old,content.portal_view("p1").unwrap().view);
+            assert!(content.portal_view("p1").unwrap().items.is_empty());
+            resume.send(()).unwrap();worker.join().unwrap()
+        });
+        let listed_us=started.elapsed().as_micros();
         content.merge_kinds(&mut partial, RELOAD_PORTAL);
+        let adopt_us=started.elapsed().as_micros();
         let view = content.portal_view("p1").expect("门户会话");
+        let index=view.items.iter().position(|item|item.name=="new.md").unwrap();
+        content.portals_mut().select("p1",Some(index));
+        assert_eq!(content.portal_view("p1").unwrap().selected,Some(index));
+        eprintln!("portal_fixture_us shell={shell_us} list={} adopt={} interactive_select={} (software selection, not DWM)",listed_us-shell_us,adopt_us-listed_us,started.elapsed().as_micros()-adopt_us);
         assert!(view.current.ends_with("b"), "仍停在深目录：{}", view.current);
         assert!(view.items.iter().any(|item| item.name == "new.md"), "深目录里的新文件要出现，而不是返回根列表：{:?}", view.items.iter().map(|item| item.name.clone()).collect::<Vec<_>>());
         assert!(!view.items.iter().any(|item| item.name == "a"), "不能被打回根列表");

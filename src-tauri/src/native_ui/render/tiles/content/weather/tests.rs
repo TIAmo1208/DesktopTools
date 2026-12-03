@@ -1,5 +1,18 @@
 use super::*;
 
+/// 一次预报只失效仍绑定这个来源+城市的实例；重复包及切换后的迟到包不覆盖画面。
+#[test]
+fn weather_event_updates_matching_bindings_without_disk() {
+    let tile=|id:&str,city:&str|serde_json::json!({"instanceId":id,"componentId":"official.weather","monitorId":"fixture","bounds":{"left":0,"top":0,"width":400,"height":200},"stateVersion":1,"state":{"weatherSource":"foreca","weatherCityId":city}});
+    let mut scene:WorkspaceSnapshot=serde_json::from_value(serde_json::json!({"schemaVersion":1,"revision":1,"fences":[],"unclassifiedItems":[],"components":[tile("one","A"),tile("two","A"),tile("other","B")]})).unwrap();
+    let value=serde_json::json!({"source":"foreca","city":{"id":"A","name":"城市A","adm1":"","adm2":"","country":"","lat":"0","lon":"0","tz":"UTC","fxLink":""},"current":{"temperature":{"value":17},"condition":{"text":"阴"}}});
+    let mut content=Content::default(); assert!(content.apply_weather_event(&scene,13,&value));
+    for id in ["one","two"] {assert_eq!(content.weather[id].temperature,"17°");assert_eq!(content.instance_epoch(id),1);}
+    assert_eq!(content.instance_epoch("other"),0); assert!(!content.apply_weather_event(&scene,13,&value));
+    for c in &mut scene.components {c.state["weatherCityId"]=serde_json::json!("B");}
+    assert!(!content.apply_weather_event(&scene,13,&value));
+}
+
 /// 没有天气来源时仍使用实例的固定档与应用字号；旧的模式值不锁定自动布局。
 #[test]
 fn weather_reads_display_preferences_without_forecast()
@@ -132,29 +145,6 @@ fn weather_glyph_draws_distinct_kinds_inside_bounds()
 #[test]
 fn hover_and_pressed_states_change_control_feedback()
 {
-    let hours = (0..12).map(|index| WeatherHour { time: format!("{index:02}:00"), code: None, temperature: "20°".into() }).collect::<Vec<_>>();
-    let weather = Weather { font: 13., source: Source::Qweather, last_mode: std::cell::Cell::new(WeatherMode::Summary), fixed: None, title:None,detail:None,footer:None,failure:None,temperature: "23°".into(), condition: "多云".into(), code: None, today_range: None, hours, days: Vec::new(), hourly_error: None, daily_error: None };
-    let content = Content { clock: String::new().into(), weather: HashMap::from([("id".to_string(), weather)]), collect: Vec::new(), collect_meta: Vec::new(), collect_note: None, collect_image_width: 78., ..Default::default() };
-    let r = Rect::new(0., 0., 404., 172.);
-    let button_alphas = |content: &Content| {
-        let mut list = DrawList::new();
-        content.draw(&mut list, "official.weather", "id", r, 28., Color::TRANSPARENT);
-        list.commands().iter().filter_map(|command| match command {
-            DrawCommand::FillRoundRect { radius, color, .. } if (*radius - 4.).abs() < 0.01 => Some(color.to_unit()[3]),
-            _ => None,
-        }).collect::<Vec<_>>()
-    };
-    assert!(button_alphas(&content).is_empty(), "未悬停时按钮没有底色");
-    content.set_hover("id", Some("page-next"));
-    let hover = button_alphas(&content);
-    assert_eq!(hover.len(), 1, "悬停时只有一个按钮有底色");
-    assert!((hover[0] - 0.12).abs() < 0.01, "悬停底色 12%：{}", hover[0]);
-    content.set_pressed("id", Some("page-next"));
-    let press = button_alphas(&content);
-    assert!((press[0] - 0.20).abs() < 0.01, "按下底色 20%：{}", press[0]);
-    content.set_pressed("id", None);
-    content.set_hover("id", None);
-    assert!(button_alphas(&content).is_empty(), "清掉状态后没有底色");
     // 滚动条滑块：默认 45%，悬停 60%，按下 75%。
     let rows = (0..10).map(|index| CollectRow { title: format!("第{index}条"), summary: String::new(), source: CollectSource::Markdown(String::new()), image: None }).collect::<Vec<_>>();
     let bar = Content { clock: String::new().into(), weather: HashMap::new(), collect: rows, collect_meta: Vec::new(), collect_note: None, collect_image_width: 78., ..Default::default() };
@@ -176,30 +166,26 @@ fn hover_and_pressed_states_change_control_feedback()
     let _ = area;
 }
 
-/// 小时分页：可见格数与页数按宽度取整；滚轮翻页后画第二页并显示页码。
+/// 完整、侧排和紧凑档共用连续偏移，右端最后一格完整可见。
 #[test]
-fn hourly_paging_shows_second_page_and_indicator()
+fn hourly_scroll_reaches_the_last_hour_without_paging()
 {
-    assert_eq!(hourly_paging(380., 24), (6, 4), "380 宽可见 6 格、24 小时 4 页");
-    assert_eq!(hourly_paging(100., 5), (1, 5), "窄盒只放 1 格");
-    assert_eq!(hourly_paging(2000., 24), (12, 2), "最多 12 格");
-    assert_eq!(hourly_paging(380., 0), (1, 1), "没有小时时按 1 格 1 页");
-    let content = Content { weather: HashMap::from([("id".into(),geometry_weather("就绪"))]), ..Default::default() };
-    for (outer, visible) in [(Rect::new(0.,0.,404.,172.),4), (Rect::new(0.,0.,454.,372.),6)] {
+    let content = Content { weather: HashMap::from([("id".into(), geometry_weather("就绪"))]), ..Default::default() };
+    for (width,height) in [(454.,372.),(404.,172.),(360.,280.)] {
+        let outer = Rect::new(0.,0.,width,height);
         let area = crate::native_ui::render::workspace_scene::component_area("official.weather",outer,28.);
-        let list_at_page = |step| {
-            content.step_weather_page("id",area,step);
-            let mut list=DrawList::new(); content.draw(&mut list,"official.weather","id",outer,28.,Color::TRANSPARENT); list
-        };
-        let first=list_at_page(-24);
-        let times=|l:&DrawList| l.commands().iter().filter_map(|c| match c { DrawCommand::Caption{text,..} if text.len()==5 && text.contains(':') => Some(text.clone()), _=>None }).collect::<Vec<_>>();
-        assert_eq!(times(&first).len(),visible);
-        let buttons=|l:&DrawList| l.commands().iter().filter_map(|c| match c {DrawCommand::Caption{text,rect,..} if text=="‹" || text=="›"=>Some(*rect),_=>None}).collect::<Vec<_>>();
-        let b=buttons(&first); let hit=|r:Rect| content.weather_hourly_button_at("id",area,(r.x+1.,r.y+1.));
-        assert_eq!((hit(b[0]),hit(b[1])),(None,Some(1)));
-        assert_eq!(times(&list_at_page(1))[0],format!("{visible:02}:00"));
-        assert_eq!(times(&list_at_page(24)).last().unwrap(),"23:00");
-        assert_eq!((hit(b[0]),hit(b[1])),(Some(-1),None));
+        let draw = || { let mut list=DrawList::new(); content.draw(&mut list,"official.weather","id",outer,28.,Color::TRANSPARENT); list };
+        let hour = |list:&DrawList, time:&str| list.commands().iter().find_map(|cmd| match cmd { DrawCommand::Caption { rect,text,.. } if text==time=>Some(*rect), _=>None });
+        content.set_weather_scroll_fraction("id",area,0.);
+        let first=draw(); let start=hour(&first,"00:00").unwrap().x;
+        assert!(hour(&first,"‹").is_none() && hour(&first,"›").is_none());
+        assert!(content.scroll_weather("id",area,3.5));
+        assert!((hour(&draw(),"00:00").unwrap().x-start+3.5).abs()<0.01);
+        content.set_weather_scroll_fraction("id",area,2.);
+        assert!(!content.scroll_weather("id",area,99.));
+        let (track, thumb)=content.weather_scrollbar("id",area).unwrap();
+        assert!((thumb.right()-track.right()).abs()<0.01);
+        assert!((hour(&draw(),"23:00").unwrap().right()-track.right()).abs()<0.01);
     }
 }
 

@@ -90,9 +90,11 @@ pub(super) fn targets(component: &str, b: &Block, content: Option<&Content>, pre
                             if control(r).as_deref() == Some("weather-detail") { add("frame.header.detail".into(), Role::Button, r, tile); }
                         }
                     }
-                    (Some(key @ (keys::WEATHER_HOURLY_PREV | keys::WEATHER_HOURLY_NEXT)), DrawCommand::Caption { rect, .. }) => {
-                        let expected = if key == keys::WEATHER_HOURLY_PREV { "page-prev" } else { "page-next" };
-                        if let Some(r) = intersect(*rect, area).and_then(|r| intersect(r, tile)) && control(r).as_deref() == Some(expected) { add(key.into(), Role::Button, *rect, area); }
+                    (Some(key @ (keys::WEATHER_HOURLY_TRACK | keys::WEATHER_HOURLY_THUMB)), DrawCommand::FillRoundRect { .. }) => {
+                        if let Some((track,thumb)) = data.weather_scrollbar(&b.id,area) {
+                            let (r,role) = if key == keys::WEATHER_HOURLY_TRACK {(track,Role::ScrollTrack)}else{(thumb,Role::ScrollThumb)};
+                            if control(r).as_deref() == Some("weather-scrollbar") {add(key.into(),role,r,area);}
+                        }
                     }
                     _ => (),
                 }

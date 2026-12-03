@@ -20,7 +20,7 @@ pub(super) fn check(list: &DrawList, prefs: &ApplicationPreferences, hits: &[Hit
 {
     let title_color = theme::resolve(prefs).palette.resolve_name("--fence-text").ok_or("主题缺少标题颜色 --fence-text")?;
     let mut frame = None;
-    let mut previous_page = None;
+    let mut weather_bar = [None; 2];
     for (i, cmd) in list.commands().iter().enumerate() {
         let Some(key) = list.tag_at(i) else { continue; };
         if key == keys::FRAME { frame = Some(i); }
@@ -32,14 +32,16 @@ pub(super) fn check(list: &DrawList, prefs: &ApplicationPreferences, hits: &[Hit
                 }
             }
         }
-        // paint_hours 和 weather_hourly_button_at 都以 weather_hourly_buttons 产生的同一矩形为准。
-        if matches!(key, keys::WEATHER_HOURLY_PREV | keys::WEATHER_HOURLY_NEXT) && let DrawCommand::Caption { rect, .. } = cmd {
-            if key == keys::WEATHER_HOURLY_PREV { previous_page = Some(rect.right()); }
-            else if let Some(right) = previous_page {
-                let gap = rect.x - right;
-                if (gap - 4.).abs() > 0.01 { return Err(format!("{key} 与前一按钮间距实测 {gap} DIP，要求 4 DIP")); }
-            }
+        if matches!(key, keys::WEATHER_HOURLY_TRACK | keys::WEATHER_HOURLY_THUMB) && let DrawCommand::FillRoundRect { rect, .. } = cmd {
+            let hit=hits.iter().find(|hit|hit.key==key).ok_or_else(||format!("{key} 有图形无命中"))?;
+            if (rect.x-hit.rect.x).abs()>0.01 || (rect.width-hit.rect.width).abs()>0.01 || rect.y<hit.rect.y || rect.bottom()>hit.rect.bottom() { return Err(format!("{key} 图形与命中区不一致")); }
+            weather_bar[usize::from(key == keys::WEATHER_HOURLY_THUMB)] = Some(*rect);
         }
+    }
+    match weather_bar {
+        [Some(track),Some(thumb)] if thumb.x>=track.x-0.01 && thumb.right()<=track.right()+0.01 => (),
+        [None,None] => (), // 没有溢出的小时条不画滚动控件。
+        _ => return Err("小时条滑块缺失或越出轨道".into()),
     }
     check_targets(hits)
 }

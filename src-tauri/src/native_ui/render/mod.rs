@@ -98,6 +98,7 @@ pub use geometry_dump::workbench_frame;
 pub use spec_diff::run_spec_diff;
 pub use live::run_live;
 pub use resident::{run_resident, spawn_native_desktop};
+pub(crate) use resident::{collect_saved, weather_forecast};
 pub use preview_window::run_preview;
 pub use island_runtime::{NativeIslandRuntime, spawn_native_island};
 pub use content::run_content;

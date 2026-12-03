@@ -51,6 +51,48 @@ impl ShellImage
     }
 }
 
+impl ShellImage
+{
+    /// 按**图像自身像素尺寸**建拖动位图：不缩放、不居中，并把预乘像素转成直通（非预乘）BGRA。
+    ///
+    /// 为什么要转：`IDragSourceHelper::InitializeFromBitmap` 文档明确"总是执行 RGB 乘法"，
+    /// 传预乘图会被再乘一次、alpha 翻倍（不报错），边缘发虚。所以这里交出去的必须是直通像素。
+    pub fn drag_bitmap_sized(&self) -> Result<OwnedBitmap, String>
+    {
+        // 尺寸或像素长度不一致必须**显式拒绝**：否则截短的图像会被静默零填，拖出显示假图。
+        let expected = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|pixels| pixels.checked_mul(4));
+        // 乘积溢出、非正尺寸或长度不符都必须在**创建 DIB 之前**拒绝，不能把截短图像静默零填。
+        if self.width <= 0 || self.height <= 0 || expected != Some(self.bgra.len())
+        {
+            return Err(format!("拖动图像尺寸与像素长度不一致：{}x{} / {} 字节（期望 {:?}）", self.width, self.height, self.bgra.len(), expected));
+        }
+        let (width, height) = (self.width, self.height);
+        let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: width, biHeight: -height, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() }; // 顶向下 BGRA，尺寸即图像尺寸。
+        let mut bits = null_mut();
+        // 句柄所有权交给 guard：成功路径由调用方保活到拖放结束，失败路径立即释放。
+        let bitmap = OwnedBitmap(unsafe { CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0) }.map_err(|error| error.to_string())?);
+        if bits.is_null()
+        {
+            return Err("拖动位图内存不可用".into());
+        }
+        let count = (width as usize) * (height as usize) * 4;
+        let output = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), count) };
+        output.fill(0);
+        let source = &self.bgra[..self.bgra.len().min(count)];
+        for (target, pixel) in output.chunks_exact_mut(4).zip(source.chunks_exact(4))
+        {
+            let alpha = pixel[3];
+            // 预乘 → 直通：alpha 为 0 时颜色归零，避免除零；否则按 alpha 还原。
+            let straight = |value: u8| if alpha == 0 { 0 } else { ((u16::from(value) * 255 + u16::from(alpha) / 2) / u16::from(alpha)).min(255) as u8 };
+            // 只做预乘→直通还原，**通道顺序保持 B,G,R,A**，不得颠倒红蓝。
+            target.copy_from_slice(&[straight(pixel[0]), straight(pixel[1]), straight(pixel[2]), alpha]);
+        }
+        Ok(bitmap)
+    }
+}
+
 /// 在独立 STA 提取文件内容，不请求 Shell 装饰或快捷方式缩略图。
 pub(crate) fn extract_thumbnail(reference: &str, pixels: u32) -> Result<Option<ShellImage>, String>
 {

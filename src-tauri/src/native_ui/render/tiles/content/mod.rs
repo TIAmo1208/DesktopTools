@@ -14,6 +14,8 @@ use serde_json::Value;
 use chrono::Datelike;
 mod collect_box;
 mod header_commands;
+mod debug;
+pub(super) use debug::debug_notifications;
 mod weather;
 pub(crate) use self::weather::weather_glyph;
 mod fixtures;
@@ -21,7 +23,7 @@ mod fixtures;
 mod tests;
 
 pub(super) use collect_box::{CollectMeta, CollectRow, CollectSort, CollectSource, CollectView, collect_bands, collect_scroll_from_pointer};
-pub(super) use weather::{Weather, WeatherDay, WeatherHour, WeatherMode, hourly_paging, weather_hourly_buttons, weather_mode};
+pub(super) use weather::{Weather, WeatherDay, WeatherHour, WeatherMode, weather_mode};
 pub(super) use fixtures::geometry_content;
 use collect_box::collect_row;
 use std::{collections::HashMap, path::Path, time::Duration};
@@ -74,9 +76,10 @@ pub(super) struct Content
     collect_ready: bool,
     /// 收起态标题与摘要：页面按创建时间最新的一条算，摘要为空表示没有第二行。
     collect_peek: Option<(String, String)>,
+    collect_peek_name: Option<String>, // 收起摘要的稳定身份，避免同名标题串改。
     collect_image_width: f32, // 列表图片宽度（偏好 collectImagePreviewWidth，高 = 宽 × 2/3）。
     scrolls: std::cell::RefCell<HashMap<String, f32>>, // 实例 → 收集箱滚动偏移（DIP，不持久化）。
-    weather_pages: std::cell::RefCell<HashMap<String, usize>>, // 实例 → 小时预报页码（不持久化）。
+    weather_offsets: std::cell::RefCell<HashMap<String, f32>>, // 实例 → 小时条水平偏移 DIP（不持久化）。
     hovers: std::cell::RefCell<HashMap<String, String>>, // 实例 → 悬停控件（不持久化）。
     collect_hover_rows: std::cell::RefCell<HashMap<String, usize>>, // 实例 → 悬停的收集项行号（不持久化）。
     presses: std::cell::RefCell<HashMap<String, String>>, // 实例 → 按下控件（不持久化）。
@@ -95,6 +98,17 @@ impl Content
     {
         let action = ["previous", if self.music.playback == "playing" { "pause" } else { "play" }, "next"].get(i).copied()?;
         self.music.button_enabled(i).then(|| format!("music:{action}:{}", self.music_session))
+    }
+
+    /// 仅高亮仍可执行且会话身份相同的已呈现按钮；布局动画中也使用已发布矩形。
+    pub(super) fn draw_music_feedback(&self,list:&mut DrawList,id:&str,buttons:[Rect;3],color:Color) {
+        let (hover,press)=self.hover_press(id);
+        if hover.is_none() && press.is_none(){return;}
+        for (i,rect) in buttons.into_iter().enumerate(){
+            let Some(control)=self.music_control(i) else{continue;};
+            let alpha=if press.as_ref()==Some(&control){0.20}else if hover.as_ref()==Some(&control){0.12}else{continue;};
+            list.push(DrawCommand::FillRoundRect{rect,radius:3.,color:color.with_alpha(alpha)});
+        }
     }
 
     /// 同一实例的绘制和命中都复用本次布局及宽窄、歌词滞回。
@@ -201,6 +215,7 @@ impl Content
             {
                 Ok(items) =>
                 {
+                    content.collect_peek_name = items.iter().max_by_key(|item|item.created_unix_ms).map(|item|item.name.clone());
                     let meta = items.iter().map(|item| CollectMeta { name: item.name.clone(), pinned: item.pinned, kind: item.kind }).collect();
                     (items.iter().map(collect_row).collect(), meta, None, collect_box::latest_peek(&items), true)
                 }
@@ -282,6 +297,7 @@ impl Content
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.epoch("collect").hash(&mut hasher);
         self.instance_epoch(instance).hash(&mut hasher);
+        self.collect_hover(instance).hash(&mut hasher);
         self.collect_image_width.to_bits().hash(&mut hasher);
         self.collect_ready.hash(&mut hasher);
         // 收起态摘要（peek）参与标题/副标题，变了必须重建。
@@ -325,11 +341,14 @@ impl Content
         }
         if kinds & RELOAD_COLLECT != 0
         {
+            // 同一可见行若换成另一文件，不把旧 hover 错画到新记录；下次真实指针命中再高亮。
+            self.collect_hover_rows.get_mut().retain(|_,i|self.collect_meta.get(*i).zip(partial.collect_meta.get(*i)).is_some_and(|(old,new)|old.name==new.name));
             self.collect = std::mem::take(&mut partial.collect);
             self.collect_meta = std::mem::take(&mut partial.collect_meta);
             self.collect_note = partial.collect_note.take();
             self.collect_ready = partial.collect_ready;
             self.collect_peek = partial.collect_peek.take();
+            self.collect_peek_name = partial.collect_peek_name.take();
         }
         if kinds & RELOAD_PORTAL != 0
         {
@@ -397,28 +416,12 @@ impl Content
             }
             "official.collect-box" => self.draw_collect(list, area, id, color),
             "official.weather" => self.draw_weather(list, area, id, color),
-            "official.debug-test" => self.draw_debug(list, area, color),
             _ => {}
         }
         list.push(DrawCommand::PopClip);
     }
 
-    /// 测试格子：只呈现本地快照能证明的事实（旧 `DebugTest` 的宿主诊断在原生层另有入口），
-    /// 每行「标签 + 值」，超出内容盒的行不画。
-    fn draw_debug(&self, list: &mut DrawList, area: Rect, color: Color)
-    {
-        let rows = [("布局修订", self.debug.0.to_string()), ("桌面项目", format!("{} 个", self.debug.1)), ("围栏", format!("{} 个", self.debug.2)), ("组件", format!("{} 个", self.debug.3))];
-        for (index, (label, value)) in rows.into_iter().enumerate()
-        {
-            let top = area.y + index as f32 * 20.;
-            if top + 18. > area.bottom()
-            {
-                break;
-            }
-            list.push(DrawCommand::Caption { rect: Rect::new(area.x, top, 64., 18.), text: label.into(), size: 12., weight: 400, color, align: TextAlign::Start });
-            list.push(DrawCommand::Caption { rect: Rect::new(area.x + 68., top, (area.width - 68.).max(0.), 18.), text: value, size: 12., weight: 400, color, align: TextAlign::Start });
-        }
-    }
+
 }
 
 /// 真实快照仅在这个显式入口内启用时钟和展开收集箱；样例分支完全不读取真实数据。

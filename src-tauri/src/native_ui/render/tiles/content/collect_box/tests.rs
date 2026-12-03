@@ -312,13 +312,27 @@ fn saved_collect_body_reaches_the_drawn_row()
             })
             .collect::<Vec<_>>()
     };
-    let before = Content::read(&root, &scene, &preferences);
+    let mut before = Content::read(&root, &scene, &preferences);
     let before_texts = drawn(&before);
     assert!(before_texts.iter().any(|text| text.contains("第一版正文")), "首次读取应画旧正文：{before_texts:?}");
-    // 编辑窗保存（真实写盘）。
+    // 暂停在「旧读结果尚未合并」的位置：不人为睡眠，不把软件投影冒充桌面帧。
+    let kind=crate::native_ui::render::content::RELOAD_COLLECT;
+    let mut old_read=Content::read_kinds(&root,&scene,&preferences,kind);
+    let started=std::time::Instant::now();
     crate::backend::features::collect::save(&root, &first.name, "第二版正文，保存后应刷新").expect("保存收集项");
-    let after = Content::read(&root, &scene, &preferences);
-    let after_texts = drawn(&after);
+    let saved=started.elapsed().as_micros();
+    assert!(before.apply_collect_saved(&first.name,"第二版正文，保存后应刷新"));
+    assert!(drawn(&before).iter().any(|text|text.contains("第二版正文")));
+    let direct=started.elapsed().as_micros();
+    before.merge_kinds(&mut old_read,kind);
+    assert!(before.apply_collect_saved(&first.name,"第二版正文，保存后应刷新")); // 在途旧结果与保存消息按宿主顺序合并。
+    let worker_start=started.elapsed().as_micros();
+    let mut fresh=Content::read_kinds(&root,&scene,&preferences,kind);
+    let read=started.elapsed().as_micros();
+    before.merge_kinds(&mut fresh,kind);
+    let adopted=started.elapsed().as_micros();
+    let after_texts = drawn(&before);
+    eprintln!("collect_fixture_us save={saved} direct_draw={direct} worker_start={worker_start} read_done={read} adopted={adopted} first_draw_list={} (software, no Tauri event or DWM)",started.elapsed().as_micros());
     assert!(after_texts.iter().any(|text| text.contains("第二版正文")), "保存后重读应画新正文：{after_texts:?}");
     assert!(!after_texts.iter().any(|text| text.contains("第一版正文")), "旧正文不应留在同一行：{after_texts:?}");
     std::fs::remove_dir_all(root).ok();
@@ -340,11 +354,13 @@ fn scoped_reload_preserves_other_content()
     let mut weather_only = Content::read_kinds(&root, &scene, &preferences, RELOAD_WEATHER);
     content.merge_kinds(&mut weather_only, RELOAD_WEATHER);
     assert!(content.collect_name(0).is_some(), "天气刷新不动收集列表");
+    content.set_collect_hover("c1",Some(0));
     // 删除后再只重读收集：收集列表跟着变空，其它块不受影响。
     std::fs::remove_file(crate::backend::features::collect::directory(&root).join(&item.name)).ok();
     let mut collect_only = Content::read_kinds(&root, &scene, &preferences, RELOAD_COLLECT);
     content.merge_kinds(&mut collect_only, RELOAD_COLLECT);
     assert!(content.collect_name(0).is_none(), "收集事件只换收集行");
+    assert_eq!(content.collect_hover("c1"),None,"删除/重排不能留下旧行号的悬停");
     std::fs::remove_dir_all(root).ok();
 }
 
@@ -352,6 +368,12 @@ fn scoped_reload_preserves_other_content()
 #[test]
 fn collect_key_tracks_hover_and_scroll()
 {
+    let content = Content::default();
+    for row in [Some(0), Some(1), None] {
+        let before = content.collect_key("hover");
+        content.set_collect_hover("hover", row);
+        assert_ne!(before, content.collect_key("hover"), "换到 {row:?} 必须重建这一行的所在块");
+    }
     use crate::native_ui::render::content::{Content, RELOAD_COLLECT};
     let root = std::env::temp_dir().join(format!("desktop-collect-key-{}", crate::backend::infrastructure::tools::time::next_timeline_timestamp()));
     std::fs::create_dir_all(&root).unwrap();

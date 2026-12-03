@@ -24,8 +24,7 @@ pub(crate) const SOURCE_EVENTS: &[&str] = &[
     crate::backend::platform::windows::music::details::EVENT,
     crate::backend::platform::windows::audio::SPECTRUM_EVENT,
     crate::backend::platform::windows::audio::DEVICES_EVENT,
-    "weather-configuration-changed",
-    "weather-forecast-changed",
+    "weather-configuration-changed", // 预报数据走可信原生通道，不因网页广播再次读盘。
     "collect-items-changed",
     crate::contracts::ISLAND_PLUGIN_MESSAGE_EVENT,
     crate::contracts::PLUGIN_SETTINGS_CHANGED_EVENT,
@@ -361,6 +360,20 @@ fn finite_ms(value: &Value) -> Option<u64>
     (value.is_finite() && value >= 0.0 && value <= u64::MAX as f64).then_some(value.round() as u64)
 }
 
+impl IslandProjection {
+    /// 接受可信后台直接投递的预报，不重读缓存；换绑、移除或重复提交均不重画。
+    pub(super) fn apply_weather_event(&mut self, forecast:&Value)->Option<&Value> {
+        use crate::backend::features::weather::{City,Source,validate_city_for_source};
+        let source:Source=serde_json::from_value(forecast["source"].clone()).ok()?;
+        let p=&self.preferences;
+        if !p.island_enabled || source.key()!=p.island_weather_source || forecast.pointer("/city/id").and_then(Value::as_str)!=Some(p.island_weather_city_id.as_str()) {return None;}
+        let city:City=serde_json::from_value(forecast["city"].clone()).ok()?;validate_city_for_source(source,&city).ok()?;
+        let card=self.cards.iter_mut().find(|card|card.id=="official.weather")?;
+        let CardBody::Weather(current)=&mut card.body else{return None;};if current==forecast{return None;}
+        current.clone_from(forecast);Some(current)
+    }
+}
+
 pub(super) fn project_weather(app: &AppHandle, preferences: &ApplicationPreferences) -> Option<Value>
 {
     if preferences.island_weather_source.is_empty() || preferences.island_weather_city_id.is_empty()
@@ -449,9 +462,24 @@ mod tests
     use super::*;
 
     #[test]
+    fn island_adopts_matching_weather_once_without_reread() {
+        let prefs=ApplicationPreferences{island_enabled:true,island_weather_source:"foreca".into(),island_weather_city_id:"A".into(),..Default::default()};
+        let mut projection=IslandProjection{preferences:prefs,cards:vec![CardProjection{id:"official.weather".into(),title:"天气".into(),collapsed:false,body:CardBody::Weather(Value::Null)}],music:Default::default(),messages:vec![]};
+        let mut value=serde_json::json!({"source":"foreca","city":{"id":"A","name":"样本","adm1":"","adm2":"","country":"","lat":"0","lon":"0","tz":"UTC","fxLink":""},"current":{"temperature":{"value":8}}});
+        assert_eq!(projection.apply_weather_event(&value),Some(&value));assert!(projection.apply_weather_event(&value).is_none());
+        projection.preferences.island_weather_city_id="B".into();assert!(projection.apply_weather_event(&value).is_none());
+        value["city"]["id"]=serde_json::json!("B");value.as_object_mut().unwrap().remove("current");value["moduleErrors"]=serde_json::json!({"current":"离线"});
+        let accepted=projection.apply_weather_event(&value).unwrap();assert!(accepted.get("current").is_none());assert_eq!(accepted["moduleErrors"]["current"],"离线");
+        projection.cards.clear();assert!(projection.apply_weather_event(&value).is_none());
+    }
+
+    #[test]
     fn source_events_refresh_except_for_bounded_spectrum_frames()
     {
         assert_eq!(source_event("collect-items-changed", "null"), Some(SourceEvent::Refresh));
+        assert!(!SOURCE_EVENTS.contains(&"weather-forecast-changed"));
+        assert_eq!(source_event("weather-forecast-changed", "{}"), None);
+        assert_eq!(source_event("weather-configuration-changed", "null"),Some(SourceEvent::Refresh));
         assert_eq!(source_event(crate::backend::platform::windows::audio::SPECTRUM_EVENT, r#"{"bins":[0,128,255]}"#), Some(SourceEvent::Spectrum(vec![0, 128, 255])));
         assert_eq!(source_event(crate::backend::platform::windows::audio::SPECTRUM_EVENT, r#"{"bins":[256]}"#), None);
         assert!(matches!(source_event(crate::contracts::ISLAND_PLUGIN_MESSAGE_EVENT, r#"{"source":"plugin.demo","key":"1","kind":"done","text":"完成","unixMillis":1}"#), Some(SourceEvent::PluginMessage(message)) if message.text == "完成"));

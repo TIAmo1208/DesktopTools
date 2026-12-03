@@ -55,7 +55,7 @@ fn lost_source_release_exits_ole_without_cancelling_started_drop()
     let source: IDropSource = LostReleaseSource.into(); // 不允许写文件的模拟源。
     let source_thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }; // 本次 OLE 所属线程。
     let drop_started = Arc::new(AtomicBool::new(true)); // 先模拟目标正在执行，检查线程必须等待。
-    let (stop, worker) = watch_source_drag_release(source_thread, Arc::clone(&drop_started)).unwrap(); // 与产品相同的释放检查。
+    let (stop, worker) = watch_source_drag_release(source_thread, Arc::clone(&drop_started), Arc::default()).unwrap(); // 与产品相同的释放检查。
     let begin = std::time::Instant::now(); // 检测不得过早取消，也不能永久不返回。
     let allow_cancel = thread::spawn(move || {
         thread::sleep(std::time::Duration::from_millis(200));
@@ -611,4 +611,98 @@ fn generic_system_icons_exist_for_files_and_folders()
         let image = generic_system_image(directory).unwrap_or_else(|| panic!("{label}图标应可由系统提供"));
         assert!(image.starts_with("data:image/png;base64,"), "{label}图标应是 PNG 数据");
     }
+}
+
+/// 离线核对：真实收集数据对象 + 临时预乘 BGRA 位图 → `IDragSourceHelper::InitializeFromBitmap`。
+///
+/// 不调 `DoDragDrop`、不碰桌面。只**记录**真实 HRESULT、`GetData` 是否可读、写回的尺寸与
+/// 非居中抓取点；不预设"该格式一定被接受"。
+#[test]
+fn drag_image_helper_accepts_temp_bitmap_for_collect_object()
+{
+    use super::*;
+    use windows::Win32::{
+        Foundation::{SIZE, POINT},
+        Graphics::Gdi::{BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CreateDIBSection, DIB_RGB_COLORS, DeleteObject},
+        System::Com::{CoCreateInstance, CLSCTX_ALL},
+        UI::Shell::{CLSID_DragDropHelper, IDragSourceHelper, SHDRAGIMAGE},
+    };
+    initialize_shell_apartment().unwrap();
+    let root = std::env::temp_dir().join(format!("collect-dragimage-{}", crate::backend::infrastructure::tools::time::next_timeline_timestamp()));
+    std::fs::create_dir_all(&root).unwrap();
+    let note = root.join("note.md");
+    std::fs::write(&note, "# 正文").unwrap();
+    let data = collect_data_object(&[note.to_string_lossy().into_owned()], "正文").expect("收集数据对象应可创建");
+
+    // 40×24 预乘 BGRA，抓取点刻意取非居中 (9, 5)。
+    let size = SIZE { cx: 40, cy: 24 };
+    let offset = POINT { x: 9, y: 5 };
+    let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: 40, biHeight: -24, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
+    let mut bits = std::ptr::null_mut();
+    let bitmap = unsafe { CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0) }.expect("DIB 应可创建");
+    assert!(!bits.is_null());
+    let pixels = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), 40 * 24 * 4) };
+    for (index, pixel) in pixels.chunks_exact_mut(4).enumerate() { let v = (index % 200) as u8; pixel.copy_from_slice(&[v, v / 2, 0xFF - v, v]); }
+
+    let helper: IDragSourceHelper = unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_ALL) }.expect("拖动图像服务应可用");
+    let image = SHDRAGIMAGE { sizeDragImage: size, ptOffset: offset, hbmpDragImage: windows::Win32::Graphics::Gdi::HBITMAP(bitmap.0), crColorKey: windows::Win32::Foundation::COLORREF(0xffffffff) };
+    let init = unsafe { helper.InitializeFromBitmap(&image, &data) };
+    match &init { Ok(()) => eprintln!("[dragimage] InitializeFromBitmap HRESULT=S_OK"), Err(error) => eprintln!("[dragimage] InitializeFromBitmap HRESULT={:#010x} {error}", error.code().0) }
+
+    // 实际格式核对：按系统图像列表格式读回，记录能否读到与写回的尺寸/偏移。
+    // 纠错：15 是 CF_HDROP（文件清单），不是拖动图格式。用注册名取真实格式，不假设名字也不看私有布局。
+    let image_list_format = unsafe { windows::Win32::System::DataExchange::RegisterClipboardFormatW(windows::core::w!("Shell ImageList")) };
+    let format = FORMATETC { cfFormat: image_list_format as u16, dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32, ..Default::default() };
+    match unsafe { data.GetData(&format) } {
+        Ok(mut medium) => {
+            let list = unsafe { medium.u.hGlobal };
+            eprintln!("[dragimage] GetData(CFSTR_SHELLIMAGELIST) 可读 hGlobal={:?}", list.0);
+            unsafe { ReleaseStgMedium(&mut medium) };
+        }
+        Err(error) => eprintln!("[dragimage] GetData(CFSTR_SHELLIMAGELIST) 失败 HRESULT={:#010x} {error}", error.code().0),
+    }
+    eprintln!("[dragimage] 请求尺寸={}x{} 抓取点=({},{})", size.cx, size.cy, offset.x, offset.y);
+
+    // 与生产约定一致：初始化成功即把句柄交给拖动图管理器，测试不得再删；失败才回收。
+    if init.is_err()
+    {
+        unsafe { let _ = DeleteObject(bitmap.into()); }
+    }
+    std::fs::remove_file(&note).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    uninitialize_shell_apartment();
+}
+
+/// 生产透传：真实收集数据对象 + 40×24 直通像素 + 非居中抓取点，走 `collect_data_object_image`。
+///
+/// 验证实际 DIB 尺寸、直通像素和带非中心热点的初始化结果；不推断系统显示效果或私有格式。
+#[test]
+fn collect_data_object_image_uses_row_size_and_real_grab_point()
+{
+    use super::*;
+    use windows::Win32::Graphics::Gdi::GetObjectW;
+    initialize_shell_apartment().unwrap();
+    let root = std::env::temp_dir().join(format!("collect-image-{}", crate::backend::infrastructure::tools::time::next_timeline_timestamp()));
+    std::fs::create_dir_all(&root).unwrap();
+    let note = root.join("note.md");
+    std::fs::write(&note, "# 正文").unwrap();
+    // 预乘 BGRA：alpha=128，颜色已是乘过 alpha 的值。
+    let (w, h) = (40i32, 24i32);
+    let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+    for _ in 0..w * h { bgra.extend_from_slice(&[128, 64, 0, 128]); }
+    let image = super::super::shell_image::ShellImage { width: w, height: h, bgra, data_url: String::new() };
+    let bitmap = image.drag_bitmap_sized().expect("位图应可建立");
+    let mut header = windows::Win32::Graphics::Gdi::BITMAP::default();
+    let got = unsafe { GetObjectW(bitmap.0.into(), std::mem::size_of::<windows::Win32::Graphics::Gdi::BITMAP>() as i32, Some((&mut header as *mut windows::Win32::Graphics::Gdi::BITMAP).cast())) };
+    assert!(got > 0, "应能读回位图");
+    assert_eq!((header.bmWidth, header.bmHeight.abs()), (w, h), "尺寸取图像自身像素，不是固定 48×48");
+    assert_eq!(header.bmBitsPixel, 32);
+    assert!(!header.bmBits.is_null());
+    assert_eq!(unsafe { std::slice::from_raw_parts(header.bmBits.cast::<u8>(), 4) }, &[255, 128, 0, 128], "实际 DIB 首像素应为直通 BGRA");
+    drop(bitmap);
+    // 此生产入口将 InitializeFromBitmap 的错误向上传递；成功不要求额外导出 Shell ImageList。
+    drop(collect_data_object_image(&[note.to_string_lossy().into_owned()], "正文", &image, (9, 5)).expect("非居中抓取点的带图收集对象应初始化成功"));
+    std::fs::remove_file(&note).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    uninitialize_shell_apartment();
 }

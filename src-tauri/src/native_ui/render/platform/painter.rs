@@ -9,6 +9,7 @@
 //!   缓存条目数有上界，避免任意字号常驻积累；
 //! - 任何一步失败都必须把本帧已压入的裁剪/图层弹出去，不能给下一帧留脏状态。
 
+#[path="painter_readback.rs"] mod readback;
 use std::collections::HashMap;
 
 use windows::{

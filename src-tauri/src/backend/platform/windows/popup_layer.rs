@@ -225,18 +225,14 @@ struct PopupLayerState
 #[derive(Clone, Debug)]
 struct NativeWeatherCity
 {
+    /// 由发起方绑定业务提交；窗口层只解包同一请求的选中结果。
+    on_city: fn(&AppHandle, &str, crate::backend::features::weather::Source, crate::backend::features::weather::City),
     instance_id: String,
     source: crate::backend::features::weather::Source,
 }
 
 /// 原生请求身份：微秒时间戳，非零；与页面按时间戳生成的编号不共用计数器。
 fn native_request_id() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |elapsed| elapsed.as_micros() as u64).max(1) }
-
-/// 提交城市前确认目标仍是天气格、且当前来源仍是登记来源：弹层期间被移除或改源的格子不能被旧弹层改回。
-fn native_weather_target_is_current(snapshot: &crate::contracts::WorkspaceSnapshot, pending: &NativeWeatherCity) -> bool
-{
-    snapshot.components.iter().any(|component| component.instance_id == pending.instance_id && component.component_id == "official.weather" && component.state["weatherSource"].as_str() == Some(pending.source.key()))
-}
 
 /// 窗口创建与销毁的串行锁：两者会争夺同一个窗口 label，不能交错执行。
 static WINDOW_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
@@ -290,7 +286,7 @@ fn pending(request: PopupLayerRequest) -> Result<PendingRequest, String>
 /// 原生天气格菜单的“添加新城市或地区”：复用同一个 WeatherCity 弹层。
 ///
 /// 实例与来源在这里登记，结果只落到这条登记上；页面回传的载荷不参与绑定，来源按登记值写回。
-pub(crate) fn open_native_weather_city(app: &AppHandle, instance_id: &str, source: crate::backend::features::weather::Source, monitor_id: &str, read_preferences: &crate::preferences::PreferencesReader) -> Result<(), String>
+pub(crate) fn open_native_weather_city(app: &AppHandle, instance_id: &str, source: crate::backend::features::weather::Source, monitor_id: &str, read_preferences: &crate::preferences::PreferencesReader, on_city: fn(&AppHandle, &str, crate::backend::features::weather::Source, crate::backend::features::weather::City)) -> Result<(), String>
 {
     let monitors = super::enumerate_desktop_monitors()?;
     let index = monitors.iter().position(|monitor| monitor.id == monitor_id).ok_or_else(|| "添加城市：找不到目标显示器".to_string())?;
@@ -303,11 +299,11 @@ pub(crate) fn open_native_weather_city(app: &AppHandle, instance_id: &str, sourc
     // 锚点取该屏工作区中心：对话框不使用指针位置（与旧页面同一条规则）。
     let request = PopupLayerRequest { request_id: native_request_id(), kind: PopupLayerKind::WeatherCity, monitor: index, anchor_x: width / 2.0, anchor_y: height / 2.0, payload: serde_json::json!({ "title": "添加新城市或地区", "type": "add", "source": source.key() }) };
     // 绑定随请求保存：打开失败不留下登记，替换与取消会随旧请求一起丢弃。
-    execute_open_with(app, request, read_preferences, Some(NativeWeatherCity { instance_id: instance_id.to_string(), source }))
+    execute_open_with(app, request, read_preferences, Some(NativeWeatherCity { instance_id: instance_id.to_string(), source, on_city }))
 }
 
 /// 原生添加城市结果：写入该来源城市列表，并按登记的实例与来源写回绑定。
-fn commit_native_weather_city(app: &AppHandle, pending: NativeWeatherCity, result: &PopupLayerResult)
+fn dispatch_native_weather_city(app: &AppHandle, pending: NativeWeatherCity, result: &PopupLayerResult)
 {
     if result.dismissed
     {
@@ -325,46 +321,7 @@ fn commit_native_weather_city(app: &AppHandle, pending: NativeWeatherCity, resul
         crate::log_warn!("弹层：添加城市结果不可解析");
         return;
     };
-    // 先核验再写城市列表：弹层期间格子可能被移除或改成别的来源，旧弹层不得把它改回去。
-    let workspace = app.state::<crate::backend::features::workspace::WorkspaceState>();
-    let Ok(snapshot) = workspace.snapshot()
-    else
-    {
-        return;
-    };
-    if !native_weather_target_is_current(&snapshot, &pending)
-    {
-        crate::log_warn!("弹层：添加城市的目标格子已移除或来源已变，丢弃结果");
-        return;
-    }
-    if let Err(error) = crate::backend::commands::add_weather_city(app, pending.source, &city)
-    {
-        crate::log_warn!("弹层：添加城市失败：{error}");
-        return;
-    }
-    let Some(component) = snapshot.components.iter().find(|component| component.instance_id == pending.instance_id)
-    else
-    {
-        return;
-    };
-    let state_version = component.state_version;
-    let mut state = component.state.clone();
-    let Some(object) = state.as_object_mut()
-    else
-    {
-        return;
-    };
-    object.insert("weatherSource".to_string(), serde_json::json!(pending.source.key()));
-    object.insert("weatherCityId".to_string(), serde_json::json!(city.id));
-    let command = crate::contracts::WorkspaceCommand::UpdateComponentState { instance_id: pending.instance_id.clone(), state_version, state };
-    match workspace.apply_on_monitor(None, command)
-    {
-        Ok(next) =>
-        {
-            let _ = crate::backend::commands::workspace::publish_workspace_snapshot(app, &next);
-        }
-        Err(error) => crate::log_warn!("弹层：写回天气城市失败：{}", error.message),
-    }
+    (pending.on_city)(app, &pending.instance_id, pending.source, city);
 }
 
 /// 弹层页面地址；与设置窗同源，才能复用内嵌资源与 `/plugins/` 资产。
@@ -801,7 +758,7 @@ pub(crate) fn execute_finish(app: &AppHandle, result: PopupLayerResult) -> Resul
     // 原生添加城市：登记已在身份校验通过后取出；取消结果不回写，页面回传的实例/来源不参与绑定。
     if let Some(pending) = native_city
     {
-        commit_native_weather_city(app, pending, &result);
+        dispatch_native_weather_city(app, pending, &result);
     }
     if let Err(error) = app.emit(POPUP_RESULT_EVENT, &result)
     {
@@ -1074,7 +1031,7 @@ mod native_weather_tests
     {
         let view = |request_id| PopupLayerView { request_id, kind: PopupLayerKind::WeatherCity, available: PopupLayerSpace { left: 0.0, right: 0.0, top: 0.0, bottom: 0.0 }, payload: serde_json::json!({}) };
         let request = |request_id, native_weather| PendingRequest { view: view(request_id), monitor: 0, anchor_x: 0.0, anchor_y: 0.0, foreground_before: 0, native_weather };
-        let registered = request(7, Some(NativeWeatherCity { instance_id: "w1".into(), source: crate::backend::features::weather::Source::Qweather }));
+        let registered = request(7, Some(NativeWeatherCity { instance_id: "w1".into(), source: crate::backend::features::weather::Source::Qweather, on_city: |_, _, _, _| {} }));
         let replaced = request(8, None);
         assert_eq!(registered.native_weather.as_ref().map(|pending| pending.instance_id.as_str()), Some("w1"));
         assert!(replaced.native_weather.is_none(), "替换后的请求不带旧登记");
@@ -1084,21 +1041,4 @@ mod native_weather_tests
         assert!(taken.is_some() && slot.is_none(), "取消/收束后请求与绑定一起消失");
     }
 
-    /// 提交前核验：目标必须仍是 official.weather，且当前 weatherSource 等于登记来源。
-    #[test]
-    fn native_weather_target_must_still_be_the_weather_tile_with_the_same_source()
-    {
-        let scene = |component_id: &str, source: &str| -> crate::contracts::WorkspaceSnapshot {
-            serde_json::from_value(serde_json::json!({
-                "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [],
-                "components": [{ "instanceId": "w1", "componentId": component_id, "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 360, "height": 280 }, "stateVersion": 1, "state": { "weatherSource": source } }],
-            })).expect("天气场景应可反序列化")
-        };
-        let pending = NativeWeatherCity { instance_id: "w1".into(), source: crate::backend::features::weather::Source::Qweather };
-        assert!(native_weather_target_is_current(&scene("official.weather", "qweather"), &pending), "目标与来源都没变：可写");
-        assert!(!native_weather_target_is_current(&scene("official.weather", "foreca"), &pending), "用户改成别的来源：丢弃旧弹层结果");
-        assert!(!native_weather_target_is_current(&scene("official.local-clock", "qweather"), &pending), "格子已不是天气格：丢弃");
-        let empty: crate::contracts::WorkspaceSnapshot = serde_json::from_value(serde_json::json!({ "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [], "components": [] })).unwrap();
-        assert!(!native_weather_target_is_current(&empty, &pending), "格子已移除：丢弃");
-    }
 }

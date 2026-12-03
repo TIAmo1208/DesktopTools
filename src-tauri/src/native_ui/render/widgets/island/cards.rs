@@ -30,6 +30,8 @@ pub(crate) enum Body
         /// 城市 + 今天的温度区间（旧 `island-weather__detail`）。
         detail: String,
         hours: Vec<IslandWeatherHour>,
+        hour_offset:f32, // 只影响此卡的小时行，单位 DIP。
+        city_id:String, // 刷新时按来源和真实城市标识保留偏移，换绑不继承。
         days: Vec<IslandWeatherDay>,
     },
     Collect
@@ -108,7 +110,7 @@ impl MessageRow
 }
 impl Body
 {
-    /// 天气卡投影：当前、最早 6 个未来小时、最多 7 天（含当天），与 `IslandWeather.tsx`
+    /// 天气卡投影：当前、有效未来小时、最多 7 天（含当天），与 `IslandWeather.tsx`
     /// 和 `islandWeather.css` 的区块一一对应；只读已取到的预报事实，缺失项不补值。
     pub fn weather(value: &serde_json::Value, now: chrono::DateTime<chrono::Utc>) -> Self
     {
@@ -138,10 +140,6 @@ impl Body
                     if t >= now
                     {
                         hours.push(IslandWeatherHour { time: t.with_timezone(&tz).format("%H:%M").to_string(), code: code(h, "/condition/code"), temperature: v });
-                        if hours.len() == 6
-                        {
-                            break;
-                        }
                     }
                 }
             }
@@ -169,7 +167,7 @@ impl Body
         let detail = if today.0.is_empty() { city.clone() } else { format!("{city} · 今天 {}–{}", today.0, today.1) };
         // 来源标识由设置投影给出；未知标识按和风（唯一有 1xx/3xx/4xx 分段的空间），不按数字猜来源。
         let source_kind = serde_json::from_value::<crate::backend::features::weather::Source>(serde_json::json!(source)).unwrap_or_default();
-        Self::Weather { city, source, source_kind, temperature, condition, code: current_code, detail, hours, days }
+        Self::Weather { city, source, source_kind, temperature, condition, code: current_code, detail, hours, days, hour_offset:0., city_id:text("/city/id").into() }
     }
     /// 天气卡概览几何：摘要（左）与小时格（右）；宽度不足时小时块换到下一行。
     /// 绘制与高度共用这一份，画的和量的永远一致。
@@ -177,12 +175,12 @@ impl Body
     {
         let glyph: f32 = if folded { 16. } else { 28. };
         let temp: f32 = if folded { 13. } else { 20. };
-        let summary_h = glyph.max(temp) + 2. + 16.; // 主行 + 详情行。
+        let condition = if folded { 11. } else { 13. };
+        let summary_h = glyph.max(temp + 2. + condition) + 2. + 16.; // 图形跨温度与天况两行；详情单列。
         let side = width >= 78. + 8. + 106.;
         let hours_w = if side { (width - 78. - 8.).max(0.) } else { width };
         let cols = ((hours_w / 34.).floor() as usize).max(1).min(hours.max(1));
-        let rows = if hours == 0 { 0 } else { hours.div_ceil(cols) };
-        let hours_h = if rows == 0 { 0. } else { rows as f32 * 48. + (rows as f32 - 1.) * 4. };
+        let hours_h = if hours == 0 { 0. } else if hours > cols { 58. } else {48.};
         let overview_h = if side { summary_h.max(hours_h) } else { summary_h + if hours == 0 { 0. } else { 8. + hours_h } };
         (side, summary_h, overview_h)
     }
@@ -248,6 +246,32 @@ impl IslandCard
         Self { id: id.into(), title: title.into(), body, height, folded, open_uri: None }
     }
     pub(super) fn body_box(&self, r: Rect) -> Rect { Rect::new(r.x + PAD, r.y + PAD + HEAD + GAP, W, (r.height - 2. * PAD - HEAD - GAP).max(0.)) }
+    /// 摘要与小时条分列，右侧小时网格只占一行，视觉、指针和可滚距离都使用这个盒。
+    fn hour_strip(&self,card:Rect)->Option<(Rect,f32,f32,f32)> {
+        let Body::Weather {hours,hour_offset,..}=&self.body else{return None};if hours.is_empty(){return None;}
+        let b=self.body_box(card);let (side,summary,_)=Body::weather_overview(self.folded,b.width,hours.len());
+        let width=if side{b.width-86.}else{b.width};
+        let cols=((width/34.).floor() as usize).max(1).min(hours.len());let cell=width/cols as f32;
+        let limit=cell*hours.len().saturating_sub(cols) as f32;
+        Some((Rect::new(if side{b.x+86.}else{b.x},if side{b.y}else{b.y+summary+8.},width,if limit>0.{58.}else{48.}),cell,limit,hour_offset.clamp(0.,limit)))
+    }
+    pub(super) fn weather_hour_area(&self,card:Rect)->Option<Rect>{Some(self.hour_strip(card)?.0)}
+    pub(super) fn weather_hour_bar(&self,card:Rect)->Option<(Rect,Rect)> {
+        let (area,_,limit,offset)=self.hour_strip(card)?; if limit<=0.{return None;}
+        let track=Rect::new(area.x,area.bottom()-24.,area.width,24.);let w=(track.width*track.width/(track.width+limit)).clamp(24.,track.width);
+        Some((track,Rect::new(track.x+(track.width-w)*offset/limit,track.y,w,track.height)))
+    }
+    pub(super) fn set_weather_hour_fraction(&mut self,card:Rect,fraction:f32)->bool {
+        let Some((_,_,limit,old))=self.hour_strip(card) else{return false};let next=fraction.clamp(0.,1.)*limit;
+        if next==old{return false;} if let Body::Weather{hour_offset,..}=&mut self.body{*hour_offset=next;} true
+    }
+    pub(super) fn scroll_weather_hour(&mut self,card:Rect,delta:f32)->bool {
+        let Some((_,_,limit,old))=self.hour_strip(card) else{return false};limit>0. && self.set_weather_hour_fraction(card,(old+delta)/limit)
+    }
+    pub(super) fn keep_weather_scroll(&mut self,old:&Self) {
+        if let (Body::Weather{source_kind,city_id,hour_offset,..},Body::Weather{source_kind:prior,city_id:id,hour_offset:offset,..})=(&mut self.body,&old.body)
+            && !id.is_empty() && source_kind==prior && city_id==id {*hour_offset=*offset;}
+    }
     fn toolbar(&self) -> bool { self.id.starts_with("official.") && self.id != "official.empty" || self.id.starts_with("plugin.") || matches!(self.body, Body::Music(_) | Body::Messages(_) | Body::Weather { .. } | Body::Collect { .. }) }
     pub(super) fn open_box(r: Rect) -> Rect { Rect::new(r.right() - PAD - 60., r.y + PAD, 28., 28.) }
     fn fold_box(r: Rect) -> Rect { Rect::new(r.right() - PAD - 28., r.y + PAD, 28., 28.) }
@@ -315,7 +339,7 @@ impl IslandCard
         {
             Body::Music(m) => m.draw(list, b, self.folded, text, border, dpi, draft),
             Body::Plugin(s) => { if !self.folded { label(list, b, s, 13., text); } },
-            Body::Weather { city, source, source_kind, temperature, condition, code, detail, hours, days } =>
+            Body::Weather { city, source, source_kind, temperature, condition, code, detail, hours, days, .. } =>
             {
                 let folded = self.folded;
                 let glyph: f32 = if folded { 16. } else { 28. };
@@ -323,30 +347,28 @@ impl IslandCard
                 let cond_size: f32 = if folded { 11. } else { 13. };
                 let (side, summary_h, overview_h) = Body::weather_overview(folded, b.width, hours.len());
                 // 摘要：图形跨度两行，温度与天况在右（旧 `.island-weather__main` 网格）。
-                let main_h = glyph.max(temp_size);
+                let main_h = summary_h - 2. - 16.;
+                let summary_width = if side && !hours.is_empty() {78.} else {b.width};
                 weather_glyph(list, Rect::new(b.x, b.y + (main_h - glyph) / 2., glyph, glyph), *source_kind, code.as_deref(), text);
                 let text_x = b.x + glyph + 6.;
-                let text_w = (b.width - glyph - 6.).max(0.);
+                let text_w = (summary_width - glyph - 6.).max(0.);
                 label(list, Rect::new(text_x, b.y, text_w, temp_size), temperature, temp_size, text);
                 label(list, Rect::new(text_x, b.y + temp_size + 2., text_w, cond_size), condition, cond_size, muted);
                 // 折叠时详情行显示城市名，展开时显示「城市 · 今天 低–高」（旧 JSX 同一分支）。
                 let detail_line = if folded { city.as_str() } else { detail.as_str() };
-                label(list, Rect::new(b.x, b.y + main_h + 2., b.width, 16.), detail_line, 11., muted);
-                // 小时格：时间 / 图形 / 温度，宽度不足时整块换行（不做横向滚动）。
-                if !hours.is_empty()
-                {
-                    let hour_w = if side { (b.width - 78. - 8.).max(0.) } else { b.width };
-                    let (hx, hy) = if side { (b.x + 78. + 8., b.y) } else { (b.x, b.y + summary_h + 8.) };
-                    let cols = ((hour_w / 34.).floor() as usize).max(1).min(hours.len());
-                    let cell_w = hour_w / cols as f32;
-                    for (i, hour) in hours.iter().enumerate()
-                    {
-                        let (col, row) = (i % cols, i / cols);
-                        let (x, y) = (hx + col as f32 * cell_w, hy + row as f32 * 52.);
-                        label(list, Rect::new(x, y, cell_w, 16.), &hour.time, 11., text.with_alpha(0.82));
-                        weather_glyph(list, Rect::new(x + (cell_w - 16.) / 2., y + 16., 16., 16.), *source_kind, hour.code.as_deref(), text);
-                        label(list, Rect::new(x, y + 32., cell_w, 16.), &hour.temperature, 11., text);
+                label(list, Rect::new(b.x, b.y + main_h + 2., summary_width, 16.), detail_line, 11., muted);
+                if let Some((strip,cell,_,offset))=self.hour_strip(r) {
+                    list.push(DrawCommand::PushClip{rect:strip});
+                    for (i,hour) in hours.iter().enumerate().skip((offset/cell).floor() as usize) {
+                        let x=strip.x+i as f32*cell-offset;if x>=strip.right(){break;}
+                        label(list,Rect::new(x,strip.y,cell,16.),&hour.time,11.,text.with_alpha(0.82));
+                        weather_glyph(list,Rect::new(x+(cell-16.)/2.,strip.y+16.,16.,16.),*source_kind,hour.code.as_deref(),text);
+                        label(list,Rect::new(x,strip.y+32.,cell,16.),&hour.temperature,11.,text);
                     }
+                    if let Some((track,thumb))=self.weather_hour_bar(r) {
+                        for (rect,alpha) in [(track,0.12),(thumb,0.50)] {list.push(DrawCommand::FillRoundRect{rect:Rect::new(rect.x,rect.bottom()-6.,rect.width,4.),radius:2.,color:text.with_alpha(alpha)});}
+                    }
+                    list.push(DrawCommand::PopClip);
                 }
                 // 展开：日预报（日期 / 天况单行省略 / 最高·最低）与来源署名。
                 if !folded
@@ -371,6 +393,8 @@ impl IslandCard
                 for ((item, img), cell) in items.iter().zip(collect_rects(items, if self.folded { *limit } else { 50 }))
                 {
                     let rect = Rect::new(b.x + cell.x, b.y + cell.y, cell.width, cell.height);
+                    // 行裁剪随本帧提交；拖出时按稳定身份取这一版几何，不再用新列表按行号猜。
+                    list.push_tagged(&format!("collect-row:{}",item.name),DrawCommand::PushClip{rect});
                     if !item.available
                     {
                         list.push(DrawCommand::PushOpacity { opacity: 0.48 });
@@ -416,6 +440,7 @@ impl IslandCard
                     {
                         list.push(DrawCommand::PopOpacity);
                     }
+                    list.push(DrawCommand::PopClip);
                 }
             }
             Body::Messages(rows) =>

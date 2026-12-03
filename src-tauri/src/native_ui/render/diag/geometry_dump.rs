@@ -110,10 +110,9 @@ pub(super) mod keys
     pub const WEATHER_HOURLY: &str = "weather.hourly";
     /// 小时预报标题。
     pub const WEATHER_HOURLY_TITLE: &str = "weather.hourly.title";
-    /// 上一组小时。
-    pub const WEATHER_HOURLY_PREV: &str = "weather.hourly.prev";
-    /// 下一组小时。
-    pub const WEATHER_HOURLY_NEXT: &str = "weather.hourly.next";
+    /// 小时条的水平滚动轨道和滑块。
+    pub const WEATHER_HOURLY_TRACK: &str = "weather.hourly.track";
+    pub const WEATHER_HOURLY_THUMB: &str = "weather.hourly.thumb";
     /// 小时格（时间 + 图标 + 温度的并集）。
     pub const WEATHER_HOUR: &str = "weather.hour";
     /// 日预报块。

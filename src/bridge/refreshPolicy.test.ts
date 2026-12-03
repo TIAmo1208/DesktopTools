@@ -5,7 +5,7 @@ import test from "node:test";
 
 /** 运行真实注入脚本，验证暂停不再拉取快照及恢复只发布最新值。 */
 test("桌面暂停保留命令心跳，恢复最新快照且不产生重复轮询", async () => {
-    const source = readFileSync(new URL("../../src-tauri/src/platform/windows/desktop_host.rs", import.meta.url), "utf8"); // 产品注入脚本来源。
+    const source = readFileSync(new URL("../../src-tauri/src/backend/platform/windows/desktop_host.rs", import.meta.url), "utf8"); // 产品注入脚本来源。
     const script = source.split('const NATIVE_BRIDGE_SCRIPT: &str = r#"')[1].split('"#;')[0].replace("__DESKTOP_NATIVE_ORIGIN__", '"http://desktop-tools-host-0.localhost"').replace("__REFRESH_POLICY_FALLBACK__", "false"); // 与产品相同的本地协议，全部 Hook 成功。
     let now = 1; // 虚拟单调时钟。
     let nextId = 0; // 唯一计时器身份。

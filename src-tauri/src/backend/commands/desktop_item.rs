@@ -89,10 +89,16 @@ pub async fn start_desktop_item_drag(app: AppHandle, state: State<'_, DesktopIte
 /// 两个 transport 均在宿主 UI STA 运行 OLE，准备数据通过 COM 引用封送。
 pub(crate) fn execute_start_desktop_item_drag(app: &AppHandle, state: &DesktopItemState, token: u64, pointer_offset: crate::contracts::WorkspacePoint) -> Result<ShellOperationResult, DesktopItemError>
 {
+    start_cancellable_drag(app, state, token, pointer_offset, None, Arc::default())
+}
+
+/// 在等待 Shell 准备与 Tauri 主线程期间仍观察原宿主的取消。取走令牌后，迟到结果不能复活旧拖动。
+pub(crate) fn start_cancellable_drag(app: &AppHandle, state: &DesktopItemState, token: u64, pointer_offset: crate::contracts::WorkspacePoint, source_positions: Option<Vec<crate::contracts::WorkspacePoint>>, lifetime: Arc<crate::backend::platform::shell::DragLifetime>) -> Result<ShellOperationResult, DesktopItemError>
+{
     let prepared = state.take_prepared_drag(token)?; // 准备凭据已消费，Shell STA 不等待 UI 拖放。
     let (reply, response) = std::sync::mpsc::channel(); // transport 工作线程等待原生结果，不阻塞 UI 消息循环。
     app.run_on_main_thread(move || {
-        let result = prepared.data.resolve().map_err(|error| format!("解析源拖放数据失败：{error}")).and_then(|data| crate::backend::platform::windows::start_desktop_item_drag(data, &prepared.references, pointer_offset, prepared.portal_source, prepared.collect_names)); // 仅在当前 UI apartment 使用代理。
+        let result = prepared.data.resolve().map_err(|error| format!("解析源拖放数据失败：{error}")).and_then(|data| crate::backend::platform::windows::start_desktop_item_drag(data, &prepared.references, pointer_offset, prepared.portal_source, prepared.collect_names, source_positions, lifetime)); // 仅在当前 UI apartment 使用代理。
         let _ = reply.send(result);
     })
     .map_err(|error| DesktopItemError::shell_operation_failed(&error))?;
@@ -111,6 +117,19 @@ pub async fn prepare_desktop_item_drag(state: State<'_, DesktopItemState>, item_
 pub async fn prepare_collect_drag(app: AppHandle, names: Vec<String>) -> Result<crate::contracts::ShellDragPreparation, DesktopItemError> { tauri::async_runtime::spawn_blocking(move || execute_prepare_collect_drag(&app, names)).await.map_err(|error| DesktopItemError::shell_operation_failed(&error))? }
 
 /// 从磁盘读取权威收集项并把双表示交给现有 Shell STA。
+/// 收集拖出并带上"最后已提交行"的像素快照与物理抓取点；缺图时不要用本入口。
+pub(crate) fn execute_prepare_collect_drag_with_image(app: &AppHandle, names: Vec<String>, image: std::sync::Arc<crate::backend::platform::windows::shell_image::ShellImage>, grab: (i32, i32)) -> Result<crate::contracts::ShellDragPreparation, DesktopItemError>
+{
+    let preferences = app.state::<crate::preferences::SettingsState>().preferences().map_err(|error| DesktopItemError::shell_operation_failed(&error))?;
+    let config = crate::preferences::resolve_config_directory(&preferences.config_directory).map_err(|error| DesktopItemError::shell_operation_failed(&error))?;
+    let export = crate::backend::features::collect::prepare_export(&config, &names).map_err(|error| DesktopItemError::shell_operation_failed(&error))?;
+    if export.result.skipped > 0 || !export.result.failures.is_empty()
+    {
+        return Err(DesktopItemError::shell_operation_failed(&"收集拖出存在不可导入条目"));
+    }
+    app.state::<DesktopItemState>().prepare_collect_drag_with_image(export.paths, export.text, export.names, image, grab)
+}
+
 pub(crate) fn execute_prepare_collect_drag(app: &AppHandle, names: Vec<String>) -> Result<crate::contracts::ShellDragPreparation, DesktopItemError>
 {
     let preferences = app.state::<crate::preferences::SettingsState>().preferences().map_err(|error| DesktopItemError::shell_operation_failed(&error))?; // 当前共享配置目录。

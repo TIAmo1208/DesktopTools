@@ -225,10 +225,9 @@ pub(super) fn input(rt: &mut IslandRuntime, hwnd: HWND, msg: u32, lp: LPARAM) ->
                     let moved = (x - *sx).hypot(y - *sy) > gestures::SLOP;
                     if moved && !up
                     {
-                        if available(rt, name)
-                        {
-                            rt.actions.push(RuntimeAction::DragCollect(name.clone()));
-                        }
+                        if available(rt,name) && let Some((image,grab))=super::drag_pixels::collect_snapshot(rt,name,(*sx,*sy)) {
+                            rt.actions.push(RuntimeAction::DragCollect(name.clone(),image,grab));
+                        } // 未提交或没有可见行时不启动外拖，不能用图标冒充冻结内容。
                         false
                     }
                     else if up

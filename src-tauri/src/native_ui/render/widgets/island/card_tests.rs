@@ -100,6 +100,46 @@ fn weather_collection_plugin_use_local_facts_only()
     assert_eq!(labels(&plugin), ["示例插件", "只读插件摘要"]);
 }
 
+/// 小时条只保留有效未来样本，不把末尾截成第六个小时；两态都能连续抵达实际末条。
+#[test]
+fn island_weather_scrolls_to_last_valid_supplied_hour() {
+    let six=fixture().into_iter().find(|c|c.id=="official.weather").unwrap();
+    let r=Rect::new(0.,0.,400.,six.height);assert!(six.weather_hour_bar(r).is_none());
+    let now=chrono::DateTime::parse_from_rfc3339("2026-12-03T00:00:00Z").unwrap().with_timezone(&chrono::Utc);
+    let hours:Vec<_>=(-1..17).map(|i|serde_json::json!({"forecastTime":(now+chrono::Duration::hours(i)).to_rfc3339(),"temperature":{"value":i}})).chain(std::iter::once(serde_json::json!({"forecastTime":"invalid"}))).collect();
+    let value=serde_json::json!({"source":"foreca","city":{"name":"样本","tz":"UTC"},"hourly":{"hours":hours}});
+    let mut c=IslandCard::prepared("official.weather","天气",cards::Body::weather(&value,now),true);
+    for _ in 0..2 {
+        let r=Rect::new(0.,0.,400.,c.height);c.set_weather_hour_fraction(r,0.);
+        assert!(labels(&frame(&c)).contains(&"00:00")); assert!(!labels(&frame(&c)).contains(&"16:00"));
+        let left=c.weather_hour_bar(r).unwrap().1.x;assert!(c.scroll_weather_hour(r,2.5));let mid=c.weather_hour_bar(r).unwrap().1.x;assert!(mid>left && mid<left+2.5);
+        assert!(c.set_weather_hour_fraction(r,2.));let (track,thumb)=c.weather_hour_bar(r).unwrap();assert!((thumb.right()-track.right()).abs()<0.01);
+        let list=frame(&c);let last=list.commands().iter().find_map(|cmd|match cmd{DrawCommand::Caption{rect,text,..} if text=="16:00"=>Some(rect),_=>None}).unwrap();assert!((last.right()-track.right()).abs()<0.01);
+        c.apply(cards::Action::Fold);
+    }
+}
+
+/// 长天况和城市使用各自的列、行；与小时格及彼此的文字盒不能相交。
+#[test]
+fn weather_card_text_boxes_do_not_intersect()
+{
+    let mut card = fixture().into_iter().find(|card| card.id == "official.weather").unwrap();
+    let cards::Body::Weather { city, detail, condition, .. } = &mut card.body else { panic!("天气样本") };
+    *city = "很长的城市与行政区域名称".repeat(3);
+    *detail = format!("{city} · 今天 22°–28°");
+    *condition = "雷阵雨转阴伴有短时强降水".repeat(2);
+    for _ in 0..2 {
+        let list = frame(&card);
+        let boxes: Vec<_> = list.commands().iter().filter_map(|c| match c { DrawCommand::Caption{rect,text,..} | DrawCommand::Text{rect,text,..} => Some((rect,text)), _=>None }).collect();
+        for (i,(a,name)) in boxes.iter().enumerate() {
+            for (b,other) in &boxes[i+1..] {
+                assert!(a.right() <= b.x+0.01 || b.right() <= a.x+0.01 || a.bottom() <= b.y+0.01 || b.bottom() <= a.y+0.01, "折叠={} {name} {a:?} 与 {other} {b:?} 相交",card.folded);
+            }
+        }
+        card.apply(cards::Action::Fold);
+    }
+}
+
 /// 浮岛天气卡：折叠显示当前天气 + 6 个小时格 + 城市；展开再出 7 天与来源署名，
 /// 高度与绘制同源（所有文字/图形都落在卡片内）。
 #[test]

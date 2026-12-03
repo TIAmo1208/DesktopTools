@@ -779,6 +779,9 @@ status = 1x1
     assert_eq!(super::parse_tile_size_declaration(" 320 X 180 , 200x120 "), Some((crate::contracts::TileSize { width: 320, height: 180 }, Some(crate::contracts::TileSize { width: 200, height: 120 }))));
     assert!(super::parse_tile_size_declaration("320x180, 200x120, 1x1").is_none());
     assert!(super::parse_tile_size_declaration("320x").is_none());
+    // 手势期查下限走清单：没有清单（未知组件身份）时不给下限，由调用方沿用公共底线。
+    assert_eq!(super::minimum_of(None, &json!({})), None);
+    assert_eq!(super::minimum_of(None, &json!({ "tileType": "status" })), None);
 }
 
 /// Debug 构建仍保留桌面 Debug 测试格子；浮岛不再注入测试卡。

@@ -1,6 +1,39 @@
 use super::super::geometry::{DpiScale, PixelRect};
 use super::*;
 
+/// 围栏外框下限：内容视口 164×110 + 每侧 1 DIP 边框与留白（+4），固定标题再 +28。
+/// 也就是文档里的 168×142 / 悬浮标题 168×114；这一条与组件的下限互不参与对方的 max。
+#[test]
+fn fence_minimum_follows_documented_viewport_floor()
+{
+    let fixed = TileAppearance { title: None, title_mode: TileTitleMode::Fixed, button_mode: crate::contracts::TileButtonMode::Fixed, collapsed: false, auto_expand: false };
+    let hover = TileAppearance { title_mode: TileTitleMode::Hover, ..fixed.clone() };
+    let p = ApplicationPreferences::default();
+    assert_eq!(fence_minimum(Some(&fixed), &p), (168., 142.), "固定标题档");
+    assert_eq!(fence_minimum(Some(&hover), &p), (168., 114.), "悬浮标题不占标题轨道");
+    assert_eq!(fence_minimum(None, &p), (168., 142.), "缺省外观按固定标题");
+}
+
+/// 组件呈现级下限与绘制同源：天气固定「完整」档 430×320 内容 + 24 留白 + 28 标题 = 454×372，
+/// 与内容侧绘制/命中的实际尺寸一致；没有内容下限的组件返回 (0, 0)，由调用方叠公共底线。
+#[test]
+fn component_minimum_matches_drawn_weather_size()
+{
+    let p = ApplicationPreferences::default();
+    let fixed = TileAppearance { title: None, title_mode: TileTitleMode::Fixed, button_mode: crate::contracts::TileButtonMode::Fixed, collapsed: false, auto_expand: false };
+    let instance = |component: &str, state: serde_json::Value| crate::contracts::ComponentInstanceSnapshot { instance_id: "i".into(), component_id: component.into(), monitor_id: "A".into(), projection_monitor_id: None, projection_bounds: None, bounds: WorkspaceRect { left: 0., top: 0., width: 200., height: 120. }, state_version: 1, state };
+    let full = instance("official.weather", serde_json::json!({ "weatherModeFixed": true, "weatherMode": "full" }));
+    assert_eq!(component_minimum(&full, Some(&fixed), &p), (454., 372.), "固定完整档与内容侧 454×372 同源");
+    let hourly = instance("official.weather", serde_json::json!({ "weatherModeFixed": true, "weatherMode": "hourly" }));
+    assert_eq!(component_minimum(&hourly, Some(&fixed), &p), (404., 172.), "固定小时档 380×120");
+    let auto = instance("official.weather", serde_json::json!({}));
+    assert_eq!(component_minimum(&auto, Some(&fixed), &p), (192., 120.), "自动档允许缩回当天摘要");
+    // 抽取前后行为不变：没有内容下限的组件返回 (0, 0)，呈现边界就是持久边界。
+    let clock = instance("official.local-clock", serde_json::json!({}));
+    assert_eq!(component_minimum(&clock, Some(&fixed), &p), (0., 0.));
+    assert_eq!(component_bounds(&clock, Some(&fixed), &p), clock.bounds, "无内容下限时呈现边界等于持久边界");
+}
+
 /// 收集箱折叠标题：没有摘要时单行在 52 DIP 轨道里居中（契约表 6,18.5·330×19）；
 /// 有摘要时「标题 19 + 间距 6 + 摘要 14.4」的两行块仍整体居中，不越出标题轨道。
 #[test]

@@ -82,6 +82,10 @@ impl ComponentRuntimeState
 
     fn catalog(&self) -> std::sync::MutexGuard<'_, ComponentCatalog> { self.catalog.lock().unwrap_or_else(|error| error.into_inner()) }
 
+    /// 实例的清单类型级下限（只读）：清单未声明 `[tiles]` 或所选类型没写最小尺寸时返回 `None`，
+    /// 由调用方沿用公共底线。创建校验与手势期夹缩放必须走同一条解释，所以只读当前清单。
+    pub(crate) fn manifest_minimum_size(&self, component_id: &str, state: &serde_json::Value) -> Option<TileSize> { minimum_of(self.catalog().manifests.get(component_id), state) }
+
     /// 返回成功注册清单对应的默认插件实例。
     pub fn default_instances(&self) -> Vec<ComponentInstanceSnapshot>
     {
@@ -1466,6 +1470,9 @@ pub(crate) fn tile_default_size(tile_types: &[ComponentTileType], state: &serde_
 
 /// 选中类型的有效下限；未声明时返回 None，由调用方沿用公共最小尺寸。
 pub(crate) fn tile_minimum_size(tile_types: &[ComponentTileType], state: &serde_json::Value) -> Option<TileSize> { selected_tile_type(tile_types, state).and_then(|tile_type| tile_type.minimum_size) }
+
+/// 清单 → 选中类型的最小尺寸（创建时校验与手势期夹缩放必须同一个解释）。
+fn minimum_of(manifest: Option<&ComponentManifest>, state: &serde_json::Value) -> Option<TileSize> { manifest.and_then(|manifest| tile_minimum_size(&manifest.tile_types, state)) }
 
 /// 校验官方插件清单身份、入口、能力和持久化版本。
 fn validate_manifest(manifest: &ComponentManifest) -> Result<(), ComponentRuntimeError>

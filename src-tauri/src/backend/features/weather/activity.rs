@@ -16,6 +16,7 @@ struct Consumer
 #[derive(Default)]
 struct Schedule
 {
+    wake_revision:u64, // 锁外读偏好和活动绑定时发生了变化，必须重算才能等待。
     next_id: u64,                       // 独立订阅身份。
     consumers: BTreeMap<u64, Consumer>, // 多屏消费者共享同一来源同一位置的请求。
     deadlines: BTreeMap<String, i64>,   // 毫秒时间，最大值表示等待配置或活动事件。
@@ -61,6 +62,7 @@ pub(crate) fn clear_monitor(monitor: &str)
 fn wake(reset: bool)
 {
     let mut state = SCHEDULE.0.lock().unwrap_or_else(|error| error.into_inner());
+    state.wake_revision=state.wake_revision.wrapping_add(1);
     if reset
     {
         state.deadlines.clear();
@@ -115,6 +117,25 @@ fn active(read_preferences: &crate::preferences::PreferencesReader, app: &AppHan
     bound || SCHEDULE.0.lock().unwrap_or_else(|error| error.into_inner()).consumers.values().any(|value| value.source == source && value.city.id == city && !crate::backend::platform::windows::refresh_policy::is_paused(&value.monitor))
 }
 
+impl Schedule {
+    /// 活动目标按来源+城市去重；无缓存/截止标记的首次目标立即执行。
+    fn next_target(&mut self,targets:&[Consumer],now:i64,visible:impl Fn(&str)->bool)->Option<(i64,String,Consumer)> {
+        let mut planned=BTreeMap::new();
+        for c in targets.iter().chain(self.consumers.values()).filter(|c|visible(&c.monitor)) {planned.entry(plan_key(c.source,&c.city.id)).or_insert_with(||c.clone());}
+        self.deadlines.retain(|key,_|planned.contains_key(key));
+        planned.into_iter().map(|(key,c)|(self.deadlines.get(&key).copied().unwrap_or(now),key,c)).min_by(|a,b|(a.0,&a.1).cmp(&(b.0,&b.1)))
+    }
+}
+
+/// 真实 provider 或离线样本走同一个返回边界：晚到结果丢弃，失败只返回错误，不补天气值。
+fn fetch_active(target:&Consumer, fetch:impl FnOnce()->Result<serde_json::Value,String>, active:impl FnOnce()->bool)->Option<serde_json::Value> {
+    let result=fetch();if !active(){return None;}
+    Some(result.unwrap_or_else(|error|{
+        crate::log_warn!("天气调度：读取失败，来源={}，城市={}，原因={error}",target.source.key(),target.city.id);
+        serde_json::json!({"city":target.city,"moduleErrors":{"current":error,"hourly":error,"daily":error}})
+    }))
+}
+
 /// 启动一个按截止时间等待的天气更新线程。
 pub(crate) fn start(app: AppHandle, read_preferences: crate::preferences::PreferencesReader)
 {
@@ -127,6 +148,7 @@ pub(crate) fn start(app: AppHandle, read_preferences: crate::preferences::Prefer
     std::thread::spawn(move || {
         loop
         {
+            let revision=SCHEDULE.0.lock().unwrap_or_else(|e|e.into_inner()).wake_revision;
             let preferences = read_preferences().ok(); // 本轮权威偏好；读取失败按未启用处理。
             let enabled = preferences.as_ref().is_some_and(weather_active);
             // 原生呈现没有页面挂载/卸载回调：每轮先按权威状态推导活动目标，再进入等待。
@@ -136,19 +158,9 @@ pub(crate) fn start(app: AppHandle, read_preferences: crate::preferences::Prefer
                 _ => Vec::new(),
             };
             let mut schedule = SCHEDULE.0.lock().unwrap_or_else(|error| error.into_inner());
+            if schedule.wake_revision!=revision {continue;} // 锁外读取期间换城，不能睡在旧目标的截止时间上。
             let now = chrono::Utc::now().timestamp_millis(); // 每轮只为最近的活动来源位置设置一次等待。
-            // 同一来源与城市只保留一个计划：显式登记与权威推导同时命中时只请求一次。
-            let mut planned = BTreeMap::new();
-            for value in targets.iter().chain(schedule.consumers.values())
-            {
-                if !enabled || crate::backend::platform::windows::refresh_policy::is_paused(&value.monitor)
-                {
-                    continue;
-                }
-                planned.entry(plan_key(value.source, &value.city.id)).or_insert_with(|| value.clone());
-            }
-            schedule.deadlines.retain(|key, _| planned.contains_key(key)); // 收起、移除或切换位置后不再保留计划。
-            let next = planned.into_iter().map(|(key, value)| (schedule.deadlines.get(&key).copied().unwrap_or(now), key, value)).min_by_key(|(deadline, key, _)| (*deadline, key.clone())); // 同一截止时间按来源与城市固定顺序，避免计划顺序随推导次序漂移。
+            let next=schedule.next_target(&targets,now,|monitor|enabled && !crate::backend::platform::windows::refresh_policy::is_paused(monitor));
             let Some((deadline, key, target)) = next
             else
             {
@@ -163,16 +175,10 @@ pub(crate) fn start(app: AppHandle, read_preferences: crate::preferences::Prefer
             schedule.deadlines.insert(key.clone(), i64::MAX);
             drop(schedule);
             let state = app.state::<WeatherState>();
-            let result = state.refresh(target.source, target.city.clone(), || active(&read_preferences, &app, target.source, &target.city.id)); // 同来源同位置共享请求，暂停后不启动下一个模块。
-            if !active(&read_preferences, &app, target.source, &target.city.id)
-            {
-                SCHEDULE.0.lock().unwrap_or_else(|error| error.into_inner()).deadlines.remove(&key);
-                continue;
-            }
-            let value = result.unwrap_or_else(|error| {
-                crate::log_warn!("天气调度：读取失败，来源={}，城市={}，原因={error}", target.source.key(), target.city.id);
-                serde_json::json!({"city":target.city,"moduleErrors":{"current":error,"hourly":error,"daily":error}})
-            });
+            let is_active=||active(&read_preferences,&app,target.source,&target.city.id);
+            let Some(value)=fetch_active(&target,||state.refresh(target.source,target.city.clone(),is_active),is_active) else {
+                SCHEDULE.0.lock().unwrap_or_else(|error|error.into_inner()).deadlines.remove(&key);continue;
+            };
             let next = state.next_refresh(target.source, &target.city, &value).unwrap_or_else(|_| Some(chrono::Utc::now().timestamp_millis() + 60_000));
             let mut schedule = SCHEDULE.0.lock().unwrap_or_else(|error| error.into_inner());
             // 配置事件清空的计划不能被旧任务覆盖；新一轮会重新读取当前配置。
@@ -187,6 +193,8 @@ pub(crate) fn start(app: AppHandle, read_preferences: crate::preferences::Prefer
             {
                 object.insert("source".to_string(), serde_json::json!(target.source.key())); // 同名城市跨来源各自更新，前端按来源与城市一起过滤。
             }
+            let island_target=read_preferences().ok().is_some_and(|p|p.island_enabled && p.island_card_order.iter().any(|id|id=="official.weather") && p.island_weather_source==target.source.key() && p.island_weather_city_id==target.city.id);
+            crate::native_ui::render::weather_forecast(&payload,island_target); // 同一可信结果传给两个原生呈现位。
             if let Err(error) = app.emit("weather-forecast-changed", payload)
             {
                 crate::log_warn!("天气调度：更新通知失败，原因={error}");
@@ -219,6 +227,27 @@ mod tests
         assert!(weather_active(&preferences));
         preferences.island_enabled = false;
         assert!(weather_active(&preferences), "桌面开关不受岛开关影响");
+    }
+
+    /// 两个呈现位只调一次离线供给；A在途切B不发布A，B失败无预报值，已有截止时间不重复调用。
+    #[test]
+    fn two_surfaces_share_one_fetch_and_reject_a_late_city() {
+        use std::cell::Cell;
+        let targets=|id:&str| ["desktop","island"].map(|m|Consumer{source:Source::Foreca,city:city(id),monitor:m.into()});
+        let mut schedule=Schedule::default();let bindings=Cell::new("A");let calls=Cell::new(0);
+        let dir=std::env::temp_dir().join(format!("weather-empty-plan-{}",crate::backend::infrastructure::tools::time::next_timeline_timestamp()));
+        std::fs::create_dir(&dir).unwrap();let state=WeatherState::for_test(&dir,"weather-empty-plan");
+        assert!(state.read_cached_forecast(&city("A"),None).unwrap().is_none());assert!(state.read_cached_forecast(&city("B"),None).unwrap().is_none());
+        let (at,key,a)=schedule.next_target(&targets("A"),100,|_|true).unwrap();assert_eq!(at,100);
+        schedule.deadlines.insert(key,i64::MAX);
+        let response=fetch_active(&a,||{calls.set(calls.get()+1);bindings.set("B");Ok(serde_json::json!({"current":{"temperature":{"value":11}}}))},||bindings.get()==a.city.id);
+        assert!(response.is_none());assert_eq!(calls.get(),1);
+        let (at,key,b)=schedule.next_target(&targets("B"),101,|_|true).unwrap();assert_eq!(at,101);
+        assert!(!schedule.deadlines.contains_key(&plan_key(Source::Foreca,"A")));
+        let response=fetch_active(&b,||{calls.set(calls.get()+1);Err("fixture:offline".into())},||bindings.get()==b.city.id).unwrap();
+        assert_eq!(calls.get(),2);assert_eq!(response["city"]["id"],"B");assert_eq!(response["moduleErrors"]["current"],"fixture:offline");assert!(response.get("current").is_none() && response.get("hourly").is_none() && response.get("daily").is_none());
+        schedule.deadlines.insert(key,200);assert_eq!(schedule.next_target(&targets("B"),102,|_|true).unwrap().0,200);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// 构造带一个天气格子的最小工作区；两层折叠分别控制围栏与格子自身。

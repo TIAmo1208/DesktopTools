@@ -16,13 +16,27 @@ use windows::core::AgileReference;
 use crate::contracts::{DesktopItem, DesktopItemAvailability, DesktopItemError, DesktopItemSnapshot, ShellOperationKind, ShellOperationResult};
 use crate::backend::platform::windows::{NativeMenuCommand, NativeMenuTarget, ShellChangeEvent, ShellChangeWatcher, ShellCompensationAction, ShellMenuOwner, compensate_desktop_items, delete_desktop_items, enumerate_desktop_items, initialize_shell_apartment, open_desktop_items, paste_desktop_items, paste_folder_portal_items, rename_desktop_item, set_desktop_item_clipboard, set_desktop_item_clipboard_for_paths, show_native_context_menu, start_shell_change_watcher, uninitialize_shell_apartment};
 
+/// 单笔源交接的原子状态：宿主松键只撤回待启动项，显式取消/关闭也会通知已启动的 OLE 源。
+#[derive(Default)]
+pub(crate) struct DragLifetime(std::sync::atomic::AtomicU8);
+impl DragLifetime {
+    const PENDING: u8 = 0;
+    const ACTIVE: u8 = 1;
+    const CANCELLED: u8 = 2;
+    pub(crate) fn begin(&self) -> bool { self.0.compare_exchange(Self::PENDING, Self::ACTIVE, Ordering::AcqRel, Ordering::Acquire).is_ok() }
+    pub(crate) fn release_before_start(&self) { let _ = self.0.compare_exchange(Self::PENDING, Self::CANCELLED, Ordering::AcqRel, Ordering::Acquire); }
+    pub(crate) fn cancel(&self) { self.0.store(Self::CANCELLED, Ordering::Release); }
+    pub(crate) fn cancelled(&self) -> bool { self.0.load(Ordering::Acquire) == Self::CANCELLED }
+}
+
 /// 表示发送到专用 Shell STA 线程的请求。
 enum ShellRequest
 {
     /// 在原指针拖动仍有效时准备完整数据对象，失败向调用方传播。
     PrepareDrag
     {
-        references: Vec<String>, portal_source: bool, collect: Option<(Vec<String>, String)>, image: Option<std::sync::Arc<crate::backend::platform::windows::shell_image::ShellImage>>, reply: SyncSender<Result<Option<ShellDragPreparation>, String>>
+        references: Vec<String>, portal_source: bool, collect: Option<(Vec<String>, String)>, image: Option<std::sync::Arc<crate::backend::platform::windows::shell_image::ShellImage>>, /// 冻结图的物理抓取点：按下点 − 行左上；没有冻结图时为 None。
+        grab: Option<(i32, i32)>, reply: SyncSender<Result<Option<ShellDragPreparation>, String>>
     },
     /// 释放未启动的单次准备，不影响其他窗口更新的准备。
     CancelPreparedDrag(u64),
@@ -230,13 +244,18 @@ impl ShellStaRuntime
                     }; // 已排队请求不等待；空队列才进入请求与消息的联合无限等待。
                     match request
                     {
-                        ShellRequest::PrepareDrag { references, portal_source, collect, image, reply } =>
+                        ShellRequest::PrepareDrag { references, portal_source, collect, image, grab, reply } =>
                         {
                             prepared_drag = None;
                             let collect_names = collect.as_ref().map(|(names, _)| names.clone()); // 固定已经校验的来源条目。
                             let data = if let Some((_, text)) = collect.as_ref()
                             {
-                                crate::backend::platform::windows::collect_data_object(&references, text)
+                                // 有冻结图就走按图路径（尺寸/抓取点来自实际行像素），否则保持原来的文件图标语义。
+                                match (image.as_deref(), grab)
+                                {
+                                    (Some(image), Some(grab)) => crate::backend::platform::windows::collect_data_object_image(&references, text, image, grab),
+                                    _ => crate::backend::platform::windows::collect_data_object(&references, text),
+                                }
                             }
                             else
                             {
@@ -788,7 +807,7 @@ impl DesktopItemState
         let references = self.selection_references(item_ids)?; // 不从选择中丢弃失效项目。
         let (reply, response) = mpsc::sync_channel(0); // 指针会话不等待，前端异步接收准备结果。
         let image = self.images.cached(&references[0]); // 拖动只消费已经显示或提取完成的内容。
-        self.runtime.send(ShellRequest::PrepareDrag { references, portal_source: false, collect: None, image, reply }).map_err(|error| DesktopItemError::shell_operation_failed(&error))?;
+        self.runtime.send(ShellRequest::PrepareDrag { references, portal_source: false, collect: None, image, grab: None, reply }).map_err(|error| DesktopItemError::shell_operation_failed(&error))?;
         response.recv().map_err(|error| DesktopItemError::shell_operation_failed(&error))?.map_err(|error| DesktopItemError::shell_operation_failed(&error))
     }
 
@@ -796,7 +815,7 @@ impl DesktopItemState
     pub(crate) fn prepare_portal_drag(&self, references: Vec<String>) -> Result<ShellDragPreparation, DesktopItemError>
     {
         let (reply, response) = mpsc::sync_channel(0);
-        self.runtime.send(ShellRequest::PrepareDrag { references, portal_source: true, collect: None, image: None, reply }).map_err(|error| DesktopItemError::shell_operation_failed(&error))?;
+        self.runtime.send(ShellRequest::PrepareDrag { references, portal_source: true, collect: None, image: None, grab: None, reply }).map_err(|error| DesktopItemError::shell_operation_failed(&error))?;
         response.recv().map_err(|error| DesktopItemError::shell_operation_failed(&error))?.map_err(|error| DesktopItemError::shell_operation_failed(&error))?.ok_or_else(|| DesktopItemError::shell_operation_failed(&"无法准备门户文件拖放"))
     }
 
@@ -808,7 +827,22 @@ impl DesktopItemState
             return Err(DesktopItemError::shell_operation_failed(&"收集拖出选择无效"));
         }
         let (reply, response) = mpsc::sync_channel(0); // 与桌面来源共用 STA 及一次性凭据。
-        self.runtime.send(ShellRequest::PrepareDrag { references, portal_source: false, collect: Some((names, text)), image: None, reply }).map_err(|error| DesktopItemError::shell_operation_failed(&error))?;
+        self.runtime.send(ShellRequest::PrepareDrag { references, portal_source: false, collect: Some((names, text)), image: None, grab: None, reply }).map_err(|error| DesktopItemError::shell_operation_failed(&error))?;
+        response.recv().map_err(|error| DesktopItemError::shell_operation_failed(&error))?.map_err(|error| DesktopItemError::shell_operation_failed(&error))?.ok_or_else(|| DesktopItemError::shell_operation_failed(&"无法准备收集拖放"))
+    }
+
+    /// 收集拖出并带上"最后已提交行"的像素快照与物理抓取点。
+    ///
+    /// 与 [`prepare_collect_drag`] 同一出口、同一凭据语义；只是把拖动图换成实际行内容。
+    /// 缺图时不要调用本方法，走原入口（文件图标），两者不互相冒充。
+    pub(crate) fn prepare_collect_drag_with_image(&self, references: Vec<String>, text: String, names: Vec<String>, image: std::sync::Arc<crate::backend::platform::windows::shell_image::ShellImage>, grab: (i32, i32)) -> Result<ShellDragPreparation, DesktopItemError>
+    {
+        if names.is_empty() || names.len() > 512 || names.iter().any(|name| name.is_empty())
+        {
+            return Err(DesktopItemError::shell_operation_failed(&"收集拖出选择无效"));
+        }
+        let (reply, response) = mpsc::sync_channel(0);
+        self.runtime.send(ShellRequest::PrepareDrag { references, portal_source: false, collect: Some((names, text)), image: Some(image), grab: Some(grab), reply }).map_err(|error| DesktopItemError::shell_operation_failed(&error))?;
         response.recv().map_err(|error| DesktopItemError::shell_operation_failed(&error))?.map_err(|error| DesktopItemError::shell_operation_failed(&error))?.ok_or_else(|| DesktopItemError::shell_operation_failed(&"无法准备收集拖放"))
     }
 
@@ -1259,3 +1293,6 @@ fn publish_observation(snapshot: &mut DesktopItemSnapshot, observation: Result<V
 #[cfg(test)]
 #[path = "mod.test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod prepare_drag_review_tests;

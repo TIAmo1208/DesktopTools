@@ -138,6 +138,7 @@ static SOURCE_DRAG: std::sync::Mutex<Option<std::sync::Arc<SourceDragSession>>> 
 /// 保持完整 Shell 数据对象身份及内部布局完成事实。
 pub(crate) struct SourceDragSession
 {
+    pub source_positions: Option<Vec<crate::contracts::WorkspacePoint>>, // 原生按下时的整组源框原点，顺序与 item_ids 相同。
     pub pointer_offset: crate::contracts::WorkspacePoint, // 指针相对锚点表面的 DIP 偏移，跨屏保持。
     data: windows::core::AgileReference<IDataObject>,     // 在目标 apartment 重新解析真实 COM 身份。
     pub item_ids: Vec<String>,                            // 源端已经校验的完整选择，顺序以锚点开头。
@@ -152,7 +153,7 @@ pub(crate) struct SourceDragGuard(std::sync::Arc<SourceDragSession>);
 impl SourceDragGuard
 {
     /// 开始唯一源会话；登记失败时不能启动无法识别的内部回落。
-    pub(crate) fn register(data: &IDataObject, item_ids: &[String], pointer_offset: crate::contracts::WorkspacePoint, portal_source: bool, collect_names: Option<Vec<String>>) -> windows::core::Result<Self>
+    pub(crate) fn register(data: &IDataObject, item_ids: &[String], pointer_offset: crate::contracts::WorkspacePoint, portal_source: bool, collect_names: Option<Vec<String>>, source_positions: Option<Vec<crate::contracts::WorkspacePoint>>) -> windows::core::Result<Self>
     {
         if !pointer_offset.left.is_finite() || !pointer_offset.top.is_finite() || pointer_offset.left < 0.0 || pointer_offset.top < 0.0
         {
@@ -162,13 +163,16 @@ impl SourceDragGuard
         {
             return Err(E_INVALIDARG.into());
         }
+        if source_positions.as_ref().is_some_and(|points| points.len() != item_ids.len() || points.iter().any(|p| !p.left.is_finite() || !p.top.is_finite())) {
+            return Err(E_INVALIDARG.into());
+        }
         let data = windows::core::AgileReference::new(data)?; // 合法跨 apartment 封送。
         let mut current = SOURCE_DRAG.lock().map_err(|_| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))?; // 只保护登记，不持锁调用 COM。
         if current.is_some()
         {
             return Err(windows::Win32::Foundation::E_UNEXPECTED.into());
         }
-        let session = std::sync::Arc::new(SourceDragSession { data, pointer_offset, item_ids: item_ids.to_vec(), portal_source, collect_names, layout_committed: std::sync::atomic::AtomicBool::new(false) }); // 完整数据对象在本次 OLE 会话内有效。
+        let session = std::sync::Arc::new(SourceDragSession { data, pointer_offset, source_positions, item_ids: item_ids.to_vec(), portal_source, collect_names, layout_committed: std::sync::atomic::AtomicBool::new(false) }); // 完整数据对象在本次 OLE 会话内有效。
         *current = Some(session.clone());
         Ok(Self(session))
     }
@@ -248,6 +252,38 @@ pub enum DropPhase<'a>
 
 /// 仅在注册窗口所属 OLE 线程调用的投放处理函数。
 pub type DropHandler = Rc<dyn for<'a> Fn(DropPhase<'a>) -> windows::core::Result<DROPEFFECT>>;
+
+/// 一次系统拖放不能启动的原因；`None` 表示可以启动。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DragStartBlocker
+{
+    /// 已有在途的源端拖放：不并发、也不补做一次投放。
+    InFlight,
+    /// 启动瞬间左键已松开：异步交接期间用户已经放掉，只能取消。
+    ButtonReleased,
+    /// 没有可传输的来源。
+    NoSources,
+}
+
+/// 是否允许启动一次系统拖放：**单在途** + 鼠标仍按住 + 来源非空。
+///
+/// 抽成纯函数是为了能离线断言这三个前置条件（真实 `DoDragDrop` 需要系统鼠标，不在本机测试范围）。
+pub(crate) fn drag_start_gate(active: bool, left_button_down: bool, sources: usize) -> Result<(), DragStartBlocker>
+{
+    if active
+    {
+        return Err(DragStartBlocker::InFlight);
+    }
+    if !left_button_down
+    {
+        return Err(DragStartBlocker::ButtonReleased);
+    }
+    if sources == 0
+    {
+        return Err(DragStartBlocker::NoSources);
+    }
+    Ok(())
+}
 
 /// 显式修饰键不能静默降级；内部布局的 Alt 不参与文件链接协商。
 pub(crate) fn negotiated_effect(allowed: DROPEFFECT, keys: MODIFIERKEYS_FLAGS, preferred: DROPEFFECT, internal: bool) -> DROPEFFECT

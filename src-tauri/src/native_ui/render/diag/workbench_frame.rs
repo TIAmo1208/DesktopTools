@@ -91,7 +91,7 @@ pub fn workbench_frame(component: &str, state: &str, width: u32, height: u32, th
             {
                 ruler(&mut overlay, header.x, title.x, header.bottom() - 2.);
             }
-            for (left, right) in [(keys::WEATHER_HOURLY_PREV, keys::WEATHER_HOURLY_NEXT), (keys::PORTAL_ITEM_ICON, keys::PORTAL_ITEM_NAME), (keys::MUSIC_ARTWORK, keys::MUSIC_METADATA)]
+            for (left, right) in [(keys::PORTAL_ITEM_ICON, keys::PORTAL_ITEM_NAME), (keys::MUSIC_ARTWORK, keys::MUSIC_METADATA)]
             {
                 if let (Some(a), Some(b)) = (first(left), first(right))
                     && a.y < b.bottom()

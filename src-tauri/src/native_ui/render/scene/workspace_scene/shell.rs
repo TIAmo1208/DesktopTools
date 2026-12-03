@@ -14,36 +14,71 @@ pub(super) fn local_rect(bounds: WorkspaceRect, geometry: HostGeometry, collapse
 /// 格子内容盒：外壳内边距 10、标题轨道下 6、底部 6（绘制与插件帧装配共用）。
 pub(in crate::native_ui::render) fn content_area(r: Rect, header: f32) -> Rect { Rect::new(r.x + 10., r.y + header + 6., (r.width - 20.).max(0.), (r.height - header - 12.).max(0.)) }
 
-/// 音乐组件像旧 MusicTile 一样在呈现层钳住最小尺寸，不覆盖持久布局。
-pub(super) fn component_bounds(c: &crate::contracts::ComponentInstanceSnapshot, a: Option<&TileAppearance>, p: &ApplicationPreferences) -> WorkspaceRect
+/// 组件实例的**呈现级**下限（不含清单类型级下限与公共底线）：音乐按布局档取内容高度，天气按固定档取窗口尺寸。
+/// 呈现层抬边界与手势夹缩放必须同源，所以只在这里算一次。
+/// 没有内容下限的组件返回 `(0, 0)`，调用方再做 `max`，避免把公共底线偷偷塞进呈现规则。
+pub(in crate::native_ui::render) fn component_minimum(c: &crate::contracts::ComponentInstanceSnapshot, a: Option<&TileAppearance>, p: &ApplicationPreferences) -> (f64, f64)
 {
-    let mut bounds = c.projection_monitor_id.as_ref().and(c.projection_bounds).unwrap_or(c.bounds);
+    let bounds = c.projection_monitor_id.as_ref().and(c.projection_bounds).unwrap_or(c.bounds);
     if c.component_id == "official.music-control"
     {
-        bounds.width = bounds.width.max(192.);
+        let width = bounds.width.max(192.);
         let fixed = !a.is_some_and(|a| a.title_mode == TileTitleMode::Hover);
         let font = p.font_size as f32;
-        let mode = crate::native_ui::render::music_tile::music_kind(bounds.width as f32 - 24., font, None);
+        let mode = crate::native_ui::render::music_tile::music_kind(width as f32 - 24., font, None);
         let minimum = crate::native_ui::render::music_tile::music_minimum_content_height(font, p.music_spectrum_enabled, mode == crate::native_ui::render::music_tile::MusicLayoutKind::Compact);
-        bounds.height = bounds.height.max(f64::from(minimum + 24. + if fixed { HEADER } else { 0. }));
+        return (192., f64::from(minimum + 24. + if fixed { HEADER } else { 0. }));
     }
     if c.component_id == "official.weather"
     {
         // 固定档不能缩到该档以下；自动档仍允许缩回当天摘要。
         let mode = (c.state["weatherModeFixed"].as_bool() == Some(true)).then(|| c.state["weatherMode"].as_str()).flatten();
-        let (width, height) = match mode
-        {
-            Some("full") => (430., 320.),
-            Some("daily") => (200., 300.),
-            Some("hourly") => (380., 120.),
-            _ => (168., 68.),
-        };
+        let (width, height) = weather_mode_size(mode);
         let scale = f64::from(p.font_size) / 13.;
         let header = if a.is_some_and(|a| a.title_mode == TileTitleMode::Hover) { 0. } else { f64::from(HEADER) };
-        bounds.width = bounds.width.max((width * scale + 24.).ceil());
-        bounds.height = bounds.height.max((height * scale + 24. + header).ceil());
+        return ((width * scale + 24.).ceil(), (height * scale + 24. + header).ceil());
     }
+    (0., 0.)
+}
+
+/// 天气各档的内容尺寸（DIP，`13px` 基准）：固定档的下限与「切档先长到该档」共用同一张表。
+pub(in crate::native_ui::render) fn weather_mode_size(mode: Option<&str>) -> (f64, f64)
+{
+    match mode
+    {
+        Some("full") => (430., 320.),
+        Some("daily") => (200., 300.),
+        Some("hourly") => (380., 120.),
+        _ => (168., 68.),
+    }
+}
+
+/// 音乐组件像旧 MusicTile 一样在呈现层钳住最小尺寸，不覆盖持久布局。
+pub(super) fn component_bounds(c: &crate::contracts::ComponentInstanceSnapshot, a: Option<&TileAppearance>, p: &ApplicationPreferences) -> WorkspaceRect
+{
+    component_bounds_live(c, a, p, None)
+}
+
+/// 同上，但允许手势期用**临时边界**排版：按住拖边时内容按新尺寸重排，而不是只移动描边。
+/// 临时边界只影响这一帧的排版，不写回持久布局（持久化仍由释放时的提交负责）。
+pub(in crate::native_ui::render) fn component_bounds_live(c: &crate::contracts::ComponentInstanceSnapshot, a: Option<&TileAppearance>, p: &ApplicationPreferences, live: Option<WorkspaceRect>) -> WorkspaceRect
+{
+    let mut bounds = live.unwrap_or_else(|| c.projection_monitor_id.as_ref().and(c.projection_bounds).unwrap_or(c.bounds));
+    let (width, height) = component_minimum(c, a, p);
+    bounds.width = bounds.width.max(width);
+    bounds.height = bounds.height.max(height);
     bounds
+}
+
+/// 围栏外框下限：内容视口下限 `164 × 110 DIP` 加公共外壳（每侧边框与留白各 1 DIP），
+/// 固定标题再占 `28 DIP`，即固定档 `168 × 142`、悬浮档 `168 × 114`（见 `CONTEXT.md` 桌面组织区域）。
+///
+/// 围栏与组件是两套独立下限，互不参与对方的 `max`。
+pub(in crate::native_ui::render) fn fence_minimum(a: Option<&TileAppearance>, p: &ApplicationPreferences) -> (f64, f64)
+{
+    let scale = f64::from(p.font_size) / 13.;
+    let header = if a.is_some_and(|a| a.title_mode == TileTitleMode::Hover) { 0. } else { f64::from(HEADER) };
+    ((164. * scale + 4.).ceil(), (110. * scale + 4. + header).ceil())
 }
 
 /// 组件实例的内容盒：与 [`scene_blocks`] 用同一套外壳几何，供装配插件帧用。

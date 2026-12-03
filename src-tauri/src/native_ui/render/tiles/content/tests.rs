@@ -5,9 +5,24 @@ fn debug_tile_draws_visible_workspace_counts()
 {
     let data = Content { debug: (11, 2, 3, 4), ..Default::default() };
     let mut list = DrawList::new();
-    data.draw(&mut list, "official.debug-test", "fixture", Rect::new(0., 0., 260., 160.), 32., Color(0xffffffff));
+    let area=Rect::new(0.,0.,260.,160.);
+    data.draw_debug_host(&mut list,area,"fixture",Color(0xffffffff),"TEST-A",144,true);
     let captions: Vec<_> = list.commands().iter().filter_map(|command| if let DrawCommand::Caption { text, .. } = command { Some(text.as_str()) } else { None }).collect();
-    assert_eq!(captions, ["布局修订", "11", "桌面项目", "2 个", "围栏", "3 个", "组件", "4 个"]);
+    for label in ["TEST-A · DPI 144","原生 Direct2D","未归类项目","2 个","3 个 · 布局修订 11","退出应用"]{assert!(captions.contains(&label));}
+    assert_eq!(data.debug_control_at("fixture",area,true,(20.,120.)).as_deref(),Some("debug-toast-info"));
+    assert!(data.scroll_debug("fixture",area,true,1000.));assert_eq!(data.debug_control_at("fixture",area,true,(20.,150.)).as_deref(),Some("debug-exit"));
+    let notices=debug_notifications("debug-toast-all");assert_eq!(notices.iter().map(|n|n.duration_ms).collect::<Vec<_>>(),[1000,5000,2000,8000,12000]);assert_eq!(notices[4].loading,Some(true));assert!(notices.iter().all(|n|n.dedupe_key.is_none()));
+}
+
+/// 音乐滑过上一首/下一首只画对应按钮；过期会话、禁用与移出均不留下高亮。
+#[test]
+fn music_hover_tracks_only_the_enabled_button_in_the_current_session(){
+    let mut content=Content::default();content.music.has_session=true;content.music.enabled=[true,true,false];content.music_session="s".into();
+    let rects=[Rect::new(0.,0.,24.,24.),Rect::new(30.,0.,24.,24.),Rect::new(60.,0.,24.,24.)];
+    for (control,want) in [(Some("music:previous:s"),Some(rects[0])),(Some("music:play:s"),Some(rects[1])),(Some("music:next:s"),None),(Some("music:play:old"),None),(None,None)] {
+        content.set_hover("id",control);let mut list=DrawList::new();content.draw_music_feedback(&mut list,"id",rects,Color(0xffffffff));
+        let ink=list.commands().iter().find_map(|cmd|match cmd{DrawCommand::FillRoundRect{rect,..}=>Some(*rect),_=>None}); assert_eq!(ink,want);
+    }
 }
 
 #[test]

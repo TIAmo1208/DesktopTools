@@ -182,6 +182,7 @@ impl ImageRef
 
     /// 身份：同一份像素共享同一个值，判等与 painter 位图缓存都用它。
     pub(super) fn weak(&self) -> std::sync::Weak<crate::backend::platform::windows::shell_image::ShellImage> { std::sync::Arc::downgrade(&self.0) }
+    pub(crate) fn arc(&self)->std::sync::Arc<crate::backend::platform::windows::shell_image::ShellImage> {self.0.clone()}
     pub fn identity(&self) -> usize { std::sync::Arc::as_ptr(&self.0) as usize }
 }
 
@@ -368,6 +369,50 @@ impl DrawList
     }
 
     pub(super) fn finish_block(&mut self, id:&str) {self.blocks.push((id.to_owned(),self.commands.len()));}
+
+    /// 一个语义块的指令范围 `[起, 止)`；没有这个块返回 `None`。
+    fn block_range(&self, id: &str) -> Option<(usize, usize)>
+    {
+        let index = self.blocks.iter().position(|(key, _)| key == id)?;
+        let start = if index == 0 { 0 } else { self.blocks[index - 1].1 };
+        Some((start, self.blocks[index].1))
+    }
+
+    /// 复制一个语义块，得到可独立平移的绘制列表（拖动冻结帧用）。
+    /// 复制的是**已发布的指令**而不是重新排版：文字与图片指令原样保留，图片仍持有像素 `Arc`。
+    pub(super) fn block(&self, id: &str) -> Option<Self>
+    {
+        let (start, end) = self.block_range(id)?;
+        let mut list = Self::default();
+        list.commands.extend_from_slice(&self.commands[start..end]);
+        list.tags.extend(self.tags.get(start..end).map(<[Option<String>]>::to_vec).unwrap_or_default());
+        while list.tags.len() < list.commands.len()
+        {
+            list.tags.push(None);
+        }
+        list.text_styles = self.text_styles.clone();
+        list.finish_block(id);
+        Some(list)
+    }
+
+    /// 去掉一个语义块，其余指令与块边界同步前移（拖动时隐藏源格子用）；返回是否真的删了。
+    pub(super) fn without_block(&mut self, id: &str) -> bool
+    {
+        let Some((start, end)) = self.block_range(id) else { return false; };
+        let removed = end - start;
+        self.commands.drain(start..end);
+        if start < self.tags.len()
+        {
+            self.tags.drain(start..end.min(self.tags.len()));
+        }
+        let index = self.blocks.iter().position(|(key, _)| key == id).expect("块范围来自同一次查找");
+        self.blocks.remove(index);
+        for (_, stop) in &mut self.blocks[index..]
+        {
+            *stop -= removed;
+        }
+        true
+    }
 
     pub fn append(&mut self, other: &DrawList)
     {

@@ -61,7 +61,7 @@ pub(super) fn probe(w: &IslandWindow, dpi: DpiScale, events: &mut Vec<String>) -
     check(w.drain_actions().is_empty(), "4 DIP 不应启动拖出")?;
     send(WM_MOUSEMOVE, x + 6., y);
     send(WM_LBUTTONUP, x + 6., y);
-    check(matches!(w.drain_actions().as_slice(),[RuntimeAction::DragCollect(n)] if n=="sample-0"), "拖出未交付一次身份或重复触发打开")?;
+    check(matches!(w.drain_actions().as_slice(),[RuntimeAction::DragCollect(n,image,_)] if n=="sample-0" && image.width()>0 && image.height()>0), "拖出未交付一次身份或重复触发打开")?;
     events.push("[live-input] 真实 HWND 消息：seek 只有松手提交 sample-session/8000ms；新样本接回，换会话抛弃旧手势。点击只发 OpenCollect(sample-0)，移动 4 DIP 无动作，超过阈值只发 DragCollect(sample-0)；未调用外部业务。".into());
     Ok(())
 }

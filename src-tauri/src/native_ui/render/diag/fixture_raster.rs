@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use windows::Win32::Graphics::{Direct2D::{Common::*, *}, Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM};
+use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 
 use crate::native_ui::render::{
     draw::DrawList,
@@ -37,44 +37,9 @@ pub(crate) fn render_rgba(list: &DrawList, dpi: DpiScale, width: f32, height: f3
         return Err(format!("离屏画布 {0}×{1} 超过 3200 万像素", size.width, size.height));
     }
     let devices = if software { Devices::with_driver(windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP) } else { Devices::new() }.map_err(|error| format!("离屏设备创建失败：{error}"))?;
-    let context = &devices.context;
-    let mut painter = Painter::new().map_err(|error| format!("离屏文字设备创建失败：{error}"))?;
-    let mut props = D2D1_BITMAP_PROPERTIES1 {
-        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-        dpiX: dpi.dpi as f32,
-        dpiY: dpi.dpi as f32,
-        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
-        ..Default::default()
-    };
-    // 背景透明：夹具画面本身就是格子内容，底色由比较侧决定；这里不掺入主题色。
-    let pixels = unsafe {
-        let target = context.CreateBitmap(size, None, 0, &props).map_err(|error| format!("离屏位图创建失败：{error}"))?;
-        context.SetTarget(&target);
-        context.BeginDraw();
-        // 无初始数据的位图不保证透明，先清屏再断言卡片之外的像素。
-        context.Clear(None);
-        let draw = painter.paint(context, list, dpi, None);
-        let end = context.EndDraw(None, None);
-        context.SetTarget(None);
-        draw.map_err(|error| format!("离屏绘制失败：{error}"))?;
-        end.map_err(|error| format!("离屏绘制提交失败：{error}"))?;
-        props.bitmapOptions = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
-        let staging = context.CreateBitmap(size, None, 0, &props).map_err(|error| format!("离屏回读位图创建失败：{error}"))?;
-        staging.CopyFromBitmap(None, &target, None).map_err(|error| format!("离屏位图复制失败：{error}"))?;
-        let mapped = staging.Map(D2D1_MAP_OPTIONS_READ).map_err(|error| format!("离屏位图映射失败：{error}"))?;
-        let row = size.width as usize * 4;
-        let mut out = Vec::with_capacity(row * size.height as usize);
-        for y in 0..size.height as usize
-        {
-            let source = std::slice::from_raw_parts(mapped.bits.add(y * mapped.pitch as usize), row);
-            // 预乘 BGRA → 直通 RGBA：PNG 不做 alpha 预乘，比较前不丢透明度信息。
-            for pixel in source.chunks_exact(4)
-            {
-                out.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
-            }
-        }
-        staging.Unmap().map_err(|error| format!("离屏位图解映射失败：{error}"))?;
-        out
-    };
-    Ok((size.width, size.height, pixels))
+    let mut painter=Painter::new().map_err(|e|e.to_string())?;
+    let mut pixels=painter.read_bgra(&devices,list,dpi,size.width,size.height).map_err(|e|e.to_string())?;
+    // 保持诊断导出的现有通道和 alpha 口径；Shell 直接消费预乘 BGRA。
+    for pixel in pixels.chunks_exact_mut(4){pixel.swap(0,2);}
+    Ok((size.width,size.height,pixels))
 }

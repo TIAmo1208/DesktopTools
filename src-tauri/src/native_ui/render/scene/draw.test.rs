@@ -2,6 +2,42 @@
 
 use super::draw::{Color, DrawCommand, DrawList, ImageRef, Rect, TextAlign, fit_center};
 
+/// 冻结帧的来源是**已发布的块**：复制出来的列表与源块逐条相同，之后源列表再更新也不影响它。
+/// 抓不到块时返回 `None`——调用方据此不启动预览，不能拿空列表顶替。
+#[test]
+fn block_copy_is_a_snapshot_of_published_commands()
+{
+    let mut list = DrawList::new();
+    list.push(DrawCommand::FillRoundRect { rect: Rect::new(0.0, 0.0, 100.0, 80.0), radius: 6.0, color: Color::rgba(1, 2, 3, 255) });
+    list.finish_block("fence-a");
+    list.push(DrawCommand::Text { rect: Rect::new(4.0, 4.0, 60.0, 16.0), text: "十二点整".to_string(), size: 13.0, weight: 400, color: Color::rgba(9, 9, 9, 255), align: TextAlign::Start, max_lines: 1 });
+    list.finish_block("fence-b");
+
+    let frozen = list.block("fence-a").expect("已发布的块应可复制");
+    assert_eq!(frozen.len(), 1, "只复制该块的指令");
+    assert!(list.block("missing").is_none(), "没有这个块时不能给空列表");
+    // 快照语义：源列表继续增长（模拟拖动中歌词/时钟更新），冻结帧不变。
+    list.push(DrawCommand::PopClip);
+    assert_eq!(frozen.len(), 1, "冻结帧不跟随源列表变化");
+}
+
+/// 隐藏源格子：删掉该块后其余块边界同步前移，别的块仍能整块取回。
+#[test]
+fn without_block_keeps_other_block_boundaries()
+{
+    let mut list = DrawList::new();
+    list.push(DrawCommand::PopClip);
+    list.finish_block("a");
+    list.push(DrawCommand::PopOpacity);
+    list.push(DrawCommand::PopClip);
+    list.finish_block("b");
+
+    assert!(list.without_block("a"), "删掉存在过的块");
+    assert_eq!(list.len(), 2, "只剩 b 的两条指令");
+    assert_eq!(list.block("b").map(|block| block.len()), Some(2), "b 的块边界跟着前移");
+    assert!(!list.without_block("a"), "重复删除返回 false");
+}
+
 /// 混合指令序列经 JSON 往返后必须完全相等（跨进程/跨语言传绘制列表的前提）。
 #[test]
 fn draw_list_survives_json_round_trip()

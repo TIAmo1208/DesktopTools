@@ -23,11 +23,34 @@ pub(super) struct Interaction
     pub(super) focus: Option<accessibility::Focus>,
     blank_press: Option<(f32, f32)>,
     card_press: Option<(usize, cards::Action, f32, f32)>,
+    /// 正在按住的小时条：(卡片下标, 指针相对滑块左沿的偏移 DIP)。卡片拖排要让位给这个热区。
+    hour: Option<HourDrag>,
     pub(super) card_action: Option<(usize, cards::Action)>,
     pub(super) keyboard_action: bool,
     pub collapse: bool,
     pub dirty: bool,
 }
+/// 按住小时条的会话：卡片下标与抓取偏移。
+#[derive(Clone, Copy)]
+struct HourDrag
+{
+    index: usize,
+    grab: f32,
+}
+
+/// 小时条按下时抓取偏移：按在滑块上保持原抓取点，按在轨道上让滑块居中。
+fn hour_grab(track: Rect, thumb: Rect, x: f32) -> f32
+{
+    if x >= thumb.x && x < thumb.right() { x - thumb.x } else { thumb.width / 2. }
+}
+
+/// 指针 x → 小时条分数（夹紧 0..1）。轨道与滑块都来自卡片自己的布局，所以整条链路只换算一次。
+fn hour_fraction(track: Rect, thumb: Rect, grab: f32, x: f32) -> f32
+{
+    let travel = (track.width - thumb.width).max(1.);
+    (x - track.x - grab).clamp(0., travel) / travel
+}
+
 impl Interaction
 {
     pub(super) fn update_preview(&mut self, cards: &[IslandCard], now: u64)
@@ -39,7 +62,7 @@ impl Interaction
             self.dirty = true;
         }
     }
-    pub fn blocked(&self) -> bool { self.drag.is_some() || self.sort.is_some() || self.blank_press.is_some() || self.card_press.is_some() }
+    pub fn blocked(&self) -> bool { self.drag.is_some() || self.sort.is_some() || self.blank_press.is_some() || self.card_press.is_some() || self.hour.is_some() }
     pub fn thumb(&self, theme: &crate::native_ui::render::theme::NativeTheme) -> Option<(Rect, Color)>
     {
         let bar = self.layout.as_ref()?.scrollbar?;
@@ -68,6 +91,26 @@ impl IslandRuntime
     }
 }
 #[cfg(test)]
+/// 小时条换算：非零原点、只在卡片自己的 track/thumb 上换算一次；按滑块保持抓取点，按轨道居中，跨端夹紧。
+#[test]
+fn hour_bar_mapping_uses_one_nonzero_origin_conversion()
+{
+    // 副屏右侧的一张卡：原点不是 (0,0)，数值刻意取非整数倍的常见 DPI 结果。
+    let track = Rect::new(1200., 400., 300., 24.);
+    let thumb = Rect::new(1290., 402., 60., 20.);
+    // 按在滑块内侧 10 DIP：抓取点保持，指针不动则分数不变。
+    let grab = hour_grab(track, thumb, 1300.);
+    assert_eq!(grab, 10., "按在滑块上保持抓取偏移");
+    assert_eq!(hour_fraction(track, thumb, grab, 1300.), 90. / 240., "指针不动分数就不变");
+    // 按在轨道左端：滑块居中，落到最左并被夹到 0。
+    let centered = hour_grab(track, thumb, 1210.);
+    assert_eq!(centered, 30., "按在轨道上让滑块居中");
+    assert_eq!(hour_fraction(track, thumb, centered, 1210.), 0., "左端夹到 0");
+    assert_eq!(hour_fraction(track, thumb, centered, 2000.), 1., "跨出右端夹到 1");
+    // 拖动时只随 x 变，y 完全不参与（纵向仍留给外层滚动）。
+    assert_eq!(hour_fraction(track, thumb, grab, 1300.), hour_fraction(track, thumb, grab, 1300.));
+}
+
 #[test]
 fn preview_only_after_hold_and_until_release()
 {
@@ -174,6 +217,24 @@ pub(super) fn handle(rt: &mut IslandRuntime, hwnd: HWND, msg: u32, wp: WPARAM, l
     let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
     match msg
     {
+        WM_MOUSEHWHEEL =>
+        {
+            // 横向滚轮只控指针所在卡的小时条；卡片整体滚动仍归纵向滚轮。
+            let delta = (wp.0 >> 16) as i16 as f32;
+            let over = layout.visible_cards().find_map(|(i, _)| {
+                let card = layout.geometry.cards[i];
+                let (track, _) = rt.config.cards[i].weather_hour_bar(card)?;
+                track.contains(x, y).then_some((i, card))
+            });
+            if let Some((index, card)) = over
+            {
+                if rt.config.cards[index].scroll_weather_hour(card, -delta / 120. * 48.)
+                {
+                    e.dirty = true;
+                }
+                return true;
+            }
+        }
         WM_MOUSEWHEEL =>
         {
             let delta = (wp.0 >> 16) as i16 as f32;
@@ -191,6 +252,24 @@ pub(super) fn handle(rt: &mut IslandRuntime, hwnd: HWND, msg: u32, wp: WPARAM, l
                 (rt.config.cards[i].id != "scroll-fixture" && Rect::new(r.x + (r.width - 56.) / 2., r.y + 16., 56., 28.).contains(x, y)).then_some(i)
             });
             e.dwell.observe(layout, x, y, now, false);
+            // 小时条热区优先：命中轨道就开始按住拖动，不让卡片拖排抢走这个区域。
+            let hour = layout.visible_cards().find_map(|(i, _)| {
+                let card = layout.geometry.cards[i];
+                let (track, thumb) = rt.config.cards[i].weather_hour_bar(card)?;
+                track.contains(x, y).then_some((i, track, thumb))
+            });
+            if let Some((index, track, thumb)) = hour
+            {
+                let grab = hour_grab(track, thumb, x);
+                let card = layout.geometry.cards[index];
+                rt.config.cards[index].set_weather_hour_fraction(card, hour_fraction(track, thumb, grab, x));
+                e.hour = Some(HourDrag { index, grab });
+                e.dirty = true;
+                unsafe {
+                    SetCapture(hwnd);
+                }
+                return true;
+            }
             if let Some(drag) = layout.begin_drag(x, y)
             {
                 e.scroll = drag.scroll_at(y);
@@ -233,6 +312,17 @@ pub(super) fn handle(rt: &mut IslandRuntime, hwnd: HWND, msg: u32, wp: WPARAM, l
                 e.scroll = drag.scroll_at(y);
                 e.dirty = true;
             }
+            if let Some(hour) = e.hour
+            {
+                let card = layout.geometry.cards[hour.index];
+                if let Some((track, thumb)) = rt.config.cards[hour.index].weather_hour_bar(card)
+                {
+                    if rt.config.cards[hour.index].set_weather_hour_fraction(card, hour_fraction(track, thumb, hour.grab, x))
+                    {
+                        e.dirty = true;
+                    }
+                }
+            }
             if let Some(sort) = &e.sort
             {
                 if sort.cancelled(x, y, now) || (sort.active(now) && !layout.column.contains(x, y))
@@ -261,6 +351,14 @@ pub(super) fn handle(rt: &mut IslandRuntime, hwnd: HWND, msg: u32, wp: WPARAM, l
         }
         WM_LBUTTONUP =>
         {
+            let was_hour = e.hour.take().is_some();
+            if was_hour
+            {
+                release(hwnd);
+                e.dirty = true;
+                return true;
+            }
+            e.hour = None;
             if let Some(drag) = e.drag.take()
             {
                 e.scroll = drag.scroll_at(y);

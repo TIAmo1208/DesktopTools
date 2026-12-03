@@ -68,8 +68,8 @@ fn failed_drop_cleans_active_session_once()
         let data: IDataObject = unsafe { item.BindToHandler(None, &BHID_DataObject) }.unwrap(); // 真实 Shell 数据对象。
         assert!(filesystem_drop_items(&data).is_some());
         let pointer_offset = crate::contracts::WorkspacePoint { left: 12.0, top: 24.0 }; // 指针偏移同样跟随可信源会话。
-        let session = SourceDragGuard::register(&data, &["source".to_string()], pointer_offset, false, None).unwrap(); // 真实源登记同时验证跨 STA 身份和内部反馈。
-        assert!(SourceDragGuard::register(&data, &["second".to_string()], pointer_offset, false, None).is_err());
+        let session = SourceDragGuard::register(&data, &["source".to_string()], pointer_offset, false, None, Some(vec![crate::contracts::WorkspacePoint { left: -4., top: 30. }])).unwrap(); // 真实源登记同时验证跨 STA 身份和内部反馈。
+        assert!(SourceDragGuard::register(&data, &["second".to_string()], pointer_offset, false, None, None).is_err());
         let other_data: IDataObject = unsafe { item.BindToHandler(None, &BHID_DataObject) }.unwrap(); // 相同来源内容不能代替已登记 COM 身份。
         assert!(source_drag_session(&other_data).is_none());
         let agile = windows::core::AgileReference::new(&data).unwrap(); // 真实跨 apartment 代理。
@@ -82,6 +82,7 @@ fn failed_drop_cleans_active_session_once()
                 let session = source_drag_session(&proxy).expect("合法跨 STA 代理应匹配源身份"); // 必须在当前 apartment 比较 IUnknown。
                 assert_eq!(session.item_ids, ["source"]);
                 assert_eq!(session.pointer_offset, pointer_offset);
+            assert_eq!(session.source_positions.as_deref(), Some([crate::contracts::WorkspacePoint { left: -4., top: 30. }].as_slice()));
                 session.layout_committed.store(true, std::sync::atomic::Ordering::Release);
             }
             drop(agile); // 完成通知前释放所有代理，主线程仍持续泵消息。
@@ -94,7 +95,7 @@ fn failed_drop_cleans_active_session_once()
         assert!(source_drag_session(&data).is_some());
         drop(session);
         assert!(source_drag_session(&data).is_none());
-        let collect = SourceDragGuard::register(&data, &["source".to_string()], pointer_offset, false, Some(vec!["note.md".into()])).unwrap(); // 同一 COM 登记携带收集业务身份。
+        let collect = SourceDragGuard::register(&data, &["source".to_string()], pointer_offset, false, Some(vec!["note.md".into()]), None).unwrap(); // 同一 COM 登记携带收集业务身份。
         assert_eq!(source_drag_session(&data).unwrap().collect_names.as_deref(), Some(["note.md".to_string()].as_slice()));
         assert!(!source_drag_session(&data).unwrap().portal_source);
         drop(collect);
@@ -151,4 +152,17 @@ fn failed_drop_cleans_active_session_once()
         assert_eq!(*phases.borrow(), ["enter", "over", "drop", "leave"]);
     }
     unsafe { OleUninitialize() };
+}
+
+/// 启动前置条件：单在途、左键仍按住、来源非空——三者缺一都不启动（也不补做投放）。
+#[test]
+fn drag_start_gate_requires_single_flight_pressed_button_and_sources()
+{
+    use super::{DragStartBlocker, drag_start_gate};
+    assert_eq!(drag_start_gate(false, true, 1), Ok(()), "无在途、按住、有来源：允许启动");
+    assert_eq!(drag_start_gate(true, true, 1), Err(DragStartBlocker::InFlight), "已有在途拖放不并发");
+    assert_eq!(drag_start_gate(false, false, 1), Err(DragStartBlocker::ButtonReleased), "异步交接期间松手只能取消，不能在新位置补做投放");
+    assert_eq!(drag_start_gate(false, true, 0), Err(DragStartBlocker::NoSources), "没有来源不启动");
+    // 顺序固定：在途优先于松手优先于空来源，日志与取消原因稳定。
+    assert_eq!(drag_start_gate(true, false, 0), Err(DragStartBlocker::InFlight));
 }

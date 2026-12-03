@@ -11,6 +11,7 @@ mod cards;
 mod drop_probe;
 mod expanded;
 mod expanded_input;
+mod drag_pixels;
 mod expanded_probe;
 mod gesture_probe;
 mod gestures;
@@ -648,7 +649,7 @@ impl ClockSource
 pub(crate) enum RuntimeAction
 {
     Source(super::island_sources::IslandAction),
-    DragCollect(String),
+    DragCollect(String,super::draw::ImageRef,(i32,i32)),
     OpenNotice(String),
     DismissNotice(String),
     CardCollapsed
@@ -1285,20 +1286,22 @@ impl IslandWindow
             runtime.geometry = start.clone();
             return self.publish_frame();
         }
-        // 旧表面一直保持可见。在后台表面画完首帧之后才移窗，随即发布；不能在旧 HWND 内等待新首帧显示。
+        // 旧表面一直保持可见。顺序必须是「先把并集坐标的首帧画进后台表面并提交，再移窗」：
+        // 反了就会有一帧是「窗口已在新位置、视觉里还是旧表面」，表现为画面缩在左上角闪一下。
         let old = runtime.geometry.window;
         let list = runtime.frames.last().map(|list| list.translated(old.x-start.window.x, old.y-start.window.y)).unwrap_or_else(|| draw_with_draft(&runtime.config,start,&runtime.theme,runtime.dpi,live_input::draft(runtime),&runtime.ink));
         let key = HostGeometry::for_work_area(PixelRect::from_xywh(x,y,width,height),runtime.dpi);
         runtime.frames.invalidate();
         let viewport = Rect::new(0.,0.,start.window.width,start.window.height);
-        let result = runtime.frames.flush(key,list,viewport,|list,_| runtime.host.submit_prepared(key,unsafe { &mut *runtime.painter },unsafe { &*runtime.devices },list,None,|| unsafe {
-            SetWindowPos(self.hwnd,Some(HWND_TOPMOST),x,y,width,height,SWP_NOACTIVATE | SWP_NOCOPYBITS)
-        }));
-        if let Err(error) = result {
+        let submitted = runtime.frames.flush(key,list,viewport,|list,_| runtime.host.submit_prepared(key,unsafe { &mut *runtime.painter },unsafe { &*runtime.devices },list,None,|| Ok(())));
+        if let Err(error) = submitted
+        {
             let (x,y,w,h) = current;
             unsafe { let _ = SetWindowPos(self.hwnd,Some(HWND_TOPMOST),x,y,w,h,SWP_NOACTIVATE | SWP_NOCOPYBITS); }
             return Err(error.into());
         }
+        // 新内容已经提交到合成器，此时才把窗口盒挪到并集位置；旧位置不会出现半成品帧。
+        unsafe { SetWindowPos(self.hwnd,Some(HWND_TOPMOST),x,y,width,height,SWP_NOACTIVATE | SWP_NOCOPYBITS)?; }
         runtime.geometry = start.clone();
         Ok(())
     }
@@ -1587,8 +1590,11 @@ impl IslandWindow
 
     /// 独立业务卡的数据到达后只替换自己的正文。卡高变化时才重新排列卡列。
     pub(crate) fn replace_card_body(&self,id:&str,body:ProductionBody)->Result<()> {
-        let rt=unsafe{&mut *self.runtime}; let Some(c)=rt.config.cards.iter_mut().find(|c|c.id==id) else{return Ok(())};
-        let old=c.height; *c=IslandCard::prepared(id,&c.title,body,c.folded); live_input::reconcile(rt);
+        let rt=unsafe{&mut *self.runtime}; let Some(index)=rt.config.cards.iter().position(|c|c.id==id) else{return Ok(())};
+        // 同一条目重新投影时保留小时条偏移：按 source + city.id 判定，不用展示名（内容侧接口）。
+        let mut next=IslandCard::prepared(id,&rt.config.cards[index].title,body,rt.config.cards[index].folded);
+        next.keep_weather_scroll(&rt.config.cards[index]);
+        let old=rt.config.cards[index].height; rt.config.cards[index]=next; live_input::reconcile(rt);
         if rt.hover.current!=IslandState::Expanded {return Ok(());}
         if rt.config.cards.iter().find(|c|c.id==id).is_some_and(|c|c.height!=old) {return self.refresh_geometry();}
         if rt.motion.is_none() && unsafe{ IsWindowVisible(self.hwnd).as_bool() } {self.publish_card(id)?;} Ok(())
@@ -1612,6 +1618,14 @@ impl IslandWindow
         // 同一条目的投影更新保留手势与锚点选择；命中在释放时再以最新身份复核。
         config.hover_content.preserve_selection(&runtime.config.hover_content);
         config.capsule.resume(&runtime.config.capsule, unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }, runtime.motion_enabled && runtime.hover.current == IslandState::Collapsed);
+        // 整份投影重建时同样按条目保住小时条偏移：接口内部再按 source + city.id 过滤。
+        for card in &mut config.cards
+        {
+            if let Some(old) = runtime.config.cards.iter().find(|old| old.id == card.id)
+            {
+                card.keep_weather_scroll(old);
+            }
+        }
         runtime.config = config;
         live_input::reconcile(runtime);
         runtime.theme = theme;

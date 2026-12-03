@@ -16,7 +16,7 @@ use super::draw::{Color, DrawCommand, DrawList, Rect, TextAlign, fit_center};
 use super::geometry::{DpiScale, HostGeometry, PixelRect};
 use super::host::{ComApartment, Devices, SurfaceHost};
 use super::painter::Painter;
-use super::preview::{PreviewFrame, decode_first_frame};
+use super::preview::{PreviewFrame, decode_preview_sized};
 use super::preview_hover::HoverPreview;
 use super::preview_markdown::{PreviewBlock, blocks};
 use windows::{
@@ -148,17 +148,31 @@ pub(super) struct Card
     image: Option<Arc<crate::backend::platform::windows::shell_image::ShellImage>>,
 }
 
+/// 预览外框与图区尺寸：**都受当前工作区限制**，并用同一个缩放换算成物理像素。
+///
+/// 小工作区（例如 320×200 DIP）不能按满 `520×420` 去解码：外框、内容盒、解码目标与最终绘制
+/// 必须是同一组数，否则解码出来的像素和真正画上去的盒子对不上。
+pub(super) fn preview_box(work: Rect, dpi: DpiScale) -> (f32, f32, (u32, u32))
+{
+    let width = MAX_WIDTH.min(work.width.max(1.));
+    let height = MAX_HEIGHT.min(work.height.max(1.));
+    let scale = dpi.scale();
+    let cell = (((width - PADDING * 2.).max(1.)) * scale, ((height - PADDING * 2.).max(1.)) * scale);
+    (width, height, (cell.0.round().max(1.) as u32, cell.1.round().max(1.) as u32))
+}
+
 /// 生成卡片：Markdown 先排版再定高，图片按 contain 放入最大内容盒。
-pub(super) fn build_card(content: &PreviewContent, painter: &mut Painter) -> Result<Card>
+pub(super) fn build_card(content: &PreviewContent, painter: &mut Painter, work: Rect, dpi: DpiScale) -> Result<Card>
 {
     match content
     {
         PreviewContent::Markdown(text) =>
         {
             let blocks = blocks(text);
-            let width = MAX_WIDTH;
+            let (width, height_limit, _) = preview_box(work, dpi);
+            let height_limit = height_limit;
             let mut measure = |text: &str, size: f32, weight: u16, width: f32| painter.measure(text, size, weight, width).unwrap_or(size * 1.5);
-            let items = layout_markdown(&blocks, width, MAX_HEIGHT, &mut measure);
+            let items = layout_markdown(&blocks, width, height_limit, &mut measure);
             let bottom = items
                 .iter()
                 .map(|item| match item
@@ -166,13 +180,14 @@ pub(super) fn build_card(content: &PreviewContent, painter: &mut Painter) -> Res
                     PreviewItem::Text { rect, .. } | PreviewItem::Rule { rect } => rect.bottom(),
                 })
                 .fold(0f32, f32::max);
-            let height = (bottom + PADDING).clamp(60., MAX_HEIGHT);
+            let height = (bottom + PADDING).clamp(60., height_limit);
             Ok(Card { width, height, markdown: Some(items), image: None })
         }
         PreviewContent::Image(path) =>
         {
-            let frame = decode_first_frame(path).map_err(|error| Error::new(E_FAIL, error))?;
-            Ok(Card { width: MAX_WIDTH, height: MAX_HEIGHT, markdown: None, image: Some(Arc::new(shell_image(frame))) })
+            let (width, height, target) = preview_box(work, dpi);
+            let frame = decode_preview_sized(path, target).map_err(|error| Error::new(E_FAIL, error))?;
+            Ok(Card { width, height, markdown: None, image: Some(Arc::new(shell_image(frame))) })
         }
     }
 }
@@ -196,8 +211,12 @@ fn draw_card(card: Card, palette: &crate::native_ui::render_tree::TokenPalette) 
     list.push(DrawCommand::StrokeRoundRect { rect: Rect::new(0.5, 0.5, card.width - 1., card.height - 1.), radius: 7.5, width: 1., color: border });
     if let Some(image) = card.image
     {
-        let cell = Rect::new(PADDING, PADDING, card.width - PADDING * 2., card.height - PADDING * 2.);
-        list.push(DrawCommand::Image { rect: fit_center((image.width.max(0) as u32, image.height.max(0) as u32), cell), image: super::draw::ImageRef::new(image) });
+        // 极端小框：内距扣完可能没有可画面积，此时不画，也不把负尺寸喂给 fit_center。
+        let cell = Rect::new(PADDING, PADDING, (card.width - PADDING * 2.).max(0.), (card.height - PADDING * 2.).max(0.));
+        if cell.width > 0. && cell.height > 0.
+        {
+            list.push(DrawCommand::Image { rect: fit_center((image.width.max(0) as u32, image.height.max(0) as u32), cell), image: super::draw::ImageRef::new(image) });
+        }
         return list;
     }
     // 一次性浮层直接消费测量结果，不再排版或保存上一帧。
@@ -253,7 +272,7 @@ impl PreviewWindow
     /// 建窗、附着合成表面并画一帧；窗口不接收焦点。
     pub(super) fn show(content: &PreviewContent, work: Rect, pointer: (f32, f32), dpi: DpiScale, offset_px: (i32, i32), palette: &crate::native_ui::render_tree::TokenPalette, devices: &Devices, painter: &mut Painter) -> Result<Self>
     {
-        Self::show_card(build_card(content, painter)?, work, pointer, dpi, offset_px, palette, devices, painter)
+        Self::show_card(build_card(content, painter, work, dpi)?, work, pointer, dpi, offset_px, palette, devices, painter)
     }
     fn show_card(card: Card, work: Rect, pointer: (f32, f32), dpi: DpiScale, offset_px: (i32,i32), palette: &crate::native_ui::render_tree::TokenPalette, devices: &Devices, painter: &mut Painter) -> Result<Self> {
         let rect = card_rect(work, pointer, card.width, card.height);
@@ -438,7 +457,9 @@ impl PreviewState
             match rx.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
                 Ok(Ok(frame)) if *generation == self.generation => if let Some((work, pointer, dpi, offset)) = self.anchor.take() {
-                    let card = Card { width: MAX_WIDTH, height: MAX_HEIGHT, markdown: None, image: Some(Arc::new(shell_image(frame))) };
+                    // 异步解码完成时也必须用受工作区限制的同一组外框，不能退回满 520×420。
+                    let (width, height, _) = preview_box(work, dpi);
+                    let card = Card { width, height, markdown: None, image: Some(Arc::new(shell_image(frame))) };
                     match PreviewWindow::show_card(card, work, pointer, dpi, offset, &self.palette, devices, painter) {
                         Ok(window) => { self.window = Some(window); self.shown_at = Instant::now(); }, Err(e) => crate::log_warn!("图片预览：{e}")
                     }
@@ -449,9 +470,13 @@ impl PreviewState
             self.decoding = None;
         }
         if let Some(path) = self.next_image.take() {
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.decoding = Some((self.generation, rx));
-            std::thread::spawn(move || { let _ = tx.send(decode_first_frame(&path)); super::resident::wake_pump(); });
+            // 目标尺寸按排队时那个 anchor 的缩放算；没有 anchor 说明预览已收起，不必再解码。
+            if let Some(target) = self.anchor.as_ref().map(|(work, _, dpi, _)| preview_box(*work, *dpi).2)
+            {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.decoding = Some((self.generation, rx));
+                std::thread::spawn(move || { let _ = tx.send(decode_preview_sized(&path, target)); super::resident::wake_pump(); });
+            }
         }
     }
     /// 指针是否落在预览窗上（透明窗按屏幕矩形判断）。
@@ -467,6 +492,46 @@ impl PreviewState
         {
             window.close();
         }
+    }
+}
+
+#[cfg(test)]
+#[path = "preview_window_box_test.rs"]
+mod box_tests;
+
+#[cfg(test)]
+mod preview_box_tests
+{
+    use super::*;
+
+    /// 工作区充足/受限 × 96/144 四组：外框与图区目标同源，且内距不会把图区扣成负数。
+    #[test]
+    fn preview_box_is_clamped_by_work_area_and_shared_by_decode_and_draw()
+    {
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        let wide = Rect::new(0., 0., 1920., 1080.);
+        let tight = Rect::new(1200., 0., 320., 200.);
+        for (work, dpi, expect) in [
+            (wide, DpiScale::new(96), (520., 420., (488u32, 388u32))),
+            (wide, DpiScale::new(144), (520., 420., (732u32, 582u32))),
+            (tight, DpiScale::new(96), (320., 200., (288u32, 168u32))),
+            (tight, DpiScale::new(144), (320., 200., (432u32, 252u32))),
+        ]
+        {
+            let (width, height, target) = preview_box(work, dpi);
+            assert!(near(width, expect.0) && near(height, expect.1), "外框受工作区限制：{work:?} {dpi:?} → {width}×{height}");
+            assert_eq!(target, expect.2, "解码目标与图区同源");
+            // 真正画上去的图区：内距扣完必须非负，且与实际解码目标同一组数。
+            let cell_w = (width - PADDING * 2.).max(0.);
+            let cell_h = (height - PADDING * 2.).max(0.);
+            assert!(cell_w > 0. && cell_h > 0., "内距扣完仍应有正面积：{cell_w}×{cell_h}");
+            assert!(near(cell_w * dpi.scale(), target.0 as f32) || near(cell_w * dpi.scale(), 1.), "图区物理宽与解码目标一致");
+            assert!(near(cell_h * dpi.scale(), target.1 as f32) || near(cell_h * dpi.scale(), 1.), "图区物理高与解码目标一致");
+        }
+        // 极小工作区：内距扣完夹到 1 像素，不出现负值或 0 尺寸。
+        let (width, height, target) = preview_box(Rect::new(0., 0., 20., 16.), DpiScale::new(96));
+        assert!(width > 0. && height > 0.);
+        assert!(target.0 >= 1 && target.1 >= 1, "极小工作区也给出可解码的正目标：{target:?}");
     }
 }
 

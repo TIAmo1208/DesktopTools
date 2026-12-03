@@ -116,13 +116,6 @@ impl Scene
     }
 }
 
-/// 松开左键是否触发控件（共用实现见 `workspace_scene::release_step`）。
-fn release_step(pressed: Option<(&str, &str)>, over: Option<(&str, &str)>) -> Option<isize>
-{
-    super::workspace_scene::release_step(pressed, over)
-}
-
-
 /// 离开检测定时器的 id（200ms 轮询指针是否还在窗口内）。
 const TIMER_LEAVE: usize = 1;
 
@@ -478,12 +471,11 @@ pub fn run_live(fixture: bool) -> Result<Value>
                         }
                         if component.component_id == "official.weather"
                         {
-                            // 仅小时模块接滚轮，当前天气、日预报和底栏不翻页。
+                            // 仅小时模块接滚轮，当前天气、日预报和底栏不滚动；正值向后（滚轮向下）。
                             if content.weather_hourly_contains(&component.instance_id, area, xy)
                             {
                                 let delta = (msg.wParam.0 >> 16) as i16;
-                                let step = if delta < 0 { 1 } else { -1 };
-                                content.step_weather_page(&component.instance_id, area, step);
+                                content.scroll_weather(&component.instance_id, area, -(delta as f32) / 120.0 * 48.0);
                                 paint(&mut painter, focus.focused_id(), probe && activated_at.is_none())?;
                             }
                             break;
@@ -583,25 +575,8 @@ pub fn run_live(fixture: bool) -> Result<Value>
         }
         if msg.message == WM_LBUTTONUP
         {
-            // 与页面一致：按下与松开在同一控件上才触发；翻页按钮在松开时生效。
-            if let (Some(point), Some(content), Some((pressed_instance, pressed_control))) = (workspace, scene.content.as_ref(), pressed_control.as_ref())
-            {
-                let over = control_at(&scene, content, (point[0], point[1]));
-                let step = release_step(Some((pressed_instance.as_str(), pressed_control.as_str())), over.as_ref().map(|(instance, control)| (instance.as_str(), control.as_str())));
-                if let Some(step) = step
-                {
-                    if let Some(component) = scene.s.components.iter().find(|component| component.instance_id == *pressed_instance)
-                    {
-                        if let Some(area) = super::workspace_scene::component_content_box(&scene.s, &scene.p, &scene.id, scene.desktop, &component.instance_id)
-                        {
-                            content.step_weather_page(&component.instance_id, area, step);
-                            hits = scene.hits(focus.focused_id());
-                            paint(&mut painter, focus.focused_id(), probe && activated_at.is_none())?;
-                        }
-                    }
-                }
-            }
-            scroll_drag = None; // 松开左键结束拖动。
+            // 滚动条按下即开始拖动，松开只结束拖动、不再有翻页式「松开触发」。
+            scroll_drag = None;
             if let (Some((instance, _)), Some(content)) = (pressed_control.take(), scene.content.as_ref())
             {
                 content.set_pressed(&instance, None);
@@ -894,18 +869,6 @@ mod tests
 {
     use super::super::input::TargetKind;
     use super::*;
-    /// 松开左键只在按下与松开同一实例的同一控件上触发；翻页按钮给步长，滚动条不重复触发。
-
-    #[test]
-    fn release_triggers_only_when_press_and_release_share_the_control()
-    {
-        assert_eq!(release_step(Some(("w", "page-next")), Some(("w", "page-next"))), Some(1));
-        assert_eq!(release_step(Some(("w", "page-prev")), Some(("w", "page-prev"))), Some(-1));
-        assert_eq!(release_step(Some(("w", "page-next")), Some(("w", "page-prev"))), None, "松开时已在另一个按钮上");
-        assert_eq!(release_step(Some(("w", "page-next")), Some(("c", "page-next"))), None, "换了实例");
-        assert_eq!(release_step(Some(("c", "scrollbar")), Some(("c", "scrollbar"))), None, "滚动条按下即拖动，松开不重复触发");
-        assert_eq!(release_step(None, Some(("w", "page-next"))), None, "没按下过");
-    }
 
     #[test]
     fn fixture_routes_three_production_blocks()

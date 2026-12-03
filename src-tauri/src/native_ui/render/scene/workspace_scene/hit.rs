@@ -46,12 +46,18 @@ pub(in crate::native_ui::render) fn component_control_at(s: &WorkspaceSnapshot, 
         }
         return None;
     }
+    if component.component_id == "official.debug-test"
+    {
+        // 调试格的按钮命中走内容自己的布局，绘制、滚动上限与命中共用同一份矩形。
+        return content.debug_control_at(&component.instance_id, area, p.debug_show_details, point);
+    }
     if component.component_id == "official.weather"
     {
-        if let Some(step) = content.weather_hourly_button_at(&component.instance_id, area, point)
+        // 小时天气改成同一条上的滑块：整条轨道都可按，轨道点击居中与抓取偏移由输入侧换算。
+        if let Some((track, _)) = content.weather_scrollbar(&component.instance_id, area)
+            && track.contains(point.0, point.1)
         {
-            let control = if step < 0 { "page-prev" } else { "page-next" };
-            return Some(control.to_string());
+            return Some("weather-scrollbar".to_string());
         }
         return None;
     }
@@ -75,23 +81,6 @@ pub(in crate::native_ui::render) fn music_control_at(s: &WorkspaceSnapshot, p: &
     content.music_control(i)
 }
 
-/// 松开左键是否触发控件：只有按下与松开在同一实例的同一控件上才触发；翻页按钮给步长。
-pub(in crate::native_ui::render) fn release_step(pressed: Option<(&str, &str)>, over: Option<(&str, &str)>) -> Option<isize>
-{
-    let (pressed_instance, pressed_control) = pressed?;
-    let (over_instance, over_control) = over?;
-    if pressed_instance != over_instance || pressed_control != over_control
-    {
-        return None;
-    }
-    match over_control
-    {
-        "page-prev" => Some(-1),
-        "page-next" => Some(1),
-        _ => None, // 滚动条在按下时就开始拖动，松开不再动作。
-    }
-}
-
 /// 命中场景：直接由 [`scene_blocks`] 的**同一个顺序**生成，不再单独排序。
 pub(in crate::native_ui::render) fn scene_hits(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, plugins: Option<&PluginTiles>) -> Vec<crate::native_ui::render::input::HitEntry>
 {
@@ -104,6 +93,7 @@ pub(in crate::native_ui::render) fn scene_hits(s: &WorkspaceSnapshot, p: &Applic
     for block in scene_blocks(s, p, id, g, None, None, plugins, focus)
     {
         // 成员与格子的命中范围都要和可见区域（内容框 / 视口）求交，不用未裁剪矩形。
+        let mut clipped_member_frames=Vec::new();
         let members = block
             .members
             .into_iter()
@@ -114,7 +104,10 @@ pub(in crate::native_ui::render) fn scene_hits(s: &WorkspaceSnapshot, p: &Applic
                     _ => None,
                 };
                 let clip = clip.unwrap_or(viewport);
-                intersect(rect, clip).map(|visible| (id, visible))
+                intersect(rect, clip).map(|visible| {
+                    if visible!=rect {clipped_member_frames.push((id.clone(),rect));}
+                    (id,visible)
+                })
             })
             .collect();
         // 动作区在生成时已按内容盒裁剪，这里只需再和视口求交。
@@ -122,7 +115,8 @@ pub(in crate::native_ui::render) fn scene_hits(s: &WorkspaceSnapshot, p: &Applic
         // 标题轨道隐藏（hover 模式 header=0）时仍要留出一条标题带：命中先归标题，
         // 否则点在即将浮现的标题上会落到下面的成员，看起来像「标题没接住点击」。
         let header = if block.header > 0. { block.header } else { crate::native_ui::render::input::HEADER };
-        entries.push(HitEntry::new(block.id, block.kind, block.rect, header, members, block.priority, block.z, Some(viewport)).with_actions(actions));
+        let mut entry=HitEntry::new(block.id, block.kind, block.rect, header, members, block.priority, block.z, Some(viewport)).with_actions(actions);
+        entry.clipped_member_frames=clipped_member_frames;entries.push(entry);
     }
     entries
 }

@@ -94,6 +94,12 @@ impl BlockKeys
     }
 }
 
+/// 文字和图标仍在上层，hover 不改变命中几何。
+fn draw_item_hover(list:&mut DrawList,rect:Rect,color:Color) {
+    list.push(DrawCommand::FillRoundRect{rect,radius:3.,color:color.with_alpha(0.18)});
+    list.push(DrawCommand::StrokeRoundRect{rect,radius:3.,width:1.,color:color.with_alpha(0.35)});
+}
+
 /// 与 `.desktop-tile` 的 `FENCE_Z_INDEX_BASE` 一致的层级基数（围栏与门户都用它）。
 const TILE_Z_BASE: i32 = 1000;
 
@@ -138,18 +144,18 @@ pub(in crate::native_ui::render) fn scene_blocks(s: &WorkspaceSnapshot, p: &Appl
 pub(in crate::native_ui::render) type MusicPainter<'a> = dyn FnMut(&str, &crate::native_ui::render::music_tile::MusicLayout, Color, Color) -> (DrawList, [Rect; 3]) + 'a;
 fn scene_blocks_with_music(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, sample: Option<&mut MusicPainter<'_>>) -> Vec<Block>
 {
-    scene_blocks_impl(s, p, id, g, content, thumbs, plugins, focus, sample, None, None)
+    scene_blocks_impl(s, p, id, g, content, thumbs, plugins, focus, sample, None, None, None, None)
 }
 
 /// 逐块复用入口：全局输入不变时，内容块按各自脏来源指纹决定重建还是复用。
-pub(in crate::native_ui::render) fn scene_blocks_cached(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, expanded: Option<&str>, sample: Option<&mut MusicPainter<'_>>, cache: &mut SceneCache, keys: &BlockKeys) -> Vec<Block>
+pub(in crate::native_ui::render) fn scene_blocks_cached(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, expanded: Option<&str>, sample: Option<&mut MusicPainter<'_>>, cache: &mut SceneCache, keys: &BlockKeys, live: Option<(&str, crate::contracts::WorkspaceRect)>, hover: Option<&str>) -> Vec<Block>
 {
     cache.begin(s, g, focus, expanded);
-    scene_blocks_impl(s, p, id, g, content, thumbs, plugins, focus, sample, Some(cache), Some(keys))
+    scene_blocks_impl(s, p, id, g, content, thumbs, plugins, focus, sample, Some(cache), Some(keys), live, hover)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, mut sample: Option<&mut MusicPainter<'_>>, mut cache: Option<&mut SceneCache>, keys: Option<&BlockKeys>) -> Vec<Block>
+fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, mut sample: Option<&mut MusicPainter<'_>>, mut cache: Option<&mut SceneCache>, keys: Option<&BlockKeys>, live: Option<(&str, crate::contracts::WorkspaceRect)>, hover: Option<&str>) -> Vec<Block>
 {
     if let Some(state) = cache.as_mut()
     {
@@ -173,6 +179,7 @@ fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str
         let rect = local_rect(WorkspaceRect { left: pt.left, top: pt.top, width: p.desktop_grid.width.into(), height: p.desktop_grid.height.into() }, g, None);
         let mut l = DrawList::new();
         // 未归类项目直接落在壁纸上：图像 + 带阴影的名称（规范要求阴影保证可读性）。
+        if hover == Some(item.stable_reference.as_str()) { draw_item_hover(&mut l,rect,theme.palette.resolve_name("--color-focus").unwrap_or(text)); }
         draw_item(&mut l, &item.stable_reference, rect, false, text, item_shadow, thumbs);
         // 未归类桌面项在前端是 `desktop-item`，优先级 70（比围栏/门户/组件本体都高）。
         blocks.push(Block { id: item.stable_reference.clone(), kind: TargetKind::Item, rect, header: 0., members: Vec::new(), actions: Vec::new(), content_clip: None, priority: 70, z: item.z_index as i32, list: l });
@@ -224,6 +231,7 @@ fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str
                 if rect.bottom() > clip.y
                 {
                     // 围栏成员：平铺图上文下、列表图左文右（规范：平铺 48×48、列表 36×36）。
+                    if hover == Some(member.as_str()) { draw_item_hover(&mut l,rect,theme.palette.resolve_name("--color-focus").unwrap_or(text)); }
                     l.note_box(crate::native_ui::render::geometry_dump::keys::FENCE_ITEM, rect);
                     draw_item_keyed(&mut l, member, rect, f.layout_mode == FenceLayoutMode::List, text, false, thumbs, Some((crate::native_ui::render::geometry_dump::keys::FENCE_ITEM_IMAGE, crate::native_ui::render::geometry_dump::keys::FENCE_ITEM_NAME)));
                     members.push((member.clone(), rect));
@@ -259,7 +267,22 @@ fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str
             continue;
         }
         // 内容块逐块复用：块指纹没变就直接用上一帧的绘制列表，不重跑该功能区的构造。
-        let block_key = keys.and_then(|keys| keys.component(&c.component_id, &c.instance_id));
+        // 手势期的格子用临时边界排版：跳过缓存读写，否则会复用到旧尺寸的块。
+        let live_bounds = live.filter(|(live_id, _)| *live_id == c.instance_id).map(|(_, bounds)| bounds);
+        let block_key = keys
+            .and_then(|keys| keys.component(&c.component_id, &c.instance_id))
+            .map(|key| {
+                // 音乐块按实例代次区分：控件命中/bump 只影响该实例，全局键会误复用旧块。
+                if c.component_id == "official.music-control"
+                {
+                    key.wrapping_add(content.map_or(0, |content| content.instance_epoch(&c.instance_id)))
+                }
+                else
+                {
+                    key
+                }
+            })
+            .filter(|_| live_bounds.is_none());
         if let (Some(state), Some(key)) = (cache.as_deref_mut(), block_key)
         {
             if let Some((cached_key, block)) = state.blocks.get(&c.instance_id).filter(|(cached, _)| *cached == key)
@@ -296,7 +319,7 @@ fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str
         let (mut l, r, header) = shell_with_commands(
             p,
             g,
-            component_bounds(c, a, p),
+            component_bounds_live(c, a, p, live_bounds),
             title_text,
             a,
             collapsed,
@@ -338,6 +361,7 @@ fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str
                     None => (crate::native_ui::render::music_tile::draw_music(&content.music, &layout, text, border), layout.buttons),
                 };
                 l.append(&frame);
+                content.draw_music_feedback(&mut l, &c.instance_id, buttons, text);
                 if let Some((id, index)) = &content.music_focus
                     && id == &c.instance_id
                     && focus == Some(id.as_str())
@@ -367,7 +391,9 @@ fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str
         }
         else if let Some(content) = content.filter(|_| !a.is_some_and(|a| a.collapsed))
         {
-            content.draw(&mut l, &c.component_id, &c.instance_id, r, header, text);
+            if c.component_id == "official.debug-test" {
+                content.draw_debug_host(&mut l, component_area(&c.component_id,r,header), &c.instance_id, text, id, (g.dpi.scale()*96.).round() as u32, p.debug_show_details);
+            } else { content.draw(&mut l, &c.component_id, &c.instance_id, r, header, text); }
         }
         if (music || weather) && header == 0. && hot_header
         {
@@ -534,9 +560,9 @@ pub(in crate::native_ui::render) fn draw_with_focus_content_thumbs_plugins_selec
 
 /// 逐块复用入口：块由缓存决定，焦点/选择/叠加仍走同一个收尾，避免描边重复追加。
 #[allow(clippy::too_many_arguments)]
-pub(in crate::native_ui::render) fn draw_with_focus_content_thumbs_plugins_selected_cached(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, expanded: Option<&str>, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, selected: &[String], sample: Option<&mut MusicPainter<'_>>, cache: &mut SceneCache, keys: &BlockKeys) -> DrawList
+pub(in crate::native_ui::render) fn draw_with_focus_content_thumbs_plugins_selected_cached(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, expanded: Option<&str>, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, selected: &[String], sample: Option<&mut MusicPainter<'_>>, cache: &mut SceneCache, keys: &BlockKeys, live: Option<(&str, crate::contracts::WorkspaceRect)>, hover: Option<&str>) -> DrawList
 {
-    let blocks = scene_blocks_cached(s, p, id, g, content, thumbs, plugins, focus, expanded, sample, cache, keys);
+    let blocks = scene_blocks_cached(s, p, id, g, content, thumbs, plugins, focus, expanded, sample, cache, keys, live, hover);
     finish_blocks(blocks, p, g, focus, selected)
 }
 
@@ -631,13 +657,59 @@ mod block_cache_tests
         keys.weather.insert("weather".into(), 10);
         keys.collect.insert("collect".into(), 20);
         keys.portal.insert("p1".into(), 30);
-        let first = scene_blocks_cached(&scene, &p, "A", g, None, None, None, None, None, None, &mut cache, &keys);
+        let first = scene_blocks_cached(&scene, &p, "A", g, None, None, None, None, None, None, &mut cache, &keys, None, None);
         assert_eq!((cache.rebuilt, cache.reused), (4, 0), "首帧四块都建");
         keys.clock = 2; // 只有时钟显示变了
-        let second = scene_blocks_cached(&scene, &p, "A", g, None, None, None, None, None, None, &mut cache, &keys);
+        let second = scene_blocks_cached(&scene, &p, "A", g, None, None, None, None, None, None, &mut cache, &keys, None, None);
         assert_eq!(cache.rebuilt, 1, "只有时钟块重建");
         assert_eq!(cache.reused, 3, "天气/收集/门户直接复用");
         let ids = |blocks: &Vec<Block>| blocks.iter().map(|block| block.id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(&first), ids(&second), "块顺序不变");
+    }
+
+    /// 按住拖边：同一块用**临时边界**重排，且不改持久边界、不污染缓存。
+    ///
+    /// 这是 #13 的可区分断言：`rect` 跟着手势走（内容按新尺寸重排），
+    /// 去掉临时边界后又回到快照里的持久边界（等价于取消还原），且缓存里存的仍是持久那一版。
+    #[test]
+    fn live_bounds_reflow_the_dragged_block_without_touching_persistence()
+    {
+        let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "monitorOrder": ["A"], "revision": 7, "fences": [], "unclassifiedItems": [],
+            "components": [
+                { "instanceId": "weather", "componentId": "official.weather", "monitorId": "A", "bounds": { "left": 220, "top": 100, "width": 360, "height": 280 }, "stateVersion": 1, "state": {} }
+            ],
+            "folderPortals": []
+        }))
+        .expect("临时边界场景");
+        let p = crate::contracts::settings::ApplicationPreferences { weather_enabled: true, ..Default::default() };
+        let g = HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, 1920, 1080), DpiScale::new(96));
+        let mut cache = SceneCache::default();
+        let keys = BlockKeys { scene: 7, weather: std::iter::once(("weather".to_string(), 10)).collect(), ..Default::default() };
+        let rect_of = |blocks: &Vec<Block>| blocks.iter().find(|block| block.id == "weather").map(|block| block.rect).expect("天气块应存在");
+
+        let persisted = scene_blocks_cached(&scene, &p, "A", g, None, None, None, None, None, None, &mut cache, &keys, None, None);
+        let base = rect_of(&persisted);
+        assert_eq!((base.x, base.y, base.width), (220., 100., 360.), "无手势时按持久边界");
+
+        // 按住拖右边到 520 宽（跨过布局断点）：同一块按临时边界重排。
+        let live = crate::contracts::WorkspaceRect { left: 220., top: 100., width: 520., height: 280. };
+        let dragging = scene_blocks_cached(&scene, &p, "A", g, None, None, None, None, None, None, &mut cache, &keys, Some(("weather", live)), None);
+        assert_eq!(rect_of(&dragging).width, 520., "拖动期按临时边界排版（内容重排）");
+        // 内容级证据：块内部的语义盒跟着宽度变，说明是真的按新宽度重排，而不是只把外框拉宽。
+        let inner = |blocks: &Vec<Block>| -> Vec<(String, f32, f32)> {
+            blocks
+                .iter()
+                .find(|block| block.id == "weather")
+                .map(|block| block.list.boxes().iter().map(|(key, rect, _)| (key.clone(), rect.x, rect.width)).collect())
+                .unwrap_or_default()
+        };
+        assert!(!inner(&persisted).is_empty(), "天气块应画出内部语义盒");
+        assert_ne!(inner(&dragging), inner(&persisted), "内部内容按新宽度重排，而不是只有外框变宽");
+        assert_eq!(scene.components[0].bounds.width, 360., "临时边界不写回持久布局");
+
+        // 取消/Esc 后：去掉临时边界，回到持久边界，且不是从缓存里读到旧尺寸以外的怪东西。
+        let restored = scene_blocks_cached(&scene, &p, "A", g, None, None, None, None, None, None, &mut cache, &keys, None, None);
+        assert_eq!(rect_of(&restored), base, "取消还原到持久边界");
     }
 }

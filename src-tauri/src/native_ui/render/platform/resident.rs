@@ -12,6 +12,8 @@
 #[path = "resident_music.rs"]
 mod resident_music;
 use resident_music::MusicRuntime;
+use crate::backend::platform::shell::DragLifetime;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -91,6 +93,82 @@ fn request_reload_kinds(kinds: u8)
     request_reload();
 }
 
+/// 已保存的收集正文：命令层保存成功后写入，桌面主循环下一轮取走并即时投影。
+///
+/// 按文件名合并：同名后写覆盖前写（只留最新一版），不同名共存、互不顶掉。
+/// 正文不进公共事件、不落日志。
+static COLLECT_SAVED: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> = std::sync::Mutex::new(None);
+/// 上一次装载收集内容的配置目录：换目录时作废待投影正文，避免旧目录的同名条目改到新目录上。
+static COLLECT_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// 命令层入口：收集项保存成功后把最新正文交给桌面主循环，`name` 是相对文件名。
+pub(crate) fn collect_saved(name: &str, text: &str)
+{
+    if let Ok(mut slot) = COLLECT_SAVED.lock()
+    {
+        slot.get_or_insert_with(std::collections::HashMap::new).insert(name.to_string(), text.to_string());
+    }
+    request_repaint();
+}
+
+/// 主循环整批取走待投影的正文；没有就是空批。
+fn take_collect_saved() -> Vec<(String, String)>
+{
+    COLLECT_SAVED.lock().ok().and_then(|mut slot| slot.take()).map(|pending| pending.into_iter().collect()).unwrap_or_default()
+}
+
+/// 收集内容换了配置目录：作废待投影正文（同名条目属于另一个目录）。
+fn track_collect_dir(directory: &std::path::Path)
+{
+    let changed = COLLECT_DIR.lock().map(|mut current| if current.as_deref() == Some(directory) { false } else { *current = Some(directory.to_path_buf()); true }).unwrap_or(false);
+    if changed && let Ok(mut slot) = COLLECT_SAVED.lock()
+    {
+        *slot = None;
+    }
+}
+
+/// 权威天气事件槽位：同一份脱敏预报分给桌面与浮岛，不经过 WebView 事件载荷。
+///
+/// 只保留最新一份（后到覆盖先到）：一次业务事件只更新一份权威数据，两个呈现位各取一次。
+static WEATHER_FORECASTS: std::sync::Mutex<Option<std::collections::HashMap<String, std::sync::Arc<serde_json::Value>>>> = std::sync::Mutex::new(None);
+/// 浮岛侧的同一份预报：**各自一份槽位**，两个呈现位不会互相 `take` 掉对方的。
+/// 单次分发写入两处，`Arc` 相同，数据只有一份。
+static WEATHER_FORECASTS_ISLAND: std::sync::Mutex<Option<std::sync::Arc<serde_json::Value>>> = std::sync::Mutex::new(None);
+
+/// 一份预报的合并键：同一来源 + 同一城市只保留最新一份，不同绑定之间不互相吞掉。
+fn forecast_binding_key(forecast: &serde_json::Value) -> String
+{
+    let source = forecast["source"].as_str().unwrap_or_default();
+    let city = forecast["city"]["id"].as_str().unwrap_or_default();
+    format!("{source}\u{1f}{city}")
+}
+
+/// 后台调度取数成功后调用：把同一份预报投给原生呈现位，不读盘、不广播正文。
+///
+/// 按 `(source, city.id)` 合并：相邻到达的两个不同绑定都会保留，各自更新对应的格子与浮岛卡。
+pub(crate) fn weather_forecast(forecast: &serde_json::Value, island_target:bool)
+{
+    let key = forecast_binding_key(forecast);
+    let shared = std::sync::Arc::new(forecast.clone());
+    if let Ok(mut slot) = WEATHER_FORECASTS.lock()
+    {
+        slot.get_or_insert_with(std::collections::HashMap::new).insert(key.clone(), std::sync::Arc::clone(&shared));
+    }
+    // 只有岛正在运行才入槽：没有岛消费者时不能无限积累（否则一个长时间开着的桌面会一直攒 payload）。
+    if island_target && super::island_runtime::island_running() {
+        // 浮岛只有一个当前绑定。无关桌面城市不入岛槽，更不能淘汰它的最新消息。
+        if let Ok(mut slot)=WEATHER_FORECASTS_ISLAND.lock(){*slot=Some(shared);}
+        super::island_runtime::wake_island();
+    }
+    request_repaint();
+}
+
+/// 取走全部待消费的预报（每个绑定一份；桌面主循环一次取空，浮岛另行消费）。
+pub(crate) fn take_weather_forecasts() -> Vec<std::sync::Arc<serde_json::Value>> { WEATHER_FORECASTS.lock().ok().and_then(|mut slot| slot.take()).map(|pending| pending.into_values().collect()).unwrap_or_default() }
+
+/// 浮岛侧取走自己那份（与桌面互不抢占）。
+pub(crate) fn take_island_weather_forecasts() -> Vec<std::sync::Arc<serde_json::Value>> { WEATHER_FORECASTS_ISLAND.lock().ok().and_then(|mut slot| slot.take()).into_iter().collect() }
+
 /// 一屏的运行状态：窗口、几何、焦点与命中。
 struct Screen
 {
@@ -121,13 +199,17 @@ struct Screen
     /// 框选进行中：(起点, 当前点, 起点容器)；起点容器为 `None` 表示桌面。
     marquee: Option<((f32, f32), (f32, f32), Option<String>)>,
     /// 按住左键的起点、时刻与锚点项目：满足 250ms 与 4 DIP 才升级成拖动。
-    press: Option<((f32, f32), Instant, String)>,
+    press: Option<ItemPress>,
     /// 拖动中：项目集合、指针位置与目标围栏（`None` 表示未归类区域）。
     drag: Option<(Vec<String>, (f32, f32), Option<String>)>,
     /// 格子按住待升级：起点几何 + 手势种类 + 时刻；满足 250ms 与 4 DIP 才变成拖拽/缩放。
     tile_press: Option<(TileGesture, Instant)>,
     /// 格子拖拽/缩放进行中：实时预览边界，释放时提交一次。
     tile_drag: Option<TileGesture>,
+    /// 指针当前落在这块格子的哪种手势区：按下、hover 与窗口光标共用这一条判定，不各算一套。
+    hover_zone: Option<TileGestureKind>,
+    /// 单项 hover 身份（围栏成员 / 顶层未归类项）；容器身份仍走 `hovered`，两者不合并。
+    hover_member: Option<String>,
     /// 外部投放用的几何槽位：命中图更新后同步，OLE 线程只读。
     drop_scene: crate::backend::platform::windows::native_drop::DropSceneHandle,
     /// 已注册的投放接口：必须持有到窗口销毁。
@@ -165,6 +247,10 @@ struct Shared
     pending_adopt: Option<WorkspaceSnapshot>,
     /// 跨屏拖动预览：目标显示器 + 目标屏本地 DIP 边界；由目标屏绘制，源屏不画本地框。
     cross_preview: Option<(String, crate::contracts::WorkspaceRect)>,
+    /// 拖动中的冻结内容：源屏与目标屏读同一份，只有位移基准不同（见 [`FrozenDrag`]）。
+    frozen: Option<FrozenDrag>,
+    /// 系统拖放暂停态：单在途守卫，任何返回路径都必须清空。
+    drag_pause: Option<DragPause>,
     /// 因跨屏预览切换需要重绘的显示器：只由输入事件写入，循环取走后清空（不每轮静态标脏）。
     cross_dirty: Vec<String>,
     /// 测试注入的临时工作区状态：生产路径仍走 Tauri 托管状态，测试用临时目录验证真实事务。
@@ -316,6 +402,30 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         // 整块工作区都是我们的客户区：标题栏隐藏时那块区域也要吃掉鼠标，不能落回下层窗口。
         // 命中与否由常驻循环的命中图决定，窗口级别不做逐点穿透。
         WM_NCHITTEST => LRESULT(HTCLIENT as isize),
+        WM_SETCURSOR =>
+        {
+            // 命中区已由常驻循环算好（含外侧手柄带与控件优先级），这里只按那份结果换指针。
+            if (lp.0 as u32) & 0xFFFF == HTCLIENT as u32
+            {
+                let id = match desired_cursor(hwnd)
+                {
+                    DesktopCursor::Arrow => IDC_ARROW,
+                    DesktopCursor::SizeAll => IDC_SIZEALL,
+                    DesktopCursor::SizeNs => IDC_SIZENS,
+                    DesktopCursor::SizeEw => IDC_SIZEWE,
+                    DesktopCursor::SizeNwse => IDC_SIZENWSE,
+                    DesktopCursor::SizeNesw => IDC_SIZENESW,
+                };
+                unsafe {
+                    let _ = SetCursor(Some(LoadCursorW(None, id).unwrap_or_default()));
+                }
+                LRESULT(1)
+            }
+            else
+            {
+                unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            }
+        }
         WM_SETTINGCHANGE | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONUP | WM_KEYDOWN | WM_KILLFOCUS | WM_CAPTURECHANGED | WM_CANCELMODE | WM_DISPLAYCHANGE | WM_DPICHANGED =>
         {
             if msg == WM_MOUSEMOVE
@@ -1086,13 +1196,93 @@ enum TileGestureKind
     Resize { north: bool, east: bool, south: bool, west: bool },
 }
 
+/// 桌面指针形状；与 `IDC_*` 一一对应，避免在状态里存原始资源句柄。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DesktopCursor
+{
+    /// 普通箭头。
+    Arrow,
+    /// 可移动（旧页面标题带 `cursor: move`）。
+    SizeAll,
+    /// 上下缩放。
+    SizeNs,
+    /// 左右缩放。
+    SizeEw,
+    /// 西北—东南缩放。
+    SizeNwse,
+    /// 东北—西南缩放。
+    SizeNesw,
+}
+
+/// 拖动中的冻结内容：抓取瞬间复制的那一份绘制列表 + 抓取时的起点边界。
+///
+/// 放在共享位置而不是手势里：跨屏时目标屏没有 `tile_drag`，却必须画**同一份**内容，
+/// 只有起点边界与位移换算不同（同一份 DIP 内容在目标屏按目标 DPI 光栅化）。
+struct FrozenDrag
+{
+    /// 抓取瞬间的格子块（已发布指令的副本）。
+    block: super::draw::DrawList,
+    /// 抓取时的格子边界（DIP，源屏坐标）：位移换算的基准。
+    start: crate::contracts::WorkspaceRect,
+}
+
+/// 这块屏上预览（冻结内容 + 落点框）该落在哪个边界。
+///
+/// 源屏用手势当前边界；跨屏期源屏**不画**（内容已经在目标屏了），目标屏用跨屏落点。
+/// 这条是「两屏同时出现同一预览」的唯一判据，桌面和浮岛共用。
+fn frozen_bounds(gesture: Option<&TileGesture>, cross: Option<&crate::contracts::WorkspaceRect>) -> Option<crate::contracts::WorkspaceRect>
+{
+    if let Some(gesture) = gesture
+    {
+        // 缩放不画冻结内容：内容已经按临时边界实时重排，再叠一份就是双份。
+        if matches!(gesture.kind, TileGestureKind::Resize { .. })
+        {
+            return None;
+        }
+        return gesture.target_monitor.is_none().then_some(gesture.current);
+    }
+    cross.copied()
+}
+
+/// 一批后台重读返回后，要不要把「快保存」的正文贴回去。
+///
+/// 只贴**快保存发生时正在途的那一批**：更晚的批次代表更新的磁盘事实（可能是外部编辑器改的），
+/// 不能被旧正文永久覆盖。`applied` 是这批结果的代号。
+fn replay_after_reload<T>(stale: Option<(u64, T)>, applied: Option<u64>) -> Option<T>
+{
+    let (generation, bodies) = stale?;
+    (Some(generation) == applied).then_some(bodies)
+}
+
+/// 把一批已采纳的天气事件记进"在途重读期间的最新事件"槽位。
+///
+/// 按 `(source, city.id)` 合并、按批次代号成组：同批内先采纳的不会被后采纳的覆盖，
+/// 批次代号变了就整组作废（更新的重读代表更新的磁盘事实）。
+fn remember_weather_batch(slot: &mut Option<(u64, std::collections::HashMap<String, std::sync::Arc<serde_json::Value>>)>, generation: u64, forecasts: &[std::sync::Arc<serde_json::Value>])
+{
+    let entry = slot.get_or_insert_with(|| (generation, std::collections::HashMap::new()));
+    if entry.0 != generation
+    {
+        *entry = (generation, std::collections::HashMap::new());
+    }
+    for forecast in forecasts
+    {
+        entry.1.insert(forecast_binding_key(forecast), std::sync::Arc::clone(forecast));
+    }
+}
+
 /// 一次进行中的格子手势：起点边界与指针起点决定当前预览边界。
 #[derive(Clone, Debug)]
 struct TileGesture
 {
     id: String,
     kind: TileGestureKind,
+    /// 手势起点的**可见**边界：折叠格子是折叠尺寸，拖动数学与预览框都用它。
     start: crate::contracts::WorkspaceRect,
+    /// 提交时要写入的宽高：折叠格子保持持久展开尺寸，拖动只平移原点（折叠尺寸不写回展开边界）。
+    persist: (f64, f64),
+    /// 本次手势的最小外框（围栏与组件各按自己的来源取，互不参与对方的 max）。
+    minimum: (f64, f64),
     origin: (f32, f32),
     current: crate::contracts::WorkspaceRect,
     /// 按下时抓取点相对左上角的偏移（DIP）：跨屏时保持这个握持点。
@@ -1103,35 +1293,59 @@ struct TileGesture
     target_monitor: Option<String>,
 }
 
-/// 缩放命中带（旧页面手柄 6 DIP）；折叠态整格只有标题带，不参与缩放。
-const TILE_RESIZE_EDGE: f32 = 6.0;
+/// 旧页面缩放手柄几何（`DesktopTileBase.css`）：角 12×12、向矩形外探 5 DIP。
+const TILE_RESIZE_HANDLE: f32 = 12.0;
+/// 角手柄向矩形外探出的距离（外侧 5、内侧 7）。
+const TILE_RESIZE_HANDLE_OUTSIDE: f32 = 5.0;
+/// 边手柄厚度：8 厚、以边界为中心（外 4 / 内 4）。
+const TILE_RESIZE_BAND: f32 = 8.0;
+/// 边手柄向矩形外探出的距离。
+const TILE_RESIZE_BAND_OUTSIDE: f32 = 4.0;
+/// 边手柄两端内缩，把角的位置留给角手柄（角优先）。
+const TILE_RESIZE_BAND_INSET: f32 = 8.0;
 /// 吸附距离，与旧 `snapTileEdges` 的 `threshold = 8` 一致。
 const TILE_SNAP_DISTANCE: f64 = 8.0;
 
-/// 指针落在格子的哪种手势区：先看四周 6 DIP（缩放），再看标题带（移动）。
+/// 指针落在格子的哪种手势区：先看八块缩放手柄，再看标题带（移动）。
 /// 控件优先规则由调用方保证（有按下的控件时不登记手势）。
+///
+/// 几何照旧页面 `DesktopTileBase.css` 的八块手柄逐块复刻——包括**向矩形外探出的部分**：
+/// 边带 8 厚（外 4 / 内 4，两端各内缩 8 让角独占），角 12×12（外 5 / 内 7），角优先。
+/// 所以调用方不能用「点必须在矩形内」当前提，外侧带是真实的抓边手感。
 fn tile_gesture_zone(rect: super::draw::Rect, header: f32, collapsed: bool, point: (f32, f32)) -> Option<TileGestureKind>
 {
-    if collapsed || rect.width <= 0. || rect.height <= header
+    if rect.width <= 0.
     {
         return None;
     }
-    let near = |value: f32, edge: f32| (value - edge).abs() <= TILE_RESIZE_EDGE;
-    let (north, south) = (near(point.1, rect.y), near(point.1, rect.bottom()));
-    let (west, east) = (near(point.0, rect.x), near(point.0, rect.right()));
-    if north || south || west || east
+    let (left, top, right, bottom) = (rect.x, rect.y, rect.right(), rect.bottom());
+    let inside = |x: f32, y: f32, width: f32, height: f32| point.0 >= x && point.0 < x + width && point.1 >= y && point.1 < y + height;
+    // 折叠态整块就是标题带：不能缩放，但可以移动（旧页面只挡 `direction && collapsed`）。
+    if collapsed
     {
-        return Some(TileGestureKind::Resize { north, east, south, west });
+        return inside(left, top, rect.width, rect.height).then_some(TileGestureKind::Move);
+    }
+    let (nw, ne) = (inside(left - TILE_RESIZE_HANDLE_OUTSIDE, top - TILE_RESIZE_HANDLE_OUTSIDE, TILE_RESIZE_HANDLE, TILE_RESIZE_HANDLE), inside(right + TILE_RESIZE_HANDLE_OUTSIDE - TILE_RESIZE_HANDLE, top - TILE_RESIZE_HANDLE_OUTSIDE, TILE_RESIZE_HANDLE, TILE_RESIZE_HANDLE));
+    let (sw, se) = (inside(left - TILE_RESIZE_HANDLE_OUTSIDE, bottom + TILE_RESIZE_HANDLE_OUTSIDE - TILE_RESIZE_HANDLE, TILE_RESIZE_HANDLE, TILE_RESIZE_HANDLE), inside(right + TILE_RESIZE_HANDLE_OUTSIDE - TILE_RESIZE_HANDLE, bottom + TILE_RESIZE_HANDLE_OUTSIDE - TILE_RESIZE_HANDLE, TILE_RESIZE_HANDLE, TILE_RESIZE_HANDLE));
+    let span = (right - left - TILE_RESIZE_BAND_INSET * 2.).max(0.);
+    let (north_band, south_band) = (inside(left + TILE_RESIZE_BAND_INSET, top - TILE_RESIZE_BAND_OUTSIDE, span, TILE_RESIZE_BAND), inside(left + TILE_RESIZE_BAND_INSET, bottom + TILE_RESIZE_BAND_OUTSIDE - TILE_RESIZE_BAND, span, TILE_RESIZE_BAND));
+    let side_span = (bottom - top - TILE_RESIZE_BAND_INSET * 2.).max(0.);
+    let (west_band, east_band) = (inside(left - TILE_RESIZE_BAND_OUTSIDE, top + TILE_RESIZE_BAND_INSET, TILE_RESIZE_BAND, side_span), inside(right + TILE_RESIZE_BAND_OUTSIDE - TILE_RESIZE_BAND, top + TILE_RESIZE_BAND_INSET, TILE_RESIZE_BAND, side_span));
+    if nw || ne || sw || se || north_band || south_band || west_band || east_band
+    {
+        return Some(TileGestureKind::Resize { north: nw || ne || north_band, east: ne || se || east_band, south: sw || se || south_band, west: nw || sw || west_band });
     }
     // 标题带：旧页面 `onHeaderPointerDown` 的移动入口；悬浮标题不画标题条，但仍可按住顶部移动。
-    (point.1 >= rect.y && point.1 < rect.y + header.max(28.0)).then_some(TileGestureKind::Move)
+    (point.0 >= left && point.0 < right && point.1 >= top && point.1 < top + header.max(28.0)).then_some(TileGestureKind::Move)
 }
 
 /// 把手势位移换成实际边界：移动钳进工作区并按 8 DIP 吸附工作区与其他格子边缘；
-/// 缩放保持对侧边固定、最小尺寸不低于公共底线，边缘不越出工作区。
-fn tile_gesture_bounds(start: crate::contracts::WorkspaceRect, origin: (f32, f32), point: (f32, f32), kind: TileGestureKind, targets: &[crate::contracts::WorkspaceRect], work: (f32, f32), snap: bool) -> crate::contracts::WorkspaceRect
+/// 缩放保持对侧边固定、不小于 `minimum`、边缘不越出工作区。
+///
+/// `minimum` 由调用方按种类给（围栏取视口下限，组件取公共底线/清单类型级/呈现级三者的最大），
+/// 这里不再自己拼公共常量，避免两套下限又被合成一个。
+fn tile_gesture_bounds(start: crate::contracts::WorkspaceRect, origin: (f32, f32), point: (f32, f32), kind: TileGestureKind, targets: &[crate::contracts::WorkspaceRect], work: (f32, f32), snap: bool, minimum: (f64, f64)) -> crate::contracts::WorkspaceRect
 {
-    let minimum = (crate::contracts::TILE_MIN_WIDTH, crate::contracts::TILE_MIN_HEIGHT);
     let (dx, dy) = (f64::from(point.0 - origin.0), f64::from(point.1 - origin.1));
     let (work_width, work_height) = (f64::from(work.0), f64::from(work.1));
     match kind
@@ -1190,6 +1404,36 @@ fn tile_gesture_bounds(start: crate::contracts::WorkspaceRect, origin: (f32, f32
             {
                 if north { top = bottom - minimum.1; } else { bottom = top + minimum.1; }
             }
+            // 缩放吸附（旧页面 `snapTileEdges` 的 `edges` 分支）：只吸正在动的那条边，对侧边永不移动。
+            if snap
+            {
+                let mut xs = vec![0.0, work_width];
+                let mut ys = vec![0.0, work_height];
+                for target in targets
+                {
+                    xs.push(target.left);
+                    xs.push(target.left + target.width);
+                    ys.push(target.top);
+                    ys.push(target.top + target.height);
+                }
+                let nearest = |value: f64, candidates: &[f64]| candidates.iter().copied().filter(|candidate| (candidate - value).abs() <= TILE_SNAP_DISTANCE).min_by(|a, b| (a - value).abs().total_cmp(&(b - value).abs()));
+                if west && let Some(snapped) = nearest(left, &xs)
+                {
+                    left = snapped.min(right - minimum.0);
+                }
+                if east && let Some(snapped) = nearest(right, &xs)
+                {
+                    right = snapped.max(left + minimum.0);
+                }
+                if north && let Some(snapped) = nearest(top, &ys)
+                {
+                    top = snapped.min(bottom - minimum.1);
+                }
+                if south && let Some(snapped) = nearest(bottom, &ys)
+                {
+                    bottom = snapped.max(top + minimum.1);
+                }
+            }
             crate::contracts::WorkspaceRect { left, top, width: (right - left).max(0.0), height: (bottom - top).max(0.0) }
         }
     }
@@ -1209,16 +1453,185 @@ fn monitor_at_point(monitors: &[crate::contracts::DesktopHostMonitor], physical:
 
 /// 跨屏移动的预览边界：目标屏本地 DIP，保持原逻辑尺寸与握持点，按目标屏工作区钳制并吸附。
 /// 复用移动的吸附/钳制算法：把“新位置”当成起点、零位移走一遍即可。
-fn cross_monitor_bounds(start: crate::contracts::WorkspaceRect, grab: (f32, f32), pointer: (f32, f32), targets: &[crate::contracts::WorkspaceRect], work: (f32, f32), snap: bool) -> crate::contracts::WorkspaceRect
+fn cross_monitor_bounds(start: crate::contracts::WorkspaceRect, grab: (f32, f32), pointer: (f32, f32), targets: &[crate::contracts::WorkspaceRect], work: (f32, f32), snap: bool, minimum: (f64, f64)) -> crate::contracts::WorkspaceRect
 {
     let rect = crate::contracts::WorkspaceRect { left: f64::from(pointer.0) - f64::from(grab.0), top: f64::from(pointer.1) - f64::from(grab.1), ..start };
-    tile_gesture_bounds(rect, (rect.left as f32, rect.top as f32), (rect.left as f32, rect.top as f32), TileGestureKind::Move, targets, work, snap)
+    tile_gesture_bounds(rect, (rect.left as f32, rect.top as f32), (rect.left as f32, rect.top as f32), TileGestureKind::Move, targets, work, snap, minimum)
 }
+
+/// 释放时真正提交的边界：**缩放**提交手势结果（否则宽高会被持久值盖掉、缩放假装生效）；
+/// **移动**只平移原点，宽高回到按下时的持久值（折叠尺寸不写回展开边界）。
+fn committed_bounds(kind: TileGestureKind, current: crate::contracts::WorkspaceRect, persist: (f64, f64)) -> crate::contracts::WorkspaceRect
+{
+    match kind
+    {
+        TileGestureKind::Resize { .. } => current,
+        TileGestureKind::Move => crate::contracts::WorkspaceRect { left: current.left, top: current.top, width: persist.0, height: persist.1 },
+    }
+}
+
+/// 是否提交：真的离开起点，或已经跨到别的显示器。纯点击不写盘，Esc 取消根本不走这里。
+fn gesture_commits(current: crate::contracts::WorkspaceRect, start: crate::contracts::WorkspaceRect, target_monitor: Option<&str>) -> bool { current != start || target_monitor.is_some() }
+
+/// 指针下最终归属的格子手势目标。
+struct TileTarget
+{
+    id: String,
+    target: TargetKind,
+    kind: TileGestureKind,
+    /// 可见矩形：手势数学与预览都用它（折叠格子是折叠尺寸）。
+    rect: super::draw::Rect,
+    /// 持久边界：提交时的宽高来源。
+    bounds: crate::contracts::WorkspaceRect,
+}
+
+/// 指针下的最终格子手势目标，按下、hover 与窗口光标共用这一个判定。
+///
+/// 优先级与旧页面对齐：**控件优先**（标题按钮、收集行、滚动条压过手柄带）；
+/// 其次按 z 序取第一个命中八块手柄或标题带的格子——手柄带向矩形外探出，所以不要求点在矩形内。
+fn tile_target_at(shared: &Shared, screen: &Screen, point: (f32, f32), control: Option<&(String, String)>) -> Option<TileTarget>
+{
+    if control.is_some()
+    {
+        return None;
+    }
+    screen
+        .hits
+        .entries()
+        .into_iter()
+        .rev()
+        .filter(|entry| matches!(entry.kind, TargetKind::Component | TargetKind::Portal | TargetKind::Fence))
+        .find_map(|entry| {
+            let rect = entry.visible()?;
+            // 折叠态取自模型与外壳事实，不用高度猜：收集箱折叠 56 DIP 会被高度阈值漏判。
+            let collapsed = tile_collapsed(&shared.s, &entry.id).unwrap_or(false);
+            let header = if collapsed { rect.height } else { 28.0 };
+            let kind = tile_gesture_zone(rect, header, collapsed, point)?;
+            Some(TileTarget { id: entry.id.clone(), target: entry.kind, kind, rect, bounds: tile_bounds_of(&shared.s, &entry.id)? })
+        })
+}
+
+/// 按下时冻结；源顺序和源屏工作区 DIP 原点同行，此后不再从重排/滚动后的场景补取。
+struct ItemPress {
+    origin: (f32, f32),
+    since: Instant,
+    items: Vec<String>,
+    grab: crate::contracts::WorkspacePoint,
+    positions: Option<Vec<crate::contracts::WorkspacePoint>>,
+    collapse_on_release: bool,
+}
+
+fn select_and_press(hits: &HitScene, selection: &mut Selection, hit: Option<&Hit>, origin: (f32, f32), additive: bool, range: bool) -> (bool, Option<ItemPress>) {
+    use crate::contracts::WorkspacePoint;
+    let anchor = hit.and_then(open_reference);
+    // 按在已选组内时，等确认是点击才缩为单选，否则普通无修饰键组拖永远只剩锚点。
+    let collapse_on_release = !additive && !range && selection.len() > 1 && anchor.is_some_and(|id| selection.contains(id));
+    let changed = !collapse_on_release && selection.click(hits, hit, additive, range);
+    let Some(anchor) = anchor else { return (changed, None) };
+    let mut items = vec![anchor.to_string()];
+    if selection.contains(anchor) { items.extend(selection.ids().iter().filter(|id| id.as_str() != anchor).cloned()); }
+    let mut frames = std::collections::HashMap::new();
+    for entry in hits.entries() {
+        if entry.kind == TargetKind::Item { frames.insert(entry.id.as_str(), entry.rect); }
+        // 部分可见的成员以完整显示框覆盖裁剪框；不可见/其它屏的成员没有可猜的原点。
+        for (id, rect) in entry.members.iter().chain(&entry.clipped_member_frames) { frames.insert(id.as_str(), *rect); }
+    }
+    let Some(rect) = frames.get(anchor) else { return (changed, None) };
+    let grab = WorkspacePoint { left: f64::from(origin.0 - rect.x), top: f64::from(origin.1 - rect.y) };
+    let positions = items.iter().map(|id| frames.get(id.as_str()).map(|r| WorkspacePoint { left: f64::from(r.x), top: f64::from(r.y) })).collect();
+    (changed, Some(ItemPress { origin, since: Instant::now(), items, grab, positions, collapse_on_release }))
+}
+
+/// 本帧画面要用的单项 hover 身份。
+///
+/// 命中条目本身是**容器**身份（围栏/组件/门户），单项身份在 `hit.region` 里：
+/// 围栏成员取 `Member(id)`；顶层未归类桌面项没有 member，取容器自身的 `id`。
+/// `screen.hovered` 仍只表示容器（`autoExpand`、标题热区等依赖它），两者不能合并。
+fn hover_identity(hit: &Hit) -> Option<String>
+{
+    match &hit.region
+    {
+        HitRegion::Member(id) => Some(id.clone()),
+        _ if hit.kind == TargetKind::Item => Some(hit.id.clone()),
+        _ => None,
+    }
+}
+
+/// 手势区 → 指针形状。
+fn cursor_for(zone: Option<TileGestureKind>) -> DesktopCursor
+{
+    match zone
+    {
+        Some(TileGestureKind::Move) => DesktopCursor::SizeAll,
+        Some(TileGestureKind::Resize { north, east, south, west }) => match (north || south, east || west)
+        {
+            (true, false) => DesktopCursor::SizeNs,
+            (false, true) => DesktopCursor::SizeEw,
+            // 旧页面 nw/se 用 nwse-resize，ne/sw 用 nesw-resize。
+            (true, true) => if (north && west) || (south && east) { DesktopCursor::SizeNwse } else { DesktopCursor::SizeNesw },
+            (false, false) => DesktopCursor::Arrow,
+        },
+        None => DesktopCursor::Arrow,
+    }
+}
+
+thread_local! {
+    /// 每个宿主窗口下一次 `WM_SETCURSOR` 用哪支指针：窗口过程只读这一份，不逐消息重算命中。
+    static DESIRED_CURSORS: std::cell::RefCell<std::collections::HashMap<isize, DesktopCursor>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// 记录窗口的目标指针；窗口过程在 `WM_SETCURSOR` 时取用。
+fn set_desired_cursor(hwnd: HWND, cursor: DesktopCursor)
+{
+    DESIRED_CURSORS.with_borrow_mut(|map| {
+        if map.get(&(hwnd.0 as isize)) != Some(&cursor)
+        {
+            map.insert(hwnd.0 as isize, cursor);
+        }
+    });
+}
+
+/// 窗口过程读的目标指针；没有记录时按普通箭头。
+fn desired_cursor(hwnd: HWND) -> DesktopCursor { DESIRED_CURSORS.with_borrow(|map| map.get(&(hwnd.0 as isize)).copied()).unwrap_or(DesktopCursor::Arrow) }
 
 /// 吸附候选：本屏其他格子的当前边界（不含自己）。
 fn tile_snap_targets(s: &WorkspaceSnapshot, monitor: &str, id: &str) -> Vec<crate::contracts::WorkspaceRect>
 {
     s.fences.iter().filter(|fence| fence.id != id && fence.projection_monitor_id.as_deref().unwrap_or(&fence.monitor_id) == monitor).map(|fence| fence.bounds).chain(s.components.iter().filter(|component| component.instance_id != id && component.projection_monitor_id.as_deref().unwrap_or(&component.monitor_id) == monitor).map(|component| component.bounds)).chain(s.folder_portals.iter().filter(|portal| portal.id != id && portal.monitor_id == monitor).map(|portal| portal.bounds)).collect()
+}
+
+/// 手势期的最小外框：围栏按内容视口下限（含标题策略），组件取「公共底线 / 清单类型级 / 呈现级」三者最大，
+/// 门户没有内容下限，沿用公共底线。围栏下限不参与组件的 `max`，两条路径互不借用。
+fn gesture_minimum(shared: &Shared, id: &str, kind: TargetKind) -> (f64, f64)
+{
+    let global = (crate::contracts::TILE_MIN_WIDTH, crate::contracts::TILE_MIN_HEIGHT);
+    let appearance = |key: String| shared.s.tile_appearances.get(&key).cloned();
+    match kind
+    {
+        TargetKind::Fence => super::workspace_scene::fence_minimum(appearance(format!("fence:{id}")).as_ref(), &shared.p),
+        TargetKind::Component =>
+        {
+            let Some(component) = shared.s.components.iter().find(|component| component.instance_id == id)
+            else
+            {
+                return global;
+            };
+            let (width, height) = super::workspace_scene::component_minimum(component, appearance(format!("component:{id}")).as_ref(), &shared.p);
+            let mut minimum = (global.0.max(width), global.1.max(height));
+            // 清单按格子类型声明的最小尺寸：创建校验与这里同一条解释，只在手势开始时查一次。
+            if let Some(app) = shared.app.as_ref()
+            {
+                use tauri::Manager;
+                let state = app.state::<crate::backend::features::component_runtime::ComponentRuntimeState>();
+                if let Some(declared) = state.manifest_minimum_size(&component.component_id, &component.state)
+                {
+                    minimum = (minimum.0.max(f64::from(declared.width)), minimum.1.max(f64::from(declared.height)));
+                }
+            }
+            minimum
+        }
+        _ => global,
+    }
 }
 
 /// 标题显示方式菜单项编号 → 策略；不是本组编号返回 `None`。
@@ -1340,8 +1753,75 @@ enum ControlRelease
     CollectSort,
 }
 
+/// 生命周期归原宿主所有。关闭或拓扑重建时只取消，不等待正在调用该 HWND 的源 STA。
+struct DragPause
+{
+    lifetime: Arc<DragLifetime>,
+    finished: std::sync::mpsc::Receiver<()>,
+}
+impl Drop for DragPause { fn drop(&mut self) { self.lifetime.cancel(); } }
+
+/// 准备和启动都可能同步等待其它 STA；编排线程只持有拥有所有权的数据，不持有 Screen、HWND 或裸 COM 接口。
+fn begin_system_drag<T>(slot: &mut Option<DragPause>, items: Vec<String>, prepare: impl FnOnce(Vec<String>) -> Option<T> + Send + 'static, start: impl FnOnce(T, Arc<DragLifetime>) + Send + 'static) -> std::io::Result<bool>
+{
+    if slot.is_some() || items.is_empty() { return Ok(false); }
+    let lifetime = Arc::new(DragLifetime::default());
+    let worker_lifetime = lifetime.clone();
+    let (reply, finished) = std::sync::mpsc::channel();
+    thread::Builder::new().name("desktop-tools-drag-handoff".into()).spawn(move || {
+        if !worker_lifetime.cancelled() && let Some(prepared) = prepare(items) {
+            start(prepared, worker_lifetime); // 即使刚取消也要消费/清理已发布的令牌。
+        }
+        if reply.send(()).is_ok() { wake_pump(); }
+    })?;
+    *slot = Some(DragPause { lifetime, finished });
+    Ok(true)
+}
+
+/// 投递原 HWND 的 COM/窗口消息；自有输入满时背压，不丢松键或取消。返回 true 表示退出。
+fn pump_resident_messages() -> bool {
+    let mut message = MSG::default();
+    while QUEUE.with_borrow(|queue| queue.len() < 4096) && unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+        if message.message == WM_QUIT { return true; }
+        unsafe { let _ = TranslateMessage(&message); DispatchMessageW(&message); }
+    }
+    false
+}
+
+/// 完成或工作线程意外退出都只回收本笔，不提交布局，也不复活已消费的输入。
+fn reap_drag(slot: &mut Option<DragPause>) {
+    if slot.as_ref().is_some_and(|drag| drag.finished.try_recv() != Err(std::sync::mpsc::TryRecvError::Empty)) { slot.take(); }
+}
+
+/// 调试格的释放归属：只有按下与松开落在**同一实例的同一控件**上才返回该控件名。
+///
+/// 释放到别处（换了控件、换了实例、没按下过）返回 `None` —— 通知不重复发、退出不误触发。
+fn debug_release_control(pressed: Option<&(String, String)>, over: Option<&(String, String)>) -> Option<&'static str>
+{
+    let (_, control) = pressed?;
+    let (over_instance, over_control) = over?;
+    let (pressed_instance, _) = pressed?;
+    (pressed_instance == over_instance && control == over_control).then_some("debug-release-hit")
+        .filter(|_| control.starts_with("debug-"))
+        .map(|_| match control.as_str() { "debug-exit" => "debug-exit", _ => "debug-toast" })
+}
+
+/// 调试格的通知控件 → 要发的通知；不是通知按钮返回 `None`（其它控件照常走 `control_release`）。
+///
+/// `debug-exit` 是显式退出，**不在真机自动执行**：这里只记一条警告，由用户自己点系统菜单退出。
+fn debug_control_request(control: &str) -> Option<Vec<crate::backend::features::notifications::ToastRequest>>
+{
+    // `debug-exit` 走与菜单/托盘相同的正常退出请求，不 kill 进程、不绕过收尾。
+    if control == "debug-exit"
+    {
+        return None;
+    }
+    let requests = super::content::debug_notifications(control);
+    (!requests.is_empty()).then_some(requests)
+}
+
 /// 组件标题按钮的控件编号：音乐、天气与收集箱共用同一条折叠事务；收集箱另有新建。
-/// 未识别的控件返回 `None`，翻页仍交给 `release_step`、音乐播放按钮交给 `MusicRuntime`。
+/// 未识别的控件返回 `None`，音乐播放按钮交给 `MusicRuntime`。
 fn control_release(control: &str) -> Option<ControlRelease>
 {
     match control
@@ -1394,6 +1874,8 @@ fn shared_state(s: WorkspaceSnapshot, p: ApplicationPreferences, content: Option
         focus_request: None,
         hits_request: false,
         cross_preview: None,
+        frozen: None,
+        drag_pause: None,
         cross_dirty: Vec::new(),
         #[cfg(test)]
         test_workspace: None,
@@ -2248,6 +2730,8 @@ impl Shared
 /// 读盘更新的是天气/收集箱；媒体锚点来自独立事件源，不能随之重置。
 fn replace_content(shared: &mut Shared, directory: &std::path::Path)
 {
+    // 换了配置目录：旧目录的待投影正文作废，避免同名条目改到新目录上。
+    track_collect_dir(directory);
     let mut next = Content::read(directory, &shared.s, &shared.p);
     if let Some(old) = &mut shared.content
     {
@@ -2255,9 +2739,11 @@ fn replace_content(shared: &mut Shared, directory: &std::path::Path)
         next.keep_portals_from(old);
         next.keep_collect_from(old);
     }
+    // 正式宿主：门户导航与菜单重试只置 Loading 并唤醒后台重读，真实读取仍按代次受约束；
+    // 离线诊断入口不经过这里，保持同步读取。
+    next.portals_mut().defer_reads(|| request_reload_kinds(crate::native_ui::render::content::RELOAD_PORTAL));
     shared.content = Some(next);
 }
-
 /// 重建只读取运行中工作区与设置的权威内存快照；内容 I/O 留在后台。
 struct ReloadPayload { scene: WorkspaceSnapshot, content: Content, kinds: u8 }
 fn spawn_reload(tx: std::sync::mpsc::Sender<(u8, Option<ReloadPayload>)>, app: Option<tauri::AppHandle>, scene: WorkspaceSnapshot, preferences: ApplicationPreferences, kinds: u8, portal_targets: Vec<(String, String, String)>)
@@ -2596,7 +3082,7 @@ impl Shared
             return;
         };
         let read_preferences = crate::preferences::reader(app);
-        if let Err(error) = crate::backend::platform::windows::popup_layer::open_native_weather_city(app, instance, source, &monitor, &read_preferences)
+        if let Err(error) = crate::backend::platform::windows::popup_layer::open_native_weather_city(app, instance, source, &monitor, &read_preferences, crate::backend::commands::weather::commit_native_weather_city)
         {
             crate::log_warn!("原生常驻：打开天气城市弹层失败：{error}");
         }
@@ -2613,13 +3099,7 @@ impl Shared
         let bounds = component.bounds;
         let header = if self.s.tile_appearances.get(&format!("component:{instance}")).is_some_and(|appearance| appearance.title_mode == crate::contracts::TileTitleMode::Hover) { 0. } else { 28. };
         let scale = f64::from(self.p.font_size) / 13.;
-        let (width, height) = match mode
-        {
-            "full" => (430., 320.),
-            "daily" => (200., 300.),
-            "hourly" => (380., 120.),
-            _ => (168., 68.),
-        };
+        let (width, height) = super::workspace_scene::weather_mode_size(Some(mode));
         let minimum = crate::contracts::WorkspaceRect { left: bounds.left, top: bounds.top, width: (width * scale + 24.).ceil(), height: (height * scale + 24. + header).ceil() };
         // 明确选档（resize）两边都设成该档最小尺寸，允许缩小（旧 `handleMode(resize=true)`）；
         // 其它路径只放大到最小尺寸，不动用户已有的多余空间。
@@ -3105,9 +3585,18 @@ fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, dev
         };
         let keys = block_keys(shared, content);
         let expanded = shared.hover_expand.as_ref().map(|(id, _)| id.as_str());
-        draw_with_focus_content_thumbs_plugins_selected_cached(&shared.s,&shared.p,&screen.monitor,screen.desktop,screen.focus.focused_id(),expanded,content,thumbs,plugins.frames_for(&screen.monitor),screen.selection.ids(),Some(&mut sample),&mut screen.scene_cache,&keys)
+        // 按住拖边时把临时边界交给装配：内容按新尺寸重排，跨布局断点就立刻换排；
+        // 冻结帧只服务移动，缩放要看到真实重排。
+        let live = screen.tile_drag.as_ref().filter(|gesture| matches!(gesture.kind, TileGestureKind::Resize { .. })).map(|gesture| (gesture.id.as_str(), gesture.current));
+        draw_with_focus_content_thumbs_plugins_selected_cached(&shared.s,&shared.p,&screen.monitor,screen.desktop,screen.focus.focused_id(),expanded,content,thumbs,plugins.frames_for(&screen.monitor),screen.selection.ids(),Some(&mut sample),&mut screen.scene_cache,&keys,live,screen.hover_member.as_deref())
     };
     screen.music_motion.retain(|_,(_,buttons)|buttons.is_some());
+    // 拖动冻结帧：源块从场景里摘掉，改画抓取瞬间那一份（下面的叠画），
+    // 所以拖动过程中的歌词/时钟/目录更新都不会换帧；跨屏时源块同样摘掉，内容跟到目标屏。
+    if let Some(gesture) = screen.tile_drag.as_ref().filter(|gesture| matches!(gesture.kind, TileGestureKind::Move) && shared.frozen.is_some())
+    {
+        list.without_block(&gesture.id);
+    }
     // 频谱帧间隔取设置里的「刷新帧率」：这里是原生侧唯一的节奏来源，不能写死 16ms，
     // 否则界面上的帧率设置无效，而且比设置的帧率多烧数倍 CPU。
     let spectrum_frame = Duration::from_millis(u64::from(1000 / u32::from(shared.p.music_spectrum_fps.clamp(15, 60))));
@@ -3139,15 +3628,24 @@ fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, dev
         list.push(super::draw::DrawCommand::Text { rect: super::draw::Rect::new(chip.x + 8., chip.y + 4., chip.width - 16., 16.), text: label, size: 12., weight: 400, color: super::draw::Color::rgba(0xFF, 0xFF, 0xFF, 0xFF), align: super::draw::TextAlign::Start, max_lines: 1 });
     }
     // 格子手势预览：虚线框标出释放后的实际边界，原格子不动（避免内容重排版闪烁）。
-    // 跨屏预览：目标屏画目标屏本地 DIP 边界；源屏此时不画本地框（一个手势只有一个框）。
+    // 冻结内容与源块摘除都读共享槽位：跨屏时目标屏没有 `tile_drag`，也必须画同一份内容。
     let cross = shared.cross_preview.as_ref().filter(|(monitor, _)| *monitor == screen.monitor).map(|(_, bounds)| *bounds);
-    if let Some(gesture) = screen.tile_drag.as_ref().filter(|_| cross.is_none())
+    let preview_bounds = frozen_bounds(screen.tile_drag.as_ref(), cross.as_ref());
+    if let Some(gesture) = screen.tile_drag.as_ref()
     {
-        let accent = super::input::focus_border_color(&shared.p.desktop_appearance.accent_color);
-        let rect = super::draw::Rect::new(gesture.current.left as f32, gesture.current.top as f32, gesture.current.width as f32, gesture.current.height as f32);
-        list.push(super::draw::DrawCommand::StrokeRoundRect { rect, width: 2., radius: 6., color: accent });
+        // 源屏在跨屏期同样要摘掉源块：内容已经跟到目标屏了，不能两处各一份。
+        list.without_block(&gesture.id);
     }
-    if let Some(bounds) = cross
+    if let Some((frozen, bounds)) = shared.frozen.as_ref().zip(preview_bounds)
+    {
+        // 冻结帧：把抓取瞬间那一份按位移平移后叠上去。这是「已呈现的指令重放」，
+        // 不是像素拷贝：文字按原字符串重新栅格化，图片仍用同一份像素 `Arc`。
+        // 同一份 DIP 内容在目标屏按目标 DPI 光栅化，逻辑尺寸与抓取点由 `cross_monitor_bounds` 保持。
+        let dx = (bounds.left - frozen.start.left) as f32;
+        let dy = (bounds.top - frozen.start.top) as f32;
+        list.append(&frozen.block.translated(dx, dy));
+    }
+    if let Some(bounds) = preview_bounds
     {
         let accent = super::input::focus_border_color(&shared.p.desktop_appearance.accent_color);
         let rect = super::draw::Rect::new(bounds.left as f32, bounds.top as f32, bounds.width as f32, bounds.height as f32);
@@ -3216,8 +3714,9 @@ pub fn spawn_native_desktop(app: tauri::AppHandle)
                 (crate::contracts::PLUGIN_SETTINGS_CHANGED_EVENT, crate::native_ui::render::content::RELOAD_SCENE),
                 // 收集项保存/删除只换收集列表，不重读天气与门户目录。
                 ("collect-items-changed", crate::native_ui::render::content::RELOAD_COLLECT),
-                // 天气数据到达与来源/城市变化只重读天气；配置变化同时刷新城市/来源绑定。
-                ("weather-forecast-changed", crate::native_ui::render::content::RELOAD_WEATHER),
+                // 天气**数据**到达不再走这里：权威 payload 由 `weather_forecast` 直接投给两个原生呈现位，
+                // 这个广播只保留给其他（非原生）消费者，本机不再二次全量读盘。
+                // 配置变化仍要重读：来源/城市绑定变了，天气内容必须按新绑定重建。
                 ("weather-configuration-changed", crate::native_ui::render::content::RELOAD_WEATHER | crate::native_ui::render::content::RELOAD_SCENE),
                 // 门户目录内容变化只重读门户会话。
                 ("folder-portal-changed", crate::native_ui::render::content::RELOAD_PORTAL),
@@ -3428,6 +3927,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             drag: None,
             tile_press: None,
             tile_drag: None,
+            hover_zone: None,
+            hover_member: None,
             drop_scene: std::sync::Arc::new(std::sync::Mutex::new(Default::default())),
             drop_target: None,
             host,
@@ -3497,6 +3998,16 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
     let (reload_tx, reload_rx) = std::sync::mpsc::channel::<(u8, Option<ReloadPayload>)>();
     let mut reload_in_flight = false;
     let mut reload_pending = false;
+    /// 每一批后台重读的代号：用来判断"快保存发生时在途的那一批"是否就是刚返回的这批。
+    let mut reload_generation: u64 = 0;
+    /// 当前在途批次的代号；没有在途时为 `None`。
+    let mut in_flight_generation: Option<u64> = None;
+    /// 快保存发生时正在途的那批正文：只有这批结果要贴回，不做永久覆盖（外部编辑仍能生效）。
+    let mut stale_replay: Option<(u64, Vec<(String, String)>)> = None;
+    /// 快天气事件采纳时正在途的重读批次：那批结果返回后要重贴，防止旧投影回填。
+    /// 在途重读期间按 `(source, city.id)` 累积的**最新**事件，按批次代号成组：
+    /// 同一批内的多次事件都要重贴，不能后一次覆盖前一次（那样先采纳的那条会倒退）。
+    let mut stale_weather: Option<(u64, std::collections::HashMap<String, std::sync::Arc<serde_json::Value>>)> = None;
     // 重载冷却：两次场景重载之间至少隔 2 秒，避免「写盘→指纹变化→重载」自激。
     let mut topology_changed = false;
     // 已消费的取图代次：从 0 起算，首帧之后才落定的结果仍会触发一次重绘替换占位。
@@ -3723,6 +4234,14 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 topology_changed = true;
                 break;
             }
+            if let Some(drag) = shared.drag_pause.as_ref() {
+                match msg {
+                    WM_CANCELMODE => drag.lifetime.cancel(),
+                    WM_KEYDOWN if wp == 0x1b => { drag.lifetime.cancel(); continue; }
+                    WM_LBUTTONUP | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => { drag.lifetime.release_before_start(); continue; }
+                    _ => ()
+                }
+            }
             let dpi = screens[index].dpi;
             let (x, y) = client_dip(lp, dpi);
             match msg
@@ -3737,6 +4256,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 WM_MOUSELEAVE => {
                     if let Some(content) = &mut shared.content { content.header_commands.pointer(index, None, true, header_now_ms); }
                     screens[index].hovered = None;
+                    screens[index].hover_member = None;
                     // 指针离开宿主：该格子自己的菜单还开着时保持临时展开（菜单与表面同一悬停范围），
                     // 其余情况立刻还原；菜单销毁后由下一次指针移动收敛。
                     if shared.preview.as_ref().is_some_and(PreviewState::is_over_cursor) && shared.hover_expand.as_ref().is_some_and(|(id, _)| cursor_target(&screens).as_ref() == Some(id)) { continue; }
@@ -3744,6 +4264,31 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     if let Some(state) = &mut shared.preview { state.hide(); }
                     let keep = shared.hover_expand.as_ref().map(|(id, _)| id.as_str()).is_some_and(|id| shared.menu_owner() == Some(id));
                     let screen = &mut screens[index];
+                    // 真正离开宿主：输入反馈一起清掉，否则收集行、控件底色与门户行会留着最后一次高亮。
+                    // 菜单与预览共用热区时不清（`continue` 已经在上面挡掉了那种情况）。
+                    let mut feedback_cleared = false;
+                    if let Some((instance, _)) = screen.collect_hover.take()
+                        && let Some(content) = shared.content.as_ref()
+                    {
+                        content.set_collect_hover(&instance, None);
+                        feedback_cleared = true;
+                    }
+                    if let Some((instance, _)) = screen.hovered_control.take()
+                        && let Some(content) = shared.content.as_ref()
+                    {
+                        content.set_hover(&instance, None);
+                        feedback_cleared = true;
+                    }
+                    if let Some((portal_id, _)) = screen.portal_hover.take()
+                        && let Some(content) = shared.content.as_mut()
+                    {
+                        content.portals_mut().hover(&portal_id, None);
+                        feedback_cleared = true;
+                    }
+                    if feedback_cleared
+                    {
+                        screen.dirty = true;
+                    }
                     if !keep && release_hover_expand(&mut shared.s, &mut shared.hover_expand)
                     {
                         shared.refresh_hits(screen);
@@ -3753,7 +4298,9 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 WM_MOUSEMOVE =>
                 {
                     let screen = &mut screens[index];
-                    let hovered = screen.hits.hit(x, y).map(|hit| hit.id);
+                    let hit = screen.hits.hit(x, y);
+                    screen.hover_member = hit.as_ref().and_then(hover_identity);
+                    let hovered = hit.map(|hit| hit.id);
                     if let Some(content) = &mut shared.content {
                         // 音乐/天气与围栏共用同一条 200ms 标题轨道。
                         let hot = hovered.as_deref().filter(|id| header_hot(&shared.s, &screen.hits, id, y));
@@ -3822,7 +4369,17 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     {
                         if screen.tile_drag.is_none()
                         {
+                            // 冻结帧来自上一帧**已成功发布**的那份绘制列表：拿不到这一格的块就不启动预览，
+                            // 免得退化成「芯片跟着跑」或「空框」。跨屏时目标屏要画同一份，所以放共享位置。
+                            let Some(block) = screen.frames.last().and_then(|list| list.block(&gesture.id))
+                            else
+                            {
+                                screen.tile_press = None;
+                                screen.dirty = true;
+                                continue;
+                            };
                             let _ = unsafe { SetCapture(screen.hwnd) };
+                            shared.frozen = Some(FrozenDrag { block, start: gesture.start });
                             screen.tile_drag = Some(gesture.clone());
                         }
                         // 指针换算成屏幕物理像素：客户端 DIP 相对工作区原点。
@@ -3852,7 +4409,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                             let targets = screen.tile_drag.as_ref().map(|active| tile_snap_targets(&shared.s, &target_monitor, &active.id)).unwrap_or_default();
                             if let Some(active) = screen.tile_drag.as_mut()
                             {
-                                active.current = cross_monitor_bounds(active.start, active.grab, (pointer.0 as f32, pointer.1 as f32), &targets, (target.0 as f32, target.1 as f32), shared.p.component_snap);
+                                active.current = cross_monitor_bounds(active.start, active.grab, (pointer.0 as f32, pointer.1 as f32), &targets, (target.0 as f32, target.1 as f32), shared.p.component_snap, active.minimum);
                                 active.target_monitor = Some(target_monitor.clone());
                             }
                             shared.set_cross_preview(screen.tile_drag.as_ref().map(|active| (target_monitor, active.current)));
@@ -3863,7 +4420,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                             let targets = screen.tile_drag.as_ref().map(|active| tile_snap_targets(&shared.s, &monitor, &active.id)).unwrap_or_default();
                             if let Some(active) = screen.tile_drag.as_mut()
                             {
-                                active.current = tile_gesture_bounds(active.start, active.origin, (x, y), active.kind, &targets, work, shared.p.component_snap);
+                                active.current = tile_gesture_bounds(active.start, active.origin, (x, y), active.kind, &targets, work, shared.p.component_snap, active.minimum);
                                 active.target_monitor = None;
                             }
                             shared.set_cross_preview(None);
@@ -3872,16 +4429,35 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         continue;
                     }
                     // 拖动：按住超过 250ms 且移动超过 4 DIP 才升级，拖动中实时更新目标围栏。
-                    if let Some((start, pressed_at, anchor)) = screen.press.clone()
+                    if let Some(press) = screen.press.as_ref()
                     {
-                        if screen.drag.is_some() || drag_upgrade_ready(start, (x, y), pressed_at.elapsed())
+                        if screen.drag.is_some() || drag_upgrade_ready(press.origin, (x, y), press.since.elapsed())
                         {
                             if screen.drag.is_none()
                             {
-                                // 拖动集合：锚点在选择集合里就拖整份选择，否则只拖它自己。
-                                let items = if screen.selection.contains(&anchor) { screen.selection.ids().to_vec() } else { vec![anchor.clone()] };
-                                let _ = unsafe { SetCapture(screen.hwnd) };
-                                screen.drag = Some((items, (x, y), None));
+                                let ItemPress { items, positions, grab, .. } = screen.press.take().expect("已检查按下快照");
+                                screen.marquee = None;
+                                shared.set_cross_preview(None);
+                                let _ = unsafe { ReleaseCapture() };
+                                if let Some(app) = shared.app.clone() {
+                                    use tauri::Manager;
+                                    use crate::backend::platform::shell::DesktopItemState;
+                                    let source = app.clone();
+                                    if let Err(error) = begin_system_drag(&mut shared.drag_pause, items, move |items| {
+                                        match source.state::<DesktopItemState>().prepare_drag(&items) {
+                                            Ok(prepared) => prepared,
+                                            Err(error) => { crate::log_warn!("系统拖放准备失败：{}", error.message); None }
+                                        }
+                                    }, move |prepared, lifetime| {
+                                        let state = app.state::<DesktopItemState>();
+                                        if let Err(error) = crate::backend::commands::desktop_item::start_cancellable_drag(&app, &state, prepared.token, grab, positions, lifetime) {
+                                            crate::log_warn!("系统拖放启动失败：{}", error.message);
+                                        }
+                                    }) { crate::log_warn!("启动拖放交接线程失败：{error}"); }
+                                }
+                                screen.drag = None;
+                                screen.dirty = true;
+                                continue;
                             }
                             let target = screen.hits.hit(x, y).filter(|hit| hit.kind == TargetKind::Fence).map(|hit| hit.id);
                             if let Some((items, _, _)) = screen.drag.take()
@@ -3921,16 +4497,34 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                             screen.dirty = true;
                         }
                     }
-                    // 滚动条拖动：左键仍按下时按指针位置换算滚动偏移。
+                    // 指针形状：手势进行中用该手势的方向，否则与按下同一条判定（控件优先、手柄带含外侧）。
+                    // 窗口过程只读结果，所以这里每次移动都同步一次。
+                    let zone = screen.tile_drag.as_ref().map(|gesture| gesture.kind).or_else(|| tile_target_at(&shared, screen, (x, y), screen.hovered_control.as_ref()).map(|target| target.kind));
+                    screen.hover_zone = zone;
+                    set_desired_cursor(screen.hwnd, cursor_for(zone));
+                    // 滚动条拖动：左键仍按下时按指针位置换算滚动偏移。`grab` 是指针相对滑块起点沿该滚动条轴向的偏移。
                     if let (Some((instance, grab)), Some(content)) = (screen.scroll_drag.clone(), shared.content.as_ref())
                         && wp & 0x0001 != 0
                         && let Some(component) = shared.s.components.iter().find(|component| component.instance_id == instance)
                         && let Some(area) = component_content_box(&shared.s, &shared.p, &screen.monitor, screen.desktop, &component.instance_id)
                     {
-                        let list = collect_bands(area).0;
-                        let max = content.collect_scroll_max(list, &instance);
-                        content.set_collect_scroll(&instance, collect_scroll_from_pointer(list, max, y, grab));
-                        screen.dirty = true;
+                        if component.component_id == "official.weather"
+                        {
+                            // 天气小时条是横向滚动：跨出轨道或滑块时夹紧在两端。
+                            if let Some((track, thumb)) = content.weather_scrollbar(&instance, area)
+                            {
+                                let travel = (track.width - thumb.width).max(1.);
+                                content.set_weather_scroll_fraction(&instance, area, ((x - track.x - grab).clamp(0., travel)) / travel);
+                                screen.dirty = true;
+                            }
+                        }
+                        else
+                        {
+                            let list = collect_bands(area).0;
+                            let max = content.collect_scroll_max(list, &instance);
+                            content.set_collect_scroll(&instance, collect_scroll_from_pointer(list, max, y, grab));
+                            screen.dirty = true;
+                        }
                     }
                 }
                 WM_LBUTTONDOWN =>
@@ -4032,12 +4626,9 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                             continue;
                         }
                     }
-                    if screen.selection.click(&screen.hits, hit.as_ref(), additive, range)
-                    {
-                        screen.dirty = true;
-                    }
-                    // 项目/成员按下：记录按压，250ms 后升级为拖动。
-                    screen.press = hit.as_ref().and_then(open_reference).map(|reference| ((x, y), Instant::now(), reference.to_string()));
+                    let (changed, press) = select_and_press(&screen.hits, &mut screen.selection, hit.as_ref(), (x, y), additive, range);
+                    screen.dirty |= changed;
+                    screen.press = press;
                     // 空白处按下：准备框选；真正生效要等拖动超过阈值。
                     screen.marquee = match hit.as_ref()
                     {
@@ -4079,6 +4670,17 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                             }
                             let _ = unsafe { SetCapture(screen.hwnd) };
                         }
+                        // 天气小时条滑块：整条轨道可按下；按在滑块上保持抓取点，按在轨道上让滑块居中。
+                        if control == "weather-scrollbar"
+                            && let Some(area) = component_content_box(&shared.s, &shared.p, &screen.monitor, screen.desktop, &instance)
+                            && let (Some(content), Some((track, thumb))) = (shared.content.as_ref(), shared.content.as_ref().and_then(|content| content.weather_scrollbar(&instance, area)))
+                        {
+                            let travel = (track.width - thumb.width).max(1.);
+                            let grab = if thumb.contains(x, y) { x - thumb.x } else { thumb.width / 2. };
+                            content.set_weather_scroll_fraction(&instance, area, ((x - track.x - grab).clamp(0., travel)) / travel);
+                            screen.scroll_drag = Some((instance.clone(), grab));
+                            let _ = unsafe { SetCapture(screen.hwnd) };
+                        }
                         screen.dirty = true;
                     }
                     // 插件声明的动作区：点击即回传动作，宿主用同一实例重渲染出新帧。
@@ -4089,28 +4691,25 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         shared.refresh_hits(screen);
                         screen.dirty = true;
                     }
-                    // 格子手势：控件优先（有按下的控件时不登记）；折叠态整格只有标题带，不缩放。
-                    // 八向 6 DIP 边缘进入缩放，标题带按住 250ms + 4 DIP 升级为移动（旧页面同一手势）。
+                    // 格子手势：控件优先（有按下的控件时不登记）；折叠态整块只有标题带，不缩放。
+                    // 八块手柄含向矩形外探出的部分（边外 4 / 角外 5），所以按 z 序逐块试，不要求点在矩形内；
+                    // 标题带按住 250ms + 4 DIP 升级为移动（旧页面同一手势）。
                     screen.tile_press = None;
                     // 锁定只认会话锁屏（旧 `desktop-refresh-policy-changed.locked` 的真正来源）：
                     // `is_paused` 还含 pauseOnFocus 与全屏应用的「暂停不必要刷新」，那不是布局锁。
                     if !crate::backend::platform::windows::refresh_policy::foreground_snapshot().locked.eq(&Some(true))
-                        && screen.pressed_control.is_none()
-                        && let Some(entry) = hit.as_ref()
-                        && matches!(entry.kind, TargetKind::Component | TargetKind::Portal | TargetKind::Fence)
-                        && let Some(rect) = screen.hits.rect_of(&entry.id)
-                        && let Some(bounds) = tile_bounds_of(&shared.s, &entry.id)
+                        && let Some(target) = tile_target_at(&shared, screen, (x, y), screen.pressed_control.as_ref())
                     {
-                        let collapsed = rect.height <= 32.0;
-                        let header = if collapsed { rect.height } else { 28.0 };
-                        if let Some(kind) = tile_gesture_zone(rect, header, collapsed, (x, y))
-                        {
-                            // 握持点 = 指针相对左上角；显示器事实按下时取一次，拖动期间不再枚举。
-                            screen.tile_press = Some((
-                                TileGesture { id: entry.id.clone(), kind, start: bounds, origin: (x, y), current: bounds, grab: (x - bounds.left as f32, y - bounds.top as f32), monitors: crate::backend::platform::windows::enumerate_desktop_monitors().unwrap_or_default(), target_monitor: None },
-                                Instant::now(),
-                            ));
-                        }
+                        // 手势数学与预览用可见矩形（折叠格子是折叠尺寸），提交宽高另存持久值：
+                        // 折叠尺寸不写入展开边界，拖动只平移原点。
+                        let rect = target.rect;
+                        let start = crate::contracts::WorkspaceRect { left: f64::from(rect.x), top: f64::from(rect.y), width: f64::from(rect.width), height: f64::from(rect.height) };
+                        let minimum = gesture_minimum(&shared, &target.id, target.target);
+                        // 握持点 = 指针相对左上角；显示器事实按下时取一次，拖动期间不再枚举。
+                        screen.tile_press = Some((
+                            TileGesture { id: target.id, kind: target.kind, start, persist: (target.bounds.width, target.bounds.height), minimum, origin: (x, y), current: start, grab: (x - rect.x, y - rect.y), monitors: crate::backend::platform::windows::enumerate_desktop_monitors().unwrap_or_default(), target_monitor: None },
+                            Instant::now(),
+                        ));
                     }
                 }
                 WM_LBUTTONUP =>
@@ -4121,10 +4720,12 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     {
                         let _ = unsafe { ReleaseCapture() };
                         screen.tile_press = None;
-                        if gesture.current != gesture.start || gesture.target_monitor.is_some()
+                        if gesture_commits(gesture.current, gesture.start, gesture.target_monitor.as_deref())
                         {
+                            // 缩放提交手势结果；移动只提交原点与持久宽高（折叠尺寸不写回展开边界）。
+                            let bounds = committed_bounds(gesture.kind, gesture.current, gesture.persist);
                             // 跨屏移动与同屏移动走同一条领域事务，只多给目标显示器。
-                            shared.commit_tile_bounds(&gesture.id, gesture.current, gesture.target_monitor.as_deref());
+                            shared.commit_tile_bounds(&gesture.id, bounds, gesture.target_monitor.as_deref());
                         }
                         // 释放时旧目标屏也要重绘一次，把预览框抹掉。
                         shared.set_cross_preview(None);
@@ -4140,7 +4741,12 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         screen.dirty = true;
                         continue;
                     }
-                    screen.press = None;
+                    if let Some(press) = screen.press.take() && press.collapse_on_release {
+                        let hit = screen.hits.hit(x, y);
+                        if hit.as_ref().and_then(open_reference) == press.items.first().map(String::as_str) {
+                            screen.dirty |= screen.selection.click(&screen.hits, hit.as_ref(), false, false);
+                        }
+                    }
                     // 框选收尾：按起点容器把选区内的对象加入选择集合。
                     if let Some(((sx, sy), (cx, cy), container)) = screen.marquee.take()
                         && ((cx - sx).abs() >= 4.0 || (cy - sy).abs() >= 4.0)
@@ -4151,20 +4757,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                             screen.dirty = true;
                         }
                     }
-                    // 天气翻页与滚动条：按下与松开在同一控件才生效（翻页），滚动条按下即开始拖动。
-                    if let (Some(content), Some((pressed_instance, pressed_control))) = (shared.content.as_ref(), screen.pressed_control.clone())
-                    {
-                        let over = shared.control_under(screen, (x, y));
-                        let step = super::workspace_scene::release_step(Some((pressed_instance.as_str(), pressed_control.as_str())), over.as_ref().map(|(instance, control)| (instance.as_str(), control.as_str())));
-                        if let Some(step) = step
-                            && let Some(component) = shared.s.components.iter().find(|component| component.instance_id == pressed_instance)
-                            && let Some(area) = component_content_box(&shared.s, &shared.p, &screen.monitor, screen.desktop, &component.instance_id)
-                        {
-                            content.step_weather_page(&pressed_instance, area, step);
-                            shared.refresh_hits(screen);
-                            screen.dirty = true;
-                        }
-                    }
+                    // 滚动条（收集箱 / 天气小时条）按下即开始拖动，松开只结束拖动，没有「松开触发」的翻页按钮。
                     if let Some((instance, control)) = screen.pressed_control.as_ref()
                         && shared.control_under(screen, (x, y)).as_ref() == screen.pressed_control.as_ref()
                     {
@@ -4173,6 +4766,34 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                             // 音乐、天气、收集箱、门户共用同一入口：一次 `SetTileAppearance`/`SetFolderPortalAppearance`
                             // 落到共享外观表，避免音乐走媒体线程、其他组件走主线程造成保存与回传不一致。
                             shared.toggle_tile_collapsed(instance);
+                        }
+                        else if {
+                                let over = shared.control_under(screen, (x, y));
+                                debug_release_control(screen.pressed_control.as_ref(), over.as_ref())
+                            } == Some("debug-exit")
+                        {
+                            // 用户主动点击退出：复用正式退出请求通道（与菜单/托盘同一入口），
+                            // 由应用统一收尾；测试不得在运行实例上触发。
+                            if let Some(app) = shared.app.clone()
+                            {
+                                crate::backend::commands::exit_desktop_tools(app);
+                            }
+                        }
+                        else if let Some(requests) = debug_control_request(control)
+                        {
+                            // 调试格的通知按钮：逐条走正式通知入口，不伪造成功。
+                            if let Some(app) = shared.app.as_ref()
+                            {
+                                use tauri::Manager;
+                                let manager = app.state::<std::sync::Arc<crate::backend::features::notifications::ToastManager>>();
+                                for request in requests
+                                {
+                                    if let Err(error) = manager.publish(app, request)
+                                    {
+                                        crate::log_warn!("调试格通知失败：{error}");
+                                    }
+                                }
+                            }
                         }
                         else if control_release(control) == Some(ControlRelease::CollectSort)
                         {
@@ -4263,10 +4884,20 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                                 screen.dirty = true;
                                 break;
                             }
+                            if component.component_id == "official.debug-test"
+                            {
+                                // 调试格的日志区只滚自己：details 与绘制同源，滚轮量按 48 DIP/格。
+                                if content.scroll_debug(&component.instance_id, area, shared.p.debug_show_details, -(delta as f32) / 120.0 * 48.0)
+                                {
+                                    screen.dirty = true;
+                                }
+                                break;
+                            }
                             if component.component_id == "official.weather"
                                 && content.weather_hourly_contains(&component.instance_id, area, (x, y))
                             {
-                                content.step_weather_page(&component.instance_id, area, if delta < 0 { 1 } else { -1 });
+                                // 小时条横向滚动：正值向后（滚轮向下），滑块与内容同源。
+                                content.scroll_weather(&component.instance_id, area, -(delta as f32) / 120.0 * 48.0);
                                 screen.dirty = true;
                                 break;
                             }
@@ -4671,6 +5302,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         }
         // 后台重载结果：接管场景、内容、插件与命中，全部在桌面线程上做廉价替换。
         let finished = reload_rx.try_recv().ok();
+        let applied_generation = finished.as_ref().and_then(|_| in_flight_generation.take());
         if let Some((kinds, payload)) = finished
         {
             reload_in_flight = false;
@@ -4712,10 +5344,31 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 {
                     content.merge_kinds(&mut partial, payload.kinds);
                     content.apply_display_preferences(&shared.p);
+                    // 正式宿主：门户导航与重试只置 Loading 并唤醒后台重读。
+                    content.portals_mut().defer_reads(|| request_reload_kinds(crate::native_ui::render::content::RELOAD_PORTAL));
+                    // 次序保护：只有「快保存发生时在途的那一批」返回时才贴回已采纳正文，
+                    // 这样外部对同一文件的后续编辑仍能在之后的批次里生效，不会被永久覆盖。
+                    if let Some(bodies) = replay_after_reload(stale_replay.take(), applied_generation)
+                    {
+                        for (name, text) in &bodies
+                        {
+                            content.apply_collect_saved(name, text);
+                        }
+                    }
+                    // 天气同理：在途那批重读的投影是旧的，返回后把已采纳的事件重贴一次。
+                    if let Some(forecasts) = replay_after_reload(stale_weather.take(), applied_generation)
+                    {
+                        // 同批内按绑定各贴一次：A1、B1 两条都重贴，不会被后一条覆盖。
+                        for forecast in forecasts.values()
+                        {
+                            content.apply_weather_event(&shared.s, shared.p.font_size, forecast);
+                        }
+                    }
                 }
                 None =>
                 {
                     partial.apply_display_preferences(&shared.p);
+                    partial.portals_mut().defer_reads(|| request_reload_kinds(crate::native_ui::render::content::RELOAD_PORTAL));
                     shared.content = Some(partial);
                 }
             }
@@ -4771,8 +5424,68 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         if !reload_in_flight && std::mem::take(&mut reload_pending)
         {
             reload_in_flight = true;
+            reload_generation += 1;
+            in_flight_generation = Some(reload_generation);
             let portal_targets = shared.content.as_ref().map(|content| content.portal_navigation_targets()).unwrap_or_default();
             spawn_reload(reload_tx.clone(), shared.app.clone(), shared.s.clone(), shared.p.clone(), take_reload_kinds(), portal_targets);
+        }
+        // 收集正文即时投影：保存成功的那一份先落到画面，不等广播回来的全量重载。
+        // `apply_collect_saved` 返回 false 表示条目不可识别或正文过大——退回一次后台读取，
+        // 且这一批不再重试（避免「一次保存反复重读」）。
+        let pending_saves = take_collect_saved();
+        if !pending_saves.is_empty()
+        {
+            let mut fallback = false;
+            if let Some(content) = shared.content.as_mut()
+            {
+                for (name, text) in &pending_saves
+                {
+                    fallback |= !content.apply_collect_saved(name, text);
+                }
+            }
+            else
+            {
+                fallback = true;
+            }
+            if fallback
+            {
+                request_reload_kinds(crate::native_ui::render::content::RELOAD_COLLECT);
+            }
+            else
+            {
+                // 采纳成功：若此刻已有在途重读，那批结果返回时要把它贴回
+                // （只有这一批，避免永久覆盖外部后续编辑）。
+                if let Some(generation) = in_flight_generation
+                {
+                    stale_replay = Some((generation, pending_saves.clone()));
+                }
+                for screen in screens.iter_mut()
+                {
+                    screen.dirty = true;
+                }
+            }
+        }
+        // 权威天气事件：同一份预报直接贴到内容层，两个呈现位共用一份来源与城市，
+        // 不靠广播回来的全量重载，也不读盘。
+        let forecasts = take_weather_forecasts();
+        if !forecasts.is_empty()
+            && let Some(content) = shared.content.as_mut()
+        {
+            // 每个绑定各自生效：不同来源/城市的相邻事件都在这一批里，不会被"只留最新一封"吞掉。
+            let applied = forecasts.iter().map(|forecast| content.apply_weather_event(&shared.s, shared.p.font_size, forecast)).fold(false, |any, hit| any | hit);
+            if applied
+            {
+                // 若此刻有在途重读，那批结果里的天气投影是旧的：按绑定累积最新事件，返回后按同一代号成组重贴。
+                // 新的批次会重置累积（旧批次的记录作废），所以后续配置变化/错误仍能生效。
+                if let Some(generation) = in_flight_generation
+                {
+                    remember_weather_batch(&mut stale_weather, generation, &forecasts);
+                }
+                for screen in screens.iter_mut()
+                {
+                    screen.dirty = true;
+                }
+            }
         }
         if push_reload || push_repaint
         {
@@ -4838,23 +5551,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         {
             state.hide();
         }
-        // 泵系统消息：WM_QUIT 由窗口过程在销毁后投递。
-        let mut message = MSG::default();
-        let mut quit = false;
-        // 在消息源处施加背压，而不是队列满时扔掉松键或取消。
-        while QUEUE.with_borrow(|queue| queue.len() < 4096) && unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool()
-        {
-            if message.message == WM_QUIT
-            {
-                quit = true;
-                break;
-            }
-            unsafe {
-                let _ = TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
-        }
-        if quit
+        reap_drag(&mut shared.drag_pause);
+        if pump_resident_messages()
         {
             exit = "closed";
             break;
@@ -4886,12 +5584,20 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             }
         }
         // 跨屏预览切换的事件驱动重绘：旧目标屏与新目标屏都在这里补一次脏标记。
+        // 旧屏擦除优先：一轮只画一屏，若把它排在轮转顺序后面，旧屏会带着上一个框多留一帧，
+        // 看起来就是「两屏同时有预览」。所以这里直接把起点挪到最需要擦掉的那一屏。
+        let mut erase_priority = None;
         for monitor in std::mem::take(&mut shared.cross_dirty)
         {
-            if let Some(screen) = screens.iter_mut().find(|screen| screen.monitor == monitor)
+            if let Some(index) = screens.iter().position(|screen| screen.monitor == monitor)
             {
-                screen.dirty = true;
+                screens[index].dirty = true;
+                erase_priority.get_or_insert(index);
             }
+        }
+        if let Some(index) = erase_priority
+        {
+            next_screen = index;
         }
         // 逐屏重绘：共享数据只读，窗口与宿主各自可变。
         // 输入优先：一次迭代最多画一屏，绘制再慢也不会把消息泵饿死（合成提交在窗口被遮挡时会明显变慢）。
@@ -5011,6 +5717,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             }
         }
     }
+    shared.drag_pause.take(); // 先取消尚未交付的源，再拆除目标窗口。
     // 退出前把最后一笔围栏滚动落盘：滚轮后 150ms 内退出也不会丢位置。
     if let Some((fence_id, scroll_top, monitor_id)) = shared.fence_scroll_pending.take()
     {
@@ -6113,19 +6820,22 @@ mod tile_gesture_tests
 {
     use super::*;
 
+    /// 测试里的公共底线；围栏/组件各自的来源下限由 `gesture_minimum` 组成，这里只用全局档。
+    const MIN: (f64, f64) = (crate::contracts::TILE_MIN_WIDTH, crate::contracts::TILE_MIN_HEIGHT);
+
     /// 移动：位移叠加、按 8 DIP 吸附到工作区/其他格子边缘、结果钳进工作区。
     #[test]
     fn tile_move_follows_pointer_and_snaps()
     {
         let start = crate::contracts::WorkspaceRect { left: 100.0, top: 100.0, width: 200.0, height: 150.0 };
-        let moved = tile_gesture_bounds(start, (100.0, 100.0), (160.0, 140.0), TileGestureKind::Move, &[], (1280.0, 720.0), true);
+        let moved = tile_gesture_bounds(start, (100.0, 100.0), (160.0, 140.0), TileGestureKind::Move, &[], (1280.0, 720.0), true, MIN);
         assert_eq!(moved, crate::contracts::WorkspaceRect { left: 160.0, top: 140.0, width: 200.0, height: 150.0 }, "位移直接叠加");
         // 其他格子的左边在 106：离当前左边 100 只差 6 DIP，吸附到 106。
         let target = crate::contracts::WorkspaceRect { left: 106.0, top: 300.0, width: 100.0, height: 100.0 };
-        let snapped = tile_gesture_bounds(start, (100.0, 100.0), (100.0, 100.0), TileGestureKind::Move, &[target], (1280.0, 720.0), true);
+        let snapped = tile_gesture_bounds(start, (100.0, 100.0), (100.0, 100.0), TileGestureKind::Move, &[target], (1280.0, 720.0), true, MIN);
         assert_eq!(snapped.left, 106.0, "8 DIP 内吸附到相邻格子边缘");
         // 往左上远远拖出工作区：钳到 0。
-        let clamped = tile_gesture_bounds(start, (100.0, 100.0), (-500.0, -500.0), TileGestureKind::Move, &[], (1280.0, 720.0), true);
+        let clamped = tile_gesture_bounds(start, (100.0, 100.0), (-500.0, -500.0), TileGestureKind::Move, &[], (1280.0, 720.0), true, MIN);
         assert_eq!((clamped.left, clamped.top), (0.0, 0.0), "不能拖出工作区");
     }
 
@@ -6134,17 +6844,17 @@ mod tile_gesture_tests
     fn tile_resize_keeps_opposite_edge_and_minimum()
     {
         let start = crate::contracts::WorkspaceRect { left: 100.0, top: 100.0, width: 200.0, height: 150.0 };
-        let grew = tile_gesture_bounds(start, (100.0, 100.0), (130.0, 120.0), TileGestureKind::Resize { north: false, east: true, south: true, west: false }, &[], (1280.0, 720.0), true);
+        let grew = tile_gesture_bounds(start, (100.0, 100.0), (130.0, 120.0), TileGestureKind::Resize { north: false, east: true, south: true, west: false }, &[], (1280.0, 720.0), true, MIN);
         assert_eq!(grew, crate::contracts::WorkspaceRect { left: 100.0, top: 100.0, width: 230.0, height: 170.0 }, "东南向只动右边和下边");
-        let shrunk = tile_gesture_bounds(start, (100.0, 100.0), (900.0, 100.0), TileGestureKind::Resize { north: false, east: false, south: false, west: true }, &[], (1280.0, 720.0), true);
+        let shrunk = tile_gesture_bounds(start, (100.0, 100.0), (900.0, 100.0), TileGestureKind::Resize { north: false, east: false, south: false, west: true }, &[], (1280.0, 720.0), true, MIN);
         assert_eq!(shrunk, crate::contracts::WorkspaceRect { left: 220.0, top: 100.0, width: 80.0, height: 150.0 }, "西边向内推到底时保持最小宽度 80、右边不动");
-        let flipped = tile_gesture_bounds(start, (100.0, 100.0), (-400.0, -400.0), TileGestureKind::Resize { north: true, east: false, south: false, west: true }, &[], (1280.0, 720.0), true);
+        let flipped = tile_gesture_bounds(start, (100.0, 100.0), (-400.0, -400.0), TileGestureKind::Resize { north: true, east: false, south: false, west: true }, &[], (1280.0, 720.0), true, MIN);
         assert_eq!((flipped.left, flipped.top, flipped.width, flipped.height), (0.0, 0.0, 300.0, 250.0), "西北越界时钳到工作区原点，对侧边不变");
-        let squeezed = tile_gesture_bounds(start, (100.0, 100.0), (100.0, 240.0), TileGestureKind::Resize { north: true, east: false, south: false, west: false }, &[], (1280.0, 720.0), true);
+        let squeezed = tile_gesture_bounds(start, (100.0, 100.0), (100.0, 240.0), TileGestureKind::Resize { north: true, east: false, south: false, west: false }, &[], (1280.0, 720.0), true, MIN);
         assert_eq!(squeezed.top, 202.0, "北边推过底边时按最小高度 48 回退");
     }
 
-    /// 手势区：先看 6 DIP 边缘（缩放），再看标题带（移动），折叠态与内容区都不进入。
+    /// 手势区：先看边缘与角（缩放，边内 4 / 角内 7 DIP），再看标题带（移动），折叠态与内容区都不进入。
     #[test]
     fn tile_gesture_zone_prefers_edges_then_header()
     {
@@ -6153,7 +6863,103 @@ mod tile_gesture_tests
         assert_eq!(tile_gesture_zone(rect, 28.0, false, (196.0, 148.0)), Some(TileGestureKind::Resize { north: false, east: true, south: true, west: false }), "右下角双向缩放");
         assert_eq!(tile_gesture_zone(rect, 28.0, false, (100.0, 20.0)), Some(TileGestureKind::Move), "标题带里按住移动");
         assert_eq!(tile_gesture_zone(rect, 28.0, false, (100.0, 80.0)), None, "内容区不进入手势");
-        assert_eq!(tile_gesture_zone(super::super::draw::Rect::new(0.0, 0.0, 200.0, 20.0), 20.0, true, (100.0, 10.0)), None, "折叠态不缩放也不移动");
+        assert_eq!(tile_gesture_zone(super::super::draw::Rect::new(0.0, 0.0, 200.0, 20.0), 20.0, true, (100.0, 10.0)), Some(TileGestureKind::Move), "折叠态不缩放但整块可移动");
+        // 命中带形状对齐旧页面手柄：边内 4 DIP、角内 7 DIP，角优先。旧页面同位置的点要么是内容、要么是角。
+        assert_eq!(tile_gesture_zone(rect, 28.0, false, (196.0, 60.0)), Some(TileGestureKind::Resize { north: false, east: true, south: false, west: false }), "右侧 4 DIP 内是边手柄");
+        assert_eq!(tile_gesture_zone(rect, 28.0, false, (195.0, 60.0)), None, "右侧 5 DIP 处旧页面是内容，不能抓边");
+        assert_eq!(tile_gesture_zone(rect, 28.0, false, (193.0, 143.0)), Some(TileGestureKind::Resize { north: false, east: true, south: true, west: false }), "右下角内侧 7 DIP 仍是角手柄");
+        assert_eq!(tile_gesture_zone(rect, 28.0, false, (197.0, 120.0)), Some(TileGestureKind::Resize { north: false, east: true, south: false, west: false }), "边中段 3 DIP 是单向东侧");
+        // 外侧带是验收项：旧页面手柄向矩形外探 4（边）/ 5（角），从外往里抓边必须和从里抓一样。
+        let tile = super::super::draw::Rect::new(100.0, 100.0, 200.0, 150.0);
+        assert_eq!(tile_gesture_zone(tile, 28.0, false, (303.0, 175.0)), Some(TileGestureKind::Resize { north: false, east: true, south: false, west: false }), "右边外侧 3 DIP 可抓");
+        assert_eq!(tile_gesture_zone(tile, 28.0, false, (306.0, 175.0)), None, "右边外侧 6 DIP 已超出边带");
+        assert_eq!(tile_gesture_zone(tile, 28.0, false, (200.0, 96.0)), Some(TileGestureKind::Resize { north: true, east: false, south: false, west: false }), "上边外侧 4 DIP 可抓");
+        assert_eq!(tile_gesture_zone(tile, 28.0, false, (304.0, 254.0)), Some(TileGestureKind::Resize { north: false, east: true, south: true, west: false }), "右下角外侧 4 DIP 仍是双向角");
+        assert_eq!(tile_gesture_zone(tile, 28.0, false, (306.0, 256.0)), None, "角外侧超过 5 DIP 就不抓");
+    }
+
+    /// 缩放吸附：只吸正在动的那条边，对侧边与最小尺寸都不变。
+    #[test]
+    fn resize_snaps_moving_edge_only()
+    {
+        let start = crate::contracts::WorkspaceRect { left: 100.0, top: 100.0, width: 200.0, height: 150.0 };
+        let target = crate::contracts::WorkspaceRect { left: 304.0, top: 400.0, width: 100.0, height: 100.0 };
+        let snapped = tile_gesture_bounds(start, (300.0, 250.0), (303.0, 250.0), TileGestureKind::Resize { north: false, east: true, south: false, west: false }, &[target], (1280.0, 720.0), true, MIN);
+        assert_eq!((snapped.left, snapped.width), (100.0, 204.0), "东边吸到 304，左边不动");
+        let unsnapped = tile_gesture_bounds(start, (300.0, 250.0), (303.0, 250.0), TileGestureKind::Resize { north: false, east: true, south: false, west: false }, &[target], (1280.0, 720.0), false, MIN);
+        assert_eq!(unsnapped.width, 203.0, "吸附偏好关闭时只按位移");
+        // 西边吸到 96：右边固定，宽度跟着变，且不小于最小宽度。
+        let west_target = crate::contracts::WorkspaceRect { left: 96.0, top: 400.0, width: 10.0, height: 10.0 };
+        let west = tile_gesture_bounds(start, (100.0, 250.0), (98.0, 250.0), TileGestureKind::Resize { north: false, east: false, south: false, west: true }, &[west_target], (1280.0, 720.0), true, MIN);
+        assert_eq!((west.left, west.width), (96.0, 204.0), "西边吸到 96，右边不动");
+    }
+
+    /// 缩放夹到调用方给的下限（围栏视口下限 / 组件内容下限），不是全局 80×48。
+    #[test]
+    fn resize_clamps_to_the_minimum_the_caller_resolved()
+    {
+        let start = crate::contracts::WorkspaceRect { left: 100.0, top: 100.0, width: 400.0, height: 380.0 };
+        let fence = (168.0, 142.0);
+        // 从左上角抓，把指针拖到右下很远：西边与北边越过对侧，只能退回各自下限。
+        let squeezed = tile_gesture_bounds(start, (100.0, 100.0), (2000.0, 2000.0), TileGestureKind::Resize { north: true, east: false, south: false, west: true }, &[], (1280.0, 720.0), false, fence);
+        assert_eq!((squeezed.width, squeezed.height), (168.0, 142.0), "围栏按 168×142 夹住");
+        let global = (crate::contracts::TILE_MIN_WIDTH, crate::contracts::TILE_MIN_HEIGHT);
+        let loose = tile_gesture_bounds(start, (100.0, 100.0), (2000.0, 2000.0), TileGestureKind::Resize { north: true, east: false, south: false, west: true }, &[], (1280.0, 720.0), false, global);
+        assert_eq!((loose.width, loose.height), (80.0, 48.0), "同一手势换全局下限就只夹到 80×48");
+    }
+
+    /// 预览归属：目标屏画同一份冻结内容与落点，跨屏期源屏一份都不留（旧屏及时擦除）。
+    #[test]
+    fn frozen_bounds_only_one_screen_owns_the_preview()
+    {
+        let start = crate::contracts::WorkspaceRect { left: 100.0, top: 100.0, width: 400.0, height: 300.0 };
+        let bounds = |left: f64, top: f64| crate::contracts::WorkspaceRect { left, top, ..start };
+        let gesture = |target: Option<&str>| TileGesture { id: "t".into(), kind: TileGestureKind::Move, start, persist: (400.0, 300.0), minimum: (80.0, 48.0), origin: (0.0, 0.0), current: bounds(140.0, 160.0), grab: (10.0, 10.0), monitors: Vec::new(), target_monitor: target.map(str::to_string) };
+        // 同屏拖动：源屏画本地边界，目标屏没有落点。
+        assert_eq!(frozen_bounds(Some(&gesture(None)), None), Some(bounds(140.0, 160.0)), "源屏画冻结内容与落点框");
+        // 跨屏：源屏一律 None，目标屏用跨屏落点（同一份内容，按目标 DPI 光栅化）。
+        let crossing = gesture(Some("B"));
+        let cross = bounds(300.0, 120.0);
+        assert_eq!(frozen_bounds(Some(&crossing), None), None, "跨屏期源屏不能留一份");
+        assert_eq!(frozen_bounds(None, Some(&cross)), Some(cross), "目标屏画跨屏落点");
+        assert_eq!(frozen_bounds(None, None), None, "没有手势也没有落点：不画");
+    }
+
+    /// 指针形状与手势区一一对应：八向按旧页面 CSS 分派，没有手势时回普通箭头（离开/取消自动恢复）。
+    #[test]
+    fn cursor_follows_the_same_zone_as_the_hit_band()
+    {
+        assert_eq!(cursor_for(None), DesktopCursor::Arrow, "没有手势就是普通指针");
+        assert_eq!(cursor_for(Some(TileGestureKind::Move)), DesktopCursor::SizeAll, "标题带可移动");
+        assert_eq!(cursor_for(Some(TileGestureKind::Resize { north: true, east: false, south: false, west: false })), DesktopCursor::SizeNs);
+        assert_eq!(cursor_for(Some(TileGestureKind::Resize { north: false, east: false, south: true, west: false })), DesktopCursor::SizeNs);
+        assert_eq!(cursor_for(Some(TileGestureKind::Resize { north: false, east: true, south: false, west: false })), DesktopCursor::SizeEw);
+        assert_eq!(cursor_for(Some(TileGestureKind::Resize { north: false, east: false, south: false, west: true })), DesktopCursor::SizeEw);
+        // 旧页面 nw/se 是 nwse-resize，ne/sw 是 nesw-resize。
+        assert_eq!(cursor_for(Some(TileGestureKind::Resize { north: true, east: false, south: false, west: true })), DesktopCursor::SizeNwse);
+        assert_eq!(cursor_for(Some(TileGestureKind::Resize { north: false, east: true, south: true, west: false })), DesktopCursor::SizeNwse);
+        assert_eq!(cursor_for(Some(TileGestureKind::Resize { north: true, east: true, south: false, west: false })), DesktopCursor::SizeNesw);
+        assert_eq!(cursor_for(Some(TileGestureKind::Resize { north: false, east: false, south: true, west: true })), DesktopCursor::SizeNesw);
+    }
+
+    /// 释放提交分支：缩放必须交手势结果，移动只平移原点；点一下和没跨屏都不写盘。
+    #[test]
+    fn commit_takes_current_for_resize_and_persisted_size_for_move()
+    {
+        let start = crate::contracts::WorkspaceRect { left: 100.0, top: 100.0, width: 400.0, height: 300.0 };
+        let resized = crate::contracts::WorkspaceRect { left: 100.0, top: 100.0, width: 500.0, height: 340.0 };
+        let east = TileGestureKind::Resize { north: false, east: true, south: false, west: false };
+        assert_eq!(committed_bounds(east, resized, (400.0, 300.0)), resized, "缩放提交手势结果，不被持久宽高盖掉");
+        // 折叠移动：可见矩形是折叠尺寸，提交只平移原点、宽高回到持久值。
+        let folded_start = crate::contracts::WorkspaceRect { left: 100.0, top: 100.0, width: 400.0, height: 28.0 };
+        let moved = crate::contracts::WorkspaceRect { left: 260.0, top: 140.0, width: 400.0, height: 28.0 };
+        assert_eq!(committed_bounds(TileGestureKind::Move, moved, (400.0, 300.0)), crate::contracts::WorkspaceRect { left: 260.0, top: 140.0, width: 400.0, height: 300.0 }, "折叠尺寸不写回展开边界");
+        // 提交门槛：纯点击不写盘（避免只点一下就把折叠尺寸写回去），跨屏必须提交归属。
+        assert!(!gesture_commits(folded_start, folded_start, None), "折叠态点一下不提交");
+        assert!(!gesture_commits(start, start, None), "原地按下松开不提交");
+        assert!(gesture_commits(moved, folded_start, None), "移动过就提交");
+        assert!(gesture_commits(resized, start, None), "缩放改变了尺寸就提交");
+        assert!(gesture_commits(start, start, Some("B")), "跨屏即使原地也要提交归属");
     }
 
     /// 跨屏移动：在目标屏保持逻辑尺寸与握持点，按目标屏工作区钳制并吸附。
@@ -6161,19 +6967,211 @@ mod tile_gesture_tests
     fn cross_monitor_bounds_keeps_grab_point_and_size()
     {
         let start = crate::contracts::WorkspaceRect { left: 100.0, top: 100.0, width: 360.0, height: 280.0 };
-        let moved = cross_monitor_bounds(start, (20.0, 30.0), (400.0, 300.0), &[], (1280.0, 720.0), true);
+        let moved = cross_monitor_bounds(start, (20.0, 30.0), (400.0, 300.0), &[], (1280.0, 720.0), true, MIN);
         assert_eq!(moved, crate::contracts::WorkspaceRect { left: 380.0, top: 270.0, width: 360.0, height: 280.0 }, "握持点与逻辑尺寸都不变");
         // 目标屏上其他格子左边在 384：离 380 只差 4 DIP，吸附过去。
         let target = crate::contracts::WorkspaceRect { left: 384.0, top: 600.0, width: 100.0, height: 100.0 };
-        let snapped = cross_monitor_bounds(start, (20.0, 30.0), (400.0, 300.0), &[target], (1280.0, 720.0), true);
+        let snapped = cross_monitor_bounds(start, (20.0, 30.0), (400.0, 300.0), &[target], (1280.0, 720.0), true, MIN);
         assert_eq!(snapped.left, 384.0, "跨屏同样按 8 DIP 吸附目标屏边缘");
         // 目标屏更小：往右下拖要被钳进目标工作区。
-        let clamped = cross_monitor_bounds(start, (20.0, 30.0), (5000.0, 5000.0), &[], (1024.0, 600.0), true);
+        let clamped = cross_monitor_bounds(start, (20.0, 30.0), (5000.0, 5000.0), &[], (1024.0, 600.0), true, MIN);
         assert_eq!((clamped.left, clamped.top), (664.0, 320.0), "右下越界钳进目标工作区");
         // 吸附偏好关闭：同样的 6 DIP 差距不再吸附，但工作区钳制照旧。
-        let unsnapped = cross_monitor_bounds(start, (20.0, 30.0), (400.0, 300.0), &[target], (1280.0, 720.0), false);
+        let unsnapped = cross_monitor_bounds(start, (20.0, 30.0), (400.0, 300.0), &[target], (1280.0, 720.0), false, MIN);
         assert_eq!(unsnapped.left, 380.0, "component_snap 关闭时不吸附");
-        let unsnapped_local = tile_gesture_bounds(start, (100.0, 100.0), (100.0, 100.0), TileGestureKind::Move, &[crate::contracts::WorkspaceRect { left: 106.0, top: 300.0, width: 100.0, height: 100.0 }], (1280.0, 720.0), false);
+        let unsnapped_local = tile_gesture_bounds(start, (100.0, 100.0), (100.0, 100.0), TileGestureKind::Move, &[crate::contracts::WorkspaceRect { left: 106.0, top: 300.0, width: 100.0, height: 100.0 }], (1280.0, 720.0), false, MIN);
         assert_eq!(unsnapped_local.left, 100.0, "同屏移动同样不吸附");
+    }
+}
+
+#[cfg(test)]
+#[path = "resident_weather_replay_test.rs"]
+mod weather_replay_tests;
+
+#[cfg(test)]
+mod weather_forecast_tests
+{
+    use super::*;
+
+    /// 一次权威事件：桌面与岛**都**拿到同一份（同一个绑定键），互不吞掉；没有岛时唤醒是空操作。
+    /// 这条只验证分发与槽位，不读盘（路径里没有磁盘调用）。
+    #[test]
+    fn one_forecast_reaches_both_consumers()
+    {
+        let forecast = serde_json::json!({ "source": "foreca", "city": { "id": "c-1" }, "revision": 3 });
+        let key = forecast_binding_key(&forecast);
+        // 岛未运行时**不入槽**（不积累）：先断言这一点。
+        let _ = take_island_weather_forecasts();
+        super::super::island_runtime::clear_test_island_wake();
+        weather_forecast(&forecast,true);
+        assert!(take_island_weather_forecasts().is_empty(), "没有岛消费者时不积累 payload");
+        // 岛在运行时：桌面与岛各拿一份，且是同一份。
+        let _alive = super::super::island_runtime::install_test_island_wake();
+        weather_forecast(&forecast,true);
+        for i in 0..12 {weather_forecast(&serde_json::json!({"source":"foreca","city":{"id":format!("other-{i}")}}),false);}
+        let desktop = take_weather_forecasts();
+        let island = take_island_weather_forecasts();
+        super::super::island_runtime::clear_test_island_wake();
+        assert_eq!(desktop.len(),13,"超过8个活动桌面绑定都应保留");
+        assert_eq!(island.len(), 1, "岛也拿走一份（不是 0）");
+        let matching=desktop.iter().find(|v|forecast_binding_key(v)==key).unwrap();
+        assert!(std::sync::Arc::ptr_eq(matching,&island[0]),"无关更新不能顶掉浮岛绑定，且两呈现消费同一 Arc");
+        // 取空之后不会重复消费。
+        assert!(take_weather_forecasts().is_empty());
+        assert!(take_island_weather_forecasts().is_empty());
+        assert!(take_island_weather_forecasts().is_empty());
+    }
+
+    /// 相邻到达的两个绑定不能被单一"最新一份"槽吞掉：键按 (source, city.id) 区分，
+    /// 同键后到覆盖先到，异键共存。
+    #[test]
+    fn adjacent_forecasts_keep_distinct_bindings()
+    {
+        let a = serde_json::json!({ "source": "foreca", "city": { "id": "c-1" } });
+        let b = serde_json::json!({ "source": "open-meteo", "city": { "id": "c-2" } });
+        let a2 = serde_json::json!({ "source": "foreca", "city": { "id": "c-1" }, "revision": 9 });
+        assert_ne!(forecast_binding_key(&a), forecast_binding_key(&b), "不同来源/城市必须是不同键");
+        assert_eq!(forecast_binding_key(&a), forecast_binding_key(&a2), "同绑定的更新落在同一个键");
+        // 同一绑定的城市换了也算新键（不同呈现位各自更新，而不是互相覆盖）。
+        let a3 = serde_json::json!({ "source": "foreca", "city": { "id": "c-9" } });
+        assert_ne!(forecast_binding_key(&a), forecast_binding_key(&a3));
+    }
+}
+
+#[cfg(test)]
+mod drag_pause_tests
+{
+    use super::*;
+
+    /// 只在本测试的消息窗口上派发真实 IDropTarget::DragOver；不进入系统鼠标拖放。
+    unsafe extern "system" fn probe_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
+    {
+        use windows::Win32::System::{Ole::{DROPEFFECT_COPY, IDropTarget}, SystemServices::MODIFIERKEYS_FLAGS};
+        if msg == WM_APP + 1 {
+            let target = unsafe { &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const IDropTarget) };
+            let mut effect = DROPEFFECT_COPY;
+            return LRESULT(unsafe { target.DragOver(MODIFIERKEYS_FLAGS(0), Default::default(), &mut effect) }.is_ok() as isize);
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+
+    #[test]
+    fn host_pumps_target_before_source_returns()
+    {
+        use crate::backend::platform::windows::drop_target::{create_drop_target, DropPhase};
+        use windows::Win32::{System::{Com::IDataObject, Ole::*, SystemServices::MODIFIERKEYS_FLAGS}, UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName}};
+        unsafe { OleInitialize(None) }.unwrap();
+        let name = w!("DesktopTools.G2.Barrier");
+        let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }.unwrap().0);
+        let class = WNDCLASSW { hInstance: instance, lpszClassName: name, lpfnWndProc: Some(probe_proc), ..Default::default() };
+        assert_ne!(unsafe { RegisterClassW(&class) }, 0);
+        let hwnd = unsafe { CreateWindowExW(Default::default(), name, None, Default::default(), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(instance), None) }.unwrap();
+        let (ack, received) = std::sync::mpsc::channel();
+        let owner = thread::current().id();
+        let target = create_drop_target(Some(hwnd), std::rc::Rc::new(move |phase| {
+            if matches!(phase, DropPhase::Over(..)) { let _ = ack.send(thread::current().id()); }
+            Ok(DROPEFFECT_COPY)
+        }));
+        unsafe {
+            RegisterDragDrop(hwnd, &target).unwrap();
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&target as *const IDropTarget) as isize);
+        }
+        let folder = std::env::current_dir().unwrap(); // 只读工作区目录身份，不读取个人文件。
+        let item: IShellItem = unsafe { SHCreateItemFromParsingName(&windows::core::HSTRING::from(folder.as_os_str()), None) }.unwrap();
+        let data: IDataObject = unsafe { item.BindToHandler(None, &BHID_DataObject) }.unwrap();
+        unsafe { target.DragEnter(&data, MODIFIERKEYS_FLAGS(0), Default::default(), &mut DROPEFFECT_COPY.clone()) }.unwrap();
+        let address = hwnd.0 as usize;
+        let (done, completed) = std::sync::mpsc::channel();
+        let mut slot = None;
+        let barrier = move |phase: &str| {
+            unsafe { PostMessageW(Some(HWND(address as *mut _)), WM_APP + 1, WPARAM(0), LPARAM(0)) }.unwrap();
+            assert_eq!(received.recv_timeout(Duration::from_secs(2)), Ok(owner), "{phase} 阶段宿主未服务目标");
+            println!("{phase} blocked: original HWND serviced IDropTarget::DragOver");
+        };
+        assert!(begin_system_drag(&mut slot, vec!["item".into()], move |items| {
+            assert_eq!(items, ["item"]); barrier("prepare"); Some(barrier)
+        }, move |barrier, lifetime| {
+            assert!(lifetime.begin()); barrier("source"); done.send(()).unwrap();
+        }).unwrap());
+        assert!(!begin_system_drag(&mut slot, vec!["other".into()], |_| panic!("不应二次准备"), |_: (), _| unreachable!()).unwrap());
+        let until = Instant::now() + Duration::from_secs(5);
+        while completed.try_recv().is_err() {
+            assert!(Instant::now() < until, "源返回前原 HWND 未服务目标回调");
+            assert!(!pump_resident_messages());
+            unsafe { MsgWaitForMultipleObjectsEx(None, 10, QS_ALLINPUT, MWMO_INPUTAVAILABLE); }
+        }
+        unsafe {
+            target.DragLeave().unwrap(); RevokeDragDrop(hwnd).unwrap(); DestroyWindow(hwnd).unwrap(); UnregisterClassW(name, Some(instance)).unwrap();
+        }
+        drop((target, data, item));
+        unsafe { OleUninitialize() };
+    }
+
+    /// 原宿主销毁后，迟到准备结果仍要回收；不能派发旧源，也不能占用新宿主的守卫。
+    #[test]
+    fn closed_host_cannot_start_late_preparation() {
+        let (release, held) = std::sync::mpsc::channel();
+        let (entered, ready) = std::sync::mpsc::channel();
+        let (result, done) = std::sync::mpsc::channel();
+        let mut slot = None;
+        assert!(begin_system_drag(&mut slot, vec!["item".into()], move |_| { entered.send(()).unwrap(); held.recv_timeout(Duration::from_secs(2)).unwrap(); Some(()) }, move |(), lifetime| result.send(lifetime.begin()).unwrap()).unwrap());
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(slot.take());
+        release.send(()).unwrap();
+        assert!(!done.recv_timeout(Duration::from_secs(2)).unwrap());
+        let released = DragLifetime::default(); released.release_before_start(); assert!(!released.begin());
+        let running = DragLifetime::default(); assert!(running.begin()); running.release_before_start(); assert!(!running.cancelled()); running.cancel(); assert!(running.cancelled());
+    }
+}
+
+#[cfg(test)]
+mod debug_release_tests
+{
+    use super::*;
+
+    /// 正式命中 → 按下 → 松开的完整判定：同控件只发一次（替身用"通知条数"计数），释放到别处为 0。
+    #[test]
+    fn debug_buttons_fire_exactly_once_only_on_matching_release()
+    {
+        let instance = ("debug".to_string(), "debug-toast-all".to_string());
+        // 同实例同控件：归属命中，且发出的通知条数就是"一次点击一次发放"。
+        assert_eq!(debug_release_control(Some(&instance), Some(&instance)), Some("debug-toast"));
+        assert_eq!(super::super::content::debug_notifications("debug-toast-all").len(), 5, "连发按钮一次放出 5 条，不是 0 也不是 10");
+        assert_eq!(super::super::content::debug_notifications("debug-toast-info").len(), 1);
+        // 释放到别处：换控件、换实例、没按下过 —— 一律 0 次。
+        let elsewhere = ("debug".to_string(), "debug-toast-info".to_string());
+        let other_instance = ("other".to_string(), "debug-toast-all".to_string());
+        assert_eq!(debug_release_control(Some(&instance), Some(&elsewhere)), None, "换了控件不发");
+        assert_eq!(debug_release_control(Some(&instance), Some(&other_instance)), None, "换了实例不发");
+        assert_eq!(debug_release_control(Some(&instance), None), None, "释放到空白处不发");
+        assert_eq!(debug_release_control(None, Some(&instance)), None, "没按下过不发");
+        // 退出按钮走同一条归属判定，且不是通知。
+        let exit = ("debug".to_string(), "debug-exit".to_string());
+        assert_eq!(debug_release_control(Some(&exit), Some(&exit)), Some("debug-exit"));
+        assert!(super::super::content::debug_notifications("debug-exit").is_empty(), "退出按钮不产生通知");
+        // 非调试控件不进入这条判定（照旧走 control_release）。
+        let other = ("fence".to_string(), "collect-collapse".to_string());
+        assert_eq!(debug_release_control(Some(&other), Some(&other)), None);
+    }
+}
+
+#[cfg(test)]
+mod collect_saved_tests
+{
+    use super::*;
+
+    /// 可控次序：在途旧结果 → 新保存 → 旧结果返回 → 绘制。
+    ///
+    /// 断言「首次采纳之后每次发布都是新正文」：
+    /// - 快保存发生在批次 7 在途时，批次 7 返回必须贴回新正文（那一批读的是旧磁盘）；
+    /// - 之后外部又改了文件、批次 8 返回时**不再贴回**，否则外部编辑永远生效不了。
+    #[test]
+    fn fast_save_survives_only_the_batch_that_was_in_flight()
+    {
+        let bodies = vec![("笔记.md".to_string(), "新正文".to_string())];
+        assert_eq!(replay_after_reload(Some((7, bodies.clone())), Some(7)), Some(bodies.clone()), "在途旧结果返回时必须贴回新正文");
+        assert_eq!(replay_after_reload(Some((7, bodies.clone())), Some(8)), None, "更新的批次代表新事实，不能被旧正文盖住");
+        assert_eq!(replay_after_reload(Some((7, bodies)), None), None, "结果没对应上在途批次就不贴回");
+        assert_eq!(replay_after_reload::<Vec<(String, String)>>(None, Some(8)), None, "没有快保存就没有要贴回的");
     }
 }

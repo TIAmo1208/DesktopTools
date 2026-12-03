@@ -234,6 +234,7 @@ pub(crate) fn execute_create_collect_item(app: &AppHandle, content: &str) -> Res
 pub fn save_collect_item(app: AppHandle, settings: State<'_, SettingsState>, name: String, content: String) -> Result<(), String>
 {
     collect::save(Path::new(&config(&settings)?), &name, &content).map_err(|e| format!("保存收集项失败：{e}"))?;
+    crate::native_ui::render::collect_saved(&name,&content); // 私有原生通道；公共事件不广播正文。
     changed(&app);
     Ok(())
 }

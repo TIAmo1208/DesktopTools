@@ -334,6 +334,20 @@ impl Content
     /// 某实例当前悬停的行号（不持久化；只影响条目强调表面）。
     pub(in crate::native_ui::render) fn collect_hover(&self, instance: &str) -> Option<usize> { self.collect_hover_rows.borrow().get(instance).copied() }
 
+    /// 原子保存成功后的快速采纳，只处理现有文本；过大或未知条目交给后台全量读取。
+    pub(in crate::native_ui::render) fn apply_collect_saved(&mut self,name:&str,text:&str)->bool {
+        // ponytail: 输入线程只即时投影小笔记，大正文继续走后台读取。
+        if text.len()>64*1024{return false;}
+        let Some(index)=self.collect_meta.iter().position(|meta|meta.name==name && meta.kind==crate::backend::features::collect::CollectKind::Text) else {return false};
+        let Some(row)=self.collect.get_mut(index) else {return false};
+        if matches!(&row.source,CollectSource::Markdown(current) if current==text){return true;}
+        let excerpt=collect_excerpt(text);
+        row.title=markdown_title(text).unwrap_or_else(||name.trim_end_matches(".md").into());
+        row.summary=compact_summary(&excerpt);row.source=CollectSource::Markdown(text.into());
+        if self.collect_peek_name.as_deref()==Some(name){self.collect_peek=Some((row.title.clone(),excerpt.lines().next().unwrap_or("").trim().into()));}
+        self.bump_kind("collect");true
+    }
+
     /// 记录某实例悬停的行号；`None` 清掉。
     pub(in crate::native_ui::render) fn set_collect_hover(&self, instance: &str, row: Option<usize>)
     {
