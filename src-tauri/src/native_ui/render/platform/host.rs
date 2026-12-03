@@ -23,7 +23,7 @@ use windows::{
         Foundation::{E_FAIL, E_INVALIDARG, HANDLE, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, RPC_E_CHANGED_MODE, WPARAM},
         Graphics::{
             Direct2D::{Common::*, *},
-            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0},
+            Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0},
             Direct3D11::{D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device},
             DirectComposition::{DCompositionCreateDevice, IDCompositionDevice, IDCompositionSurface, IDCompositionTarget, IDCompositionVisual},
             Dxgi::{Common::DXGI_ALPHA_MODE_PREMULTIPLIED, Common::DXGI_FORMAT_B8G8R8A8_UNORM, IDXGIDevice, IDXGISurface},
@@ -192,7 +192,10 @@ pub struct Devices
 impl Devices
 {
     /// 建一条同源设备链：D3D11(BGRA) → DXGI → D2D → DComp。
-    pub fn new() -> Result<Self>
+    pub fn new() -> Result<Self> { Self::with_driver(D3D_DRIVER_TYPE_HARDWARE) }
+
+    /// 指定驱动类型：软件渲染（WARP）用于无 GPU 的离屏回归，正式路径仍用硬件驱动。
+    pub fn with_driver(driver: D3D_DRIVER_TYPE) -> Result<Self>
     {
         let levels = [D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0];
         let mut device: Option<ID3D11Device> = None;
@@ -200,7 +203,7 @@ impl Devices
         unsafe {
             // 不用 SINGLETHREADED：DirectComposition 内部会为该设备建 Direct2D 设备，单线程标志会让它拿不到
             // 线程保护；多线程保护由我们自己的串行绘制保证。
-            D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, Some(&levels), D3D11_SDK_VERSION, Some(&mut device), Some(&mut level), None)?;
+            D3D11CreateDevice(None, driver, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, Some(&levels), D3D11_SDK_VERSION, Some(&mut device), Some(&mut level), None)?;
         }
         let device = device.ok_or_else(|| Error::new(E_FAIL, "D3D11CreateDevice 未返回设备"))?;
         let dxgi: IDXGIDevice = stage("ID3D11Device→IDXGIDevice", device.cast())?;
@@ -268,6 +271,30 @@ pub struct SurfaceHost
     surface_size: Option<(u32, u32)>,
 }
 
+/// 合成提交的实测读数：次数、累计耗时、单次最慢（毫秒）。`Commit` 被系统节流时只有这里能看出来。
+static COMMIT_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COMMIT_TOTAL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COMMIT_MAX_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 取走上一段统计并清零：常驻心跳按窗口打印，避免自己累计出误导性平均值。
+pub(crate) fn take_commit_stats() -> (u64, u64, u64)
+{
+    (
+        COMMIT_COUNT.swap(0, std::sync::atomic::Ordering::Relaxed),
+        COMMIT_TOTAL_MS.swap(0, std::sync::atomic::Ordering::Relaxed),
+        COMMIT_MAX_MS.swap(0, std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// 记一次 `Commit` 的实际耗时。
+fn record_commit(elapsed: std::time::Duration)
+{
+    let ms = elapsed.as_millis() as u64;
+    COMMIT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    COMMIT_TOTAL_MS.fetch_add(ms, std::sync::atomic::Ordering::Relaxed);
+    COMMIT_MAX_MS.fetch_max(ms, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl SurfaceHost
 {
     pub(super) fn attach(hwnd: HWND, geometry: HostGeometry, device: &IDCompositionDevice) -> Result<Self>
@@ -293,7 +320,10 @@ impl SurfaceHost
             && update != bounds
         {
             let outcome = paint_update(&front, bounds, update, geometry.dpi, painter, devices, list)?;
-            stage("Commit", unsafe { devices.composition.Commit() })?;
+            let commit_started = std::time::Instant::now();
+            let commit = stage("Commit", unsafe { devices.composition.Commit() });
+            record_commit(commit_started.elapsed());
+            commit?;
             self.geometry = geometry;
             return Ok(outcome);
         }
@@ -309,7 +339,10 @@ impl SurfaceHost
         let outcome = paint_update(&back, bounds, bounds, geometry.dpi, painter, devices, list)?;
         // 只发布完整绘制过的候选表面；提交失败回滚视觉内容，保留上一帧。
         stage("SetContent", unsafe { self.visual.SetContent(&back) })?;
-        if let Err(error) = stage("Commit", unsafe { devices.composition.Commit() })
+        let commit_started = std::time::Instant::now();
+        let commit = stage("Commit", unsafe { devices.composition.Commit() });
+        record_commit(commit_started.elapsed());
+        if let Err(error) = commit
         {
             let restore = stage("恢复旧 SetContent", unsafe {
                 match self.current.as_ref()

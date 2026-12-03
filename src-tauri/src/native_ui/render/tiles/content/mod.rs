@@ -12,6 +12,7 @@ use crate::{
 use chrono::{Local, TimeZone, Timelike};
 use serde_json::Value;
 use chrono::Datelike;
+mod header_commands;
 mod collect_box;
 mod weather;
 mod fixtures;
@@ -50,7 +51,7 @@ pub(super) struct Content
     pub(super) music_song_key: String, // 随媒体事件更新，动画帧只借用，不逐帧拼接标题。
     /// 上次实际布局的模式，只属于这个实例，不在两屏之间传递滞回状态。
     music_modes: std::cell::RefCell<HashMap<String, (super::music_tile::MusicLayoutKind, super::music_tile::LyricsPlacement)>>,
-    pub(super) music_header: HashMap<String, Option<std::time::Instant>>, // 悬浮标题仅在离开 28 DIP 触发带后延时 200ms 收起。
+    pub(super) header_commands: header_commands::HeaderCommands, // 悬停命令的呈现轨道。
     pub(super) music_focus: Option<(String, usize)>, // Tab 到达的可用按钮，鼠标按下清除键盘环。
     clock: std::cell::RefCell<String>, // 本地时间文本：输入原型按秒刷新（页面同样走定时器）。
     weather: HashMap<String, Weather>,
@@ -92,7 +93,7 @@ impl Content
         std::mem::swap(&mut self.music_song_key, &mut old.music_song_key);
         std::mem::swap(&mut self.music_focus, &mut old.music_focus);
         std::mem::swap(&mut self.music_modes, &mut old.music_modes);
-        std::mem::swap(&mut self.music_header, &mut old.music_header);
+        std::mem::swap(&mut self.header_commands, &mut old.header_commands);
     }
 
     /// 继承上一份内容里的门户会话：绑定路径不变则保留当前目录与交互状态并重读目录。

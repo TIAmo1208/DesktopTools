@@ -134,8 +134,9 @@ fn scene_blocks_with_music(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
         let detail_enabled = weather.then(|| content.and_then(|data| data.weather_detail_url(&c.instance_id)).is_some());
         let subtitle: Option<&str> = peek.map(|(_, summary)| summary);
         let music = c.component_id == "official.music-control";
-        let hot_header = content.is_some_and(|data| data.music_header.contains_key(&c.instance_id));
-        let commands_visible = (music || weather).then(|| hot_header || a.is_some_and(|a| a.button_mode != Default::default() /* 默认仅悬停显示；另一档为固定 */));
+        let hot_header = content.is_some_and(|data| data.header_commands.presented(&c.instance_id));
+        let opacity = if a.is_some_and(|a| a.button_mode != Default::default()) { 1. } else { content.map_or(0., |data| data.header_commands.opacity(&c.instance_id)) };
+        let commands_visible = (music || weather).then_some(opacity);
         let (mut l, r, header) = shell_with_commands(
             p,
             g,
@@ -212,7 +213,7 @@ fn scene_blocks_with_music(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
         if (music || weather) && header == 0. && hot_header
         {
             l.push(DrawCommand::FillRoundRect { rect: Rect::new(r.x + 2., r.y + 2., (r.width - 4.).max(0.), HEADER), radius: 0., color: theme.palette.resolve_name("--fence-surface").unwrap_or(Color(0x20262894)) });
-            draw_component_header(&mut l, r, HEADER, a.and_then(|a| a.title.as_deref()).unwrap_or(title_text).to_string(), p.font_size as f32, theme.decor.title_weight.unwrap_or(650), text, true, false, g.dpi.scale(), detail_enabled);
+            draw_component_header(&mut l, r, HEADER, a.and_then(|a| a.title.as_deref()).unwrap_or(title_text).to_string(), p.font_size as f32, theme.decor.title_weight.unwrap_or(650), text, opacity, false, g.dpi.scale(), detail_enabled);
         }
         // 组件本体是 `data-hit-kind="component"`、优先级 60；顶层组件没有自己的 z-index，按 0 计。
         blocks.push(Block { id: c.instance_id.clone(), kind: TargetKind::Component, rect: r, header, members: Vec::new(), actions, content_clip, priority: 60, z: 0, list: l });

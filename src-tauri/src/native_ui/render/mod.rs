@@ -31,6 +31,8 @@ pub mod input;
 mod live;
 #[path = "platform/resident.rs"]
 mod resident;
+#[path = "platform/menu_popup.rs"]
+mod menu_popup;
 #[path = "platform/island_runtime.rs"]
 pub(crate) mod island_runtime;
 #[path = "platform/preview_window.rs"]

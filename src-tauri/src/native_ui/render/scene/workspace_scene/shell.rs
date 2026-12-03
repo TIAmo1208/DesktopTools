@@ -149,7 +149,7 @@ pub(in crate::native_ui::render) fn shell_tile(p: &ApplicationPreferences, g: Ho
 ///
 /// `commands_width` 是标题工具列占用的宽度（0 表示没有工具列）：标题文本盒按页面同一网格
 /// 扣掉「右内边距 4 + 间距 2 + 工具列宽」，门户外壳因此拿到 6,6.5·466×19 的文本盒。
-pub(super) fn shell_with_commands(p: &ApplicationPreferences, g: HostGeometry, bounds: WorkspaceRect, title: &str, appearance: Option<&TileAppearance>, collapsed: bool, closed_h: f32, subtitle: Option<&str>, commands_visible: Option<bool>, detail_enabled: Option<bool>, commands_width: f32) -> (DrawList, Rect, f32)
+pub(super) fn shell_with_commands(p: &ApplicationPreferences, g: HostGeometry, bounds: WorkspaceRect, title: &str, appearance: Option<&TileAppearance>, collapsed: bool, closed_h: f32, subtitle: Option<&str>, commands_visible: Option<f32>, detail_enabled: Option<bool>, commands_width: f32) -> (DrawList, Rect, f32)
 {
     // 原生主题：外壳三色与装饰都取自主题数据（令牌覆盖内置值）。
     let theme = crate::native_ui::render::theme::resolve(p);
@@ -236,7 +236,7 @@ pub(super) fn shell_with_commands(p: &ApplicationPreferences, g: HostGeometry, b
         {
             _ if commands_visible.is_some() =>
             {
-                draw_component_header(&mut l, r, track, label, size, weight, text, commands_visible == Some(true), collapsed, g.dpi.scale(), detail_enabled);
+                draw_component_header(&mut l, r, track, label, size, weight, text, commands_visible.unwrap_or(0.), collapsed, g.dpi.scale(), detail_enabled);
             }
             Some(subtitle) if collapsed =>
             {
@@ -287,13 +287,13 @@ fn default_title_rect(inset: Rect, track: f32, line: f32, commands_width: f32) -
 }
 
 /// 固定与悬浮标题使用相同文本盒与命令槽；只对命令组整体施加透明度。
-pub(super) fn draw_component_header(l: &mut DrawList, r: Rect, track: f32, label: String, size: f32, weight: u16, text: Color, visible: bool, collapsed: bool, scale: f32, detail_enabled: Option<bool>)
+pub(super) fn draw_component_header(l: &mut DrawList, r: Rect, track: f32, label: String, size: f32, weight: u16, text: Color, opacity: f32, collapsed: bool, scale: f32, detail_enabled: Option<bool>)
 {
     let (button, detail) = header_buttons(r, detail_enabled.is_some());
     let height = (size * 1.45).round();
     let style = LabelStyle { size, weight, color: text, line_height: height, max_lines: 1, ellipsis: false, align: TextAlign::Start };
     draw_label(Rect::new(r.x + 6., r.y + 2. + (track - height) / 2., (button.x - r.x - 8.).max(0.), height), &label, &style, Some(crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_TITLE), &caption_width).emit(l);
-    l.push(DrawCommand::PushOpacity { opacity: if visible { 1. } else { 0. } });
+    l.push(DrawCommand::PushOpacity { opacity });
     let commands = Rect::new(button.x, button.y, if detail.is_some() { 50. } else { 24. }, button.height);
     l.push_tagged("frame.header.commands", DrawCommand::PushClip { rect: commands });
     if let Some(detail) = detail

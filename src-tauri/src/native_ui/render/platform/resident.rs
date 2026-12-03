@@ -27,6 +27,7 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Input::KeyboardAndMouse::{GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus},
+            Controls::WM_MOUSELEAVE,
             WindowsAndMessaging::*,
         },
     },
@@ -131,6 +132,8 @@ struct Shared
     hover: HoverPreview,
     preview: Option<PreviewState>,
     menu: Option<MenuState>,
+    menu_popup: Option<super::menu_popup::MenuPopup>,
+    menu_dirty: bool,
     menu_screen: Option<usize>,
     menu_reference: Option<String>,
     /// 当前右键菜单的领域计划：菜单项、目标与可用动作由它决定。
@@ -153,6 +156,14 @@ thread_local! {
     static QUEUE: std::cell::RefCell<std::collections::VecDeque<(HWND, u32, usize, isize)>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
 }
 
+/// 由菜单和桌面宿主在所属线程上共用输入顺序。
+pub(super) fn enqueue_input(hwnd: HWND, message: u32, wparam: usize, client: isize)
+{
+    QUEUE.with_borrow_mut(|queue| {
+        if queue.len() < 4096 { queue.push_back((hwnd, message, wparam, client)); }
+    });
+}
+
 /// 窗口过程：只做「记录输入、销毁窗口、校验重绘」，所有绘制与状态在常驻循环里。
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
 {
@@ -165,14 +176,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             LRESULT(0)
         }
-        WM_SETTINGCHANGE | WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONUP | WM_KEYDOWN | WM_KILLFOCUS | WM_DISPLAYCHANGE | WM_DPICHANGED =>
+        WM_SETTINGCHANGE | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONUP | WM_KEYDOWN | WM_KILLFOCUS | WM_DISPLAYCHANGE | WM_DPICHANGED =>
         {
-            QUEUE.with_borrow_mut(|queue| {
-                if queue.len() < 4096
-                {
-                    queue.push_back((hwnd, msg, wp.0, lp.0));
-                }
-            });
+            if msg == WM_MOUSEMOVE {
+                use windows::Win32::UI::Input::KeyboardAndMouse::{TRACKMOUSEEVENT, TrackMouseEvent, TME_LEAVE};
+                let mut tracking = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                let _ = unsafe { TrackMouseEvent(&mut tracking) };
+            }
+            enqueue_input(hwnd, msg, wp.0, lp.0);
             LRESULT(0)
         }
         WM_MOUSEWHEEL =>
@@ -184,12 +195,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return LRESULT(0);
             }
             let client = ((point.x as isize) & 0xFFFF) | (((point.y as isize) & 0xFFFF) << 16);
-            QUEUE.with_borrow_mut(|queue| {
-                if queue.len() < 4096
-                {
-                    queue.push_back((hwnd, msg, wp.0, client));
-                }
-            });
+            enqueue_input(hwnd, msg, wp.0, client);
             LRESULT(0)
         }
         WM_CLOSE =>
@@ -651,6 +657,7 @@ impl Shared
         {
             state.hide();
         }
+        self.menu_popup = None;
         self.menu = None;
         self.menu_screen = None;
         self.menu_reference = None;
@@ -733,7 +740,7 @@ fn system_animations_enabled() -> bool {
 }
 
 /// 一帧：场景 + 焦点边框 + 该屏菜单；`thumbs` 给桌面项目真实图标，缺图时由绘制回退占位。
-fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, devices: &Devices, menu_here: bool, thumbs: Option<&Thumbs>) -> Result<()>
+fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, devices: &Devices, thumbs: Option<&Thumbs>) -> Result<()>
 {
     let now = Instant::now();
     let now_ms = now.duration_since(shared.music_epoch).as_millis() as u64;
@@ -758,17 +765,6 @@ fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, dev
     };
     screen.music_motion.retain(|_,(_,buttons)|buttons.is_some());
     screen.music_frame_due = (animations && next_frame).then(|| now + Duration::from_millis(PUMP_MS.into()));
-    if menu_here
-        && let Some(menu) = shared.menu.as_ref()
-    {
-        let colors = super::theme::resolve(&shared.p).menu;
-        // 菜单绘制列表是局部坐标：按菜单原点整体平移后再并入该屏。
-        let origin = menu.rect();
-        for command in menu.draw(&MenuStyle::default(), &colors).translated(origin.x, origin.y).commands()
-        {
-            list.push(command.clone());
-        }
-    }
     // 拖动反馈：目标围栏描边 + 指针旁的状态芯片。
     if let Some((items, (px, py), target)) = screen.drag.as_ref()
     {
@@ -832,6 +828,7 @@ fn deactivate(shared: &mut Shared, screen: &mut Screen)
     screen.marquee = None;
     if shared.menu_screen.is_some()
     {
+        shared.menu_popup = None;
         shared.menu = None;
         shared.menu_screen = None;
         shared.menu_reference = None;
@@ -1062,6 +1059,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         hover: HoverPreview::new(),
         preview: None,
         menu: None,
+        menu_popup: None,
+        menu_dirty: false,
         menu_screen: None,
         menu_reference: None,
         menu_plan: None,
@@ -1087,8 +1086,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
     // 首帧门禁：同一代场景与命中图上每屏各画一帧，全部成功才提交接管；失败由守卫回滚，不隐藏图标。
     for (index, screen) in screens.iter_mut().enumerate()
     {
-        let menu_here = shared.menu_screen == Some(index);
-        paint_screen(&shared, screen, &mut painter, &devices, menu_here, thumbs.as_ref())?;
+        paint_screen(&shared, screen, &mut painter, &devices, thumbs.as_ref())?;
         shared.paints += 1;
     }
     // 显示并复核可见性，成功后才隐藏 Explorer 图标：反序会让「窗口没显示出来」变成一段空白桌面。
@@ -1131,6 +1129,23 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         QUEUE.with_borrow_mut(|queue| batch.extend(queue.drain(..)));
         for (hwnd, msg, wp, lp) in batch
         {
+            // 弹窗输入只交给父菜单，不穿过菜单点击背后的桌面项目。
+            if let Some(popup) = shared.menu_popup.as_ref().filter(|popup| popup.hwnd == hwnd) {
+                let (x, y) = popup.local_dip(lp);
+                if let Some(menu) = shared.menu.as_mut() {
+                    match msg {
+                        WM_MOUSEMOVE => shared.menu_dirty |= matches!(menu.hover(x, y), Some(MenuEvent::Highlight(_, _))),
+                        WM_LBUTTONDOWN => if let Some(MenuEvent::Activated(choice)) = menu.click(x, y) {
+                            let reference = shared.menu_reference.clone().unwrap_or_default();
+                            shared.apply_menu_choice(&choice, &reference);
+                            shared.dismiss_transients();
+                        },
+                        WM_RBUTTONUP => shared.dismiss_transients(),
+                        _ => {}
+                    }
+                }
+                continue;
+            }
             let Some(index) = screens.iter().position(|screen| screen.hwnd == hwnd)
             else
             {
@@ -1162,20 +1177,18 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         if let Some(menu) = shared.menu.as_mut()
                             && let Some(MenuEvent::Highlight(_, _)) = menu.hover(x - menu.rect().x, y - menu.rect().y)
                         {
-                            screens[index].dirty = true;
+                            shared.menu_dirty = true;
                         }
                         continue;
                     }
                     let screen = &mut screens[index];
                     let hovered = screen.hits.hit(x, y).map(|hit| hit.id);
                     if let Some(content) = &mut shared.content {
-                        let hot = hovered.as_ref().filter(|id| shared.s.components.iter().any(|c| c.instance_id == **id && c.component_id == "official.music-control"))
+                        let hot = hovered.as_ref().filter(|id| shared.s.components.iter().any(|c| c.instance_id == **id && matches!(c.component_id.as_str(), "official.music-control" | "official.weather")))
                             .filter(|id| screen.hits.entries().into_iter().find(|e| e.id == **id).is_some_and(|e| y <= e.rect.y + 28.));
-                        if let Some(previous) = screen.hovered.as_ref().filter(|previous| hot != Some(*previous)) && let Some(deadline) = content.music_header.get_mut(previous) && deadline.is_none() {
-                            let overlay = shared.s.tile_appearances.get(&format!("component:{previous}")).is_some_and(|a| a.title_mode == crate::contracts::TileTitleMode::Hover);
-                            *deadline = Some(Instant::now() + Duration::from_millis(if overlay { 200 } else { 0 }));
-                        }
-                        if let Some(id) = hot && content.music_header.insert(id.clone(), None) != Some(None) { screen.dirty = true; }
+                        let hot = hot.map(String::as_str);
+                        if hot.is_some_and(|id| !content.header_commands.presented(id)) { screen.dirty = true; }
+                        content.header_commands.pointer(index, hot, false, start.elapsed().as_millis() as u64);
                     }
                     if hovered != screen.hovered
                     {
@@ -1320,6 +1333,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                             // 领域菜单不依赖引用：没有引用时用空串，动作解释只看命令编号。
                             let reference = shared.menu_reference.clone().unwrap_or_default();
                             shared.apply_menu_choice(&choice, &reference);
+                            shared.menu_popup = None;
                             shared.menu = None;
                             shared.menu_screen = None;
                             shared.menu_reference = None;
@@ -1328,6 +1342,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         else if !inside
                         {
                             // 点菜单外：收起菜单，随后按普通点击继续处理。
+                            shared.menu_popup = None;
                             shared.menu = None;
                             shared.menu_screen = None;
                             shared.menu_reference = None;
@@ -1540,6 +1555,9 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         }
                     }
                 }
+                WM_MOUSELEAVE => {
+                    if let Some(content) = &mut shared.content { content.header_commands.pointer(index, None, true, start.elapsed().as_millis() as u64); }
+                }
                 WM_KILLFOCUS =>
                 {
                     let screen = &mut screens[index];
@@ -1578,6 +1596,12 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                                     None
                                 }
                             };
+                            let Some(menu) = shared.menu.as_ref() else { continue; };
+                            let list = menu.draw(&MenuStyle::default(), &super::theme::resolve(&shared.p).menu);
+                            match super::menu_popup::MenuPopup::show(menu.rect(), screen.dpi, screen.work_offset, &devices, &mut painter, &list) {
+                                Ok(popup) => shared.menu_popup = Some(popup),
+                                Err(error) => { crate::log_warn!("原生常驻：菜单弹层创建失败：{error}"); shared.dismiss_transients(); continue; }
+                            }
                             shared.menu_screen = Some(index);
                             shared.menu_reference = reference;
                             shared.menu_plan = Some(plan);
@@ -1647,7 +1671,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         {
                             Some(MenuEvent::Activated(id)) => choice = Some(id),
                             Some(MenuEvent::Closed(_)) => close = true,
-                            Some(MenuEvent::Highlight(_, _)) => close = false,
+                            Some(MenuEvent::Highlight(_, _)) => shared.menu_dirty = true,
                             None => {}
                         }
                         if let Some(choice) = choice
@@ -1659,6 +1683,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         }
                         if close
                         {
+                            shared.menu_popup = None;
                             shared.menu = None;
                             shared.menu_screen = None;
                             shared.menu_reference = None;
@@ -1750,9 +1775,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             }
         }
         if let Some(content) = &mut shared.content {
-            let n = content.music_header.len();
-            content.music_header.retain(|_, deadline| deadline.is_none_or(|t| Instant::now() < t));
-            if n != content.music_header.len() { for screen in &mut screens { screen.dirty = true; } }
+            let animate = if shared.p.follow_system_reduced_motion { shared.system_animated } else { shared.p.interface_animations };
+            content.header_commands.sample(start.elapsed().as_millis() as u64, animate, |i| screens[i].dirty = true);
         }
         if let (Some(music), Some(content)) = (&mut shared.music, &mut shared.content)
             && music.update(content, shared.p.music_spectrum_bars)
@@ -1843,9 +1867,16 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 screen.music_frame_due = None;
                 continue;
             }
-            let menu_here = shared.menu_screen == Some(index);
-            paint_screen(&shared, screen, &mut painter, &devices, menu_here, thumbs.as_ref())?;
+            paint_screen(&shared, screen, &mut painter, &devices, thumbs.as_ref())?;
             shared.paints += 1;
+        }
+        if std::mem::take(&mut shared.menu_dirty)
+            && let (Some(popup), Some(menu)) = (shared.menu_popup.as_mut(), shared.menu.as_ref()) {
+            let list = menu.draw(&MenuStyle::default(), &super::theme::resolve(&shared.p).menu);
+            if let Err(error) = popup.submit(&mut painter, &devices, &list) {
+                crate::log_warn!("原生常驻：菜单弹层重画失败：{error}");
+                shared.dismiss_transients();
+            }
         }
         // 自有输入队列还有未处理项：窗口过程在上一轮泵消息时可能刚投递输入，
         // 而自有队列不在 MsgWaitForMultipleObjectsEx 的等待条件里，等满 16 ms 才处理就是白等。

@@ -10,6 +10,8 @@ pub(super) struct Interaction
 {
     pub layout: Option<Expanded>,
     pub dwell: Dwell,
+    /// 已见指针在展开窗口内，用于区分真正离窗与初始就在窗外。
+    pub pointer_inside: bool,
     pub scroll: f32,
     drag: Option<ScrollDrag>,
     // 卡头排序保留手势：本批只负责 pending/active 时阻止退回，不提交顺序。
@@ -121,6 +123,11 @@ pub(super) fn handle(rt: &mut IslandRuntime, hwnd: HWND, msg: u32, wp: WPARAM, l
         }
         WM_MOUSEMOVE =>
         {
+            let w = layout.geometry.window;
+            if Rect::new(0., 0., w.width, w.height).contains(x, y)
+            {
+                e.pointer_inside = true;
+            }
             if let Some(drag) = e.drag
             {
                 e.scroll = drag.scroll_at(y);
@@ -209,6 +216,11 @@ pub(super) fn handle(rt: &mut IslandRuntime, hwnd: HWND, msg: u32, wp: WPARAM, l
         }
         WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize =>
         {
+            // 手势在途时仅取消手势；空闲且确实收到 Esc 时才收起，不抢键盘焦点。
+            if !e.blocked() && rt.drop_kind == 0
+            {
+                e.collapse = true;
+            }
             e.drag = None;
             e.sort = None;
             e.card_press = None;

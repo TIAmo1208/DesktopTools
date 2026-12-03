@@ -15,7 +15,7 @@ pub(in crate::native_ui::render) fn component_control_at(s: &WorkspaceSnapshot, 
     let collapsed = appearance.is_some_and(|a| a.collapsed);
     let (r, header) = shell_rects(component_bounds(component, appearance, p), desktop, appearance, collapsed, HEADER);
     if component.component_id == "official.weather" && p.weather_enabled {
-        let hot = content.music_header.contains_key(instance);
+        let hot = content.header_commands.presented(instance);
         if (header > 0. || hot) && point.1 < r.y + 2. + HEADER {
             if hot || appearance.is_some_and(|a| a.button_mode != Default::default()) {
                 let (collapse, detail) = header_buttons(r, true);
@@ -55,7 +55,7 @@ pub(in crate::native_ui::render) fn music_control_at(s: &WorkspaceSnapshot, p: &
     let appearance = s.tile_appearances.get(&format!("component:{instance}"));
     let collapsed = appearance.is_some_and(|a| a.collapsed);
     let (r, header) = shell_rects(component_bounds(c, appearance, p), g, appearance, collapsed, HEADER);
-    let visible = header > 0. || content.music_header.contains_key(instance);
+    let visible = header > 0. || content.header_commands.presented(instance);
     if visible && collapse_button(r).contains(point.0, point.1) { return Some("music-collapse".into()); }
     if visible && point.1 < r.y + 2. + HEADER { return None; }
     let area = component_area(&c.component_id, r, header);
