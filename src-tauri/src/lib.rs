@@ -1,45 +1,37 @@
-mod app;
-mod collect;
-mod command_bridge;
-mod commands;
-mod component_runtime;
+pub mod backend;
 pub mod contracts;
-mod drop_bridge;
 mod file_proof;
-mod host;
-mod notifications;
-mod persistence;
-mod platform;
-mod preferences;
-pub mod recovery;
-mod shell;
-/// 提供 Rust 后端共享基础工具。
-pub mod tools;
-mod weather;
-mod workspace;
+pub mod native_ui;
+// ADR-0041 指定的偏好基础设施模块路径 `crate::preferences`，实现位于 backend/infrastructure。
+pub(crate) use backend::infrastructure::preferences;
 
-use app::ApplicationState;
-use commands::get_desktop_item_image;
-use commands::plugin::{open_uri, plugin_credential_clear, plugin_credential_exchange, plugin_credential_set, publish_island_message};
-use commands::sync_message_appearance;
-use commands::{apply_plugin_install, apply_plugin_installs, cancel_plugin_install, choose_plugin_directory, create_plugin_component, get_plugin_settings, open_plugin_directory, open_plugin_repository, prepare_plugin_install_from_archive, prepare_plugin_install_from_folder, resolved_plugin_directory, save_plugin_settings, uninstall_plugin};
-use commands::{apply_workspace_command, apply_workspace_interaction, begin_desktop_host_input_drag, delete_desktop_items, end_desktop_host_input_drag, execute_music_action, seek_music_position, exit_desktop_tools, get_application_snapshot, get_component_runtime_snapshot, get_current_music_session, get_desktop_host_snapshot, get_desktop_item_snapshot, get_workspace_snapshot, inspect_workspace_backup, invoke_component_capability, list_workspace_auto_snapshots, open_desktop_items, open_settings_window, paste_desktop_items, publish_desktop_host_readiness, publish_message_notification, record_desktop_host_input_probe, record_desktop_host_renderer_heartbeat, redo_workspace, rename_desktop_item, restore_workspace_backup, set_application_status, set_desktop_item_clipboard, show_workspace_context_menu, start_desktop_item_change_monitor, start_desktop_item_drag, undo_workspace, update_desktop_host_hit_map, write_workspace_backup};
-use commands::{cancel_desktop_item_drag_preparation, prepare_desktop_item_drag};
-use commands::{dismiss_island_message, get_island_messages};
-use component_runtime::ComponentRuntimeState;
-use host::DesktopHostRuntime;
-use notifications::ToastManager;
-use shell::DesktopItemState;
+use backend::app;
+use backend::app::ApplicationState;
+use backend::app::host::DesktopHostRuntime;
+use backend::commands;
+use backend::commands::get_desktop_item_image;
+use backend::commands::plugin::{open_uri, plugin_credential_clear, plugin_credential_exchange, plugin_credential_set, publish_island_message};
+use backend::commands::sync_message_appearance;
+use backend::commands::{apply_plugin_install, apply_plugin_installs, cancel_plugin_install, choose_plugin_directory, create_plugin_component, get_plugin_settings, open_plugin_directory, open_plugin_repository, prepare_plugin_install_from_archive, prepare_plugin_install_from_folder, resolved_plugin_directory, save_plugin_settings, uninstall_plugin};
+use backend::commands::{apply_workspace_command, apply_workspace_interaction, begin_desktop_host_input_drag, delete_desktop_items, end_desktop_host_input_drag, execute_music_action, exit_desktop_tools, get_application_snapshot, get_component_runtime_snapshot, get_current_music_session, get_desktop_host_snapshot, get_desktop_item_snapshot, get_workspace_snapshot, inspect_workspace_backup, invoke_component_capability, list_workspace_auto_snapshots, open_desktop_items, open_settings_window, paste_desktop_items, publish_desktop_host_readiness, publish_message_notification, record_desktop_host_input_probe, record_desktop_host_renderer_heartbeat, redo_workspace, rename_desktop_item, restore_workspace_backup, seek_music_position, set_application_status, set_desktop_item_clipboard, show_workspace_context_menu, start_desktop_item_change_monitor, start_desktop_item_drag, undo_workspace, update_desktop_host_hit_map, write_workspace_backup};
+use backend::commands::{cancel_desktop_item_drag_preparation, prepare_desktop_item_drag};
+use backend::commands::{dismiss_island_message, get_island_messages};
+use backend::features::component_runtime::ComponentRuntimeState;
+use backend::features::notifications::ToastManager;
+use backend::features::workspace::WorkspaceState;
+use backend::infrastructure::tools;
+use backend::platform;
+use backend::platform::shell::DesktopItemState;
+use native_ui::render;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
 use tauri::{Listener, Manager, RunEvent};
-use workspace::WorkspaceState;
 
 /// 创建并运行 Desktop Tools 正式应用。
 pub fn run()
 {
     // 低完整性进程无法写入用户日志目录，也无法附着 Explorer 桌面层；先提示并退出，不进入 Tauri 初始化。
-    if let Err(message) = crate::platform::windows::integrity::ensure_startup_integrity()
+    if let Err(message) = crate::backend::platform::windows::integrity::ensure_startup_integrity()
     {
         eprintln!("启动失败：{message}");
         std::process::exit(1);
@@ -52,6 +44,21 @@ pub fn run()
     let (initial_menu_action, _instance_guard) = match app::desktop_menu::prepare_startup()
     {
         Ok(app::desktop_menu::Startup::Exit) => return,
+        Ok(app::desktop_menu::Startup::Native(_instance_guard)) =>
+        {
+            let result = render::host::run_protected_desktop();
+            if let Err(error) = &result
+            {
+                crate::log_error!("原生宿主：启动或运行失败，未提交接管：{error}");
+                eprintln!("原生宿主失败：{error}");
+            }
+            let _ = tools::log::shutdown();
+            if result.is_err()
+            {
+                std::process::exit(1);
+            }
+            return;
+        }
         Ok(app::desktop_menu::Startup::Run(action, guard)) => (action, guard),
         Err(error) =>
         {
@@ -81,6 +88,8 @@ pub fn run()
             commands::island::set_island_state,
             commands::island::begin_island_drag,
             commands::island::island_cursor_inside,
+            commands::island::save_island_card_collapsed,
+            commands::island::save_island_card_order,
             commands::get_foreground_snapshot,
             commands::settings::get_settings,
             commands::weather::weather_settings,
@@ -205,15 +214,11 @@ pub fn run()
             publish_island_message,
             open_uri,
         ])
-        .register_asynchronous_uri_scheme_protocol(crate::platform::windows::SETTINGS_PROTOCOL, |context, request, responder| {
+        .register_uri_scheme_protocol(commands::collect::EDITOR_PROTOCOL, |context, request| crate::backend::platform::windows::frontend_asset_response(request.uri().path(), context.app_handle()))
+        .register_asynchronous_uri_scheme_protocol(crate::backend::platform::windows::SETTINGS_PROTOCOL, |context, request, responder| {
             let app = context.app_handle().clone(); // 设置窗口页面来源。
             let handler = settings_command_handler(app.clone()); // 设置来源只保留只读与设置命令。
-            crate::platform::windows::dispatch_settings_protocol(request, app, handler, move |response| responder.respond(response)); // wry 在创建 WebView 时调用 with_asynchronous_custom_protocol。
-        })
-        .register_asynchronous_uri_scheme_protocol(crate::platform::windows::island::ISLAND_PROTOCOL, |context, request, responder| {
-            let app = context.app_handle().clone(); // 独立岛页面来源。
-            let handler = desktop_host_command_handler(app.clone()); // 与逐屏宿主共用同一条命令边界。
-            crate::platform::windows::island::dispatch_protocol(request, app, handler, move |response| responder.respond(response));
+            crate::backend::platform::windows::dispatch_settings_protocol(request, app, handler, move |response| responder.respond(response)); // wry 在创建 WebView 时调用 with_asynchronous_custom_protocol。
         })
         .setup(move |app| {
             let bootstrap = app.path().app_data_dir()?; // 启动定位目录，配置目录指针放在这里。
@@ -226,24 +231,38 @@ pub fn run()
             let component_capabilities = component_runtime.capability_declarations().to_vec(); // 注册表移入应用前取出工作区能力声明。
             app.manage(component_runtime);
             app.manage(settings);
-            app.manage(crate::weather::WeatherState::new(&config_directory));
+            app.manage(crate::backend::features::weather::WeatherState::new(&config_directory));
             std::fs::create_dir_all(config_directory.join("collect"))?;
-            let _ = crate::platform::windows::directory_watch::start(app.handle().clone(), "collect".to_string(), config_directory.join("collect"));
-            app.manage(crate::platform::windows::settings::WindowsAccentMonitor::install(app.handle().clone())?);
+            let _ = crate::backend::platform::windows::directory_watch::start(app.handle().clone(), "collect".to_string(), config_directory.join("collect"));
+            app.manage(crate::backend::platform::windows::settings::WindowsAccentMonitor::install(app.handle().clone())?);
             let toast_preferences = app.state::<crate::preferences::SettingsState>().preferences()?; // 启动时已经解析好的当前偏好。
-            let toast_palette = crate::notifications::active_palette(app.handle(), &toast_preferences); // 已选主题若声明了消息配色，首条消息就用它。
+            let toast_palette = crate::backend::features::notifications::active_palette(app.handle(), &toast_preferences); // 已选主题若声明了消息配色，首条消息就用它。
             app.manage(ToastManager::install(Some(app.handle().clone()), toast_preferences, toast_palette)?);
-            crate::app::system_notifications::start(app.handle().clone()); // 系统通知并入同一消息通道，失败只降级。
-            crate::app::tray::install(app.handle())?;
+            crate::backend::app::system_notifications::start(app.handle().clone()); // 系统通知并入同一消息通道，失败只降级。
+            crate::backend::app::tray::install(app.handle())?;
             // 当前 Windows 用户独占的正式工作区快照路径。
             let workspace_path = config_directory.join("workspace-layout.json");
             // 启动前完成恢复的权威工作区状态。
             let workspace = WorkspaceState::load_with_components(workspace_path, &default_components, &component_capabilities)?;
             workspace.initialize_grid_preferences(app.state::<crate::preferences::SettingsState>().preferences()?.desktop_grid)?;
             app.manage(workspace);
+            let drop_factory: crate::backend::drop_bridge::DesktopDropFactory = |app| Arc::new(crate::backend::app::desktop_drop::AppDesktopDrop { app }); // 常驻宿主与投放自检使用同一实现。
+            app.manage(drop_factory);
 
-            // 正式逐屏宿主运行时。
-            crate::platform::windows::install_host_events(app.handle(), crate::preferences::reader(app.handle()));
+            // 投放自检：不接管桌面、不建可见窗口，只在隐藏窗口上走一次真实 OLE 投放后退出。
+            if std::env::var_os("DESKTOP_DROP_SELFTEST").is_some()
+            {
+                match crate::backend::platform::windows::drop_selftest::run(app.handle())
+                {
+                    Ok(report) => println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default()),
+                    Err(error) => eprintln!("投放自检失败：{error}"),
+                }
+                app.handle().exit(0);
+                return Ok(());
+            }
+
+            // 原生宿主直接订阅 Tauri 事件，只安装共享前台、锁屏与截图监测。
+            crate::backend::platform::windows::refresh_policy::start_events(app.handle());
             let session_handle = app.handle().clone(); // 锁屏时隐藏按需设置窗口，解锁后不强制打开。
             app.listen("desktop-refresh-policy-changed", move |event| {
                 let locked = serde_json::from_str::<serde_json::Value>(event.payload()).ok().and_then(|value| value.get("locked").and_then(serde_json::Value::as_bool)).unwrap_or(false);
@@ -252,23 +271,20 @@ pub fn run()
                     let _ = window.hide();
                 }
             });
-            let desktop_host = DesktopHostRuntime::start(app.handle())?;
-            app.manage(Arc::clone(&desktop_host));
-            crate::platform::windows::island::install(
-                app.handle(),
-                desktop_host_command_handler(app.handle().clone()),
-                crate::preferences::reader(app.handle()),
-                std::sync::Arc::new(crate::app::preferences_writer::AppPreferencesWriter { app: app.handle().clone() }),
-                std::sync::Arc::new(crate::app::desktop_drop::AppDesktopDrop { app: app.handle().clone() }),
-            ); // 仅偏好开启时懒建独立岛页面；投放收入仍走应用层端口。
+            // 呈现路径：当前分支只走原生桌面并接管真实桌面层，不保留 WebView 桌面兼容路径。
+            // 没有 WebView 宿主窗口，仍管理一个兼容宿主运行时供命令层使用：布局事务、偏好保存、快照可用。
+            app.manage(DesktopHostRuntime::headless()?);
+            crate::native_ui::render::spawn_native_desktop(app.handle().clone());
+            crate::log_info!("原生桌面路径：启动（无 WebView 桌面宿主与 renderer/environment watchdog；宿主运行时为原生兼容实现）");
+            let island_runtime = crate::native_ui::render::spawn_native_island(app.handle().clone()); // 正式路径只启动原生 HWND/DComp 浮岛。
+            app.manage(island_runtime);
+            crate::log_info!("原生浮岛路径：已启动");
             // Shell 变化通知由唯一协调线程消费。
             let changes = app.state::<DesktopItemState>().take_change_receiver().map_err(|error| error.message)?;
             start_desktop_item_change_monitor(app.handle().clone(), changes);
-            DesktopHostRuntime::start_environment_watchdog(app.handle().clone(), Arc::clone(&app.state::<Arc<DesktopHostRuntime>>()));
-            DesktopHostRuntime::start_renderer_watchdog(app.handle().clone(), Arc::clone(&app.state::<Arc<DesktopHostRuntime>>()));
             ComponentRuntimeState::start_host_events(app.handle().clone(), crate::preferences::reader(app.handle()));
-            crate::weather::activity::start(app.handle().clone(), crate::preferences::reader(app.handle()));
-            crate::platform::windows::music::start_monitor(app.handle().clone(), crate::preferences::reader(app.handle()));
+            crate::backend::features::weather::activity::start(app.handle().clone(), crate::preferences::reader(app.handle()));
+            crate::backend::platform::windows::music::start_monitor(app.handle().clone(), crate::preferences::reader(app.handle()));
             app::desktop_menu::install(app.handle(), initial_menu_action)?;
             Ok(())
         })
@@ -308,7 +324,7 @@ pub fn run()
             {
                 runtime.cleanup();
             }
-            crate::platform::windows::island::destroy(); // 退出分支均在 UI 线程，重复调用安全。
+            if let Some(island) = app.try_state::<Arc<crate::native_ui::render::NativeIslandRuntime>>() { island.shutdown(); }
             if let Some(toast) = app.try_state::<Arc<ToastManager>>()
             {
                 toast.inner().cleanup();
@@ -318,7 +334,7 @@ pub fn run()
         {
             app.state::<DesktopItemState>().images.shutdown(); // 退出时停止队列并回收独立图像 STA。
             app::desktop_menu::shutdown();
-            if let Some(monitor) = app.try_state::<crate::platform::windows::settings::WindowsAccentMonitor>()
+            if let Some(monitor) = app.try_state::<crate::backend::platform::windows::settings::WindowsAccentMonitor>()
             {
                 monitor.shutdown();
             }
@@ -326,7 +342,7 @@ pub fn run()
             {
                 runtime.cleanup();
             }
-            crate::platform::windows::island::destroy(); // 退出分支均在 UI 线程，重复调用安全。
+            if let Some(island) = app.try_state::<Arc<crate::native_ui::render::NativeIslandRuntime>>() { island.shutdown(); }
             if let Some(toast) = app.try_state::<Arc<ToastManager>>()
             {
                 toast.inner().cleanup();
@@ -344,7 +360,7 @@ pub fn run()
 }
 
 /// 设置窗口页面命令处理器：来源白名单只保留只读与设置命令。
-fn settings_command_handler(app: tauri::AppHandle) -> crate::command_bridge::NativeCommandHandler
+fn settings_command_handler(app: tauri::AppHandle) -> crate::backend::command_bridge::NativeCommandHandler
 {
     Arc::new(move |command, arguments| {
         let Some(runtime) = app.try_state::<Arc<DesktopHostRuntime>>()
@@ -352,19 +368,6 @@ fn settings_command_handler(app: tauri::AppHandle) -> crate::command_bridge::Nat
         {
             return Err(serde_json::json!({ "code": "desktop-host-starting", "message": "桌面宿主正在启动" }));
         }; // 设置窗口打开时运行时已经放进应用状态。
-        crate::commands::dispatch_native_command(&app, &runtime, crate::commands::NativeCommandSource::Settings, command, arguments)
-    })
-}
-
-/// 桌面宿主与独立岛页面共用的命令处理器。
-fn desktop_host_command_handler(app: tauri::AppHandle) -> crate::command_bridge::NativeCommandHandler
-{
-    Arc::new(move |command, arguments| {
-        let Some(runtime) = app.try_state::<Arc<DesktopHostRuntime>>()
-        else
-        {
-            return Err(serde_json::json!({ "code": "desktop-host-starting", "message": "桌面宿主正在启动" }));
-        }; // 与逐屏宿主同一条命令边界。
-        crate::commands::dispatch_native_command(&app, &runtime, crate::commands::NativeCommandSource::DesktopHost, command, arguments)
+        crate::backend::commands::dispatch_native_command(&app, &runtime, crate::backend::commands::NativeCommandSource::Settings, command, arguments)
     })
 }

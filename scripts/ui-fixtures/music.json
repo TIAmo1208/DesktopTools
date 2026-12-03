@@ -1,0 +1,5 @@
+[
+    {"size":"420x200","state":"播放中","theme":"dark","dpi":1},
+    {"size":"240x200","state":"暂停","theme":"light","dpi":1.25},
+    {"size":"240x200","state":"无会话","theme":"dark","dpi":1}
+]

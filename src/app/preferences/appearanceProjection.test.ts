@@ -52,6 +52,37 @@ test("圆角、字体与两组网格写到对应变量", () => {
     assert.equal(variables["--fence-grid-row-gap"], "8px");
 });
 
+test("主题界面令牌按解析后的深浅模式写入变量", () => {
+    const tokens = { light: { background: "#f7f5ef", actionHover: "#2f5f70", errorSurface: "#f6e8e4" }, dark: { background: "#10151a", text: "#e8e3d6" } };
+    const light = resolveAppearance(preferences({ theme: "light" }), true, undefined, tokens);
+    assert.equal(light.variables["--color-background"], "#f7f5ef");
+    assert.equal(light.variables["--color-action-hover"], "#2f5f70");
+    assert.equal(light.variables["--color-error-surface"], "#f6e8e4");
+    assert.equal(light.variables["--color-text"], undefined, "浅色没有声明的键不写");
+    const dark = resolveAppearance(preferences({ theme: "dark" }), false, undefined, tokens);
+    assert.equal(dark.variables["--color-background"], "#10151a");
+    assert.equal(dark.variables["--color-text"], "#e8e3d6");
+    assert.equal(resolveAppearance(preferences(), false, undefined, null).variables["--color-background"], undefined, "没有令牌时不写界面令牌");
+});
+
+test("应用外观前先清掉 13 个界面令牌的内联值，避免换主题残留", () => {
+    const removed: string[] = [];
+    const root = {
+        documentElement: {
+            dataset: {} as Record<string, string>,
+            style: {
+                setProperty: () => undefined,
+                removeProperty: (name: string) => {
+                    removed.push(name);
+                },
+            },
+        },
+    };
+    applyAppearanceToDocument(root, { theme: "light", desktopTheme: "light", variables: {} });
+    assert.equal(removed.length, 13, "清掉全部 13 个界面令牌：{removed}");
+    assert.ok(removed.includes("--color-background") && removed.includes("--color-error-surface"));
+});
+
 test("把解析结果写到文档根的数据集与样式属性", () => {
     const written: Record<string, string> = {};
     const root = {

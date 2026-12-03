@@ -174,6 +174,34 @@ test("主题岛圆角缺省不覆盖，合法整数通过且非法值拒绝", ()
     for (const islandRadius of [-1, 17, 12.5, "12", NaN, Infinity]) assert.throws(() => parse({ islandRadius }));
 });
 
+test("主题界面令牌按已知键解析，类型非法拒绝，未知键忽略", () => {
+    const parse = (themeUiTokens: unknown) =>
+        parseComponentRuntimeSnapshot({
+            revision: 1,
+            manifests: [
+                {
+                    id: "plugin.theme",
+                    name: "主题",
+                    role: "theme",
+                    stylesheet: "theme/theme.css",
+                    entry: "plugin:slot",
+                    script: "",
+                    requiredCapabilities: [],
+                    persistenceVersion: 1,
+                    themeUiTokens,
+                },
+            ],
+            instances: [],
+            failures: [],
+        }).manifests[0].themeUiTokens;
+    const tokens = parse({ light: { background: "#f7f5ef", actionHover: "#2f5f70", unknown: "#ffffff" }, dark: { errorSurface: "#2b1d1c" } });
+    assert.deepEqual(tokens, { light: { background: "#f7f5ef", actionHover: "#2f5f70" }, dark: { errorSurface: "#2b1d1c" } });
+    assert.equal(parse(undefined), null);
+    assert.throws(() => parse({ light: { background: 12 } }), { name: "ComponentContractError" });
+    assert.throws(() => parse({ light: [] }), { name: "ComponentContractError" });
+    assert.throws(() => parse("tokens"), { name: "ComponentContractError" });
+});
+
 test("rejects an unknown component capability", () => {
     assert.throws(
         () =>

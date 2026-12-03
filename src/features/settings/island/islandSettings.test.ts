@@ -3,9 +3,8 @@ import test from "node:test";
 import { readFileSync } from "node:fs";
 import { parseComponentRuntimeSnapshot } from "../../../contracts/component.ts";
 
-import { islandCardCollapseDefault } from "../../island/islandMessageCard.ts"; // 设置页「默认收起」回显共用同一规则。
 import { ISLAND_MESSAGE_CARD_ID } from "../../../contracts/settings.ts";
-import { islandCardAvailability, moveIslandCard, normalizeIslandCardOrder, sortIslandCardManifests, updateIslandCardOrder } from "./islandSettings.ts";
+import { islandCardCollapseDefault, islandCardAvailability, moveIslandCard, normalizeIslandCardOrder, sortIslandCardManifests, updateIslandCardOrder } from "./islandSettings.ts";
 
 test("真实官方音乐清单进入岛设置列表，勾选才写入顺序", () => {
     const official = JSON.parse(readFileSync(new URL("../../../../src-tauri/components/official.music-control.json", import.meta.url), "utf8")); // 与 Rust include_str 使用同一清单。

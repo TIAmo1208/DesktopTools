@@ -37,6 +37,29 @@ export interface ThemeFont {
 }
 
 /** 通过偏好校验的主题外观覆盖，null 表示不覆盖。 */
+/** 一套界面调色板令牌：13 个 `--color-*` 的 camelCase 形式。 */
+export interface UiTokens {
+    background?: string;
+    surface?: string;
+    subtle?: string;
+    border?: string;
+    text?: string;
+    muted?: string;
+    ready?: string;
+    active?: string;
+    action?: string;
+    actionHover?: string;
+    actionText?: string;
+    error?: string;
+    errorSurface?: string;
+}
+
+/** 主题界面调色板：浅/深各可只写部分键。 */
+export interface ThemeUiTokens {
+    light?: UiTokens;
+    dark?: UiTokens;
+}
+
 export interface ThemeAppearance {
     accentColor: string | null;
     desktopAccentColor: string | null;
@@ -69,6 +92,7 @@ export interface ComponentManifest {
     role?: ComponentRole; // 缺省为 tile。
     stylesheet?: string; // 插件根内的主题样式表路径。
     stylesheetCacheKey?: string; // 仅用于主题样式表 URL 缓存失效。
+    themeUiTokens?: ThemeUiTokens | null; // 主题声明的界面调色板（浅/深各一套）；非主题为 null。
     iconPath: string; // 插件根内的图标相对路径；未声明为空串。
     themeAppearance?: ThemeAppearance | null; // 非主题为 null。
     themeFonts?: ThemeFont[]; // 主题自带的字体，非主题缺省为空。
@@ -227,6 +251,36 @@ const parseDeclarationFlag = (value: unknown): boolean => {
 };
 
 /** 校验主题外观覆盖，沿用偏好值域，不把缺省项变成覆盖值。 */
+const UI_TOKEN_KEYS = ["background", "surface", "subtle", "border", "text", "muted", "ready", "active", "action", "actionHover", "actionText", "error", "errorSurface"] as const;
+
+/** 解析一套界面令牌：未知键忽略，值必须是字符串；非对象视为非法。 */
+const parseUiTokens = (raw: unknown): UiTokens | undefined => {
+    if (raw === undefined || raw === null) return undefined;
+    if (typeof raw !== "object" || Array.isArray(raw)) throw new ComponentContractError();
+    const source = raw as Record<string, unknown>;
+    const tokens: UiTokens = {};
+    for (const key of UI_TOKEN_KEYS) {
+        const value = source[key];
+        if (value === undefined || value === null) continue;
+        if (typeof value !== "string") throw new ComponentContractError();
+        tokens[key] = value;
+    }
+    return tokens;
+};
+
+/** 解析主题界面调色板：非对象返回 null，浅/深各走同一套键解析。 */
+const parseThemeUiTokens = (raw: unknown): ThemeUiTokens | null => {
+    if (raw === undefined || raw === null) return null;
+    if (typeof raw !== "object" || Array.isArray(raw)) throw new ComponentContractError();
+    const source = raw as Record<string, unknown>;
+    const tokens: ThemeUiTokens = {};
+    const light = parseUiTokens(source.light);
+    const dark = parseUiTokens(source.dark);
+    if (light) tokens.light = light;
+    if (dark) tokens.dark = dark;
+    return tokens;
+};
+
 const parseThemeAppearance = (value: unknown): ThemeAppearance | null => {
     if (value === undefined || value === null) return null;
     if (typeof value !== "object" || Array.isArray(value)) throw new ComponentContractError();
@@ -310,11 +364,12 @@ export const parseComponentRuntimeSnapshot = (value: unknown): ComponentRuntimeS
         const role = item.role ?? "tile"; // 缺省保持格子角色。
         if (role !== "tile" && role !== "theme") throw new ComponentContractError();
         const stylesheet = item.stylesheet ?? ""; // 非主题没有样式表。
-        if (typeof stylesheet !== "string" || (role === "theme" && !stylesheet)) throw new ComponentContractError();
+        if (typeof stylesheet !== "string") throw new ComponentContractError(); // 主题可以没有样式表（纯数据主题）。
         return {
             role,
             stylesheet,
             themeAppearance: parseThemeAppearance(item.themeAppearance),
+            themeUiTokens: parseThemeUiTokens(item.themeUiTokens),
             themeFonts: parseThemeFonts(item.themeFonts),
             id: item.id,
             name: item.name,

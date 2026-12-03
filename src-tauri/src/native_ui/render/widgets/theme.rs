@@ -1,0 +1,351 @@
+//! 原生呈现的主题数据：把偏好外观与主题声明的围栏令牌落成可绘制的颜色表。
+//!
+//! 原生路径不加载主题样式表（ADR-0053 阶段 4「主题数据化」）：主题把桌面围栏令牌写进
+//! `theme.json` 的 `fenceTokens`，这里按当前深浅模式合并到内置值上，并把焦点边框接到桌面强调色
+//! （主题变量契约：`--fence-focus-border` 由 `--desktop-accent` 派生）。主题数据只在键变化时重读，
+//! 每帧绘制不碰磁盘；读不到就回落到内置值，不编造主题色。
+
+use std::sync::Mutex;
+
+use crate::contracts::settings::{ApplicationPreferences, ApplicationTheme};
+use crate::contracts::{FenceItemTextShadow, FenceTokens, ThemeFenceTokens};
+use crate::native_ui::render::draw::Color;
+use crate::native_ui::render_tree::{ThemeToken, TokenPalette};
+
+const FALLBACK_ACCENT: Color = Color::rgba(0x25, 0x63, 0xeb, 0xff); // 与偏好默认强调色一致。
+
+/// 一次解析出的原生主题：围栏颜色表、项目名称阴影开关与自绘菜单颜色。
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct NativeTheme
+{
+    pub palette: TokenPalette,
+    pub item_text_shadow: bool,
+    pub menu: MenuColors,
+    pub decor: NativeDecor,
+}
+
+/// 已解析的主题装饰：颜色与数值都过了注册校验，绘制方直接消费；缺省即不装饰。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct NativeDecor
+{
+    pub fill: Option<Color>,                  // 表面填充色。
+    pub border: Option<Color>,                // 边框色。
+    pub title_rule: Option<Color>,            // 标题下细线。
+    pub gradient: Option<(Color, Color, f32)>, // 表面渐变（两色 + 角度）。
+    pub shadow: Option<(Color, f32, f32)>,    // 投影（颜色、模糊、垂直偏移）。
+    pub texture: Option<(Color, f32)>,        // 扫描线（颜色含不透明度、行距）。
+    pub overlay: Option<(Color, bool)>,       // 覆盖层（颜色、是否扫描线）。
+    pub light: Option<(Color, f32)>,          // 冷光（颜色、强度 0–1）。
+    pub title_weight: Option<u16>,            // 标题字重覆盖。
+    pub motion_ms: Option<f32>,               // 装饰过渡时长。
+    pub bevel: Option<f32>,                   // 45° 切角尺寸。
+    pub blur: Option<f32>,                    // 表面模糊半径（暂只记录）。
+}
+
+/// 自绘菜单的一套颜色；主题只声明表面/边框/文字与悬停底色四项，其余沿用内置。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct MenuColors
+{
+    pub surface: Color,
+    pub border: Color,
+    pub text: Color,
+    pub muted: Color,
+    pub danger: Color,
+    pub hover: Option<Color>, // 主题声明的行悬停底色；缺省用强调色 18%。
+    pub accent: Color,
+}
+
+impl MenuColors
+{
+    /// 内置菜单颜色：深浅默认值 + 强调色，不读主题数据。
+    pub(super) fn builtin(dark: bool, accent: Color) -> Self
+    {
+        if dark
+        {
+            Self { surface: Color::rgba(0x20, 0x26, 0x28, 0xF2), border: Color::rgba(0xD2, 0xE0, 0xE3, 0x3D), text: Color::rgba(0xE8, 0xEF, 0xF0, 0xFF), muted: Color::rgba(0xA8, 0xB4, 0xB6, 0xFF), danger: Color::rgba(0xF0, 0x8A, 0x80, 0xFF), hover: None, accent }
+        }
+        else
+        {
+            Self { surface: Color::rgba(0xB9, 0xB9, 0xB9, 0xF2), border: Color::rgba(0x37, 0x42, 0x45, 0x2E), text: Color::rgba(0x20, 0x25, 0x26, 0xFF), muted: Color::rgba(0x5C, 0x66, 0x68, 0xFF), danger: Color::rgba(0xA3, 0x21, 0x18, 0xFF), hover: None, accent }
+        }
+    }
+}
+
+/// 解析当前偏好对应的原生主题：读当前主题插件的 `theme.json`，失败回落到内置值。
+pub(super) fn resolve(p: &ApplicationPreferences) -> NativeTheme
+{
+    let key = format!("{}|{}|{}|{:?}", p.theme_plugin_id.as_deref().unwrap_or("-"), p.desktop_appearance.accent_color, p.desktop_appearance.theme as u8, p.plugin_directory);
+    static CACHE: Mutex<Option<(String, NativeTheme)>> = Mutex::new(None);
+    {
+        let cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some((cached_key, theme)) = cache.as_ref().filter(|(cached_key, _)| *cached_key == key)
+        {
+            return theme.clone();
+        }
+    }
+    let tokens = active_theme_tokens(p); // 读盘只发生在键变化时。
+    let theme = theme_from(p, tokens.as_ref());
+    *CACHE.lock().unwrap_or_else(|error| error.into_inner()) = Some((key, theme.clone()));
+    theme
+}
+
+/// 内置主题（不读盘）：测试用（诊断与生产都走 resolve 读主题数据）。
+#[cfg(test)]
+pub(super) fn builtin(p: &ApplicationPreferences) -> NativeTheme { theme_from(p, None) }
+
+/// 由偏好与主题令牌构造原生主题（不读盘，便于单测）。
+fn theme_from(p: &ApplicationPreferences, tokens: Option<&crate::backend::features::component_runtime::ThemeTokenData>) -> NativeTheme
+{
+    let mode = p.desktop_appearance.theme;
+    let mut palette = match mode
+    {
+        ApplicationTheme::Light => TokenPalette::light(),
+        _ => TokenPalette::dark(),
+    };
+    // 焦点边框跟随桌面强调色：契约要求它由 `--desktop-accent` 派生，不读主题里的 color-mix 形式。
+    let accent = crate::native_ui::render::input::parse_hex_color(&p.desktop_appearance.accent_color, FALLBACK_ACCENT);
+    palette.set(&token("--fence-focus-border"), accent);
+    let set = match mode
+    {
+        ApplicationTheme::Light => tokens.and_then(|tokens| tokens.fence.light.as_ref()),
+        _ => tokens.and_then(|tokens| tokens.fence.dark.as_ref()),
+    };
+    let mut item_text_shadow = mode != ApplicationTheme::Light; // 浅色内置值不带阴影，深色带。
+    if let Some(set) = set
+    {
+        apply_tokens(&mut palette, set);
+        if let Some(shadow) = set.item_text_shadow
+        {
+            item_text_shadow = shadow == FenceItemTextShadow::Default;
+        }
+    }
+    let mut menu = MenuColors::builtin(mode != ApplicationTheme::Light, accent);
+    let menu_set = match mode
+    {
+        ApplicationTheme::Light => tokens.and_then(|tokens| tokens.menu.light.as_ref()),
+        _ => tokens.and_then(|tokens| tokens.menu.dark.as_ref()),
+    };
+    if let Some(set) = menu_set
+    {
+        if let Some(color) = set.surface.as_deref().and_then(parse_rgba)
+        {
+            menu.surface = color;
+        }
+        if let Some(color) = set.border.as_deref().and_then(parse_rgba)
+        {
+            menu.border = color;
+        }
+        if let Some(color) = set.text.as_deref().and_then(parse_rgba)
+        {
+            menu.text = color;
+        }
+        menu.hover = set.hover.as_deref().and_then(parse_rgba);
+    }
+    let decor = decor_from(tokens.and_then(|tokens| tokens.decoration.as_ref()));
+    NativeTheme { palette, item_text_shadow, menu, decor }
+}
+
+/// 把主题装饰参数解析成绘制用颜色与数值；只做格式之外的默认值与透明度换算。
+fn decor_from(decoration: Option<&crate::contracts::ThemeDecoration>) -> NativeDecor
+{
+    let mut decor = NativeDecor::default();
+    let Some(decoration) = decoration
+    else
+    {
+        return decor;
+    };
+    if let Some(surface) = &decoration.surface
+    {
+        decor.fill = surface.fill.as_deref().and_then(parse_rgba);
+        decor.border = surface.border.as_deref().and_then(parse_rgba);
+        decor.title_rule = surface.title_rule.as_deref().and_then(parse_rgba);
+    }
+    if let Some(gradient) = &decoration.gradient
+        && let (Some(from), Some(to)) = (gradient.from.as_deref().and_then(parse_rgba), gradient.to.as_deref().and_then(parse_rgba))
+    {
+        decor.gradient = Some((from, to, gradient.angle.unwrap_or(0) as f32));
+    }
+    if let Some(shadow) = &decoration.shadow
+        && let Some(color) = shadow.color.as_deref().and_then(parse_rgba)
+    {
+        decor.shadow = Some((color, shadow.blur.unwrap_or(0) as f32, shadow.offset_y.unwrap_or(0) as f32));
+    }
+    if let Some(texture) = &decoration.texture
+        && texture.kind.as_deref() == Some("scanlines")
+    {
+        let color = texture.color.as_deref().and_then(parse_rgba).unwrap_or(Color::rgba(0, 0, 0, 0x40));
+        let alpha = (texture.opacity.unwrap_or(100) as f32 / 100.).clamp(0., 1.) * color.to_unit()[3];
+        decor.texture = Some((color.with_alpha(alpha), (texture.spacing.unwrap_or(4) as f32).clamp(1., 12.)));
+    }
+    if let Some(light) = &decoration.light
+        && let Some(color) = light.hover_glow.as_deref().and_then(parse_rgba)
+    {
+        decor.light = Some((color, (light.intensity.unwrap_or(100) as f32 / 100.).clamp(0., 1.)));
+    }
+    if let Some(overlay) = &decoration.overlay
+        && let Some(kind @ ("scanlines" | "vignette")) = overlay.kind.as_deref()
+        && let Some(color) = overlay.color.as_deref().and_then(parse_rgba)
+    {
+        let alpha = (overlay.opacity.unwrap_or(100) as f32 / 100.).clamp(0., 1.) * color.to_unit()[3];
+        decor.overlay = Some((color.with_alpha(alpha), kind == "scanlines"));
+    }
+    decor.title_weight = decoration.typography.as_ref().and_then(|typography| typography.title_weight);
+    decor.motion_ms = decoration.motion.as_ref().and_then(|motion| motion.duration_ms).map(|ms| ms as f32);
+    decor.bevel = decoration.bevel.as_ref().filter(|bevel| bevel.style.as_deref() == Some("bevel")).and_then(|bevel| bevel.size).map(|size| size as f32);
+    decor.blur = decoration.blur.as_ref().and_then(|blur| blur.radius).map(|radius| radius as f32);
+    decor
+}
+
+/// 把一套围栏令牌覆盖到颜色表上；颜色值已由主题注册校验过格式。
+fn apply_tokens(palette: &mut TokenPalette, set: &FenceTokens)
+{
+    for (name, value) in [("--fence-border", &set.border), ("--fence-surface", &set.surface), ("--fence-text", &set.text), ("--fence-active", &set.active), ("--fence-warning", &set.warning), ("--fence-error", &set.error), ("--fence-muted", &set.muted)]
+    {
+        if let Some(color) = value.as_deref().and_then(parse_rgba)
+        {
+            palette.set(&token(name), color);
+        }
+    }
+}
+
+/// 解析 `#RRGGBB` 或 `#RRGGBBAA`；非法值返回 None（不猜颜色）。
+fn parse_rgba(value: &str) -> Option<Color>
+{
+    let text = value.trim().strip_prefix('#')?;
+    if !matches!(text.len(), 6 | 8) || !text.chars().all(|character| character.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let channel = |range: std::ops::Range<usize>| u8::from_str_radix(&text[range], 16).ok();
+    let alpha = if text.len() == 8 { channel(6..8)? } else { 0xFF };
+    Some(Color::rgba(channel(0..2)?, channel(2..4)?, channel(4..6)?, alpha))
+}
+
+/// 令牌名已在白名单内，解析失败属编程错误，直接取运行时名字。
+fn token(name: &str) -> ThemeToken { ThemeToken::parse(name).expect("围栏令牌名在桌面层白名单") }
+
+/// 读当前主题插件的围栏令牌；没有主题、找不到插件或数据不合法都回落到 `None`。
+fn active_theme_tokens(p: &ApplicationPreferences) -> Option<crate::backend::features::component_runtime::ThemeTokenData>
+{
+    let plugin_id = p.theme_plugin_id.as_deref()?.trim();
+    if plugin_id.is_empty()
+    {
+        return None;
+    }
+    let dir = super::workspace_scene::config_dir().ok()?;
+    let root = crate::preferences::resolve_plugin_directory(&p.plugin_directory, &dir).ok()?;
+    let folder = std::fs::read_dir(root).ok()?.flatten().map(|entry| entry.path()).find(|folder| folder.is_dir() && crate::backend::features::component_runtime::parse_plugin_ini(&std::fs::read_to_string(folder.join("manifest.ini")).unwrap_or_default()).is_ok_and(|values| values.get("id").is_some_and(|id| id.trim() == plugin_id) && values.get("role").is_some_and(|role| role.trim() == "theme")))?;
+    match crate::backend::features::component_runtime::read_theme_tokens(&folder)
+    {
+        Ok(tokens) => Some(tokens),
+        Err(reason) =>
+        {
+            crate::log_warn!("原生主题：围栏令牌不可用，按内置值绘制，主题={plugin_id}，原因={reason}");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+
+    /// 一套浅色令牌覆盖内置值，焦点边框始终跟随桌面强调色。
+    #[test]
+    fn theme_tokens_override_builtin_palette()
+    {
+        let p = ApplicationPreferences { desktop_appearance: crate::contracts::settings::DesktopAppearance { theme: ApplicationTheme::Light, accent_color: "#ffb03a".to_string(), ..Default::default() }, ..Default::default() };
+        let tokens = ThemeFenceTokens {
+            light: Some(FenceTokens { border: Some("#1c1a14ff".to_string()), surface: Some("#fcfbf8db".to_string()), text: Some("#16181bff".to_string()), active: None, warning: None, error: None, muted: None, item_text_shadow: Some(FenceItemTextShadow::Default) }),
+            dark: None,
+        };
+        let theme = theme_from(&p, Some(&crate::backend::features::component_runtime::ThemeTokenData { fence: tokens, menu: Default::default(), decoration: None }));
+        let surface = theme.palette.resolve_name("--fence-surface").expect("应有表面色");
+        assert_eq!(surface, Color::rgba(0xfc, 0xfb, 0xf8, 0xdb), "主题表面色应覆盖内置值");
+        assert_eq!(theme.palette.resolve_name("--fence-border").expect("应有边框色"), Color::rgba(0x1c, 0x1a, 0x14, 0xff));
+        assert_eq!(theme.palette.resolve_name("--fence-focus-border").expect("应有焦点色"), Color::rgba(0xff, 0xb0, 0x3a, 0xff), "焦点边框取桌面强调色");
+        assert!(theme.item_text_shadow, "主题显式声明默认阴影");
+    }
+
+    /// 没有主题数据时用内置值：浅色不带项目名称阴影。
+    #[test]
+    fn builtin_theme_has_no_shadow_in_light_mode()
+    {
+        let light = theme_from(&ApplicationPreferences { desktop_appearance: crate::contracts::settings::DesktopAppearance { theme: ApplicationTheme::Light, ..Default::default() }, ..Default::default() }, None);
+        assert!(!light.item_text_shadow);
+        let dark = theme_from(&ApplicationPreferences::default(), None);
+        assert!(dark.item_text_shadow);
+    }
+
+    /// 非法颜色值不猜默认色，原令牌保持内置值。
+    #[test]
+    fn invalid_color_keeps_builtin_value()
+    {
+        let builtin = theme_from(&ApplicationPreferences::default(), None).palette.resolve_name("--fence-text");
+        let tokens = ThemeFenceTokens { light: None, dark: Some(FenceTokens { text: Some("rgb(1 2 3)".to_string()), ..Default::default() }) };
+        let theme = theme_from(&ApplicationPreferences::default(), Some(&crate::backend::features::component_runtime::ThemeTokenData { fence: tokens, menu: Default::default(), decoration: None }));
+        assert_eq!(theme.palette.resolve_name("--fence-text"), builtin);
+    }
+
+    /// 主题菜单令牌覆盖内置菜单颜色，悬停底色优先用主题声明。
+    #[test]
+    fn theme_menu_tokens_override_builtin_menu()
+    {
+        use crate::contracts::{MenuTokens, ThemeMenuTokens};
+        let tokens = crate::backend::features::component_runtime::ThemeTokenData {
+            fence: Default::default(),
+            menu: ThemeMenuTokens { light: None, dark: Some(MenuTokens { border: Some("#ff0000ff".to_string()), surface: Some("#00ff00ff".to_string()), text: None, hover: Some("#0000ff80".to_string()) }) },
+            decoration: None,
+        };
+        let themed = theme_from(&ApplicationPreferences::default(), Some(&tokens));
+        assert_eq!(themed.menu.surface, Color::rgba(0x00, 0xff, 0x00, 0xff));
+        assert_eq!(themed.menu.border, Color::rgba(0xff, 0x00, 0x00, 0xff));
+        assert_eq!(themed.menu.hover, Some(Color::rgba(0x00, 0x00, 0xff, 0x80)));
+        let builtin = theme_from(&ApplicationPreferences::default(), None);
+        assert_eq!(builtin.menu.hover, None, "没有主题声明时用强调色 18% 的缺省悬停底");
+    }
+
+    /// 装饰参数解析：颜色、渐变角度、字重、扫描线透明度、切角与动效都落到 NativeDecor。
+    #[test]
+    fn decoration_resolves_into_native_decor()
+    {
+        use crate::contracts::{DecorationBevel, DecorationGradient, DecorationMotion, DecorationSurface, DecorationTexture, DecorationTypography, ThemeDecoration};
+        let decoration = ThemeDecoration {
+            surface: Some(DecorationSurface { fill: Some("#11223344".into()), border: Some("#556677".into()), title_rule: Some("#99aabb".into()) }),
+            texture: Some(DecorationTexture { kind: Some("scanlines".into()), color: Some("#000000".into()), opacity: Some(50), spacing: Some(4) }),
+            gradient: Some(DecorationGradient { from: Some("#ff0000".into()), to: Some("#0000ff".into()), angle: Some(90) }),
+            bevel: Some(DecorationBevel { style: Some("bevel".into()), size: Some(8) }),
+            light: Some(crate::contracts::DecorationLight { hover_glow: Some("#00f0ff".into()), intensity: Some(45) }),
+            motion: Some(DecorationMotion { duration_ms: Some(240), easing: Some("ease-out".into()) }),
+            typography: Some(DecorationTypography { title_weight: Some(700), title_letter_spacing: None, tabular_numbers: None }),
+            ..Default::default()
+        };
+        let tokens = crate::backend::features::component_runtime::ThemeTokenData { fence: Default::default(), menu: Default::default(), decoration: Some(decoration) };
+        let theme = theme_from(&ApplicationPreferences::default(), Some(&tokens));
+        assert_eq!(theme.decor.fill, Some(Color::rgba(0x11, 0x22, 0x33, 0x44)));
+        assert_eq!(theme.decor.border, Some(Color::rgba(0x55, 0x66, 0x77, 0xff)));
+        assert_eq!(theme.decor.title_rule, Some(Color::rgba(0x99, 0xaa, 0xbb, 0xff)));
+        let (from, to, angle) = theme.decor.gradient.expect("应有渐变");
+        assert_eq!((from, to, angle), (Color::rgba(0xff, 0, 0, 0xff), Color::rgba(0, 0, 0xff, 0xff), 90.));
+        let (texture, spacing) = theme.decor.texture.expect("应有纹理");
+        assert_eq!(spacing, 4.);
+        assert!((texture.to_unit()[3] - 0.5).abs() < 0.01, "不透明度 50%：{}", texture.to_unit()[3]);
+        let (glow, intensity) = theme.decor.light.expect("应有冷光");
+        assert_eq!(glow, Color::rgba(0x00, 0xf0, 0xff, 0xff));
+        assert!((intensity - 0.45).abs() < 0.01, "冷光强度 45%：{intensity}");
+        assert_eq!(theme.decor.title_weight, Some(700));
+        assert_eq!(theme.decor.bevel, Some(8.));
+        assert_eq!(theme.decor.motion_ms, Some(240.));
+    }
+
+    /// 十六进制颜色解析接受 6 位与 8 位，其余一律 None。
+    #[test]
+    fn parses_six_and_eight_digit_colors()
+    {
+        assert_eq!(parse_rgba("#112233"), Some(Color::rgba(0x11, 0x22, 0x33, 0xff)));
+        assert_eq!(parse_rgba("#11223344"), Some(Color::rgba(0x11, 0x22, 0x33, 0x44)));
+        assert_eq!(parse_rgba("#12345"), None);
+        assert_eq!(parse_rgba("112233"), None);
+    }
+}

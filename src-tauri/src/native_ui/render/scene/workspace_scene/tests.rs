@@ -1,0 +1,698 @@
+use super::super::geometry::{DpiScale, PixelRect};
+use super::*;
+
+/// 围栏外框下限：内容视口 164×110 + 每侧 1 DIP 边框与留白（+4），固定标题再 +28。
+/// 也就是文档里的 168×142 / 悬浮标题 168×114；这一条与组件的下限互不参与对方的 max。
+#[test]
+fn fence_minimum_follows_documented_viewport_floor()
+{
+    let fixed = TileAppearance { title: None, title_mode: TileTitleMode::Fixed, button_mode: crate::contracts::TileButtonMode::Fixed, collapsed: false, auto_expand: false };
+    let hover = TileAppearance { title_mode: TileTitleMode::Hover, ..fixed.clone() };
+    let p = ApplicationPreferences::default();
+    assert_eq!(fence_minimum(Some(&fixed), &p), (168., 142.), "固定标题档");
+    assert_eq!(fence_minimum(Some(&hover), &p), (168., 114.), "悬浮标题不占标题轨道");
+    assert_eq!(fence_minimum(None, &p), (168., 142.), "缺省外观按固定标题");
+}
+
+/// 组件呈现级下限与绘制同源：天气固定「完整」档 430×320 内容 + 24 留白 + 28 标题 = 454×372，
+/// 与内容侧绘制/命中的实际尺寸一致；没有内容下限的组件返回 (0, 0)，由调用方叠公共底线。
+#[test]
+fn component_minimum_matches_drawn_weather_size()
+{
+    let p = ApplicationPreferences::default();
+    let fixed = TileAppearance { title: None, title_mode: TileTitleMode::Fixed, button_mode: crate::contracts::TileButtonMode::Fixed, collapsed: false, auto_expand: false };
+    let instance = |component: &str, state: serde_json::Value| crate::contracts::ComponentInstanceSnapshot { instance_id: "i".into(), component_id: component.into(), monitor_id: "A".into(), projection_monitor_id: None, projection_bounds: None, bounds: WorkspaceRect { left: 0., top: 0., width: 200., height: 120. }, state_version: 1, state };
+    let full = instance("official.weather", serde_json::json!({ "weatherModeFixed": true, "weatherMode": "full" }));
+    assert_eq!(component_minimum(&full, Some(&fixed), &p), (454., 372.), "固定完整档与内容侧 454×372 同源");
+    let hourly = instance("official.weather", serde_json::json!({ "weatherModeFixed": true, "weatherMode": "hourly" }));
+    assert_eq!(component_minimum(&hourly, Some(&fixed), &p), (404., 172.), "固定小时档 380×120");
+    let auto = instance("official.weather", serde_json::json!({}));
+    assert_eq!(component_minimum(&auto, Some(&fixed), &p), (192., 120.), "自动档允许缩回当天摘要");
+    // 抽取前后行为不变：没有内容下限的组件返回 (0, 0)，呈现边界就是持久边界。
+    let clock = instance("official.local-clock", serde_json::json!({}));
+    assert_eq!(component_minimum(&clock, Some(&fixed), &p), (0., 0.));
+    assert_eq!(component_bounds(&clock, Some(&fixed), &p), clock.bounds, "无内容下限时呈现边界等于持久边界");
+}
+
+/// 收集箱折叠标题：没有摘要时单行在 52 DIP 轨道里居中（契约表 6,18.5·330×19）；
+/// 有摘要时「标题 19 + 间距 6 + 摘要 14.4」的两行块仍整体居中，不越出标题轨道。
+#[test]
+fn collect_collapsed_header_layout_centres_one_or_two_lines()
+{
+    let near = |actual: f32, expected: f32| (actual - expected).abs() < 0.01;
+    let r = Rect::new(0., 0., 420., 56.);
+    let single = collect_header_layout(r, 52., 13., false);
+    assert!(near(single.title.x, 6.) && near(single.title.y, 18.5) && near(single.title.width, 330.) && near(single.title.height, 19.), "{:?}", single.title);
+    assert_eq!(single.subtitle, None, "没有摘要就没有第二行");
+    // 旧界面工具列三枚按钮：排序在左、新建居中、折叠在最后一枚（契约表 frame.header.collapse 390,16）。
+    assert!(near(single.sort.x, 338.) && near(single.sort.y, 16.) && near(single.sort.width, 24.), "{:?}", single.sort);
+    assert!(near(single.create.x, 364.) && near(single.create.y, 16.), "{:?}", single.create);
+    assert!(near(single.collapse.x, 390.) && near(single.collapse.y, 16.) && near(single.collapse.width, 24.), "{:?}", single.collapse);
+    assert!(near(single.commands.width, 76.) && near(single.collapse.right(), 414.), "三枚按钮 + 两个 2 DIP 间距共 76：{:?}", single.commands);
+    let double = collect_header_layout(r, 52., 13., true);
+    assert!(near(double.title.y, 8.3), "两行块整体居中：{:?}", double.title);
+    let subtitle = double.subtitle.expect("有摘要应给第二行");
+    assert!(near(subtitle.y, 33.3) && near(subtitle.height, 14.4), "摘要 12px × 1.2：{:?}", subtitle);
+    assert!(subtitle.bottom() <= 54., "摘要不越出标题轨道：{:?}", subtitle);
+}
+
+/// 标题透明度：固定标题恒不透明（不建层，绘制结果与旧实现一致）；
+/// 悬浮浮现时标题自己一对透明度层，值与命令组共用同一条 200ms 轨道。
+#[test]
+fn header_title_carries_its_own_fade_layer()
+{
+    let r = Rect::new(10., 20., 300., 28.);
+    let text = Color::rgba(0xda, 0xdc, 0xe0, 0xff);
+    let mut resting = DrawList::new();
+    draw_component_header(&mut resting, r, 28., "标题".into(), 13., 650, text, 0., 1.0, false, 1., None);
+    assert!(matches!(resting.commands()[0], DrawCommand::Text { .. }), "固定标题直接画文字，不额外建层：{:?}", &resting.commands()[..2]);
+    assert!(resting.is_balanced());
+    let mut hover = DrawList::new();
+    draw_component_header(&mut hover, r, 28., "标题".into(), 13., 650, text, 0.5, 0.5, false, 1., None);
+    assert!(matches!(hover.commands()[0], DrawCommand::PushOpacity { opacity } if (opacity - 0.5).abs() < 1e-6), "浮现路径标题应带自己的透明度层");
+    assert!(matches!(hover.commands()[1], DrawCommand::Text { .. }), "透明度层只包标题文字");
+    assert!(matches!(hover.commands()[2], DrawCommand::PopOpacity), "标题透明度层应成对闭合");
+    assert!(hover.is_balanced());
+    // 围栏浮现路径同一口径：标题透明度与命令组各一层。
+    let mut fence = DrawList::new();
+    draw_fence_header(&mut fence, r, 28., "围栏".into(), 13., 650, text, 0., 0.25, FenceHeaderStyle { collapsed: false, sort: FenceSortMode::None, list_layout: false }, 1.);
+    assert!(matches!(fence.commands()[0], DrawCommand::PushOpacity { opacity } if (opacity - 0.25).abs() < 1e-6), "围栏浮现路径标题同口径");
+    assert!(matches!(fence.commands()[2], DrawCommand::PopOpacity));
+    assert!(fence.is_balanced());
+}
+
+/// 悬浮标题只跟随 [`HeaderCommands`] 原始轨道，不受按钮偏好影响：固定按钮时命令组常显 1，
+/// 但标题仍按 200ms 轨道淡入淡出（进入/退出中间帧、端点）；固定标题路径则恒不透明且不建层。
+#[test]
+fn hover_title_takes_the_raw_header_track_not_the_button_preference()
+{
+    let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
+    let p = ApplicationPreferences { music_enabled: true, weather_enabled: true, ..Default::default() };
+    for button_mode in ["hover", "fixed"]
+    {
+        // 固定按钮偏好只让命令组常显；标题透明度仍必须等于原始轨道值。
+        let button_opacity = |track: f32| if button_mode == "fixed" { 1. } else { track };
+        for (target, id) in [("fence", "f1"), ("music", "m1"), ("weather", "w1")]
+        {
+            let scene = header_scene(target, "hover", button_mode);
+            let mut content = super::super::content::Content::default();
+            let mut title_at = |content: &super::super::content::Content, track: f32, phase: &str| {
+                let blocks = scene_blocks(&scene, &p, "A", g, Some(content), None, None, None);
+                let block = blocks.iter().find(|block| block.id == id).unwrap_or_else(|| panic!("{target}/{button_mode} 应有块 {id}"));
+                // 终态 1 不建层（固定标题的像素基线依赖这一点），中间帧才有一层。
+                let depth = if track < 1. { 1 } else { 0 };
+                assert_layer(&block.list, keys::FRAME_HEADER_TITLE, (track, depth), &format!("{target}/{button_mode} {phase} 标题透明度"));
+                assert_layer(&block.list, keys::FRAME_HEADER_COMMANDS, (button_opacity(track), 1), &format!("{target}/{button_mode} {phase} 命令组不透明度"));
+            };
+            // 进入：起点 0、中间帧取轨道值。
+            content.header_commands.pointer(0, Some(id), false, 0);
+            content.header_commands.sample(0, true, |_| {});
+            title_at(&content, 0., "进入首帧");
+            content.header_commands.sample(100, true, |_| {});
+            let mid = content.header_commands.opacity(id);
+            assert!(mid > 0. && mid < 1., "{target}/{button_mode} 进入中间帧应在 0 与 1 之间：{mid}");
+            title_at(&content, mid, "进入中间帧");
+            // 端点 1。
+            content.header_commands.sample(1000, true, |_| {});
+            title_at(&content, 1., "进入端点");
+            // 退出：中间帧逐步回落，端点后覆盖层消失由 presented 决定。
+            content.header_commands.pointer(0, None, true, 1000);
+            content.header_commands.sample(1100, true, |_| {});
+            let out = content.header_commands.opacity(id);
+            assert!(out > 0. && out < 1., "{target}/{button_mode} 退出中间帧应在 0 与 1 之间：{out}");
+            title_at(&content, out, "退出中间帧");
+        }
+        // 固定标题：标题恒 1 且不建层（像素与改动前一致），命令组照旧遵守偏好/轨道。
+        let scene = header_scene("music", "fixed", button_mode);
+        let mut content = super::super::content::Content::default();
+        content.header_commands.pointer(0, Some("m1"), false, 0);
+        content.header_commands.sample(100, true, |_| {});
+        let mid = content.header_commands.opacity("m1");
+        let blocks = scene_blocks(&scene, &p, "A", g, Some(&content), None, None, None);
+        let block = blocks.iter().find(|block| block.id == "m1").expect("固定标题音乐块");
+        assert_layer(&block.list, keys::FRAME_HEADER_TITLE, (1., 0), &format!("music/{button_mode} 固定标题"));
+        assert_layer(&block.list, keys::FRAME_HEADER_COMMANDS, (button_opacity(mid), 1), &format!("music/{button_mode} 固定标题命令组"));
+    }
+}
+
+/// 标题与命令组两个诊断键取自几何导出，避免测试里另写一份字符串。
+use crate::native_ui::render::geometry_dump::keys;
+
+/// 断言某个诊断键首次出现的指令所在累积透明度（栈内求积）与所处层数。
+fn assert_layer(list: &DrawList, key: &str, expected: (f32, usize), message: &str)
+{
+    let mut layers: Vec<f32> = Vec::new();
+    for (index, command) in list.commands().iter().enumerate()
+    {
+        match command
+        {
+            DrawCommand::PushOpacity { opacity } =>
+            {
+                layers.push(*opacity);
+                continue;
+            }
+            DrawCommand::PopOpacity =>
+            {
+                layers.pop();
+                continue;
+            }
+            _ =>
+            {}
+        }
+        if list.tag_at(index) == Some(key)
+        {
+            let actual = (layers.iter().product::<f32>(), layers.len());
+            let same = (actual.0 - expected.0).abs() < 1e-4 && actual.1 == expected.1;
+            assert!(same, "{message}：预期透明度 {:?}，实测 {:?}", expected, actual);
+            return;
+        }
+    }
+    panic!("{message}：没有找到 {key}");
+}
+
+/// 单目标场景：围栏 / 音乐 / 天气各一份，标题与按钮偏好由参数给定。
+fn header_scene(target: &str, title_mode: &str, button_mode: &str) -> WorkspaceSnapshot
+{
+    let appearance = serde_json::json!({ "title": null, "titleMode": title_mode, "buttonMode": button_mode, "collapsed": false, "autoExpand": false });
+    let mut value = serde_json::json!({ "schemaVersion": 1, "revision": 1, "fences": [], "components": [], "unclassifiedItems": [] });
+    match target
+    {
+        "fence" =>
+        {
+            value["fences"] = serde_json::json!([{ "id": "f1", "title": "围栏", "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 300, "height": 200 }, "members": [], "layoutMode": "tile", "scrollTop": 0, "collapsed": false, "lastExpandedHeight": 200, "zIndex": 1 }]);
+            value["tileAppearances"] = serde_json::json!({ "fence:f1": appearance });
+        }
+        "music" =>
+        {
+            value["components"] = serde_json::json!([{ "instanceId": "m1", "componentId": "official.music-control", "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 260, "height": 200 }, "stateVersion": 1, "state": {} }]);
+            value["tileAppearances"] = serde_json::json!({ "component:m1": appearance });
+        }
+        "weather" =>
+        {
+            value["components"] = serde_json::json!([{ "instanceId": "w1", "componentId": "official.weather", "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 240, "height": 160 }, "stateVersion": 1, "state": {} }]);
+            value["tileAppearances"] = serde_json::json!({ "component:w1": appearance });
+        }
+        other => panic!("未知目标 {other}"),
+    }
+    serde_json::from_value(value).expect("场景应可反序列化")
+}
+
+/// 两屏共享同一份布局：只在有效投影屏绘制，输入快照不变，框与标题轨道均使用局部 DIP。
+#[test]
+fn projected_fence_with_placeholder_uses_source_geometry()
+{
+    let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({"schemaVersion":1,"revision":4,"fences":[{"id":"f","title":"资料","monitorId":"A","projectionMonitorId":"B","projectionBounds":{"left":30,"top":40,"width":200,"height":160},"bounds":{"left":0,"top":0,"width":300,"height":200},"members":["a"],"layoutMode":"tile","scrollTop":0,"collapsed":false,"lastExpandedHeight":200,"zIndex":1}],"unclassifiedItems":[]})).unwrap();
+    let g = HostGeometry::for_work_area(PixelRect::new(-1200, 0, 0, 900), DpiScale::new(144));
+    let p = ApplicationPreferences { corner_radius: 12, ..Default::default() };
+    assert!(draw_snapshot(&scene, &p, "A", g).is_empty());
+    let list = draw_snapshot(&scene, &p, "B", g);
+    assert!(list.is_balanced());
+    assert!(matches!(list.commands()[0], DrawCommand::FillRoundRect { rect, radius: 8., .. } if rect == Rect::new(30., 40., 200., 160.)));
+    assert!(matches!(list.commands()[1], DrawCommand::StrokeRoundRect { width: 1., .. }));
+    assert!(matches!(&list.commands()[2], DrawCommand::Text { text, .. } if text == "资料"));
+    // 标题工具列默认透明：先开透明度层，再裁剪命令组，三枚按钮与图标都在层内。
+    assert!(matches!(list.commands()[3], DrawCommand::PushOpacity { opacity } if opacity == 0.));
+    assert!(matches!(list.commands()[4], DrawCommand::PushClip { rect } if rect == Rect::new(148., 44., 76., 24.)));
+    assert!(matches!(list.commands()[8], DrawCommand::PopClip));
+    assert!(matches!(list.commands()[9], DrawCommand::PopOpacity));
+    assert!(matches!(list.commands()[10], DrawCommand::PushClip { rect } if rect.y == 40. + 2. + 28.));
+    // 成员格原点 (40, 78)：图标 48 在单元格内水平居中，上留 8px 内边距 + 1px 边框（页面 .desktop-item 内边距）。
+    assert!(matches!(list.commands()[11], DrawCommand::FillRoundRect { rect, .. } if rect == Rect::new(50., 87., 48., 48.)));
+}
+
+#[test]
+fn clamp_relative_dip_on_negative_origin_monitor()
+{
+    let g = HostGeometry::for_work_area(PixelRect::new(-1800, 30, 0, 1230), DpiScale::new(144));
+    let r = local_rect(WorkspaceRect { left: 1100., top: -20., width: 240., height: 160. }, g, None);
+    assert_eq!(r, Rect::new(960., 0., 240., 160.));
+}
+
+/// F1：绘制顺序与命中顺序来自同一个块列表；焦点块整体上移后两边一起变。
+#[test]
+fn draw_and_hit_share_one_block_order()
+{
+    use super::super::input::HitScene;
+    let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 1, "revision": 7,
+        "fences": [
+            {"id": "low", "title": "低", "monitorId": "A", "bounds": {"left": 0.0, "top": 0.0, "width": 200.0, "height": 200.0}, "members": [], "layoutMode": "tile", "scrollTop": 0, "collapsed": false, "lastExpandedHeight": 200.0, "zIndex": 1},
+            {"id": "high", "title": "高", "monitorId": "A", "bounds": {"left": 50.0, "top": 50.0, "width": 200.0, "height": 200.0}, "members": [], "layoutMode": "tile", "scrollTop": 0, "collapsed": false, "lastExpandedHeight": 200.0, "zIndex": 2}
+        ],
+        "unclassifiedItems": []
+    })).unwrap();
+    let p = ApplicationPreferences::default();
+    let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
+
+    let blocks = scene_blocks(&scene, &p, "A", g, None, None, None, None);
+    let block_ids: Vec<&str> = blocks.iter().map(|block| block.id.as_str()).collect();
+    assert_eq!(block_ids, vec!["low", "high"]);
+    let hits = scene_hits(&scene, &p, "A", g, None, None);
+    let hit_ids: Vec<&str> = hits.iter().skip(1).map(|entry| entry.id.as_str()).collect();
+    assert_eq!(hit_ids, block_ids, "命中条目顺序必须与绘制顺序一致（除背景外）");
+    assert_eq!(HitScene::new(hits, None).hit(100.0, 100.0).unwrap().id, "high");
+
+    // 焦点 low：块整体移到末尾，命中也是 low 最先，重叠区不再点到 high。
+    let focused_blocks = scene_blocks(&scene, &p, "A", g, None, None, None, Some("low"));
+    assert_eq!(focused_blocks.last().map(|block| block.id.as_str()), Some("low"));
+    let focused_hits = scene_hits(&scene, &p, "A", g, Some("low"), None);
+    assert_eq!(focused_hits.last().map(|entry| entry.id.as_str()), Some("low"));
+    assert_eq!(HitScene::new(focused_hits, Some("low")).hit(100.0, 100.0).unwrap().id, "low", "焦点格置顶后应吃掉重叠区命中");
+
+    // 焦点边框画在焦点块自己的指令末尾：内容与边框同层，一起上移。
+    let list = draw_with_focus(&scene, &p, "A", g, Some("low"));
+    let last_is_accent = matches!(list.commands().last(), Some(DrawCommand::StrokeRoundRect { width, .. }) if (*width - 1.0).abs() < f32::EPSILON);
+    assert!(last_is_accent, "最后一条应是焦点边框描边");
+}
+
+/// F2：成员的命中范围是「成员矩形 ∩ 内容框 ∩ 视口」，越出可见区域的片段不参与命中。
+#[test]
+fn members_are_clipped_to_content_and_viewport()
+{
+    let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 1, "revision": 8,
+        "fences": [
+            {"id": "f", "title": "围栏", "monitorId": "A", "bounds": {"left": 40.0, "top": -60.0, "width": 300.0, "height": 200.0}, "members": ["m1", "m2", "m3", "m4", "m5", "m6"], "layoutMode": "tile", "scrollTop": 0, "collapsed": false, "lastExpandedHeight": 200.0, "zIndex": 1}
+        ],
+        "unclassifiedItems": []
+    })).unwrap();
+    let p = ApplicationPreferences::default();
+    let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
+    let entries = scene_hits(&scene, &p, "A", g, None, None);
+    let fence = entries.iter().find(|entry| entry.id == "f").expect("围栏条目");
+    assert!(!fence.members.is_empty(), "至少应有可见成员");
+    // 内容框按**实际绘制矩形**（已钳进工作区）推出，而不是按快照里的原始 bounds。
+    let content = Rect::new(fence.rect.x + 2.0, fence.rect.y + 2.0 + fence.header, (fence.rect.width - 4.0).max(0.0), (fence.rect.height - fence.header - 4.0).max(0.0));
+    let viewport = Rect::new(0.0, 0.0, 800.0, 600.0);
+    for (id, rect) in &fence.members
+    {
+        assert!(rect.x >= content.x - 0.01 && rect.right() <= content.right() + 0.01, "成员 {id} 必须裁到内容框：{rect:?}");
+        assert!(rect.y >= content.y - 0.01 && rect.bottom() <= content.bottom() + 0.01, "成员 {id} 必须裁到内容框：{rect:?}");
+        assert!(rect.y >= viewport.y - 0.01 && rect.bottom() <= viewport.bottom() + 0.01, "成员 {id} 必须裁到视口：{rect:?}");
+    }
+}
+
+/// 未取到图时先画 48 外框占位，名称 12px 两行并带阴影；列表模式 36 外框、图左文右且不画阴影。
+#[test]
+fn item_draws_placeholder_then_name_inside_cell()
+{
+    let tile = Rect::new(100.0, 50.0, 68.0, 90.0);
+    let text = Color::rgba(0xE8, 0xEF, 0xF0, 0xFF);
+    let mut list = DrawList::new();
+    super::draw_item(&mut list, r"C:\Users\TIAmo\Desktop\设计稿.png", tile, false, text, true, None);
+    let icon = list.commands().iter().find_map(|command| match command {
+        DrawCommand::FillRoundRect { rect, .. } => Some(*rect),
+        _ => None,
+    }).expect("未就绪应有占位");
+    assert_eq!((icon.width, icon.height), (48.0, 48.0), "平铺外框 48×48");
+    assert!((icon.x - (tile.x + 10.0)).abs() < 0.001, "占位水平居中：{icon:?}");
+    let texts: Vec<_> = list.commands().iter().filter_map(|command| match command {
+        DrawCommand::Text { rect, text, size, max_lines, .. } => Some((*rect, text.clone(), *size, *max_lines)),
+        _ => None,
+    }).collect();
+    assert_eq!(texts.len(), 2, "阴影 + 正文");
+    assert_eq!(texts[0].1, "设计稿.png", "名称取引用路径末段");
+    assert_eq!((texts[1].2, texts[1].3), (12.0, 2), "名称 12px、最多两行");
+    assert!((texts[1].0.width - 60.0).abs() < 0.001 && texts[1].0.bottom() <= tile.bottom() + 0.01, "名称左右各留 4 内边距、在单元格内：{:?}", texts[1].0);
+    assert!(texts[0].0.y > texts[1].0.y, "阴影在正文下方 1 DIP");
+    // 列表模式：36 外框贴左，名称在图标右侧，不画阴影。
+    let row = Rect::new(0.0, 0.0, 200.0, 46.0);
+    let mut list = DrawList::new();
+    super::draw_item(&mut list, r"C:\Users\TIAmo\Desktop\设计稿.png", row, true, text, false, None);
+    let icon = list.commands().iter().find_map(|command| match command {
+        DrawCommand::FillRoundRect { rect, .. } => Some(*rect),
+        _ => None,
+    }).expect("列表占位");
+    assert_eq!((icon.width, icon.height), (36.0, 36.0), "列表外框 36×36");
+    assert!((icon.x - 4.0).abs() < 0.001 && (icon.y - 5.0).abs() < 0.001, "列表图标贴左居中：{icon:?}");
+    let name = list.commands().iter().find_map(|command| match command {
+        DrawCommand::Text { rect, .. } => Some(*rect),
+        _ => None,
+    }).expect("列表名称");
+    assert!((name.x - (icon.right() + 8.0)).abs() < 0.001, "名称在图标右侧 8 DIP：{name:?}");
+    assert_eq!(list.commands().iter().filter(|command| matches!(command, DrawCommand::Text { .. })).count(), 1, "列表不画阴影");
+}
+
+/// 装配插件帧用的内容盒与绘制用的内容盒是同一套几何。
+#[test]
+fn component_content_box_matches_drawn_area()
+{
+    let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [],
+        "components": [{ "instanceId": "c1", "componentId": "plugin.demo", "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 200.0, "height": 120.0 }, "stateVersion": 1, "state": {} }]
+    })).unwrap();
+    let p = ApplicationPreferences::default();
+    let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
+    let box1 = component_content_box(&scene, &p, "A", g, "c1").expect("应有内容盒");
+    assert_eq!(box1, Rect::new(10.0, 34.0, 180.0, 80.0), "内容盒 = 内边距 10 / 标题 28 + 6 / 底部 6");
+    assert!(component_content_box(&scene, &p, "B", g, "c1").is_none(), "其它屏不应给出内容盒");
+    assert!(component_content_box(&scene, &p, "A", g, "missing").is_none(), "未知实例不应给出内容盒");
+}
+
+/// 主题冷光：焦点块外圈按 decoration.light 的冷光色与强度画两层光晕，不影响命中。
+#[test]
+fn focus_glow_uses_theme_light()
+{
+    let root = std::env::temp_dir().join(format!("desktop-tools-theme-glow-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or_default()));
+    let folder = root.join("主题-冷光");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("manifest.ini"), "[plugin]\nid = plugin.test-glow\nname = 主题-冷光\nversion = 1.0.0\nrole = theme\n").unwrap();
+    std::fs::write(folder.join("theme.json"), r##"{ "appearance": {}, "decoration": { "light": { "hoverGlow": "#00f0ff", "intensity": 50 } } }"##).unwrap();
+    let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 1, "revision": 1, "unclassifiedItems": [],
+        "fences": [{ "id": "f", "title": "资料", "monitorId": "A", "bounds": { "left": 40, "top": 40, "width": 300, "height": 200 }, "members": [], "layoutMode": "tile", "scrollTop": 0, "collapsed": false, "lastExpandedHeight": 200, "zIndex": 1 }]
+    })).unwrap();
+    let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
+    let themed = ApplicationPreferences { theme_plugin_id: Some("plugin.test-glow".into()), plugin_directory: root.to_string_lossy().to_string(), ..Default::default() };
+    let list = draw_with_focus_content_and_plugins(&scene, &themed, "A", g, Some("f"), None, None);
+    let halos: Vec<_> = list.commands().iter().filter_map(|command| match command {
+        DrawCommand::StrokeRoundRect { rect, color, .. } if rect.x < 40. && color.to_unit()[0] < 0.1 && color.to_unit()[1] > 0.8 => Some(*rect),
+        _ => None,
+    }).collect();
+    assert_eq!(halos.len(), 2, "焦点冷光应画两层：{:?}", list.commands());
+    assert!(halos[0].width > 300., "冷光应画在块外侧：{:?}", halos[0]);
+    // 冷光只影响绘制：命中条目与无主题时一致。
+    let plain = ApplicationPreferences::default();
+    let themed_hits: Vec<_> = scene_hits(&scene, &themed, "A", g, Some("f"), None).iter().map(|entry| (entry.id.clone(), entry.rect)).collect();
+    let plain_hits: Vec<_> = scene_hits(&scene, &plain, "A", g, Some("f"), None).iter().map(|entry| (entry.id.clone(), entry.rect)).collect();
+    assert_eq!(plain_hits, themed_hits, "冷光不得改变命中矩形");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// 主题装饰：渐变与标题字重进入绘制，但命中矩形与无装饰时完全一致（issue #18 约束）。
+#[test]
+fn decoration_changes_drawing_but_not_hit_geometry()
+{
+    let root = std::env::temp_dir().join(format!("desktop-tools-theme-decor-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or_default()));
+    let folder = root.join("主题-测试");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("manifest.ini"), "[plugin]\nid = plugin.test-decor\nname = 主题-测试\nversion = 1.0.0\nrole = theme\n").unwrap();
+    std::fs::write(folder.join("theme.json"), r##"{ "appearance": {}, "decoration": { "gradient": { "from": "#101820", "to": "#203040", "angle": 90 }, "typography": { "titleWeight": 700 }, "surface": { "border": "#ff8800" }, "bevel": { "style": "bevel", "size": 8 }, "overlay": { "kind": "scanlines", "color": "#00f0ff", "opacity": 5 } } }"##).unwrap();
+    let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 1, "revision": 1, "unclassifiedItems": [],
+        "fences": [{ "id": "f", "title": "资料", "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 300, "height": 200 }, "members": ["a"], "layoutMode": "tile", "scrollTop": 0, "collapsed": false, "lastExpandedHeight": 200, "zIndex": 1 }]
+    })).unwrap();
+    let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
+    let plain = ApplicationPreferences::default();
+    let themed = ApplicationPreferences { theme_plugin_id: Some("plugin.test-decor".into()), plugin_directory: root.to_string_lossy().to_string(), ..Default::default() };
+    let decorated = draw_snapshot(&scene, &themed, "A", g);
+    assert!(decorated.commands().iter().any(|command| matches!(command, DrawCommand::FillPolygonGradient { .. })), "声明切角后渐变表面应走多边形指令");
+    assert!(decorated.commands().iter().any(|command| matches!(command, DrawCommand::StrokePolygon { .. })), "切角表面的边框应走多边形描边");
+    let overlay = decorated.commands().last().expect("应有叠层指令");
+    assert!(matches!(overlay, DrawCommand::FillRoundRect { rect, .. } if rect.width == 800. && rect.height == 1.), "叠层扫描线横贯整个工作面：{overlay:?}");
+    let title_weight = decorated.commands().iter().find_map(|command| match command {
+        DrawCommand::Text { text, weight, .. } if text == "资料" => Some(*weight),
+        _ => None,
+    });
+    assert_eq!(title_weight, Some(700), "标题字重取装饰声明");
+    let plain_list = draw_snapshot(&scene, &plain, "A", g);
+    assert!(!plain_list.commands().iter().any(|command| matches!(command, DrawCommand::FillLinearGradient { .. })), "无装饰时不发渐变指令");
+    // 命中几何与装饰无关：同一份场景的命中条目矩形完全一致。
+    let plain_hits: Vec<_> = scene_hits(&scene, &plain, "A", g, None, None).iter().map(|entry| (entry.id.clone(), entry.rect)).collect();
+    let themed_hits: Vec<_> = scene_hits(&scene, &themed, "A", g, None, None).iter().map(|entry| (entry.id.clone(), entry.rect)).collect();
+    assert_eq!(plain_hits, themed_hits, "装饰不得改变命中矩形");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// 输入原型用同一条绘制入口：传入内置内容时会画出时钟文字，不传内容时不画。
+#[test]
+fn focus_draw_includes_builtin_content_only_when_provided()
+{
+    let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [],
+        "components": [{ "instanceId": "c1", "componentId": "official.local-clock", "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 220, "height": 120 }, "stateVersion": 1, "state": {} }]
+    })).unwrap();
+    let p = ApplicationPreferences::default();
+    let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
+    let directory = std::env::temp_dir().join(format!("desktop-tools-live-content-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let content = super::super::content::Content::read(&directory, &scene, &p);
+    let with = draw_with_focus_content_and_plugins(&scene, &p, "A", g, None, Some(&content), None);
+    assert!(with.commands().iter().any(|command| matches!(command, DrawCommand::TabularCaption { .. })), "传入内容时应画时钟文字（等宽数字指令）");
+    let without = draw_with_focus_and_plugins(&scene, &p, "A", g, None, None);
+    assert!(!without.commands().iter().any(|command| matches!(command, DrawCommand::Caption { .. } | DrawCommand::TabularCaption { .. })), "不传内容时只画外壳");
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// 收起态收集箱：标题换成最新条目、下面画摘要首行，正文行不画（页面折叠后内容视口隐藏）。
+#[test]
+fn collapsed_collect_box_uses_latest_item_peek_and_hides_rows()
+{
+    let dir = std::env::temp_dir().join(format!("desktop-tools-collapsed-peek-{}", std::process::id()));
+    let collect = dir.join("collect");
+    std::fs::create_dir_all(&collect).unwrap();
+    std::fs::write(collect.join("a.md"), "第一条标题\n\n摘要首行\n摘要第二行").unwrap();
+    let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [],
+        "components": [{ "instanceId": "c1", "componentId": "official.collect-box", "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 360, "height": 280 }, "stateVersion": 1, "state": {} }],
+        "tileAppearances": { "component:c1": { "title": null, "titleMode": "fixed", "buttonMode": "hover", "collapsed": true, "autoExpand": false } }
+    })).unwrap();
+    let p = ApplicationPreferences::default();
+    let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
+    let content = super::super::content::Content::read(&dir, &scene, &p);
+    let (title, summary) = content.collect_peek().expect("应读到最新一条");
+    let list = draw_with_content(&scene, &p, "A", g, Some(&content), None);
+    let texts: Vec<String> = list.commands().iter().filter_map(|command| match command {
+        DrawCommand::Text { text, .. } | DrawCommand::Caption { text, .. } => Some(text.clone()),
+        _ => None,
+    }).collect();
+    assert!(texts.iter().any(|text| text == title), "收起态标题应换成最新条目 {title}：{texts:?}");
+    assert!(texts.iter().any(|text| text == summary), "收起态应画摘要首行 {summary}：{texts:?}");
+    assert!(!texts.iter().any(|text| text.contains("摘要第二行")), "收起态不画正文行：{texts:?}");
+    assert!(!texts.iter().any(|text| text.contains("项")), "收起态不画列表状态栏：{texts:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 插件格子：已渲染帧按内容盒平移进格子，优先于内置内容。
+#[test]
+fn plugin_frame_takes_precedence_over_builtin_content()
+{
+    let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [],
+        "components": [{ "instanceId": "c1", "componentId": "plugin.demo", "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 200.0, "height": 120.0 }, "stateVersion": 1, "state": {} }]
+    })).unwrap();
+    let p = ApplicationPreferences::default();
+    let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
+    let mut tiles = PluginTiles::new();
+    let mut draw = DrawList::new();
+    draw.push(DrawCommand::Text { rect: Rect::new(0., 0., 60., 20.), text: "插件内容".into(), size: 13., weight: 400, color: Color::TRANSPARENT, align: TextAlign::Start, max_lines: 1 });
+    tiles.insert("c1", crate::native_ui::render_tree::tile::TileFrame { draw, actions: Vec::new(), stats: crate::native_ui::render_tree::node::TreeStats::default(), rejection: None, opacity_motion: None });
+    let blocks = scene_blocks(&scene, &p, "A", g, None, None, Some(&tiles), None);
+    let block = blocks.iter().find(|block| block.id == "c1").expect("应有组件块");
+    assert!(block.list.validate().is_ok(), "帧内裁剪栈必须配对");
+    let text = block.list.commands().iter().find_map(|command| match command {
+        DrawCommand::Text { rect, text, .. } if text == "插件内容" => Some(*rect),
+        _ => None,
+    }).expect("应平移插件帧内的文本");
+    // 内容盒 = 外壳内边距 10、标题轨道 28、上下 6：文本应落在 (10, 34) 起点。
+    assert!((text.x - 10.0).abs() < 0.01 && (text.y - 34.0).abs() < 0.01, "帧内容应按内容盒平移：{text:?}");
+    assert!(!block.list.commands().iter().any(|command| matches!(command, DrawCommand::Caption { .. })), "有插件帧时不应再画内置内容");
+}
+
+/// 插件动作区：与绘制同一内容盒平移，超出内容盒的片段不能被点中。
+#[test]
+fn plugin_actions_are_hittable_inside_the_content_box()
+{
+    use super::super::input::HitScene;
+    let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [],
+        "components": [{ "instanceId": "c1", "componentId": "plugin.demo", "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 200.0, "height": 120.0 }, "stateVersion": 1, "state": {} }]
+    })).unwrap();
+    let p = ApplicationPreferences::default();
+    let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
+    let mut tiles = PluginTiles::new();
+    let actions = vec![
+        crate::native_ui::render_tree::layout::ActionHit { action: "refresh".into(), rect: crate::native_ui::render_tree::draw::Rect::new(4.0, 4.0, 40.0, 24.0), path: "$[0]".into() }, // 完全在内容盒内。
+        crate::native_ui::render_tree::layout::ActionHit { action: "overflow".into(), rect: crate::native_ui::render_tree::draw::Rect::new(170.0, 70.0, 40.0, 30.0), path: "$[1]".into() }, // 右下超出内容盒。
+    ];
+    tiles.insert("c1", crate::native_ui::render_tree::tile::TileFrame { draw: DrawList::new(), actions, stats: crate::native_ui::render_tree::node::TreeStats::default(), rejection: None, opacity_motion: None });
+    let hits = scene_hits(&scene, &p, "A", g, None, Some(&tiles));
+    let hit_scene = HitScene::new(hits, None);
+    // 内容盒 = (10, 34, 180, 80)：动作 (4,4) 落到 (14,38)，中心 (34,50)。
+    assert_eq!(hit_scene.hit(34.0, 50.0).unwrap().region.as_str(), "action:refresh");
+    // 两个片段相接处不能被内容区抢先：动作区仍优先。
+    assert_eq!(hit_scene.hit(185.0, 109.0).unwrap().region.as_str(), "action:overflow", "裁剪后剩余部分仍可点");
+    // 超出内容盒的右侧部分只剩内容区（内容盒右边界 190、下边界 114）。
+    assert_eq!(hit_scene.hit(196.0, 118.0).unwrap().region.as_str(), "content");
+}
+
+/// 动作回传：点击动作区后用 `input.events` 重渲染同一实例，插件看到本次动作。
+#[test]
+fn stage_dispatch_rerenders_with_the_clicked_action()
+{
+    let directory = std::env::temp_dir().join(format!("desktop-tools-stage-dispatch-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or_default())); // 本测试独占目录。
+    let folder = directory.join("演示");
+    std::fs::create_dir_all(folder.join("tile")).unwrap();
+    std::fs::write(folder.join("tile/main.js"), "export default function render(input) { const clicked = (input.events || []).map((event) => event.action).join(','); return { type: 'column', gap: 4, children: [{ type: 'text', text: clicked ? ('点了 ' + clicked) : '未点', action: 'refresh', tone: '--fence-text' }] }; }\n").unwrap();
+    std::fs::write(folder.join("index.js"), "export default 0;\n").unwrap();
+    std::fs::write(folder.join("manifest.ini"), "[plugin]\nid = plugin.demo\nname = 演示\nversion = 1.0.0\n\n[entries]\ntile = tile/main.js\nsettings = index.js\n").unwrap();
+    let manifest = std::fs::read_to_string(folder.join("manifest.ini")).unwrap();
+    let session = crate::native_ui::render_tree::PluginSession::open(&folder, "manifest.ini", &manifest).expect("会话应打开");
+    let mut stage = PluginStage {
+        sessions: vec![session],
+        palette: crate::native_ui::render_tree::TokenPalette::dark(),
+        snapshots: std::collections::HashMap::new(),
+        frames: std::collections::HashMap::new(),
+        slots: std::collections::HashMap::from([("c1".to_string(), StageSlot { plugin_id: "plugin.demo".into(), capabilities: Vec::new(), monitor_id: "A".into(), bounds: crate::native_ui::render_tree::draw::Rect::new(0.0, 0.0, 180.0, 80.0) })]),
+    };
+    let frame = stage.dispatch("c1", "refresh").expect("应重渲染出帧");
+    let texts: Vec<&str> = frame.draw.commands().iter().filter_map(|command| match command {
+        DrawCommand::Text { text, .. } => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    assert!(texts.iter().any(|text| *text == "点了 refresh"), "插件应收到本次动作：{texts:?}");
+    assert!(frame.actions.iter().any(|hit| hit.action == "refresh"), "重渲染后仍声明同一动作区");
+    // 常驻宿主路径：写回该屏帧后，绘制与命中的下一轮都读新帧。
+    stage.frames.insert("A".to_string(), PluginTiles::new());
+    assert!(stage.dispatch_persist("c1", "refresh"), "应把重渲染结果写回该屏");
+    let stored = stage.frames_for("A").and_then(|tiles| tiles.get("c1")).expect("该屏应存新帧");
+    let stored_texts: Vec<&str> = stored.draw.commands().iter().filter_map(|command| match command {
+        DrawCommand::Text { text, .. } => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    assert!(stored_texts.iter().any(|text| *text == "点了 refresh"), "写回的帧应是点击后的新帧：{stored_texts:?}");
+    assert!(!stage.dispatch_persist("missing", "refresh"), "未知实例不写回");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// 端到端：真实插件帧 → 原生命中动作区 → input.events 重渲染成新的一帧。
+#[test]
+fn click_on_plugin_action_rerenders_the_instance()
+{
+    use super::super::input::HitScene;
+    let directory = std::env::temp_dir().join(format!("desktop-tools-action-chain-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or_default())); // 本测试独占目录。
+    let folder = directory.join("演示");
+    std::fs::create_dir_all(folder.join("tile")).unwrap();
+    std::fs::write(folder.join("tile/main.js"), "export default function render(input) { const clicked = (input.events || []).map((event) => event.action).join(','); return { type: 'column', gap: 4, children: [{ type: 'text', text: clicked ? ('点了 ' + clicked) : '未点', action: 'refresh', tone: '--fence-text' }] }; }\n").unwrap();
+    std::fs::write(folder.join("index.js"), "export default 0;\n").unwrap();
+    std::fs::write(folder.join("manifest.ini"), "[plugin]\nid = plugin.demo\nname = 演示\nversion = 1.0.0\n\n[entries]\ntile = tile/main.js\nsettings = index.js\n").unwrap();
+    let manifest = std::fs::read_to_string(folder.join("manifest.ini")).unwrap();
+    let session = crate::native_ui::render_tree::PluginSession::open(&folder, "manifest.ini", &manifest).expect("会话应打开");
+    let stage = PluginStage {
+        sessions: vec![session],
+        palette: crate::native_ui::render_tree::TokenPalette::dark(),
+        snapshots: std::collections::HashMap::new(),
+        frames: std::collections::HashMap::new(),
+        slots: std::collections::HashMap::from([("c1".to_string(), StageSlot { plugin_id: "plugin.demo".into(), capabilities: Vec::new(), monitor_id: "A".into(), bounds: crate::native_ui::render_tree::draw::Rect::new(10.0, 34.0, 180.0, 80.0) })]),
+    };
+    let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [],
+        "components": [{ "instanceId": "c1", "componentId": "plugin.demo", "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 200.0, "height": 120.0 }, "stateVersion": 1, "state": {} }]
+    })).unwrap();
+    let p = ApplicationPreferences::default();
+    let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
+    let mut tiles = PluginTiles::new();
+    tiles.insert("c1", stage.render_with_events("c1", &[]).expect("首帧应渲染成功"));
+    let hits = HitScene::new(scene_hits(&scene, &p, "A", g, None, Some(&tiles)), None);
+    let action_rect = tiles.get("c1").expect("应有帧").actions.first().cloned().expect("应声明动作区");
+    // 内容盒与 slots 使用同一矩形：命中中心后应判定为动作区，而不是内容区。
+    let hit = hits.hit(10.0 + action_rect.rect.x + action_rect.rect.width / 2.0, 34.0 + action_rect.rect.y + action_rect.rect.height / 2.0).expect("应命中插件格子");
+    assert_eq!((hit.id.as_str(), hit.region.as_str()), ("c1", "action:refresh".to_string()));
+    let clicked = stage.dispatch("c1", "refresh").expect("点击后应重渲染成功");
+    let texts: Vec<&str> = clicked.draw.commands().iter().filter_map(|command| match command {
+        DrawCommand::Text { text, .. } => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    assert!(texts.iter().any(|text| *text == "点了 refresh"), "重渲染后应看到本次动作：{texts:?}");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// 真实缩略图落定后按外框等比绘制，不再画占位。
+#[test]
+fn item_draws_real_thumbnail_after_it_arrives()
+{
+    let path = std::env::temp_dir().join(format!("desktop-tools-item-{}.png", std::process::id()));
+    {
+        let file = std::fs::File::create(&path).expect("创建样本");
+        let mut encoder = png::Encoder::new(file, 96, 40); // 宽图：可暴露方形拉伸。
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header().expect("写头").write_image_data(&[0, 90, 200, 255].repeat(96 * 40)).expect("写像素");
+    }
+    let reference = path.to_str().expect("路径可转 UTF-8");
+    let thumbs = Thumbs::start(std::collections::HashMap::new()).expect("图像 STA 应可启动");
+    let tile = Rect::new(0.0, 0.0, 68.0, 90.0);
+    let mut list = DrawList::new();
+    super::draw_item(&mut list, reference, tile, false, Color::TRANSPARENT, false, Some(&thumbs));
+    // 已知文件在真实缩略图到达前先画系统通用图标（不是空白占位）。
+    assert!(list.commands().iter().any(|command| matches!(command, DrawCommand::Image { .. })), "首帧先画系统图标");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while thumbs.settled() == 0 && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let mut list = DrawList::new();
+    super::draw_item(&mut list, reference, tile, false, Color::TRANSPARENT, false, Some(&thumbs));
+    let image = list.commands().iter().find_map(|command| match command {
+        DrawCommand::Image { rect, .. } => Some(*rect),
+        _ => None,
+    }).expect("落定后应画真实图像");
+    assert!((image.width - 48.0).abs() < 0.001 && (image.height - 20.0).abs() < 0.001, "等比 48×20：{image:?}");
+    // 外框 (10, 9, 48, 48)：48×20 的图像水平铺满、竖向居中 ⇒ y = 9 + (48-20)/2。
+    assert!((image.x - 10.0).abs() < 0.001 && (image.y - 23.0).abs() < 0.001, "居中于 48 外框：{image:?}");
+    drop(thumbs);
+    std::fs::remove_file(&path).ok();
+}
+
+/// 围栏标题工具列按契约贴右：宽 480 时命令组 (398,4,76,24)，折叠/排序/平铺各 24×24、间距 2；
+/// 命中与绘制共用同一份按钮几何（不是图标墨迹）。
+#[test]
+fn fence_commands_sit_inside_the_title_track_with_three_24_dip_buttons()
+{
+    let wide = Rect::new(0., 0., 480., 360.);
+    assert_eq!(fence_commands_rect(wide), Rect::new(398., 4., 76., 24.));
+    let buttons = fence_header_buttons(wide);
+    assert_eq!(buttons, [Rect::new(450., 4., 24., 24.), Rect::new(398., 4., 24., 24.), Rect::new(424., 4., 24., 24.)]);
+    assert_eq!(fence_header_button_at(wide, (410., 10.)), Some(1));
+    assert_eq!(fence_header_button_at(wide, (436., 10.)), Some(2));
+    assert_eq!(fence_header_button_at(wide, (462., 10.)), Some(0));
+    assert_eq!(fence_header_button_at(wide, (423., 10.)), None, "间距不是热区");
+    assert_eq!(fence_header_button_at(wide, (410., 40.)), None, "标题轨道下不是热区");
+    let narrow = Rect::new(0., 0., 300., 260.);
+    assert_eq!(fence_commands_rect(narrow), Rect::new(218., 4., 76., 24.));
+    assert_eq!(fence_header_buttons(narrow)[0].right(), 294.);
+}
+
+/// 围栏标题文本右界止于命令组左界再减 2（标题栏 gap），与契约 6,6.5·390×19 一致。
+#[test]
+fn fence_title_stops_before_the_hover_commands()
+{
+    let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({"schemaVersion":1,"revision":4,"fences":[{"id":"f","title":"围栏","monitorId":"A","bounds":{"left":0,"top":0,"width":480,"height":360},"members":[],"layoutMode":"tile","scrollTop":0,"collapsed":false,"lastExpandedHeight":360,"zIndex":1}],"unclassifiedItems":[]})).unwrap();
+    let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 1920, 1080), DpiScale::new(96));
+    let list = draw_snapshot(&scene, &ApplicationPreferences::default(), "A", g);
+    let title = list.commands().iter().find_map(|command| match command {
+        DrawCommand::Text { rect, text, .. } if text == "围栏" => Some(*rect),
+        _ => None,
+    }).expect("围栏标题应绘制");
+    assert_eq!(title, Rect::new(6., 6.5, 390., 19.));
+    let commands = list.commands().iter().find_map(|command| match command {
+        DrawCommand::PushClip { rect } if *rect == fence_commands_rect(Rect::new(0., 0., 480., 360.)) => Some(*rect),
+        _ => None,
+    }).expect("命令组应按契约矩形裁剪");
+    assert_eq!(commands.right(), 474.);
+    assert!(list.boxes().iter().any(|(key, rect, radius)| key == "frame.header.collapse" && *rect == Rect::new(450., 4., 24., 24.) && *radius == 3.));
+    assert!(list.boxes().iter().any(|(key, rect, _)| key == "frame.header.sort" && *rect == Rect::new(398., 4., 24., 24.)));
+    assert!(list.boxes().iter().any(|(key, rect, _)| key == "frame.header.layout" && *rect == Rect::new(424., 4., 24., 24.)));
+}
+
+/// 门户外壳没有标题工具列（契约 4.2：`frame.header.commands` 与 `frame.header.collapse` 旧 UI 无此元素），
+/// 但标题栏的两列网格与 2 DIP 间距仍在：标题文本是 6,6.5·466×19，不是把间距也吞掉的 468。
+#[test]
+fn portal_title_keeps_the_header_grid_gap_without_commands()
+{
+    let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 1, "revision": 3,
+        "fences": [], "unclassifiedItems": [],
+        "folderPortals": [{ "id": "p", "rootPath": "C:\\资料", "monitorId": "A", "bounds": {"left":0,"top":0,"width":480,"height":360}, "zIndex": 1, "appearance": { "title": null, "titleMode": "fixed", "buttonMode": "hover", "collapsed": false, "autoExpand": false } }]
+    })).expect("门户外壳场景应可反序列化");
+    let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 1920, 1080), DpiScale::new(96));
+    let list = draw_snapshot(&scene, &ApplicationPreferences::default(), "A", g);
+    let title = list.commands().iter().find_map(|command| match command {
+        DrawCommand::Text { rect, text, .. } if text == "资料" => Some(*rect),
+        _ => None,
+    }).expect("门户标题应绘制");
+    // 新契约：门户标题栏有公开折叠按钮，标题文本盒止于按钮左侧（442），网格间距仍在。
+    assert_eq!(title, Rect::new(6., 6.5, 442., 19.), "标题文本盒与契约一致：{}", title.x);
+    assert!(!list.boxes().iter().any(|(key, _, _)| key == keys::FRAME_HEADER_COMMANDS), "门户外壳没有标题工具列");
+    assert!(list.boxes().iter().any(|(key, _, _)| key == keys::FRAME_HEADER_COLLAPSE), "门户标题有折叠按钮");
+}

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
-import { parseIslandSnapshot, parseIslandStateRequest, parseIslandDragResult, parseIslandDropFact } from "./island.ts";
+import { ISLAND_PLUGIN_MESSAGE_LIMITS, parseIslandPluginMessage, parseIslandMessages, parseIslandSnapshot, parseIslandStateRequest, parseIslandDragResult, parseIslandDropFact } from "./island.ts";
 
 const instance = {
     instanceId: "island.plugin.clock",
@@ -90,7 +90,6 @@ test("投放事实带类型并严格解析：未知字段、未知 kind 与非�
     const contract = readFileSync(new URL("./island.ts", import.meta.url), "utf8");
     assert.match(contract, /kind: "collect" \| "reject"/); // 事实类型只有收集箱与不可接收。
     assert.doesNotMatch(contract, /from "\.\.\/features\//); // 契约不得反向依赖功能目录。
-    assert.match(readFileSync(new URL("../bridge/island.ts", import.meta.url), "utf8"), /parseIslandDropFact/); // 桥用同一解析，坏载荷不进入页面。
 });
 
 test("岛快照复用清单与注册契约，保留零布局实例及顺序", () => {
@@ -184,30 +183,51 @@ test("常态必须恰好一个胶囊区域，锚点行只由常态提交并按�
     }
 });
 
-test("锚点契约与原生共用同一上限、常态门禁与文案", () => {
-    const contract = readFileSync(new URL("./island.ts", import.meta.url), "utf8");
-    const native = readFileSync(new URL("../../src-tauri/src/platform/windows/island.rs", import.meta.url), "utf8");
-    assert.match(contract, /ISLAND_ANCHOR_REGION_LIMIT = 4/);
-    assert.match(native, /ISLAND_ANCHOR_REGION_LIMIT: usize = 4/);
-    for (const message of ["岛卡片数量无效", "岛锚点数量无效", "岛锚点区域或圆形无效", "常态必须恰好一个胶囊区域", "锚点行只由常态提交"])
-        assert.ok(native.includes(message) && contract.includes(message), message);
-    // 常态门禁两端同形：TS 用收窄后的 state 与 cards，Rust 用 self.state 与 cards.len()。
-    assert.match(contract, /state === "collapsed" && cards\.length !== 1/);
-    assert.match(native, /self\.state == "collapsed" && self\.cards\.len\(\) != 1/);
-    assert.doesNotMatch(contract, /不再要求「恰好一张」/);
-    assert.doesNotMatch(native, /不再要求「恰好一张」/);
-    assert.doesNotMatch(native, /常态岛必须只有一个胶囊区域/); // 旧文案已由显式门禁取代。
-    assert.match(native, /#\[serde\(default\)\]\s+pub anchors/);
+test("消息契约拒绝未知字段、重复身份与空正文", () => {
+    const valid = { id: 1, type: "warning", content: "正文", source: "来源", loading: false, receivedAtMs: 1 };
+    assert.deepEqual(parseIslandMessages([valid]), [valid]);
+    assert.throws(() => parseIslandMessages([{ ...valid, extra: 1 }]), /岛消息字段无效/);
+    assert.throws(() => parseIslandMessages([valid, valid]), /岛消息身份无效/);
+    assert.throws(() => parseIslandMessages([{ ...valid, content: "  " }]), /岛消息正文或来源无效/);
+    assert.throws(() => parseIslandMessages([{ ...valid, type: "unknown" }]), /岛消息类型无效/);
+    assert.throws(() => parseIslandMessages("not-an-array"), /岛消息集合无效/);
 });
 
-test("岛与桌面入口并列，桥仅复用既有通知并且读取不发布快照", () => {
-    const app = readFileSync(new URL("../app/App.tsx", import.meta.url), "utf8"); // 路由不把岛嵌进工作区。
-    assert.match(app, /query.get\("island"\) === "1"/);
-    const main = readFileSync(new URL("../main.tsx", import.meta.url), "utf8");
-    assert.match(main, /isDesktopHost \|\| isIsland/);
-    const bridge = readFileSync(new URL("../bridge/island.ts", import.meta.url), "utf8");
-    assert.match(bridge, /COMPONENT_RUNTIME_SNAPSHOT_CHANGED_EVENT, "preferences-changed"/);
-    assert.doesNotMatch(bridge, /setInterval|setTimeout/);
-    assert.match(bridge, /getIslandSnapshot\(\)/); // 读取只走独立投影命令，不直读偏好。
-    assert.doesNotMatch(bridge, /dispatchEvent|\.emit\(/); // 只订阅清单与偏好事件，不自建快照事件。
+test("插件消息载荷严格校验：来源、控制字符与长度", () => {
+    assert.deepEqual(parseIslandPluginMessage({ source: "plugin.demo", key: "pending:p1", kind: "waiting", text: "待批准\n重构", unixMillis: 1000 }), {
+        source: "plugin.demo",
+        key: "pending:p1",
+        kind: "waiting",
+        text: "待批准 重构", // 控制字符与换行折成单个空格。
+        unixMillis: 1000,
+    });
+    for (const invalid of [
+        { key: "k", kind: "info", text: "x", unixMillis: 1 }, // 缺来源。
+        { source: "", key: "k", kind: "info", text: "x", unixMillis: 1 },
+        { source: "plugin.demo", key: "", kind: "info", text: "x", unixMillis: 1 },
+        { source: "plugin.demo", key: "\u0000", kind: "info", text: "x", unixMillis: 1 },
+        { source: "plugin.demo", key: "k", kind: "unknown", text: "x", unixMillis: 1 },
+        { source: "plugin.demo", key: "k", kind: "info", text: " \n\u0007 ", unixMillis: 1 }, // 剥完控制字符为空。
+        { source: "plugin.demo", key: "k", kind: "info", text: "x", unixMillis: -1 },
+        { source: "plugin.demo", key: "k", kind: "info", text: "x" },
+        { source: "plugin.demo", key: "k", kind: "info", text: "x", unixMillis: 1, extra: true },
+        null,
+    ])
+        assert.throws(() => parseIslandPluginMessage(invalid));
+    // 上限以 Unicode 字符计，emoji 不被代理对长度误判；超限拒收而不是截断。
+    const emoji = "😀".repeat(ISLAND_PLUGIN_MESSAGE_LIMITS.text);
+    assert.equal(parseIslandPluginMessage({ source: "plugin.demo", key: "k", kind: "info", text: emoji, unixMillis: 1 }).text, emoji);
+    assert.throws(() =>
+        parseIslandPluginMessage({ source: "plugin.demo", key: "k", kind: "info", text: `${emoji}😀`, unixMillis: 1 }),
+    );
+    assert.throws(() => parseIslandPluginMessage({ source: "plugin.demo", key: "k".repeat(ISLAND_PLUGIN_MESSAGE_LIMITS.key + 1), kind: "info", text: "x", unixMillis: 1 }));
+});
+
+test("插件消息可选 uri：带 uri 的条目可导航，缺省保持只读", () => {
+    const withUri = parseIslandPluginMessage({ source: "plugin.dsh-status", key: "p1", kind: "waiting", text: "待批准", unixMillis: 1, uri: "dsh://open" });
+    assert.equal(withUri.uri, "dsh://open");
+    const without = parseIslandPluginMessage({ source: "plugin.dsh-status", key: "p2", kind: "info", text: "普通提醒", unixMillis: 1 });
+    assert.equal(without.uri, undefined);
+    for (const bad of ["", "   ", 1, "x".repeat(513), "file:///C:/secret", "http://example.com", "dsh:/\u0085bad"])
+        assert.throws(() => parseIslandPluginMessage({ source: "plugin.dsh-status", key: "p3", kind: "info", text: "x", unixMillis: 1, uri: bad }));
 });

@@ -341,6 +341,11 @@ pub struct WorkspaceSnapshot
     /// 当前全部活动显示器对应的独立网格。
     #[serde(default)]
     pub monitor_grids: Vec<WorkspaceMonitorGrid>,
+    /// 持久显示器归属的稳定身份：运行时序号（`\\.\DISPLAYn`）→ 稳定身份（ADR-0055）。
+    ///
+    /// 只用于匹配「这条布局属于哪块屏」；绘制仍按各对象的 `monitor_id` 选表面。空表表示尚未迁移。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub monitor_identities: std::collections::BTreeMap<String, String>,
     /// 当前完整围栏集合。
     pub fences: Vec<FenceSnapshot>,
     /// 桌面项目保留的未归类位置。

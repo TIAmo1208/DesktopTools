@@ -148,6 +148,177 @@ pub enum ComponentRole
     Theme,
 }
 
+/// 主题声明的桌面围栏令牌覆盖（浅/深各一套）；缺省字段沿用内置值。
+///
+/// 原生呈现只读这份数据，不加载主题样式表（ADR-0053 阶段 4）。页面路径仍吃同一份主题的 CSS，
+/// 两边的值由主题作者各写一份，`docs/design/主题变量契约.md` 说明对齐要求。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThemeFenceTokens
+{
+    pub light: Option<FenceTokens>, // 浅色模式覆盖。
+    pub dark: Option<FenceTokens>,  // 深色模式覆盖。
+}
+
+/// 一套围栏令牌：只包含允许主题覆盖的颜色项与桌面项目名称阴影开关。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FenceTokens
+{
+    pub border: Option<String>,           // `--fence-border`
+    pub surface: Option<String>,          // `--fence-surface`
+    pub text: Option<String>,             // `--fence-text`
+    pub active: Option<String>,           // `--fence-active`
+    pub warning: Option<String>,          // `--fence-warning`
+    pub error: Option<String>,            // `--fence-error`
+    pub muted: Option<String>,            // `--fence-muted`
+    pub item_text_shadow: Option<FenceItemTextShadow>, // `--fence-item-text-shadow` 的开关形态。
+}
+
+
+/// 主题声明的自绘菜单令牌覆盖（浅/深各一套）；缺省字段沿用内置值。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThemeMenuTokens
+{
+    pub light: Option<MenuTokens>, // 浅色模式覆盖。
+    pub dark: Option<MenuTokens>,  // 深色模式覆盖。
+}
+
+/// 一套菜单令牌：只有配色项；菜单内距、行高与阴影由组件与窗口自身持有。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MenuTokens
+{
+    pub border: Option<String>,  // `--menu-border`
+    pub surface: Option<String>, // `--menu-surface`
+    pub text: Option<String>,    // `--menu-text`
+    pub hover: Option<String>,   // `--menu-hover`，行悬停/高亮底色。
+}
+/// 主题声明的原生装饰参数（第一版十类）。装饰只影响绘制，不改变布局与命中范围；
+/// 每类都可缺省，非法颜色、未知键或越界数值使整份主题注册失败。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThemeDecoration
+{
+    pub surface: Option<DecorationSurface>,       // 表面：填充、边框、标题下划线。
+    pub texture: Option<DecorationTexture>,       // 纹理：扫描线等。
+    pub light: Option<DecorationLight>,           // 光效：悬停冷光。
+    pub gradient: Option<DecorationGradient>,     // 渐变：表面两色与角度。
+    pub shadow: Option<DecorationShadow>,         // 阴影：桌面格子的投射阴影。
+    pub bevel: Option<DecorationBevel>,           // 切角：圆角或 45° 切角。
+    pub blur: Option<DecorationBlur>,             // 模糊：表面模糊半径与染色。
+    pub motion: Option<DecorationMotion>,         // 动效：过渡时长与曲线。
+    pub typography: Option<DecorationTypography>, // 排版：标题字重、字距、等宽数字。
+    pub overlay: Option<DecorationOverlay>,       // 覆盖层：全屏装饰叠加。
+}
+
+/// 表面装饰：覆盖围栏/格子表面的填充与边框色，`titleRule` 画标题下细线。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecorationSurface
+{
+    pub fill: Option<String>,
+    pub border: Option<String>,
+    pub title_rule: Option<String>,
+}
+
+/// 纹理装饰：`none` 或 `scanlines`；`opacity` 0–100、`spacing` 1–12 DIP。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecorationTexture
+{
+    pub kind: Option<String>,
+    pub color: Option<String>,
+    pub opacity: Option<u8>,
+    pub spacing: Option<u8>,
+}
+
+/// 光效装饰：悬停冷光颜色与强度 0–100。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecorationLight
+{
+    pub hover_glow: Option<String>,
+    pub intensity: Option<u8>,
+}
+
+/// 渐变装饰：两色与角度 0–360。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecorationGradient
+{
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub angle: Option<u16>,
+}
+
+/// 阴影装饰：颜色、模糊 0–32 DIP、垂直偏移 -16–16 DIP。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecorationShadow
+{
+    pub color: Option<String>,
+    pub blur: Option<u8>,
+    pub offset_y: Option<i8>,
+}
+
+/// 切角装饰：`round` 或 `bevel`，切角量 1–24 DIP。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecorationBevel
+{
+    pub style: Option<String>,
+    pub size: Option<u8>,
+}
+
+/// 模糊装饰：半径 0–32 DIP 与染色。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecorationBlur
+{
+    pub radius: Option<u8>,
+    pub tint: Option<String>,
+}
+
+/// 动效装饰：过渡时长 0–1000ms 与曲线枚举。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecorationMotion
+{
+    pub duration_ms: Option<u16>,
+    pub easing: Option<String>,
+}
+
+/// 排版装饰：标题字重 100–900、字距 -2–8 DIP、等宽数字开关。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecorationTypography
+{
+    pub title_weight: Option<u16>,
+    pub title_letter_spacing: Option<i8>,
+    pub tabular_numbers: Option<bool>,
+}
+
+/// 覆盖层装饰：`none`、`scanlines` 或 `vignette`，颜色与不透明度 0–100。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecorationOverlay
+{
+    pub kind: Option<String>,
+    pub color: Option<String>,
+    pub opacity: Option<u8>,
+}
+
+/// 桌面项目名称阴影：`none` 或内置默认阴影（不能自定义阴影参数）。
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FenceItemTextShadow
+{
+    None,
+    Default,
+}
+
 /// 主题经偏好写入的外观覆盖，缺省项不覆盖用户值。
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -159,6 +330,35 @@ pub struct ThemeAppearance
     pub island_radius: Option<u32>,           // 岛展开卡圆角。
     pub font_family: Option<String>,          // 系统字体或本主题自带字体的族名。
     pub font_size: Option<u32>,               // 正文字号。
+}
+
+/// 主题声明的界面调色板（浅/深各一套）；#18 保留的 13 个界面令牌，缺省字段沿用内置值。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThemeUiTokens
+{
+    pub light: Option<UiTokens>,
+    pub dark: Option<UiTokens>,
+}
+
+/// 一套界面令牌：`--color-*` 的 13 个颜色，只覆盖配色，不改布局与控件尺寸。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UiTokens
+{
+    pub background: Option<String>,    // `--color-background`
+    pub surface: Option<String>,       // `--color-surface`
+    pub subtle: Option<String>,        // `--color-subtle`
+    pub border: Option<String>,        // `--color-border`
+    pub text: Option<String>,          // `--color-text`
+    pub muted: Option<String>,         // `--color-muted`
+    pub ready: Option<String>,         // `--color-ready`
+    pub active: Option<String>,        // `--color-active`
+    pub action: Option<String>,        // `--color-action`
+    pub action_hover: Option<String>,  // `--color-action-hover`
+    pub action_text: Option<String>,   // `--color-action-text`
+    pub error: Option<String>,         // `--color-error`
+    pub error_surface: Option<String>, // `--color-error-surface`
 }
 
 /// 主题声明的启动覆盖层时长；缺省用内置时长，0 表示不播。
@@ -286,6 +486,9 @@ pub struct ComponentManifest
     /// 主题外观覆盖，非主题为空。
     #[serde(default)]
     pub theme_appearance: Option<ThemeAppearance>,
+    /// 主题声明的界面调色板，非主题或未声明时为空。
+    #[serde(default)]
+    pub theme_ui_tokens: Option<ThemeUiTokens>,
     /// 主题声明的原生消息配色，非主题或未声明时为空。
     #[serde(default)]
     pub theme_notification: Option<ThemeNotification>,

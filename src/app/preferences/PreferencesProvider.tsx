@@ -123,7 +123,9 @@ export const PreferencesProvider = ({ children }: { children: ReactNode }) => {
     }, []);
 
     useEffect(() => {
-        const projection = resolveAppearance(preferences, systemDark, windowsAccentColor); // 主题与文档变量只在这里解析。
+        // 当前主题清单里的界面令牌：没有主题或未声明时为空，按解析后的深浅模式套用。
+        const themeTokens = preferences?.themePluginId ? (runtimeSnapshot?.manifests.find((manifest) => manifest.id === preferences.themePluginId && manifest.role === "theme")?.themeUiTokens ?? null) : null;
+        const projection = resolveAppearance(preferences, systemDark, windowsAccentColor, themeTokens); // 主题与文档变量只在这里解析。
         applyAppearanceToDocument(document, projection);
         if (!preferences) return;
         void invokeRuntime("sync_message_appearance", {
@@ -131,7 +133,7 @@ export const PreferencesProvider = ({ children }: { children: ReactNode }) => {
             dark: projection.theme === "dark",
             animationsEnabled,
         }).catch((error: unknown) => setFailure(settingsErrorMessage(error))); // 原生消息只消费程序已经解析的界面外观，不另行监听系统颜色。
-    }, [preferences, animationsEnabled, systemDark, windowsAccentColor]);
+    }, [preferences, animationsEnabled, systemDark, windowsAccentColor, runtimeSnapshot]);
 
     useEffect(() => {
         let active = true; // 卸载后不接收迟到快照。

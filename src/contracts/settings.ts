@@ -159,6 +159,7 @@ export interface ApplicationPreferences {
     islandEnabled: boolean; // 岛总开关。
     islandEdge: "" | "top" | "bottom" | "left" | "right"; // 空串按顶部处理，偏移为 0 时居中。
     islandOffset: number; // 沿贴边方向的有限 DIP 偏移。
+    islandHideOnScreenshot: boolean; // 发布版截图时隐藏浮岛。
     islandHideOnFullscreen: boolean; // 前台全屏时隐藏岛。
     islandAnchorVisible: Record<string, boolean>; // 逐功能「上浮岛显示」：固定项只读 music、message；旧 plugin 键仅保留兼容。
     islandPluginAnchorVisible: Record<string, boolean>; // 逐插件卡锚点显示：键为 plugin.<componentId>，缺省显示。
@@ -233,6 +234,7 @@ export const parsePreferences = (value: unknown): ApplicationPreferences => {
         pauseOnFullscreen: false,
         pauseOnFocus: false,
         islandEnabled: false,
+        islandHideOnScreenshot: true,
         islandHideOnFullscreen: true,
     }; // 旧配置默认行为。
     for (const key of Object.keys(features) as (keyof typeof features)[]) {

@@ -1,4 +1,5 @@
 import type { ComponentManifest } from "../../../contracts/component.ts";
+import { ISLAND_MESSAGE_CARD_ID } from "../../../contracts/settings.ts";
 
 const ISLAND_CARD_LIMIT = 32;
 const ISLAND_CARD_PREFIXES = ["official.", "plugin."];
@@ -48,3 +49,14 @@ export const sortIslandCardManifests = (manifests: readonly ComponentManifest[],
 /** 锚点显示二级页的插件卡：清单声明 island 且已启用（在卡片顺序里）。 */
 export const islandAnchorPluginCards = <T extends { id: string }>(cards: readonly T[], order: readonly string[]): T[] =>
     cards.filter((card) => card.id.startsWith("plugin.") && order.includes(card.id));
+
+/** 卡内收起默认：收集箱用偏好默认，消息卡按规格默认收起到最近一条，其余默认展开。 */
+export const islandCardCollapseDefault = (
+    componentId: string,
+    collectDefault: boolean,
+    defaultCollapsed: Readonly<Record<string, boolean>> = {},
+): boolean => {
+    // 统一优先级（t102/t103）：有逐卡「默认收起」键就以它为准；缺省时收集箱回退旧 collectDefault、消息卡回退收起、普通卡展开。
+    if (Object.prototype.hasOwnProperty.call(defaultCollapsed, componentId)) return defaultCollapsed[componentId] === true;
+    return componentId === "official.collect-box" ? collectDefault : componentId === ISLAND_MESSAGE_CARD_ID;
+};

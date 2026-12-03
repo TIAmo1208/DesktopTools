@@ -1,0 +1,8 @@
+[
+    {"size":"454x372","state":"就绪","theme":"dark","dpi":1},
+    {"size":"224x352","state":"就绪","theme":"light","dpi":1.25},
+    {"size":"404x172","state":"就绪","theme":"dark","dpi":1},
+    {"size":"192x120","state":"就绪","theme":"light","dpi":1},
+    {"size":"454x372","state":"加载中","theme":"light","dpi":1},
+    {"size":"224x352","state":"错误","theme":"dark","dpi":1}
+]
