@@ -17,6 +17,7 @@ pub mod host;
 pub mod layout;
 pub mod loader;
 pub mod manifest;
+pub mod motion;
 pub mod node;
 pub mod palette;
 pub mod slot;

@@ -29,6 +29,8 @@ pub struct TileFrame
     pub stats: TreeStats,
     /// 超限原因；非空表示画的是兜底句。
     pub rejection: Option<LimitReason>,
+    /// 静态树及超限兜底均不创建轨道。
+    pub opacity_motion: Option<Box<super::motion::TileOpacity>>,
 }
 
 impl TileFrame
@@ -74,6 +76,18 @@ impl PluginTiles
 
     /// 记录某实例的帧（后写覆盖，同一实例只保留最新一帧）。
     pub fn insert(&mut self, instance_id: impl Into<String>, frame: TileFrame) { self.0.insert(instance_id.into(), frame); }
+
+    /// 推进本屏全部轨道；返回实际透明度是否改变，平台据此决定是否重绘。
+    pub fn advance_animations(&mut self, delta_ms: f64) -> bool
+    {
+        if !delta_ms.is_finite() || delta_ms <= 0. { return false; }
+        let mut dirty = false;
+        for frame in self.0.values_mut()
+        {
+            if let Some(track) = &mut frame.opacity_motion { dirty |= track.advance(&mut frame.draw, delta_ms); }
+        }
+        dirty
+    }
 
     /// 已渲染的实例数。
     pub fn len(&self) -> usize { self.0.len() }
@@ -159,6 +173,7 @@ pub fn render_tile_frame(session: &PluginSession, request: &TileRequest, bounds:
         TileRender::Rejected { reason, stats, fallback } => (fallback, stats, Some(reason)),
     };
     let layout = layout_detailed(&tree, bounds, TextMetrics::default());
-    let draw = convert(&layout.draw, palette)?;
-    Ok(TileFrame { draw, actions: layout.actions, stats, rejection })
+    let mut draw = convert(&layout.draw, palette)?;
+    let opacity_motion = tree.motion.map(|spec| super::motion::TileOpacity::start(spec, &mut draw, session, &request.instance_id)).transpose()?;
+    Ok(TileFrame { draw, actions: layout.actions, stats, rejection, opacity_motion })
 }

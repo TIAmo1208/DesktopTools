@@ -91,6 +91,98 @@ fn frame_carries_draw_and_shared_geometry_actions()
     assert_eq!(frame.stats.nodes, 4, "统计与解析层一致");
 }
 
+/// 从独立磁盘插件经 QuickJS 得到三帧，采样只改绘制栈，不重跑入口或布局。
+#[test]
+fn disk_plugin_plays_two_distinct_opacity_segments_and_holds_endpoint()
+{
+    use crate::native_ui::render::draw::DrawCommand;
+    // 夹具与测试同目录：路径跟随模块文件（file!），归档移动源码后不会留下死路径。
+    let case = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file!());
+    let root = case.parent().expect("测试文件应有父目录").join("fixtures/opacity-motion");
+    let manifest = std::fs::read_to_string(root.join("manifest.ini")).unwrap();
+    let session = PluginSession::open(root, "manifest.ini", &manifest).unwrap();
+    let frame = render_tile_frame(&session, &TileRequest::new("fixture", "demo"), Rect::new(0., 0., 140., 80.), &TokenPalette::dark()).unwrap();
+    let hits = frame.actions.clone();
+    assert_eq!(hits[0].action, "inspect");
+    assert_eq!(frame.stats.nodes, 1);
+    drop(session);
+    let mut tiles = super::tile::PluginTiles::new();
+    tiles.insert("fixture", frame);
+    for (delta, dirty, expected) in [(0., false, 0.25), (250., true, 0.625), (250., true, 1.), (250., false, 1.), (250., true, 0.5), (9000., false, 0.5)]
+    {
+        assert_eq!(tiles.advance_animations(delta), dirty);
+        let frame = tiles.get("fixture").unwrap();
+        assert_eq!(frame.draw.commands().first(), Some(&DrawCommand::PushOpacity { opacity: expected }));
+        assert_eq!(frame.draw.commands().last(), Some(&DrawCommand::PopOpacity));
+        assert!(frame.draw.is_balanced());
+        assert_eq!(frame.actions, hits);
+    }
+}
+
+/// 同一入口分别返回错误声明、超限树、静态树或未知曲线；走真实 JS 数值转换与树校验。
+#[test]
+fn plugin_motion_rejects_bad_declarations_without_weakening_tree_or_capability_limits()
+{
+    use crate::native_ui::render::draw::DrawCommand;
+    const ENTRY: &str = r#"
+        import demo from './fixture.js';
+        export default function render(input) {
+            if (input.hostTime || input.media || input.snapshot) throw Error('未授权快照');
+            let root = demo(), m = root.motion, k = m.keyframes;
+            switch (input.tileType) {
+                case 'static': delete root.motion; break;
+                case 'unknown': k[0].curve = 'new-easing'; break;
+                case 'functions': k[0].curve='cubic-bezier(0,2,1,2)'; k[1].curve='steps(2)'; break;
+                case 'deep': for (let i=0; i<32; i++) root = {type:'column', children:[root]}; root.motion=m; break;
+                case 'nested': return {type:'column',children:[root]};
+                case 'channel': m.channel='scale'; break;
+                case 'zero': m.durationMs=0; break;
+                case 'long': m.durationMs=60001; break;
+                case 'infinite': m.durationMs=Infinity; break;
+                case 'nan': k[1].value=NaN; break;
+                case 'overflow': k[1].value=1.000000001; break;
+                case 'few': k.length=1; break;
+                case 'many': m.keyframes=Array(33).fill(k[0]); break;
+                case 'start': k[0].offset=0.01; break;
+                case 'end': k[2].offset=0.99; break;
+                case 'repeat': k[1].offset=0; break;
+                case 'reverse': k.splice(2,0,{offset:0.25,value:0.7,curve:'linear'}); break;
+                case 'missingCurve': delete k[0].curve; break;
+                case 'extraCurve': k[2].curve='ease'; break;
+                case 'extra': k[1].color='red'; break;
+            }
+            return root;
+        }"#;
+    let fixture = Fixture::new("motion-contract");
+    let session = fixture.open(&[("tile.js", ENTRY), ("fixture.js", include_str!("fixtures/opacity-motion/tile.js"))], include_str!("fixtures/opacity-motion/manifest.ini"));
+    let render = |case| {
+        let request = TileRequest::new("i", case).with_snapshot(super::host::TileSnapshot { host_time_unix_millis: Some(1), media: Some(serde_json::json!({})), plugin: Some(serde_json::json!({})) });
+        render_tile_frame(&session, &request, Rect::new(0., 0., 140., 80.), &TokenPalette::dark())
+    };
+    for case in ["nested", "channel", "zero", "long", "infinite", "nan", "overflow", "few", "many", "start", "end", "repeat", "reverse", "missingCurve", "extraCurve", "extra"]
+    {
+        let error = render(case).expect_err(case);
+        assert!(error.to_string().contains("motion"), "{case}: {error}");
+    }
+    let rejected = render("deep").unwrap();
+    assert!(rejected.is_rejected() && rejected.opacity_motion.is_none());
+    let mut tiles = super::tile::PluginTiles::new();
+    tiles.insert("i", render("unknown").unwrap());
+    assert!(tiles.advance_animations(250.));
+    assert_eq!(tiles.get("i").unwrap().draw.commands().first(), Some(&DrawCommand::PushOpacity { opacity: 0.625 }));
+    tiles.insert("i", render("functions").unwrap());
+    for (delta, opacity) in [(250., 1.), (375., 1.), (125., 0.75)]
+    {
+        tiles.advance_animations(delta);
+        assert_eq!(tiles.get("i").unwrap().draw.commands().first(), Some(&DrawCommand::PushOpacity { opacity }));
+    }
+    let static_frame = render("static").unwrap();
+    assert!(static_frame.opacity_motion.is_none());
+    assert!(matches!(static_frame.draw.commands().first(), Some(DrawCommand::Text { .. })));
+    tiles.insert("i", static_frame);
+    assert!(!tiles.advance_animations(250.));
+}
+
 /// 尺寸无效直接失败关闭：不拿零尺寸/NaN 布局，也不返回空帧。
 #[test]
 fn invalid_bounds_fail_closed()

@@ -301,6 +301,9 @@ pub struct Node
 {
     #[serde(rename = "type")]
     pub kind: NodeKind,
+    /// 只有根节点可声明整格动效；普通节点不分配轨道。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion: Option<Box<super::motion::TileMotion>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     /// 交互动作标识：宿主把该节点的矩形当作命中区，点击时以事件回传给插件。
@@ -323,10 +326,10 @@ pub struct Node
 impl Node
 {
     /// 构造文本节点（内置内容与单测用）。
-    pub fn text(text: impl Into<String>) -> Self { Self { kind: NodeKind::Text, key: None, action: None, text: Some(text.into()), tone: None, value: None, values: Vec::new(), style: Style::default(), children: Vec::new() } }
+    pub fn text(text: impl Into<String>) -> Self { Self { kind: NodeKind::Text, motion: None, key: None, action: None, text: Some(text.into()), tone: None, value: None, values: Vec::new(), style: Style::default(), children: Vec::new() } }
 
     /// 构造容器节点（内置内容与单测用）。
-    pub fn container(kind: NodeKind, children: Vec<Node>) -> Self { Self { kind, key: None, action: None, text: None, tone: None, value: None, values: Vec::new(), style: Style::default(), children } }
+    pub fn container(kind: NodeKind, children: Vec<Node>) -> Self { Self { kind, motion: None, key: None, action: None, text: None, tone: None, value: None, values: Vec::new(), style: Style::default(), children } }
 
     /// 统计整棵树的节点数与深度（根为 1），用于宿主自检与日志。
     pub fn measure_stats(&self) -> TreeStats
@@ -528,7 +531,9 @@ impl Parser
             }
         }
 
-        Ok(Some(Node { kind, key, action, text, tone, value, values, style, children }))
+        // 先遍历节点判限额：拒绝的树不解析动效，也不会驱动兜底句。
+        let motion = object.get("motion").map(super::motion::TileMotion::parse).transpose()?;
+        Ok(Some(Node { kind, motion, key, action, text, tone, value, values, style, children }))
     }
 
     /// 解析并校验 `type` 字段。
@@ -567,7 +572,7 @@ fn check_fields(object: &Map<String, Value>, path: &str) -> Result<(), RenderTre
 {
     for field in object.keys()
     {
-        if NODE_FIELDS.contains(&field.as_str()) || STYLE_FIELDS.contains(&field.as_str())
+        if NODE_FIELDS.contains(&field.as_str()) || STYLE_FIELDS.contains(&field.as_str()) || (path == "$" && field == "motion")
         {
             continue;
         }

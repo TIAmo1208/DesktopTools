@@ -35,6 +35,8 @@ pub struct PluginSession
     context: Context,
     failure: Rc<RefCell<Option<LoadFailure>>>,
     loaded: RefCell<BTreeSet<DisplaySlot>>,
+    /// 会话只提示首个未知曲线，定期数据刷新不重复写日志。
+    warned_curve: std::cell::Cell<bool>,
 }
 
 impl PluginSession
@@ -61,7 +63,17 @@ impl PluginSession
         runtime.set_loader(PluginResolver { failure: Rc::clone(&failure) }, PluginLoader { root: canonical.clone(), failure: Rc::clone(&failure) });
         let context = Context::full(&runtime).map_err(|error| RenderTreeError::Script { detail: format!("创建 QuickJS 上下文失败：{error}") })?;
 
-        Ok(Self { root: canonical, manifest, context, failure, loaded: RefCell::new(BTreeSet::new()) })
+        Ok(Self { root: canonical, manifest, context, failure, loaded: RefCell::new(BTreeSet::new()), warned_curve: Default::default() })
+    }
+
+    /// 采样层不写日志；同一会话的内容刷新也不会为未知曲线重复告警。
+    pub(super) fn warn_unknown_curve(&self, instance_id: &str, curve: &str)
+    {
+        if !self.warned_curve.replace(true)
+        {
+            let plugin = self.manifest.plugin_id.as_deref().unwrap_or_else(|| self.root.to_str().unwrap_or("<未命名>"));
+            crate::log_warn!("插件动效未知曲线：插件={plugin} 实例={instance_id} 曲线={curve:?}，按 linear 播放（同会话只提示一次）");
+        }
     }
 
     /// 插件根（已规范化）。
@@ -124,6 +136,10 @@ impl PluginSession
             let value: Value = function.call((input,)).map_err(|error| self.entry_error(&ctx, slot, entry, error))?;
             complete_tile_render(&ctx, value, entry, &request.instance_id).map_err(|error| RenderTreeError::EntryValue { slot, file: entry.to_string(), detail: error.to_string() })
         })?;
+        if slot != DisplaySlot::Tile && matches!(&outcome, TileRender::Tree { tree, .. } if tree.motion.is_some())
+        {
+            return Err(RenderTreeError::EntryValue { slot, file: entry.into(), detail: "$.motion 只支持 tile 显示位".into() });
+        }
         self.loaded.borrow_mut().insert(slot);
         Ok(outcome)
     }
