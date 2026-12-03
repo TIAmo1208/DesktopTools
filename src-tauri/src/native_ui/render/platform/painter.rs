@@ -50,6 +50,9 @@ const MAX_BITMAPS: usize = 512;
 /// 单帧绘制器：持有 DirectWrite 工厂与按需缓存。
 pub struct Painter
 {
+    /// 定向取证：绘制阶段交给 DirectWrite 的显式建布局和隐式 DrawText 次数。
+    #[cfg(test)]
+    pub(super) layout_requests: u64,
     write: IDWriteFactory,                               // 文本工厂，跨帧复用。
     family: String,                                      // 解析后的界面字体族。
     formats: HashMap<(u16, u32, u8), IDWriteTextFormat>, // (字重, 字号×10, 对齐) → 文本格式。
@@ -83,7 +86,7 @@ impl Painter
             }
             None => resolve_ui_family(&write)?,
         };
-        Ok(Self { write, family, formats: HashMap::new(), brushes: HashMap::new(), bitmaps: HashMap::new(), layers: Vec::new(), layouts: HashMap::new(), tabular: None })
+        Ok(Self { #[cfg(test)] layout_requests: 0, write, family, formats: HashMap::new(), brushes: HashMap::new(), bitmaps: HashMap::new(), layers: Vec::new(), layouts: HashMap::new(), tabular: None })
     }
 
     /// 测量一段文本在给定宽度下按当前字体排版的自然高度（预览排版用；不改变绘制状态）。
@@ -276,6 +279,8 @@ impl Painter
                     let brush = self.brush(target, *color)?;
                     let utf16: Vec<_> = text.encode_utf16().collect();
                     unsafe {
+                        #[cfg(test)]
+                        { self.layout_requests += 1; }
                         target.DrawText(&utf16, &format, &to_d2d(*rect), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                     }
                 }
@@ -306,6 +311,8 @@ impl Painter
                     let clip = to_d2d(Rect::new(rect.x, rect.y, rect.width, height));
                     unsafe {
                         target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+                        #[cfg(test)]
+                        { self.layout_requests += 1; }
                         target.DrawText(&utf16, &format, &to_d2d(*rect), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                         target.PopAxisAlignedClip();
                     }
@@ -410,6 +417,8 @@ impl Painter
         let format = if tabular { self.format_mode(size, weight, align, true)? } else { self.format(size, weight, align)? };
         let utf16: Vec<u16> = text.encode_utf16().collect();
         let write = self.write.clone();
+        #[cfg(test)]
+        { self.layout_requests += 1; }
         let layout = unsafe { write.CreateTextLayout(&utf16, &format, width, height)? };
         if tabular
             && let Ok(layout1) = layout.cast::<IDWriteTextLayout1>()

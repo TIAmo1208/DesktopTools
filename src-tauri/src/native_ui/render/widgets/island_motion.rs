@@ -20,12 +20,11 @@ const STAGGER_MS: f32 = 100.;
 /// 回弹上限：端点尺寸的 ±6%（`浮岛.md` §52「尺寸额外限制在端点范围的 ±6% 与工作区内」）。
 const BOUNCE: f32 = 0.06;
 
-/// 一帧形变；`delay_ms` 是上一帧提交后到本帧的等待。
+/// 单次采样得到的形变；不排队，不用旧帧推算后续时间。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MotionFrame
 {
     pub geometry: IslandGeometry,
-    pub delay_ms: u64,
     /// 每卡不透明度；空表示全部不透明（非展开相位 2 的帧）。
     pub alphas: Vec<f32>,
 }
@@ -151,60 +150,102 @@ fn card_frame(edge: IslandEdge, start: Rect, target: Rect, progress: f32) -> Rec
     Rect::new(x, y, width, height)
 }
 
-/// 按规范生成切态帧链：首帧是并集窗口下的起点内容，其后是 240ms 普通切态或 340ms 两段展开；减少动效时只返回终帧。
-///
-/// 窗口盒在所有帧里固定为两态并集，运行期只在切边界定位一次；终帧是目标内容在并集坐标下的位置，
-/// 由调用方随后把窗口盒收到目标（收缩只裁剪已画好的内容，不移动内容）。
-pub(crate) fn transition(from: &IslandGeometry, to: &IslandGeometry, edge: IslandEdge, animated: bool) -> Vec<MotionFrame>
+/// 一条在所属窗口线程采样的轨道。替换或丢弃它即可撤销，不留帧队列或定时回调。
+pub(super) struct Transition
 {
-    if !animated || from == to || same_content(from, to)
+    from: MotionFrame,
+    pub target: IslandGeometry,
+    edge: IslandEdge,
+    pub start: u64,
+    duration: u64,
+}
+
+impl Transition
+{
+    pub fn new(from: MotionFrame, target: IslandGeometry, edge: IslandEdge, start: u64) -> Self
     {
-        return vec![MotionFrame { geometry: to.clone(), delay_ms: 0, alphas: Vec::new() }];
+        let duration = if same_content(&from.geometry, &target) && from.alphas.is_empty()
+        {
+            0
+        }
+        else if target.state == IslandState::Expanded
+        {
+            EXPAND_MS
+        }
+        else
+        {
+            NORMAL_MS
+        };
+        Self { from, target, edge, start, duration }
     }
-    let union = union_box(from.window, to.window);
-    let duration = if to.state == IslandState::Expanded { EXPAND_MS } else { NORMAL_MS };
-    let steps = duration.div_ceil(FRAME_MS).max(1);
-    // 两段相位只用于多卡的展开：当前卡先走满 240ms，其余卡延迟 100ms 后从当前卡展开矩形弹到各自槽位。
-    let stagger = if to.state == IslandState::Expanded && to.cards.len() > 1 { STAGGER_MS } else { 0. };
-    let origin = from.cards.first().copied().map_or(from.window, |card| absolute(card, from.window));
-    let targets: Vec<Rect> = to.cards.iter().map(|card| absolute(*card, to.window)).collect();
-    // 其余卡的起点是当前卡的展开矩形：同列同宽，整组不会横向位移（交接里「整体右移」的来源）。
-    let anchor = targets.first().copied().unwrap_or(origin);
-    let mut frames = vec![MotionFrame { geometry: rebase(from, union), delay_ms: 0, alphas: Vec::new() }];
-    for step in 1..steps
+
+    /// 截止以同一起点为准；错过的时隙不安排补播。
+    pub fn next_after(&self, now: u64) -> Option<u64>
     {
-        // 中间帧按 ease-out-back 回弹。
-        let elapsed = duration as f32 * (step as f32 / steps as f32);
+        let elapsed = now.saturating_sub(self.start);
+        (elapsed < self.duration).then(|| self.start.saturating_add(((elapsed / FRAME_MS + 1) * FRAME_MS).min(self.duration)))
+    }
+
+    pub fn at(&self, now: u64) -> MotionFrame { self.sample(now.saturating_sub(self.start) as f32) }
+
+    fn sample(&self, elapsed: f32) -> MotionFrame
+    {
+        let (from, to, edge) = (&self.from.geometry, &self.target, self.edge);
+        let union = union_box(from.window, to.window);
+        if elapsed >= self.duration as f32
+        {
+            return MotionFrame { geometry: rebase(to, union), alphas: Vec::new() };
+        }
+        if elapsed <= 0.
+        {
+            return MotionFrame { geometry: rebase(from, union), alphas: self.from.alphas.clone() };
+        }
+        // 两段相位只用于多卡的展开：当前卡先走满 240ms，其余卡延迟 100ms 后从当前卡展开矩形弹到各自槽位。
+        let stagger = if to.state == IslandState::Expanded && to.cards.len() > 1 { STAGGER_MS } else { 0. };
+        // 新出现的卡从当前卡展开槽位起步，已存在的卡保留被打断时的屏幕坐标。
+        let anchor = to.cards.first().map_or(from.window, |r| absolute(*r, to.window));
         let progress = progress_at(elapsed);
-        let cards: Vec<Rect> = (0..targets.len())
-            .map(|index| {
-                let start = if index == 0 { origin } else { anchor };
-                let card_progress = if index == 0
-                {
-                    progress
-                }
-                else
-                {
-                    progress_at(elapsed - stagger)
-                };
-                clamp_into(card_frame(edge, start, targets[index], card_progress), union)
-            })
-            .collect();
-        let cards = cards.iter().map(|card| Rect::new(card.x - union.x, card.y - union.y, card.width, card.height)).collect();
+        let cards = to.cards.iter().enumerate().map(|(index, target)| {
+            let start = from.cards.get(index).map_or(anchor, |r| absolute(*r, from.window));
+            let card_progress = if index == 0 { progress } else { progress_at(elapsed - stagger) };
+            let card = clamp_into(card_frame(edge, start, absolute(*target, to.window), card_progress), union);
+            Rect::new(card.x - union.x, card.y - union.y, card.width, card.height)
+        }).collect();
         let radius = lerp(from.radius, to.radius, settle(progress));
         let alphas = if stagger > 0.
         {
-            (0..targets.len()).map(|index| if index == 0 { 1. } else { reveal_at(elapsed, stagger) }).collect()
+            (0..to.cards.len())
+                .map(|index| {
+                    if index == 0
+                    {
+                        1.
+                    }
+                    else
+                    {
+                        lerp(self.from.alphas.get(index).copied().unwrap_or(if index < from.cards.len() { 1. } else { 0. }), 1., reveal_at(elapsed, stagger))
+                    }
+                })
+                .collect()
         }
         else
         {
             Vec::new()
         };
-        frames.push(MotionFrame { geometry: IslandGeometry { state: to.state, window: union, cards, radius, overhang: lerp(from.overhang, to.overhang, progress) }, delay_ms: FRAME_MS, alphas });
+        MotionFrame { geometry: IslandGeometry { state: to.state, window: union, cards, radius, overhang: lerp(from.overhang, to.overhang, progress) }, alphas }
     }
-    // 终帧保留真实滚动卡盒，由窗口裁剪。裁掉这些卡盒会让每次内容刷新误判目标变化，重开延迟淡入。
-    frames.push(MotionFrame { geometry: rebase(to, union), delay_ms: FRAME_MS, alphas: Vec::new() });
-    frames
+}
+
+/// 几何快照测试等距取样；生产只计算当前时刻的一帧。
+#[cfg(test)]
+pub(crate) fn transition(from: &IslandGeometry, to: &IslandGeometry, edge: IslandEdge, animated: bool) -> Vec<MotionFrame>
+{
+    if !animated
+    {
+        return vec![MotionFrame { geometry: to.clone(), alphas: Vec::new() }];
+    }
+    let motion = Transition::new(MotionFrame { geometry: from.clone(), alphas: Vec::new() }, to.clone(), edge, 0);
+    let steps = motion.duration.div_ceil(FRAME_MS).max(1);
+    (0..=steps).map(|step| motion.sample(motion.duration as f32 * (step as f32 / steps as f32))).collect()
 }
 
 #[cfg(test)]
@@ -464,7 +505,11 @@ mod tests
         let f = transition(&b, &e, IslandEdge::Top, true);
         assert_eq!(f.last().unwrap().geometry, e);
         assert!(f.len() >= 11 && f.len() <= 13);
-        assert!(f.iter().skip(1).all(|x| x.delay_ms == 33));
+        let motion = Transition::new(MotionFrame { geometry: b, alphas: vec![] }, e.clone(), IslandEdge::Top, 1000);
+        assert_eq!(motion.next_after(1100), Some(1132));
+        assert_ne!(motion.at(1100), motion.at(1033), "晚醒 100ms 不补播第一个时隙");
+        assert_eq!(motion.next_after(1400), None);
+        assert_eq!(motion.at(1400).geometry, e);
     }
 
     #[test]

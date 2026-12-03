@@ -49,6 +49,7 @@ use super::{
 
 /// 一轮循环最长等待时间：既保证时钟按秒刷新，也让指针移动及时响应。
 const PUMP_MS: u32 = 16;
+const IDLE_PUMP_MS: u32 = 120;
 
 /// 外部推送（Tauri 事件）请求一次重绘：只换画面，不重建场景。
 static REPAINT: AtomicBool = AtomicBool::new(false);
@@ -100,7 +101,9 @@ struct Screen
     paints: u64,
     dirty: bool,
     /// 上一帧成功提交的绘制列表：用来算增量脏区。
-    last: Option<super::draw::DrawList>,
+    frames: super::presentation::SurfaceFrames,
+    anim_dirty: bool,
+    anim_slow_until: Instant,
 }
 
 impl Drop for Screen
@@ -160,7 +163,9 @@ thread_local! {
 pub(super) fn enqueue_input(hwnd: HWND, message: u32, wparam: usize, client: isize)
 {
     QUEUE.with_borrow_mut(|queue| {
-        if queue.len() < 4096 { queue.push_back((hwnd, message, wparam, client)); }
+        let event = (hwnd, message, wparam, client);
+        // 仅折叠同位置、无按键的相邻重复移动；跨边界、拖动及有序控制消息不丢弃。
+        if message != WM_MOUSEMOVE || wparam != 0 || queue.back() != Some(&event) { queue.push_back(event); }
     });
 }
 
@@ -176,7 +181,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             LRESULT(0)
         }
-        WM_SETTINGCHANGE | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONUP | WM_KEYDOWN | WM_KILLFOCUS | WM_DISPLAYCHANGE | WM_DPICHANGED =>
+        WM_SETTINGCHANGE | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONUP | WM_KEYDOWN | WM_KILLFOCUS | WM_CAPTURECHANGED | WM_CANCELMODE | WM_DISPLAYCHANGE | WM_DPICHANGED =>
         {
             if msg == WM_MOUSEMOVE {
                 use windows::Win32::UI::Input::KeyboardAndMouse::{TRACKMOUSEEVENT, TrackMouseEvent, TME_LEAVE};
@@ -678,13 +683,18 @@ fn replace_content(shared: &mut Shared, directory: &std::path::Path)
 }
 
 /// 外部修改布局/偏好后重建场景数据：读盘、重装插件、重读内容与命中；失败保持旧状态。
-fn reload_scene(shared: &mut Shared, screens: &mut [Screen], fingerprint: Option<(String, String)>)
+fn reload_scene(shared: &mut Shared, screens: &mut [Screen], painter: &mut Painter, fingerprint: Option<(String, String)>) -> Result<()>
 {
     let Ok((scene, preferences)) = read_scene()
     else
     {
-        return;
+        return Ok(());
     };
+    if shared.p.font_family != preferences.font_family {
+        *painter = Painter::with_family(Some(&preferences.font_family))?;
+        for screen in screens.iter_mut() { screen.frames.invalidate(); screen.music_motion.clear(); }
+        shared.dismiss_transients();
+    }
     shared.s = scene;
     shared.p = preferences;
     if let Ok(directory) = config_dir() { replace_content(shared, &directory); }
@@ -703,6 +713,7 @@ fn reload_scene(shared: &mut Shared, screens: &mut [Screen], fingerprint: Option
     }
     shared.fingerprint = fingerprint;
     shared.reloads += 1;
+    Ok(())
 }
 
 impl Shared
@@ -740,7 +751,7 @@ fn system_animations_enabled() -> bool {
 }
 
 /// 一帧：场景 + 焦点边框 + 该屏菜单；`thumbs` 给桌面项目真实图标，缺图时由绘制回退占位。
-fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, devices: &Devices, thumbs: Option<&Thumbs>) -> Result<()>
+fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, devices: &Devices, thumbs: Option<&Thumbs>) -> std::result::Result<bool, super::host::FrameFailure>
 {
     let now = Instant::now();
     let now_ms = now.duration_since(shared.music_epoch).as_millis() as u64;
@@ -789,21 +800,10 @@ fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, dev
         list.push(super::draw::DrawCommand::StrokeRoundRect { rect, radius: 2., width: 1., color: accent });
     }
     // 增量：与上一帧比差异包围盒；完全相同时不重绘，变化只画脏区。
-    let (changed, region) = match screen.last.as_ref()
-    {
-        Some(previous) => super::draw::dirty_region(previous, &list, screen.work_dip),
-        None => (true, None),
-    };
-    if !changed
-    {
-        screen.dirty = false;
-        return Ok(());
-    }
-    screen.host.submit(screen.desktop, painter, devices, &list, region).map_err(Error::from)?;
-    screen.last = Some(list);
-    screen.paints += 1;
+    let submitted = screen.frames.flush(screen.desktop, list, screen.work_dip, |list, region| screen.host.submit(screen.desktop, painter, devices, list, region))?;
+    if submitted.is_some() { screen.paints += 1; }
     screen.dirty = false;
-    Ok(())
+    Ok(submitted.is_some())
 }
 
 /// 某屏收到失活：清焦点、悬停/按下底色、拖动捕获；菜单与预览是全局的，只在该屏持有菜单时收起。
@@ -896,7 +896,16 @@ fn run_resident_restarts(app: Option<tauri::AppHandle>) -> Result<serde_json::Va
     {
         // 上一次实例销毁窗口会投递 WM_QUIT：重建前清掉残留消息，否则新实例一启动就退出。
         drain_thread_messages();
-        let report = run_resident_once(app.clone())?;
+        QUEUE.with_borrow_mut(|queue| queue.clear()); // 不把旧 HWND 的输入喂给重建后的窗口。
+        let report = match run_resident_once(app.clone()) {
+            // 本代守卫已恢复 Explorer 并释放 HWND/设备，再走原有的有限次重建。
+            Err(error) if super::presentation::device_loss::device_lost(&error) && restarts < 8 => {
+                restarts += 1;
+                crate::log_warn!("原生常驻：图形设备丢失，第 {} 次重建：{}", restarts, error);
+                continue;
+            }
+            result => result?,
+        };
         let reason = report.get("exit_reason").and_then(serde_json::Value::as_str).unwrap_or("");
         // 显示器拓扑变化与 Explorer 桌面层重建都要整组重握手。
         if reason != "display-change" && reason != "shell-change"
@@ -1027,7 +1036,9 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             host,
             paints: 0,
             dirty: true,
-            last: None,
+            frames: Default::default(),
+            anim_dirty: false,
+            anim_slow_until: Instant::now(),
         });
         // 已交给 Screen：解除守卫，后续失败由 Screen 的 Drop 销毁窗口。
         std::mem::forget(pending);
@@ -1110,6 +1121,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
     let mut topology_changed = false;
     // 已消费的取图代次：从 0 起算，首帧之后才落定的结果仍会触发一次重绘替换占位。
     let mut thumbs_drawn = 0u64;
+    let mut next_screen = 0;
     let exit;
     loop
     {
@@ -1563,6 +1575,26 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     let screen = &mut screens[index];
                     deactivate(&mut shared, screen);
                 }
+                WM_CAPTURECHANGED | WM_CANCELMODE =>
+                {
+                    // 鼠标捕获被系统或别的窗口夺走：拖动就地落位、其余按压态清空，
+                    // 否则后续移动会一直走拖动分支，桌面层看似「不响应」。
+                    let screen = &mut screens[index];
+                    if let Some((items, pointer, target)) = screen.drag.take()
+                    {
+                        let _ = unsafe { ReleaseCapture() };
+                        shared.commit_item_drag(&screen.monitor, items, pointer, target);
+                    }
+                    screen.press = None;
+                    screen.marquee = None;
+                    screen.scroll_drag = None;
+                    if let Some((instance, _)) = screen.pressed_control.take()
+                        && let Some(content) = shared.content.as_ref()
+                    {
+                        content.set_pressed(&instance, None);
+                    }
+                    screen.dirty = true;
+                }
                 WM_RBUTTONUP =>
                 {
                     // 右键：命中项目/成员时在指针处打开覆盖层菜单；点空白或已在菜单外右键则关菜单。
@@ -1598,7 +1630,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                             };
                             let Some(menu) = shared.menu.as_ref() else { continue; };
                             let list = menu.draw(&MenuStyle::default(), &super::theme::resolve(&shared.p).menu);
-                            match super::menu_popup::MenuPopup::show(menu.rect(), screen.dpi, screen.work_offset, &devices, &mut painter, &list) {
+                            match super::menu_popup::MenuPopup::show(menu.rect(), screen.dpi, screen.work_offset, &devices, &mut painter, list) {
                                 Ok(popup) => shared.menu_popup = Some(popup),
                                 Err(error) => { crate::log_warn!("原生常驻：菜单弹层创建失败：{error}"); shared.dismiss_transients(); continue; }
                             }
@@ -1759,7 +1791,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         let (push_reload, push_repaint) = take_pushes();
         if push_reload
         {
-            reload_scene(&mut shared, &mut screens, layout_fingerprint().ok());
+            reload_scene(&mut shared, &mut screens, &mut painter, layout_fingerprint().ok())?;
             // 事件驱动再压一次桌面层：Explorer 会在某些 Shell 变化后把图标重新显示出来，
             // 按事件确认（不是定时轮询），只在真的又可见时才动手；再隐藏同样要请求重新合成。
             if takeover_guard.reassert_hidden()
@@ -1774,15 +1806,15 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 screen.dirty = true;
             }
         }
-        if let Some(content) = &mut shared.content {
+        let header_active = shared.content.as_mut().is_some_and(|content| {
             let animate = if shared.p.follow_system_reduced_motion { shared.system_animated } else { shared.p.interface_animations };
-            content.header_commands.sample(start.elapsed().as_millis() as u64, animate, |i| screens[i].dirty = true);
-        }
+            content.header_commands.sample(start.elapsed().as_millis() as u64, animate, |i| screens[i].anim_dirty = true)
+        });
         if let (Some(music), Some(content)) = (&mut shared.music, &mut shared.content)
             && music.update(content, shared.p.music_spectrum_bars)
         {
             for screen in &mut screens {
-                if shared.s.components.iter().any(|c| c.component_id == "official.music-control" && c.projection_monitor_id.as_deref().unwrap_or(&c.monitor_id) == screen.monitor) { screen.dirty = true; }
+                if shared.s.components.iter().any(|c| c.component_id == "official.music-control" && c.projection_monitor_id.as_deref().unwrap_or(&c.monitor_id) == screen.monitor) { screen.anim_dirty = true; }
             }
         }
         // 取图结果落定：整屏标脏，下一帧画上真实图标/缩略图。
@@ -1801,7 +1833,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             if let Ok(fingerprint) = layout_fingerprint()
                 && shared.fingerprint.as_ref() != Some(&fingerprint)
             {
-                reload_scene(&mut shared, &mut screens, Some(fingerprint));
+                reload_scene(&mut shared, &mut screens, &mut painter, Some(fingerprint))?;
                 crate::log_info!("原生常驻：场景已热重载，第 {} 次", shared.reloads);
             }
         }
@@ -1842,7 +1874,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         // 泵系统消息：WM_QUIT 由窗口过程在销毁后投递。
         let mut message = MSG::default();
         let mut quit = false;
-        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool()
+        while QUEUE.with_borrow(|queue| queue.len() < 4096) && unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool()
         {
             if message.message == WM_QUIT
             {
@@ -1860,20 +1892,47 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             break;
         }
         // 逐屏重绘：共享数据只读，窗口与宿主各自可变。
-        for (index, screen) in screens.iter_mut().enumerate()
+        // 输入优先：一次迭代最多画一屏，绘制再慢也不会把消息泵饿死（合成提交在窗口被遮挡时会明显变慢）。
+        let anim_now = Instant::now();
+        let count = screens.len();
+        for offset in 0..count
         {
-            if !screen.dirty && !screen.music_frame_due.is_some_and(|due| Instant::now() >= due) { continue; }
+            let index = (next_screen + offset) % count;
+            let screen = &mut screens[index];
+            let anim_due = anim_now >= screen.anim_slow_until && (screen.anim_dirty || screen.music_frame_due.is_some_and(|due| anim_now >= due));
+            if !screen.dirty && !anim_due { continue; }
             if !screen.dirty && (!unsafe { IsWindowVisible(screen.hwnd) }.as_bool() || crate::backend::platform::windows::refresh_policy::is_paused(&screen.monitor)) {
                 screen.music_frame_due = None;
+                screen.anim_dirty = false;
                 continue;
             }
-            paint_screen(&shared, screen, &mut painter, &devices, thumbs.as_ref())?;
-            shared.paints += 1;
+            let painted_at = Instant::now();
+            let painted = match paint_screen(&shared, screen, &mut painter, &devices, thumbs.as_ref())
+            {
+                Ok(painted) => painted,
+                Err(super::host::FrameFailure::Content(error)) => {
+                    crate::log_warn!("原生常驻：保留 {} 旧画面，本帧内容无效：{}", screen.monitor, error);
+                    screen.dirty = false;
+                    screen.music_frame_due = None;
+                    false
+                }
+                Err(device) => return Err(device.into()),
+            };
+            screen.anim_dirty = false;
+            let paint_cost = painted_at.elapsed().as_millis();
+            // 合成提交变慢时先把动画帧降频，避免「每帧都卡」把输入拖死。
+            if paint_cost > 120
+            {
+                screen.anim_slow_until = Instant::now() + Duration::from_millis(400);
+            }
+            shared.paints += u64::from(painted);
+            next_screen = (index + 1) % count;
+            break;
         }
         if std::mem::take(&mut shared.menu_dirty)
             && let (Some(popup), Some(menu)) = (shared.menu_popup.as_mut(), shared.menu.as_ref()) {
             let list = menu.draw(&MenuStyle::default(), &super::theme::resolve(&shared.p).menu);
-            if let Err(error) = popup.submit(&mut painter, &devices, &list) {
+            if let Err(error) = popup.submit(&mut painter, &devices, list) {
                 crate::log_warn!("原生常驻：菜单弹层重画失败：{error}");
                 shared.dismiss_transients();
             }
@@ -1886,19 +1945,30 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             continue;
         }
         // 有取图来源时等「结果落定」事件或消息，结果到达只标脏重绘，不轮询。
+        let now = Instant::now();
+        let mut wait_ms = if header_active { PUMP_MS } else { IDLE_PUMP_MS };
+        for screen in &screens {
+            // 输入帧立刻唤醒；音乐期限不能被 120 ms 空闲等待吞掉。
+            if screen.dirty { wait_ms = 0; break; }
+            let due = if screen.anim_dirty { Some(now) } else { screen.music_frame_due };
+            if let Some(due) = due {
+                let remaining = due.max(screen.anim_slow_until).saturating_duration_since(now);
+                wait_ms = wait_ms.min(remaining.as_millis().min(u128::from(u32::MAX)) as u32);
+            }
+        }
         match thumbs.as_ref()
         {
             Some(thumbs) =>
             {
                 let wake = HANDLE(thumbs.handle() as *mut _);
                 unsafe {
-                    let _ = MsgWaitForMultipleObjectsEx(Some(&[wake]), PUMP_MS, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                    let _ = MsgWaitForMultipleObjectsEx(Some(&[wake]), wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 }
             }
             None =>
             {
                 unsafe {
-                    let _ = MsgWaitForMultipleObjectsEx(None, PUMP_MS, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                    let _ = MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 }
             }
         }
@@ -1935,6 +2005,23 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
 mod tests
 {
     use super::*;
+
+    #[test]
+    fn input_queue_keeps_edges_and_release_under_load()
+    {
+        let hwnd = HWND::default();
+        for x in [1, 1, 2, 1] { enqueue_input(hwnd, WM_MOUSEMOVE, 0, x); }
+        enqueue_input(hwnd, WM_LBUTTONDOWN, 1, 1);
+        for x in 0..4096 { enqueue_input(hwnd, WM_MOUSEMOVE, 1, x); }
+        for msg in [WM_LBUTTONUP, WM_CANCELMODE, WM_KEYDOWN] { enqueue_input(hwnd, msg, 0, 0); }
+        QUEUE.with_borrow_mut(|queue| {
+            let events: Vec<_> = queue.drain(..).collect();
+            assert_eq!(events.len(), 4103);
+            assert_eq!(events[..3].iter().map(|e| e.3).collect::<Vec<_>>(), [1, 2, 1]);
+            assert_eq!(events[4100..].iter().map(|e| e.1).collect::<Vec<_>>(), [WM_LBUTTONUP, WM_CANCELMODE, WM_KEYDOWN]);
+        });
+    }
+
 
     /// 自动退出时长只接受正整数；缺省与非法值都表示常驻。
     #[test]

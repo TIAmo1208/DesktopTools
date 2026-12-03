@@ -144,7 +144,7 @@ pub(super) struct Card
 {
     width: f32,
     height: f32,
-    markdown: Option<Vec<PreviewBlock>>,
+    markdown: Option<Vec<PreviewItem>>,
     image: Option<Arc<crate::backend::platform::windows::shell_image::ShellImage>>,
 }
 
@@ -167,24 +167,24 @@ pub(super) fn build_card(content: &PreviewContent, painter: &mut Painter) -> Res
                 })
                 .fold(0f32, f32::max);
             let height = (bottom + PADDING).clamp(60., MAX_HEIGHT);
-            Ok(Card { width, height, markdown: Some(blocks), image: None })
+            Ok(Card { width, height, markdown: Some(items), image: None })
         }
         PreviewContent::Image(path) =>
         {
             let frame = decode_first_frame(path).map_err(|error| Error::new(E_FAIL, error))?;
-            Ok(Card { width: MAX_WIDTH, height: MAX_HEIGHT, markdown: None, image: Some(Arc::new(shell_image(&frame))) })
+            Ok(Card { width: MAX_WIDTH, height: MAX_HEIGHT, markdown: None, image: Some(Arc::new(shell_image(frame))) })
         }
     }
 }
 
 /// 预乘 BGRA 帧 → 绘制用的 Shell 图像（`data_url` 只服务 WebView，这里留空）。
-fn shell_image(frame: &PreviewFrame) -> crate::backend::platform::windows::shell_image::ShellImage
+fn shell_image(frame: PreviewFrame) -> crate::backend::platform::windows::shell_image::ShellImage
 {
-    crate::backend::platform::windows::shell_image::ShellImage { width: frame.width as i32, height: frame.height as i32, bgra: frame.bgra.clone(), data_url: String::new() }
+    crate::backend::platform::windows::shell_image::ShellImage { width: frame.width as i32, height: frame.height as i32, bgra: frame.bgra, data_url: String::new() }
 }
 
 /// 画一帧预览：表面、边框与内容。
-fn draw_card(card: &Card, palette: &crate::native_ui::render_tree::TokenPalette, painter: &mut Painter) -> DrawList
+fn draw_card(card: Card, palette: &crate::native_ui::render_tree::TokenPalette) -> DrawList
 {
     let surface = palette.resolve_name("--fence-surface").unwrap_or(Color::rgba(0x20, 0x26, 0x28, 0xF2));
     let border = palette.resolve_name("--fence-border").unwrap_or(Color::rgba(0xD2, 0xE0, 0xE3, 0x3D));
@@ -194,19 +194,14 @@ fn draw_card(card: &Card, palette: &crate::native_ui::render_tree::TokenPalette,
     let rect = Rect::new(0., 0., card.width, card.height);
     list.push(DrawCommand::FillRoundRect { rect, radius: 8., color: surface });
     list.push(DrawCommand::StrokeRoundRect { rect: Rect::new(0.5, 0.5, card.width - 1., card.height - 1.), radius: 7.5, width: 1., color: border });
-    if let Some(image) = &card.image
+    if let Some(image) = card.image
     {
         let cell = Rect::new(PADDING, PADDING, card.width - PADDING * 2., card.height - PADDING * 2.);
-        list.push(DrawCommand::Image { rect: fit_center((image.width.max(0) as u32, image.height.max(0) as u32), cell), image: super::draw::ImageRef::new(Arc::clone(image)) });
+        list.push(DrawCommand::Image { rect: fit_center((image.width.max(0) as u32, image.height.max(0) as u32), cell), image: super::draw::ImageRef::new(image) });
         return list;
     }
-    let Some(blocks) = &card.markdown
-    else
-    {
-        return list;
-    };
-    let mut measure = |text: &str, size: f32, weight: u16, width: f32| painter.measure(text, size, weight, width).unwrap_or(size * 1.5);
-    for item in layout_markdown(blocks, card.width, card.height, &mut measure)
+    // 一次性浮层直接消费测量结果，不再排版或保存上一帧。
+    for item in card.markdown.into_iter().flatten()
     {
         match item
         {
@@ -262,7 +257,7 @@ impl PreviewWindow
         unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), x_px, y_px, width_px, height_px, SWP_NOACTIVATE)? };
         let geometry = HostGeometry::for_work_area(PixelRect::from_xywh(x_px, y_px, width_px, height_px), dpi);
         let mut host = SurfaceHost::attach(hwnd, geometry, &devices.composition)?;
-        let list = draw_card(&card, palette, painter);
+        let list = draw_card(card, palette);
         host.submit(geometry, painter, devices, &list, None)?;
         let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
         Ok(Self { hwnd, host, geometry })
@@ -347,8 +342,9 @@ pub fn run_preview(image: bool) -> Result<serde_json::Value>
     let style = window.diagnostics();
     std::thread::sleep(std::time::Duration::from_millis(200)); // 等显示消息处理完再看前台与可见性。
     let foreground_after = unsafe { GetForegroundWindow() };
-    let card = build_card(&content, &mut painter)?;
-    let rect = card_rect(work, pointer, card.width, card.height);
+    // 从实际提交的表面读取几何，不为诊断再次解码图片或测量文字。
+    let surface = window.geometry.surface;
+    let rect = Rect::new(dpi.px_to_dip(surface.left - monitor.work_x), dpi.px_to_dip(surface.top - monitor.work_y), dpi.px_to_dip(surface.width()), dpi.px_to_dip(surface.height()));
     std::thread::sleep(std::time::Duration::from_secs(6));
     let foreground_unchanged = foreground_before == foreground_after;
     if !foreground_unchanged || style["input_transparent"] != true || style["no_activate"] != true || style["visible"] != true
@@ -360,7 +356,7 @@ pub fn run_preview(image: bool) -> Result<serde_json::Value>
     let report = serde_json::json!({
         "kind": if image { "image" } else { "markdown" },
         "card": { "x": rect.x, "y": rect.y, "width": rect.width, "height": rect.height },
-        "blocks": card.markdown.as_ref().map_or(0, |blocks| blocks.len()),
+        "blocks": match &content { PreviewContent::Markdown(text) => blocks(text).len(), PreviewContent::Image(_) => 0 },
         "font": painter.family(),
         "foreground_unchanged": foreground_unchanged,
         "style": style,
@@ -432,6 +428,15 @@ impl PreviewState
 mod tests
 {
     use super::*;
+
+    /// 图片首帧把解码缓冲交给绘制，不为一次提交另存整图。
+    #[test]
+    fn preview_moves_decoded_pixels_into_image()
+    {
+        let frame = PreviewFrame { width: 1, height: 1, bgra: vec![1, 2, 3, 255] };
+        let pixels = frame.bgra.as_ptr();
+        assert_eq!(shell_image(frame).bgra.as_ptr(), pixels);
+    }
 
     /// 预览空闲销毁：差 1 秒不过期，满 60 秒过期。
     #[test]

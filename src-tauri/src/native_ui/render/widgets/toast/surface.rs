@@ -40,7 +40,14 @@ fn pixels_match_theme_alpha_and_dpi()
             surface.measure(1, "设置已保存").unwrap();
             surface.measure(2, "正在加载").unwrap();
             let frames = vec![Frame { loading_phase: 0.0, id: 1, kind: "info".into(), loading: false, rect: D2D_RECT_F { left: 2.0, top: 140.0, right: 298.0, bottom: 204.0 }, visual: Visual { top: 140.0, height: 64.0, scale: 1.0, alpha: 1.0, content: 1.0 }, closable: true }, Frame { loading_phase: 0.0, id: 2, kind: "info".into(), loading: true, rect: D2D_RECT_F { left: 2.0, top: 218.0, right: 298.0, bottom: 282.0 }, visual: Visual { top: 218.0, height: 64.0, scale: 1.0, alpha: 1.0, content: 1.0 }, closable: true }]; // 展开样例包含真实 SVG loading 资源。
-            surface.draw(&frames, &appearance, Some(2), true).unwrap();
+            // 首帧即使几何相同也须提交；之后相同唤醒不重画，样式改变或失败后必须再提交。
+            let mut submits = 0;
+            let mut submit = |_: &Surface| { submits += 1; Ok(()) };
+            surface.flush(&frames, true, appearance.clone(), None, true, &mut submit).unwrap();
+            surface.flush(&frames, true, appearance.clone(), None, true, &mut submit).unwrap();
+            assert!(surface.flush(&frames, true, appearance.clone(), Some(2), true, |_| Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))).is_err());
+            surface.flush(&frames, true, appearance.clone(), Some(2), true, &mut submit).unwrap();
+            assert_eq!(submits, 2);
             let mut section = DIBSECTION::default(); // 读取实际位图像素，不能以源码值代替渲染结果。
             unsafe {
                 assert_ne!(GetObjectW(surface.bitmap.image.into(), std::mem::size_of::<DIBSECTION>() as i32, Some((&mut section as *mut DIBSECTION).cast())), 0);
@@ -156,6 +163,7 @@ pub(super) struct Surface
     pub size: SIZE,                                  // 物理像素尺寸。
     pub scale: f32,                                  // 主显示器 DPI 比例。
     font: (String, u8, i32),                         // 格式缓存键：字体、字号、字重。
+    presented: Option<(Appearance, Option<u64>, bool)>, // 最近一次成功提交的样式；帧几何复用命中快照。
     bitmap: Bitmap,                                  // 最后释放像素存储。
 }
 
@@ -188,7 +196,7 @@ impl Surface
             let loading_mask = target.CreateBitmap(D2D_SIZE_U { width: icon_size, height: icon_size }, Some(alpha.as_ptr().cast()), icon_size, &D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0 * scale, dpiY: 96.0 * scale })?;
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?; // 复用系统文本工厂。
             let format = write.CreateTextFormat(&HSTRING::from(&appearance.font), None, DWRITE_FONT_WEIGHT(appearance.weight), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, appearance.font_size as f32, w!("zh-CN"))?; // 已保存的界面字体与主题字重。
-            Ok(Self { loading_mask, stroke, factory, target, write, format, layouts: HashMap::new(), size, scale, font: (appearance.font.clone(), appearance.font_size, appearance.weight), bitmap })
+            Ok(Self { loading_mask, stroke, factory, target, write, format, layouts: HashMap::new(), size, scale, font: (appearance.font.clone(), appearance.font_size, appearance.weight), presented: None, bitmap })
         }
     }
 
@@ -255,6 +263,21 @@ impl Surface
             sink.Close()?;
         }
         Ok(geometry)
+    }
+
+    /// 不为相同画面重画或调用 ULW；失败不确认提交，下一次刷新须重试。
+    pub fn flush(&mut self, frames: &[Frame], same_frames: bool, appearance: Appearance, hover_id: Option<u64>, expanded: bool, present: impl FnOnce(&Self) -> windows::core::Result<()>) -> windows::core::Result<()>
+    {
+        let style = (appearance, hover_id, expanded);
+        if same_frames && self.presented.as_ref() == Some(&style)
+        {
+            return Ok(());
+        }
+        self.presented = None;
+        self.draw(frames, &style.0, hover_id, expanded)?;
+        present(self)?;
+        self.presented = Some(style);
+        Ok(())
     }
 
     /// 独立绘制每条消息的背景、文本及 Lucide 路径，不改变整个窗口透明度。

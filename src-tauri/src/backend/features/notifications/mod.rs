@@ -115,7 +115,7 @@ fn project_island_messages<'a>(items: impl Iterator<Item = &'a state::ToastItem>
 }
 
 /// 从界面主题及系统设置解析出的绘图参数。
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Appearance
 {
     pub(crate) dark: bool,                         // 不使用桌面网格主题。
@@ -249,7 +249,7 @@ pub fn active_palette(app: &tauri::AppHandle, preferences: &ApplicationPreferenc
 }
 
 /// 最后提交到窗口的消息画面，也是鼠标命中的唯一依据。
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Frame
 {
     pub(crate) loading_phase: f32, // 从消息创建时刻计算的 loading 旋转角度。

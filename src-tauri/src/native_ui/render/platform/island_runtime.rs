@@ -29,6 +29,7 @@ use crate::{
         island::{IslandCard, IslandConfig, IslandEdge, IslandState, IslandWindow, RuntimeAction},
         island_content::{CapsuleInput, MessageInput, MusicInput},
         painter::Painter,
+        presentation::device_loss::device_lost,
     },
 };
 
@@ -326,16 +327,16 @@ fn primary_work() -> Result<(PixelRect, Rect, DpiScale), String>
     Ok((px, Rect::new(0., 0., monitor.work_width as f32 / dpi.scale(), monitor.work_height as f32 / dpi.scale()), dpi))
 }
 
-fn open_surface(app: &AppHandle, sender: &mpsc::Sender<Signal>, projection: &IslandProjection, local_messages: &super::island_messages::IslandMessages, plugin_notices: &[super::island_messages::PluginNotice], state: IslandState, painter: &mut Painter, devices: &mut Devices, visible: bool) -> Option<Surface>
+fn open_surface(app: &AppHandle, sender: &mpsc::Sender<Signal>, projection: &IslandProjection, local_messages: &super::island_messages::IslandMessages, plugin_notices: &[super::island_messages::PluginNotice], state: IslandState, painter: &mut Painter, devices: &mut Devices, visible: bool) -> windows::core::Result<Surface>
 {
-    let (px, dip, dpi) = primary_work().inspect_err(|e| crate::log_error!("原生浮岛：读取主屏失败：{e}")).ok()?;
-    let config = build_config(projection, local_messages, plugin_notices, state != IslandState::Collapsed, painter).inspect_err(|e| crate::log_error!("原生浮岛：构造配置失败：{e}")).ok()?;
-    let window = IslandWindow::open(config, state, super::theme::resolve(&projection.preferences), painter, devices, px, dip, dpi).inspect_err(|e| crate::log_error!("原生浮岛：创建窗口失败：{e}")).ok()?;
+    let (px, dip, dpi) = primary_work().map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))?;
+    let config = build_config(projection, local_messages, plugin_notices, state != IslandState::Collapsed, painter)?;
+    let window = IslandWindow::open(config, state, super::theme::resolve(&projection.preferences), painter, devices, px, dip, dpi)?;
     let drop = window.register_drop(Arc::new(RuntimeDropPort { inner: crate::backend::app::desktop_drop::AppDesktopDrop { app: app.clone() }, sender: sender.clone() })).map_err(|e| crate::log_warn!("原生浮岛：OLE 注册降级：{e}")).ok();
     window.use_authoritative_actions();
     window.set_motion_enabled(effective_motion(&projection.preferences, system_animations_enabled()));
     window.set_visible(visible);
-    Some(Surface { _drop: drop, window })
+    Ok(Surface { _drop: drop, window })
 }
 
 fn start_collect_drag(app: &AppHandle, name: String)
@@ -420,33 +421,49 @@ fn persist(app: &AppHandle, local_messages: &mut super::island_messages::IslandM
 fn run(app: AppHandle, receiver: mpsc::Receiver<Signal>, sender: mpsc::Sender<Signal>)
 {
     let initialized = unsafe { OleInitialize(None).is_ok() };
-    let mut devices = match Devices::new()
+    let result = run_surfaces(app, &receiver, sender); // 返回前已按序撤销 OLE 注册、销毁 HWND、释放设备。
+    if initialized
     {
-        Ok(v) => Box::new(v),
-        Err(e) =>
-        {
-            crate::log_error!("原生浮岛：图形设备初始化失败：{e}");
-            return;
-        }
-    };
-    let mut painter = match Painter::new()
+        unsafe { OleUninitialize() };
+    }
+    if let Err(error) = result
     {
-        Ok(v) => Box::new(v),
-        Err(e) =>
-        {
-            crate::log_error!("原生浮岛：绘制器初始化失败：{e}");
-            return;
-        }
-    };
-    let mut projection = match island_sources::project(&app)
+        crate::log_error!("原生浮岛：已停止呈现：{error}");
+        // 本次运行降级为无表面；阻塞等消息，不重画或重试，仍答复排队的同步请求。
+        answer_without_surface(receiver, &error);
+    }
+    crate::log_info!("原生浮岛：运行时退出");
+}
+
+fn answer_without_surface(receiver: mpsc::Receiver<Signal>, error: &str)
+{
+    for signal in receiver
     {
-        Ok(v) => v,
-        Err(e) =>
+        match signal
         {
-            crate::log_error!("原生浮岛：启动投影失败：{e}");
-            return;
+            Signal::Shutdown => break,
+            Signal::SetState(_, reply) => { let _ = reply.send(Err(error.to_string())); }
+            Signal::BeginDrag(reply) => { let _ = reply.send(Err(error.to_string())); }
+            Signal::CursorInside(reply) => { let _ = reply.send(Err(error.to_string())); }
+            _ => {}
         }
-    };
+    }
+}
+
+fn graphics() -> Result<(Box<Devices>, Box<Painter>), String>
+{
+    let devices = Devices::new().map_err(|e| format!("图形设备初始化失败：{e}"))?;
+    let painter = Painter::new().map_err(|e| format!("绘制器初始化失败：{e}"))?;
+    Ok((Box::new(devices), Box::new(painter)))
+}
+
+fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc::Sender<Signal>) -> Result<(), String>
+{
+    let (mut devices, mut painter) = graphics()?;
+    let mut projection = island_sources::project(&app)?;
+    let mut recovery = None;
+    let mut last_rebuild: Option<Instant> = None;
+    let mut retry_open_at = Instant::now(); // 显示器暂不可用等非设备错误不应永久停用。
     let mut policy = crate::backend::platform::windows::refresh_policy::foreground_snapshot();
     let mut screenshot = false;
     let mut screenshot_at = None;
@@ -466,20 +483,46 @@ fn run(app: AppHandle, receiver: mpsc::Receiver<Signal>, sender: mpsc::Sender<Si
     loop
     {
         let visibility = Visibility { enabled: projection.preferences.island_enabled && !invalid_state, hide_on_fullscreen: projection.preferences.island_hide_on_fullscreen, locked: policy.locked, fullscreen: policy.fullscreen, screenshot };
-        let action = lifecycle.reconcile(visibility, false, false);
-        if action == LifecycleAction::Open
+        if let Some(error) = recovery.take()
         {
-            surface = open_surface(&app, &sender, &projection, &local_messages, &plugin_notices, reopen_state, &mut painter, &mut devices, visibility.visible());
-            if surface.is_none()
+            if let Some(old) = surface.take()
             {
-                lifecycle.window_open = false;
-                lifecycle.window_visible = false;
+                reopen_state = old.window.state();
+                drop(old); // HWND 内持有指向设备/绘制器的指针，必须先销毁。
+            }
+            drop((painter, devices));
+            if last_rebuild.is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+            {
+                return Err(format!("设备重建后再次丢失：{error}"));
+            }
+            crate::log_warn!("原生浮岛：设备已失效，重建本线程设备链：{error}");
+            (devices, painter) = graphics()?;
+            last_rebuild = Some(Instant::now());
+            lifecycle = Lifecycle::default();
+        }
+        if Instant::now() >= retry_open_at && lifecycle.reconcile(visibility, false, false) == LifecycleAction::Open
+        {
+            match open_surface(&app, &sender, &projection, &local_messages, &plugin_notices, reopen_state, &mut painter, &mut devices, visibility.visible())
+            {
+                Ok(next) => surface = Some(next),
+                Err(error) if device_lost(&error) => { recovery = Some(error); continue; }
+                Err(error) if last_rebuild.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) => return Err(format!("图形设备重建后创建浮岛失败：{error}")),
+                Err(error) =>
+                {
+                    crate::log_warn!("原生浮岛：创建窗口失败，稍后重试：{error}");
+                    lifecycle = Lifecycle::default();
+                    retry_open_at = Instant::now() + Duration::from_secs(2);
+                }
             }
         }
         let mut topology_changed = false;
         if let Some(s) = surface.as_ref()
         {
-            let _ = s.window.pump_for(8);
+            if let Err(error) = s.window.pump_for(8)
+            {
+                if device_lost(&error) { recovery = Some(error); }
+                else { crate::log_warn!("原生浮岛：处理帧失败：{error}"); }
+            }
             for a in s.window.drain_actions()
             {
                 persist(&app, &mut local_messages, a);
@@ -492,6 +535,7 @@ fn run(app: AppHandle, receiver: mpsc::Receiver<Signal>, sender: mpsc::Sender<Si
                 s.window.set_motion_enabled(effective_motion(&projection.preferences, system_motion));
             }
         }
+        if recovery.is_some() { continue; } // 尚未出队任何同步请求。
         if topology_changed
         {
             reopen_state = surface.as_ref().map(|s| s.window.state()).unwrap_or(IslandState::Collapsed);
@@ -567,7 +611,11 @@ fn run(app: AppHandle, receiver: mpsc::Receiver<Signal>, sender: mpsc::Sender<Si
                             Ok(state) =>
                             {
                                 invalid_state = false;
-                                surface.as_ref().ok_or("原生浮岛尚未创建".to_string()).and_then(|surface| surface.window.switch(state, "兼容命令").map_err(|error| error.to_string()))
+                                surface.as_ref().ok_or("原生浮岛尚未创建".to_string()).and_then(|surface| surface.window.switch(state, "兼容命令").map_err(|error| {
+                                    let message = error.to_string();
+                                    if device_lost(&error) { recovery = Some(error); }
+                                    message
+                                }))
                             }
                             Err(error) =>
                             {
@@ -640,12 +688,7 @@ fn run(app: AppHandle, receiver: mpsc::Receiver<Signal>, sender: mpsc::Sender<Si
         {
             LifecycleAction::Open =>
             {
-                surface = open_surface(&app, &sender, &projection, &local_messages, &plugin_notices, reopen_state, &mut painter, &mut devices, visibility.visible());
-                if surface.is_none()
-                {
-                    lifecycle.window_open = false;
-                    lifecycle.window_visible = false;
-                }
+                lifecycle.window_open = false; // 统一由下一轮的 Open 分支创建和处理失败。
             }
             LifecycleAction::Refresh =>
             {
@@ -653,9 +696,10 @@ fn run(app: AppHandle, receiver: mpsc::Receiver<Signal>, sender: mpsc::Sender<Si
                 {
                     s.window.set_motion_enabled(effective_motion(&projection.preferences, system_motion));
                     let reading = s.window.state() != IslandState::Collapsed;
-                    if let Ok(config) = build_config(&projection, &local_messages, &plugin_notices, reading, &mut painter)
+                    if let Err(error) = build_config(&projection, &local_messages, &plugin_notices, reading, &mut painter).and_then(|config| s.window.replace(config, super::theme::resolve(&projection.preferences)))
                     {
-                        let _ = s.window.replace(config, super::theme::resolve(&projection.preferences));
+                        if device_lost(&error) { recovery = Some(error); }
+                        else { crate::log_warn!("原生浮岛：刷新失败：{error}"); }
                     }
                 }
             }
@@ -687,20 +731,30 @@ fn run(app: AppHandle, receiver: mpsc::Receiver<Signal>, sender: mpsc::Sender<Si
             {}
         }
     }
-    drop(surface); // OLE guard 字段先于 window 一并离开线程，随后回收 HWND/DComp。
-    if initialized
-    {
-        unsafe {
-            OleUninitialize();
-        }
-    }
-    crate::log_info!("原生浮岛：运行时退出");
+    Ok(()) // 先析构 surface，再析构 painter/devices，外层最后解除 OLE。
 }
 
 #[cfg(test)]
 mod tests
 {
     use super::*;
+    #[test]
+    fn lost_surface_answers_queued_commands_before_shutdown()
+    {
+        let (send, receive) = mpsc::channel();
+        let (state, state_reply) = mpsc::sync_channel(1);
+        let (drag, drag_reply) = mpsc::sync_channel(1);
+        let (cursor, cursor_reply) = mpsc::sync_channel(1);
+        for signal in [Signal::SetState(Ok("expanded".into()), state), Signal::BeginDrag(drag), Signal::CursorInside(cursor), Signal::Shutdown]
+        {
+            send.send(signal).unwrap();
+        }
+        answer_without_surface(receive, "设备不可用");
+        assert_eq!(state_reply.try_recv().unwrap().unwrap_err(), "设备不可用");
+        assert_eq!(drag_reply.try_recv().unwrap().unwrap_err(), "设备不可用");
+        assert_eq!(cursor_reply.try_recv().unwrap().unwrap_err(), "设备不可用");
+    }
+
     fn v() -> Visibility { Visibility { enabled: true, hide_on_fullscreen: true, locked: Some(false), fullscreen: Some(false), screenshot: false } }
     #[test]
     fn lifecycle_hot_update_does_not_recreate()

@@ -70,13 +70,14 @@ pub(super) struct MenuPopup
     /// 该窗口的 DPI：把鼠标客户区像素换回 DIP 时用（多屏不同缩放时不能用主屏的值）。
     pub(super) dpi: DpiScale,
     host: SurfaceHost,
+    frames: super::presentation::SurfaceFrames,
     geometry: HostGeometry,
 }
 
 impl MenuPopup
 {
     /// 在菜单矩形上创建置顶非激活弹层并画出第一帧。
-    pub(super) fn show(rect: Rect, dpi: DpiScale, offset_px: (i32, i32), devices: &Devices, painter: &mut Painter, list: &DrawList) -> Result<Self>
+    pub(super) fn show(rect: Rect, dpi: DpiScale, offset_px: (i32, i32), devices: &Devices, painter: &mut Painter, list: DrawList) -> Result<Self>
     {
         let instance: HINSTANCE = unsafe { GetModuleHandleW(None) }.map(|value| HINSTANCE(value.0))?;
         register_class(instance)?;
@@ -94,7 +95,7 @@ impl MenuPopup
                 return Err(error);
             }
         };
-        let mut popup = Self { hwnd, dpi, host, geometry };
+        let mut popup = Self { hwnd, dpi, host, geometry, frames: Default::default() };
         let painted = popup.submit(painter, devices, list);
         if let Err(error) = painted
         {
@@ -114,9 +115,10 @@ impl MenuPopup
     }
 
     /// 重画当前菜单内容（悬停、键盘高亮变化后调用）。
-    pub(super) fn submit(&mut self, painter: &mut Painter, devices: &Devices, list: &DrawList) -> Result<()>
+    pub(super) fn submit(&mut self, painter: &mut Painter, devices: &Devices, list: DrawList) -> Result<()>
     {
-        self.host.submit(self.geometry, painter, devices, list, None).map(|_| ()).map_err(|failure| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, format!("菜单弹层提交失败：{failure:?}")))
+        let (w, h) = self.geometry.dip_size();
+        self.frames.flush(self.geometry, list, Rect::new(0., 0., w, h), |list, region| self.host.submit(self.geometry, painter, devices, list, region)).map(|_| ()).map_err(|failure| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, format!("菜单弹层提交失败：{failure:?}")))
     }
 
     /// 客户区物理像素 → 菜单局部 DIP（窗口尺寸已经等于菜单尺寸，原点即菜单左上角）。
@@ -185,7 +187,7 @@ mod tests
         let colors = super::super::theme::MenuColors::builtin(true, super::super::input::focus_border_color("#2563EB"));
         let list = state.draw(&style, &colors);
         let rect = state.rect();
-        let popup = MenuPopup::show(rect, DpiScale::new(96), (0, 0), &devices, &mut painter, &list).expect("弹层应能显示");
+        let popup = MenuPopup::show(rect, DpiScale::new(96), (0, 0), &devices, &mut painter, list).expect("弹层应能显示");
         let ex_style = unsafe { GetWindowLongPtrW(popup.hwnd, GWL_EXSTYLE) } as u32;
         assert_eq!(ex_style & WS_EX_TOPMOST.0, WS_EX_TOPMOST.0, "菜单窗口必须置顶（前台窗口不得盖住它）");
         assert_eq!(ex_style & WS_EX_NOACTIVATE.0, WS_EX_NOACTIVATE.0, "不抢焦点");

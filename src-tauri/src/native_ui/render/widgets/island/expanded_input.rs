@@ -27,13 +27,16 @@ pub(super) struct Interaction
 impl Interaction
 {
     pub fn blocked(&self) -> bool { self.drag.is_some() || self.sort.is_some() || self.blank_press.is_some() || self.card_press.is_some() }
+    pub fn thumb(&self, theme: &crate::native_ui::render::theme::NativeTheme) -> Option<(Rect, Color)>
+    {
+        let bar = self.layout.as_ref()?.scrollbar?;
+        let color = theme.palette.resolve_name("--fence-text").unwrap_or(Color(0xffffffff)).with_alpha(if self.drag.is_some() { 0.75 } else { 0.5 });
+        Some((bar.thumb, color))
+    }
+
     pub fn paint(&self, list: &mut DrawList, theme: &crate::native_ui::render::theme::NativeTheme)
     {
-        if let Some(bar) = self.layout.as_ref().and_then(|l| l.scrollbar)
-        {
-            let color = theme.palette.resolve_name("--fence-text").unwrap_or(Color(0xffffffff)).with_alpha(if self.drag.is_some() { 0.75 } else { 0.5 });
-            list.push(DrawCommand::FillRoundRect { rect: bar.thumb, radius: 3., color });
-        }
+        if let Some((rect, color)) = self.thumb(theme) { list.push(DrawCommand::FillRoundRect { rect, radius: 3., color }); }
     }
 }
 impl IslandRuntime

@@ -14,6 +14,8 @@
 //! `--native-geometry-dump`（原生几何导出，见 [`geometry_dump`]）、
 //! `--native-spec-diff`（规格表与几何导出对账，见 [`spec_diff`]）。
 
+mod presentation;
+
 #[path = "scene/draw.rs"]
 pub mod draw;
 #[path = "scene/geometry.rs"]

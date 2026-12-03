@@ -42,6 +42,10 @@ use super::draw::{Color, DrawCommand, DrawList, Rect};
 use super::geometry::{DpiScale, HostGeometry, PixelRect, pixel_rect_to_dip};
 use super::painter::Painter;
 
+#[path = "stable_layers.rs"]
+mod stable_layers;
+pub(super) use stable_layers::StableLayer;
+
 /// 宿主窗口类名。
 const HOST_CLASS: PCWSTR = w!("DesktopToolsNativeSurfaceHost");
 
@@ -73,7 +77,11 @@ impl From<FrameFailure> for Error
         {
             FrameFailure::Content(error) => error,
             FrameFailure::Stop { primary, cleanup } if cleanup.is_empty() => primary,
-            FrameFailure::Stop { primary, cleanup } => Error::new(primary.code(), format!("{primary}；收尾：{}", cleanup.iter().map(Error::to_string).collect::<Vec<_>>().join("；"))),
+            FrameFailure::Stop { primary, cleanup } => {
+                // 即使首个错误来自内容，EndDraw 报设备丢失也不能继续使用该设备。
+                let code = std::iter::once(&primary).chain(&cleanup).find(|e| super::presentation::device_loss::device_lost(e)).unwrap_or(&primary).code();
+                Error::new(code, format!("{primary}；收尾：{}", cleanup.iter().map(Error::to_string).collect::<Vec<_>>().join("；")))
+            },
         }
     }
 }
@@ -142,6 +150,12 @@ pub struct PaintOutcome
     pub update: PixelRect,
     /// 是否整面更新。
     pub full: bool,
+    /// 实际提交给光栅器的像素数；只调合成属性时为零。
+    pub raster_pixels: u64,
+    /// 成功提交到 DComp 的批次（非上屏数）。
+    pub commits: u32,
+    /// 本次执行的表面光栅事务数。
+    pub rasters: u32,
 }
 
 /// 一块宿主表面的诊断读数（只描述事实，不含性能结论）。
@@ -261,7 +275,9 @@ pub struct SurfaceHost
 {
     hwnd: HWND,
     geometry: HostGeometry,
-    _target: IDCompositionTarget,
+    target: IDCompositionTarget,
+    /// 分层发布才持有；切回平面后不保留卡面显存。
+    layers: Option<stable_layers::LayerTree>,
     visual: IDCompositionVisual,
     /// 当前发布在视觉树上的表面（上一帧成功提交的结果）。
     current: Option<IDCompositionSurface>,
@@ -295,6 +311,15 @@ fn record_commit(elapsed: std::time::Duration)
     COMMIT_MAX_MS.fetch_max(ms, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// 同设备批次的提交读数只计 API 调用，不把它叫作上屏帧。
+fn measured_commit(devices: &Devices) -> Result<()>
+{
+    let start = Instant::now();
+    let result = stage("Commit", unsafe { devices.composition.Commit() });
+    record_commit(start.elapsed());
+    result
+}
+
 impl SurfaceHost
 {
     pub(super) fn attach(hwnd: HWND, geometry: HostGeometry, device: &IDCompositionDevice) -> Result<Self>
@@ -303,7 +328,7 @@ impl SurfaceHost
         let visual = stage("CreateVisual", unsafe { device.CreateVisual() })?;
         let target = stage("CreateTargetForHwnd", unsafe { device.CreateTargetForHwnd(hwnd, true) })?;
         stage("SetRoot", unsafe { target.SetRoot(&visual) })?;
-        Ok(Self { hwnd, geometry, _target: target, visual, current: None, back: None, surface_size: None })
+        Ok(Self { hwnd, geometry, target, visual, layers: None, current: None, back: None, surface_size: None })
     }
 
     /// 单帧提交 seam：画到备用表面 → 成功后 `SetContent` + `Commit` 并交换前后台 → 失败保留上一帧。
@@ -314,54 +339,52 @@ impl SurfaceHost
         validate_list(list).map_err(FrameFailure::Content)?;
         let size = (bounds.width() as u32, bounds.height() as u32);
         // 增量更新：只重画变化区，直接在当前（已发布）表面上就地更新，不交换表面。
-        if self.surface_size == Some(size)
+        if self.surface_size == Some(size) && self.geometry.dpi == geometry.dpi
             && let Some(front) = self.current.clone()
             && let Some(update) = dirty.and_then(|rect| patch_pixels(geometry, bounds, rect))
             && update != bounds
         {
             let outcome = paint_update(&front, bounds, update, geometry.dpi, painter, devices, list)?;
-            let commit_started = std::time::Instant::now();
-            let commit = stage("Commit", unsafe { devices.composition.Commit() });
-            record_commit(commit_started.elapsed());
-            commit?;
+            measured_commit(devices)?;
             self.geometry = geometry;
-            return Ok(outcome);
+            return Ok(PaintOutcome { commits: 1, ..outcome });
         }
         // 尺寸变化或首次提交才建表面：之后前后台各一张，反复复用。
-        if self.surface_size != Some(size)
+        let make_surface = || stage("CreateSurface", unsafe { devices.composition.CreateSurface(size.0, size.1, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED) });
+        let (back, spare) = if self.surface_size == Some(size)
         {
-            let surface = stage("CreateSurface", unsafe { devices.composition.CreateSurface(size.0, size.1, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED) })?;
-            self.back = Some(surface);
-            self.current = None;
-            self.surface_size = Some(size);
+            (self.back.clone().ok_or_else(|| FrameFailure::Content(Error::new(E_FAIL, "备用表面缺失")))?, self.current.clone())
         }
-        let back = self.back.clone().ok_or_else(|| FrameFailure::Content(Error::new(E_FAIL, "备用表面缺失")))?;
+        else
+        {
+            // 先备齐两张候选表面；创建或绘制失败不能抹掉上一次发布的内容。
+            (make_surface()?, Some(make_surface()?))
+        };
         let outcome = paint_update(&back, bounds, bounds, geometry.dpi, painter, devices, list)?;
         // 只发布完整绘制过的候选表面；提交失败回滚视觉内容，保留上一帧。
-        stage("SetContent", unsafe { self.visual.SetContent(&back) })?;
-        let commit_started = std::time::Instant::now();
-        let commit = stage("Commit", unsafe { devices.composition.Commit() });
-        record_commit(commit_started.elapsed());
-        if let Err(error) = commit
+        if self.layers.is_some()
         {
-            let restore = stage("恢复旧 SetContent", unsafe {
-                match self.current.as_ref()
-                {
-                    Some(previous) => self.visual.SetContent(previous),
-                    None => self.visual.SetContent(None),
-                }
-            });
-            return finished(Err(error.into()), restore);
+            let visual = stage("CreateVisual(flat)", unsafe { devices.composition.CreateVisual() })?;
+            stage("SetContent(flat)", unsafe { visual.SetContent(&back) })?;
+            self.publish_root(devices, visual)?;
+            self.layers = None;
         }
-        // 交换：刚提交的成为前台，旧前台转为下一帧的备用表面；首帧后补建第二张，此后不再新建。
-        self.back = self.current.replace(back);
-        if self.back.is_none()
+        else
         {
-            let spare = stage("CreateSurface", unsafe { devices.composition.CreateSurface(size.0, size.1, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED) })?;
-            self.back = Some(spare);
+            stage("SetContent", unsafe { self.visual.SetContent(&back) })?;
+            if let Err(error) = measured_commit(devices)
+            {
+                let restore = stage("恢复旧 SetContent", unsafe {
+                    match &self.current { Some(previous) => self.visual.SetContent(previous), None => self.visual.SetContent(None) }
+                });
+                return finished(Err(error.into()), restore);
+            }
         }
+        self.current = Some(back);
+        self.back = spare;
+        self.surface_size = Some(size);
         self.geometry = geometry;
-        Ok(outcome)
+        Ok(PaintOutcome { commits: 1, ..outcome })
     }
 }
 
@@ -415,7 +438,7 @@ fn paint_update(surface: &IDCompositionSurface, bounds: PixelRect, update: Pixel
     })();
     drop(dxgi);
     finished(body, stage("DComp EndDraw", unsafe { surface.EndDraw() }))?;
-    Ok(PaintOutcome { offset, update, full: update == bounds })
+    Ok(PaintOutcome { offset, update, full: update == bounds, raster_pixels: update.width() as u64 * update.height() as u64, rasters: 1, commits: 0 })
 }
 /// 从窗口矩形与 DPI 求宿主几何；任一查询失败都返回 Err（不拿零矩形兜底）。
 fn host_geometry(hwnd: HWND) -> Result<HostGeometry>
@@ -920,7 +943,7 @@ mod host_tests
                 attempts += 1;
                 dpi_candidate(candidate).map(|_| ())
             });
-            assert!(result.is_err());
+            assert!(super::super::presentation::device_loss::device_lost(&result.unwrap_err()));
             assert_eq!(attempts, 1);
         }
     }

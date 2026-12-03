@@ -94,7 +94,7 @@ pub(crate) fn paint(manager: &ToastManager) -> Result<(), String>
     let scale = dpi_x as f32 / 96.0; // DIP 转物理像素。
     let size = SIZE { cx: (300.0 * scale).ceil() as i32, cy: info.rcWork.bottom - info.rcWork.top }; // 未绘制区 Alpha 为零且鼠标穿透。
     let now = Instant::now(); // 帧时钟。
-    let (frames, appearance, hover_id, expanded, delay) = {
+    let (frames, same_frames, appearance, hover_id, expanded, delay) = {
         let mut runtime = manager.runtime.lock().map_err(|_| "Toast 状态不可用")?; // 不嵌套加锁。
         let appearance = runtime.appearance.clone(); // 绘图快照。
         let animated = appearance.animated; // 本帧是否插值。
@@ -133,7 +133,7 @@ pub(crate) fn paint(manager: &ToastManager) -> Result<(), String>
                 let width = 296.0 * visual.scale; // 居中缩小后层。
                 let top = size.cy as f32 / scale - 16.0 + visual.top; // 底部预留退出空间。
                 Frame {
-                    loading_phase: if animated
+                    loading_phase: if animated && item.request.loading == Some(true) && visual.alpha * visual.content > 0.0
                     {
                         now.saturating_duration_since(item.created_at).as_secs_f32() * std::f32::consts::TAU
                     }
@@ -150,8 +150,12 @@ pub(crate) fn paint(manager: &ToastManager) -> Result<(), String>
                 }
             })
             .collect::<Vec<_>>(); // 旧层先绘制。
-        runtime.frames = frames.clone();
-        (frames, appearance, runtime.hover_id, runtime.queue.hovered_since.is_some(), delay)
+        let same_frames = runtime.frames == frames;
+        if frames.is_empty()
+        {
+            runtime.frames.clear();
+        }
+        (frames, same_frames, appearance, runtime.hover_id, runtime.queue.hovered_since.is_some(), delay)
     };
     if frames.is_empty()
     {
@@ -165,9 +169,17 @@ pub(crate) fn paint(manager: &ToastManager) -> Result<(), String>
     unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), info.rcWork.right - size.cx - (14.0 * scale).round() as i32, info.rcWork.top, size.cx, size.cy, SWP_NOACTIVATE | SWP_NOOWNERZORDER) }.map_err(|error| error.to_string())?;
     SURFACE.with(|surface| -> Result<(), String> {
         let mut surface = surface.borrow_mut(); // 绘制时不持消息锁。
-        let surface = surface.as_mut().expect("非空队列表面已准备");
-        surface.draw(&frames, &appearance, hover_id, expanded).and_then(|()| surface.present(hwnd)).map_err(|error| error.to_string())
+        let result = surface.as_mut().expect("非空队列表面已准备").flush(&frames, same_frames, appearance, hover_id, expanded, |surface| surface.present(hwnd));
+        if result.is_err()
+        {
+            surface.take(); // 下次刷新重建绘图目标，不沿用失败的设备与提交记录。
+        }
+        result.map_err(|error| error.to_string())
     })?;
+    if !same_frames
+    {
+        manager.runtime.lock().map_err(|_| "Toast 状态不可用")?.frames = frames; // 只对已呈现的几何开放命中。
+    }
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         if let Some(delay) = delay
