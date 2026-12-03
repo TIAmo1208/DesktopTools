@@ -5,6 +5,8 @@ use crate::native_ui::render::music_tile::{MusicView, draw_music, music_layout};
 pub(crate) struct Music
 {
     pub view: MusicView,
+    pub(crate) lyric_width: f32,
+    pub(super) lyric_offset: f32,
     pub(super) session: String,
     pub(super) timeline_sample: Option<u64>,
     pub(super) range: Option<(u64, u64)>,
@@ -104,7 +106,12 @@ impl Music
         let y = r.y + self.height(false) - 54.;
         for (i, line) in slots(v).into_iter().enumerate()
         {
-            capsule::caption(list, Rect::new(r.x, y + i as f32 * 18., r.width, 18.), line, if i == 1 { 13. } else { 12. }, if i == 1 { text } else { text.with_alpha(0.62) }, TextAlign::Start);
+            let row = Rect::new(r.x, y + i as f32 * 18., r.width, 18.);
+            if i == 1 && self.lyric_width > row.width {
+                list.push(DrawCommand::PushClip { rect: row });
+                capsule::caption(list, Rect::new(row.x-self.lyric_offset,row.y,self.lyric_width,row.height),line,13.,text,TextAlign::Start);
+                list.push(DrawCommand::PopClip);
+            } else { capsule::caption(list, row, line, if i == 1 { 13. } else { 12. }, if i == 1 { text } else { text.with_alpha(0.62) }, TextAlign::Start); }
         }
     }
 }

@@ -3,6 +3,16 @@
 
 fn main()
 {
+    // 在任何启动分支前截获夹具意图，缺值、拼坏的参数也只能报错退出。
+    if std::env::args_os().skip(1).any(|arg| arg.to_string_lossy().starts_with("--ui-fixture"))
+    {
+        if let Err(error) = desktop_tools_lib::native_ui::render::run_ui_fixture(std::env::args_os().skip(1))
+        {
+            eprintln!("原生 UI 夹具失败：{error}");
+            std::process::exit(2);
+        }
+        return;
+    }
     // 几何导出：把原生绘制路径的每屏每元素几何导成 JSON（不开窗、不接管桌面、不读用户数据）。
     // 自己解析 `--out=` / `--screen=` / `--state=`，跑完即退出，不进入 Tauri 启动路径。
     if std::env::args_os().skip(1).any(|arg| arg == "--native-geometry-dump")

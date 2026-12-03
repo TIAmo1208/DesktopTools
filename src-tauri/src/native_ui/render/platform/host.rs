@@ -197,8 +197,6 @@ pub struct DemoReport
 /// 以及 DirectComposition 设备。绘制上下文与合成表面必须同源，否则表面画上去不显示。
 pub struct Devices
 {
-    #[allow(dead_code)] // 只用来创建并持有上下文，必须比 context 活得久。
-    d2d: ID2D1Device, // 由同一 DXGI 设备建出的 Direct2D 设备。
     pub context: ID2D1DeviceContext,      // 复用的绘制上下文。
     pub composition: IDCompositionDevice, // 合成设备。
 }
@@ -225,7 +223,8 @@ impl Devices
         let factory: ID2D1Factory1 = stage("D2D1CreateFactory(ID2D1Factory1)", unsafe { D2D1CreateFactory::<ID2D1Factory1>(D2D1_FACTORY_TYPE_MULTI_THREADED, None) })?;
         let d2d: ID2D1Device = stage("ID2D1Factory1::CreateDevice", unsafe { factory.CreateDevice(&dxgi) })?;
         let context: ID2D1DeviceContext = stage("ID2D1Device::CreateDeviceContext", unsafe { d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) })?;
-        Ok(Self { d2d, context, composition })
+        // `ID2D1DeviceContext` 内部已持有设备引用，局部变量 `d2d` 在这里安全释放。
+        Ok(Self { context, composition })
     }
 }
 
@@ -335,6 +334,24 @@ impl SurfaceHost
     /// 调用方只给绘制列表，不再接触原始合成表面；失败帧一律不提交（硬规则）。
     pub(super) fn submit(&mut self, geometry: HostGeometry, painter: &mut Painter, devices: &Devices, list: &DrawList, dirty: Option<super::draw::Rect>) -> FrameResult<PaintOutcome>
     {
+        self.submit_prepared(geometry, painter, devices, list, dirty, || Ok(()))
+    }
+
+    /// 同一窗口的多个独立脏区分别更新表面，只做一次 DComp Commit；设备/尺寸变化照常重建。
+    pub(super) fn submit_regions(&mut self, geometry: HostGeometry, painter:&mut Painter, devices:&Devices, list:&DrawList, regions: Option<&[Rect]>) -> FrameResult<PaintOutcome> {
+        let Some(regions)=regions else {return self.submit(geometry,painter,devices,list,None)};
+        if regions.len()==1 {return self.submit(geometry,painter,devices,list,Some(regions[0]));}
+        let bounds=surface_bounds(geometry).map_err(FrameFailure::Content)?;
+        if self.geometry!=geometry || self.current.is_none() {return self.submit(geometry,painter,devices,list,None);}
+        let front=self.current.as_ref().unwrap(); let mut out=PaintOutcome::default();
+        for &r in regions { if let Some(update)=patch_pixels(geometry,bounds,r) { let patch=paint_update(front,bounds,update,geometry.dpi,painter,devices,list)?; out.raster_pixels+=patch.raster_pixels; out.rasters+=patch.rasters; } }
+        if out.rasters>0 { measured_commit(devices)?; out.commits=1; }
+        Ok(out)
+    }
+
+    /// 重定位只发生在光栅完成、即将发布的一刻，避免旧窗口先显示并集坐标的透明区域。
+    pub(super) fn submit_prepared(&mut self, geometry: HostGeometry, painter: &mut Painter, devices: &Devices, list: &DrawList, dirty: Option<Rect>, before_publish: impl FnOnce() -> Result<()>) -> FrameResult<PaintOutcome>
+    {
         let bounds = surface_bounds(geometry).map_err(FrameFailure::Content)?;
         validate_list(list).map_err(FrameFailure::Content)?;
         let size = (bounds.width() as u32, bounds.height() as u32);
@@ -345,6 +362,7 @@ impl SurfaceHost
             && update != bounds
         {
             let outcome = paint_update(&front, bounds, update, geometry.dpi, painter, devices, list)?;
+            before_publish()?;
             measured_commit(devices)?;
             self.geometry = geometry;
             return Ok(PaintOutcome { commits: 1, ..outcome });
@@ -353,14 +371,15 @@ impl SurfaceHost
         let make_surface = || stage("CreateSurface", unsafe { devices.composition.CreateSurface(size.0, size.1, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED) });
         let (back, spare) = if self.surface_size == Some(size)
         {
-            (self.back.clone().ok_or_else(|| FrameFailure::Content(Error::new(E_FAIL, "备用表面缺失")))?, self.current.clone())
+            (match &self.back { Some(back) => back.clone(), None => make_surface()? }, self.current.clone())
         }
         else
         {
-            // 先备齐两张候选表面；创建或绘制失败不能抹掉上一次发布的内容。
-            (make_surface()?, Some(make_surface()?))
+            // 首次只分配一张。局部更新可一直原位提交，第二次全幅重画才需要备用表面。
+            (make_surface()?, None)
         };
         let outcome = paint_update(&back, bounds, bounds, geometry.dpi, painter, devices, list)?;
+        before_publish()?;
         // 只发布完整绘制过的候选表面；提交失败回滚视觉内容，保留上一帧。
         if self.layers.is_some()
         {
@@ -392,15 +411,18 @@ impl SurfaceHost
 fn patch_pixels(geometry: HostGeometry, bounds: PixelRect, dirty: super::draw::Rect) -> Option<PixelRect>
 {
     let dpi = geometry.dpi;
-    let to_px = |value: f32| dpi.dip_to_px(value);
-    let left = bounds.left + to_px(dirty.x.max(0.0));
-    let top = bounds.top + to_px(dirty.y.max(0.0));
-    let right = (bounds.left + to_px(dirty.right())).min(bounds.right);
-    let bottom = (bounds.top + to_px(dirty.bottom())).min(bounds.bottom);
+    let scale = dpi.scale();
+    let left = bounds.left + (dirty.x.max(0.)*scale).floor() as i32;
+    let top = bounds.top + (dirty.y.max(0.)*scale).floor() as i32;
+    let right = (bounds.left + (dirty.right()*scale).ceil() as i32).min(bounds.right);
+    let bottom = (bounds.top + (dirty.bottom()*scale).ceil() as i32).min(bounds.bottom);
     (right > left && bottom > top).then_some(PixelRect::new(left, top, right, bottom))
 }
 
 fn validate_list(list: &DrawList) -> Result<()> { list.validate().map_err(|e| Error::new(E_FAIL, format!("绘制列表栈未配对：{e:?}"))) }
+
+#[cfg(test)]
+thread_local! { static BENCH_FULL_REPLAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
 /// 只更新未发布表面；两个事务各自把所有可能失败的操作放进内层 Result，再无条件收尾。
 fn paint_update(surface: &IDCompositionSurface, bounds: PixelRect, update: PixelRect, dpi: DpiScale, painter: &mut Painter, devices: &Devices, list: &DrawList) -> FrameResult<PaintOutcome>
@@ -426,7 +448,13 @@ fn paint_update(surface: &IDCompositionSurface, bounds: PixelRect, update: Pixel
             ctx.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_ALIASED);
             ctx.Clear(Some(&D2D1_COLOR_F::default()));
         }
-        let body = stage("Painter::paint", painter.paint(ctx, &list.translated(dx, dy), dpi, None)).map_err(|e| if e.code() == E_INVALIDARG { FrameFailure::Content(e) } else { e.into() });
+        let patch;
+        let shifted;
+        let cull = update != bounds;
+        #[cfg(test)] let cull = cull && !BENCH_FULL_REPLAY.with(|flag| flag.get());
+        let list = if cull { patch = list.patch(pixel_rect_to_dip(&update, dpi)); &patch } else { list };
+        let list = if dx != 0. || dy != 0. { shifted = list.translated(dx, dy); &shifted } else { list };
+        let body = stage("Painter::paint", painter.paint(ctx, list, dpi, None)).map_err(|e| if e.code() == E_INVALIDARG { FrameFailure::Content(e) } else { e.into() });
         unsafe {
             ctx.PopAxisAlignedClip();
         }
@@ -947,6 +975,28 @@ mod host_tests
             assert_eq!(attempts, 1);
         }
     }
+    /// 隔离硬件绘制：桌面静态标签 + 变化的频谱带；同时核对惰性表面、局部像素和真实排版次数。
+    #[test]
+    fn music_patch_does_not_replay_static_desktop() -> Result<()> {
+        let _apt=ComApartment::enter()?; let devices=Devices::new()?; let mut painter=Painter::new()?;
+        let geometry=HostGeometry::for_work_area(PixelRect::from_xywh(-12000,-12000,1920,1080),DpiScale::new(96));
+        let hwnd=create_host_window(HINSTANCE(unsafe {GetModuleHandleW(None)}?.0),geometry,"MusicPatchTest")?;
+        let _owned=DemoWindows{hwnds:vec![hwnd]}; let mut host=SurfaceHost::attach(hwnd,geometry,&devices.composition)?;
+        let frame=|n:usize| {let mut l=DrawList::new(); for i in 0..200 { l.push(DrawCommand::Caption {rect:Rect::new((i%10) as f32*92.,(i/10) as f32*48.,90.,24.),text:format!("样本 {i}"),size:13.,weight:400,color:Color(0xffffffff),align:super::super::draw::TextAlign::Start}); } for i in 0..32 {let h=((i+n)%24+2) as f32;l.push(DrawCommand::FillRoundRect{rect:Rect::new(1200.+i as f32*4.,240.-h,3.,h),radius:1.,color:Color(0x4588ffff)});}l};
+        host.submit(geometry,&mut painter,&devices,&frame(0),None)?; assert!(host.current.is_some() && host.back.is_none());
+        let band=Rect::new(1198.,212.,132.,32.); let layouts=painter.layout_requests; let mut costs=Vec::new();
+        let mode=std::env::var("DESKTOP_TOOLS_PATCH_BENCH").unwrap_or_default(); let reference=mode=="full"; let benchmark=reference || mode=="patch";
+        BENCH_FULL_REPLAY.with(|flag|flag.set(reference));
+        for i in 1..=if benchmark { 300 } else { 8 } { let started=std::time::Instant::now(); let f=frame(i); let patch=host.submit(geometry,&mut painter,&devices,&f,Some(band))?; assert_eq!(patch.raster_pixels,132*32); costs.push(started.elapsed().as_micros()); if benchmark {std::thread::sleep(Duration::from_millis(16).saturating_sub(started.elapsed()));} }
+        unsafe { devices.composition.WaitForCommitCompletion()?; }
+        BENCH_FULL_REPLAY.with(|flag|flag.set(false));
+        let regions=[Rect::new(1200.,212.,64.,32.),Rect::new(1600.,712.,32.,16.)];
+        let multi=host.submit_regions(geometry,&mut painter,&devices,&frame(0),Some(&regions))?;
+        assert_eq!((multi.raster_pixels,multi.commits),(64*32+32*16,1),"两个相距较远的功能块不得重绘两者之间的区域");
+        let redraws=(painter.layout_requests-layouts) as usize/costs.len();
+        assert!(host.back.is_none()); assert_eq!(redraws, if reference {200} else {0}); costs.sort_unstable(); eprintln!("音乐合成场景: mode={mode}, frames={}, 静态文字=200, 每次补丁文字排版={redraws}, 像素=4224/2073600, 备用表面=0, 应用侧生成和提交 p50={}us p95={}us",costs.len(),costs[costs.len()/2],costs[costs.len()*95/100]); Ok(())
+    }
+
     /// 窗口过程失败后再来成功消息也不会吞掉原始 HWND 和 HRESULT。
     #[test]
     fn dpi_move_failure_reaches_message_pump()

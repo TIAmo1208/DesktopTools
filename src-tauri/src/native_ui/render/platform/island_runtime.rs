@@ -42,6 +42,10 @@ enum Signal
     Preferences(ApplicationPreferences),
     Policy(ForegroundSnapshot),
     Source(SourceEvent),
+    CardChanged(&'static str),
+    CardLoaded(&'static str, (String,String), Result<CardBody,String>),
+    SpectrumReady(Arc<Mutex<Option<Vec<u8>>>>),
+    MusicChanged(Arc<std::sync::atomic::AtomicBool>),
     Drop(usize),
     Screenshot(bool),
     SetState(Result<String, String>, mpsc::SyncSender<Result<(), String>>),
@@ -189,7 +193,7 @@ impl NativeIslandRuntime
     }
     pub fn apply_preferences(&self, p: ApplicationPreferences) { let _ = self.sender.send(Signal::Preferences(p)); }
     pub fn request_refresh(&self) { let _ = self.sender.send(Signal::Source(SourceEvent::Refresh)); }
-    pub fn set_screenshot_hidden(&self, hidden: bool) { let _ = self.sender.send(Signal::Screenshot(hidden)); }
+    pub fn set_screenshot_hidden(&self, hidden: bool) { if SCREENSHOT_HIDE_ENABLED { let _ = self.sender.send(Signal::Screenshot(hidden)); } }
     pub fn shutdown(&self)
     {
         let _ = self.sender.send(Signal::Shutdown);
@@ -200,6 +204,10 @@ impl NativeIslandRuntime
         }
     }
 }
+
+/// 调试构建保留浮岛以便截图；发布构建在截图快捷键触发时隐藏。
+const fn screenshot_hide_enabled(debug: bool, preference: bool) -> bool { !debug && preference }
+const SCREENSHOT_HIDE_ENABLED: bool = screenshot_hide_enabled(cfg!(debug_assertions), true);
 
 static ACTIVE: OnceLock<Mutex<Option<std::sync::Weak<NativeIslandRuntime>>>> = OnceLock::new();
 fn active() -> &'static Mutex<Option<std::sync::Weak<NativeIslandRuntime>>> { ACTIVE.get_or_init(Default::default) }
@@ -218,14 +226,26 @@ pub fn spawn_native_island(app: AppHandle) -> Arc<NativeIslandRuntime>
     let (sender, receiver) = mpsc::channel();
     let runtime = Arc::new(NativeIslandRuntime { sender: sender.clone(), join: Mutex::new(None) });
     *active().lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&runtime));
+    let spectrum = Arc::new(Mutex::new(None));
+    let music_dirty = Arc::new(std::sync::atomic::AtomicBool::new(false));
     for &event in island_sources::SOURCE_EVENTS
     {
         let sender = sender.clone();
         let name = event.to_string();
+        let spectrum = spectrum.clone();
+        let music_dirty=music_dirty.clone();
         let _ = app.listen(event, move |event| {
             if let Some(source) = island_sources::source_event(&name, event.payload())
             {
-                let _ = sender.send(Signal::Source(source));
+                match source {
+                    SourceEvent::Spectrum(bins) => { if spectrum.lock().unwrap_or_else(|e| e.into_inner()).replace(bins).is_none() { let _ = sender.send(Signal::SpectrumReady(spectrum.clone())); } }
+                    SourceEvent::Refresh if name == crate::backend::platform::windows::music::details::EVENT || name == crate::backend::platform::windows::music::MUSIC_SESSION_CHANGED_EVENT => {
+                        if !music_dirty.swap(true,std::sync::atomic::Ordering::AcqRel) { let _=sender.send(Signal::MusicChanged(music_dirty.clone())); }
+                    }
+                    SourceEvent::Refresh if name == "collect-items-changed" => { let _=sender.send(Signal::CardChanged("official.collect-box")); }
+                    SourceEvent::Refresh if matches!(name.as_str(),"weather-configuration-changed"|"weather-forecast-changed") => { let _=sender.send(Signal::CardChanged("official.weather")); }
+                    other => { let _ = sender.send(Signal::Source(other)); }
+                }
             }
         });
     }
@@ -259,12 +279,13 @@ fn edge(value: &str) -> IslandEdge
     }
 }
 
-fn build_config(projection: &IslandProjection, local_messages: &super::island_messages::IslandMessages, plugin_notices: &[super::island_messages::PluginNotice], reading: bool, painter: &mut Painter) -> windows::core::Result<IslandConfig>
+pub(super) fn build_config(projection: &IslandProjection, local_messages: &super::island_messages::IslandMessages, plugin_notices: &[super::island_messages::PluginNotice], reading: bool, painter: &mut Painter) -> windows::core::Result<IslandConfig>
 {
     let p = &projection.preferences;
     let music_visible = p.island_anchor_visible.get("music").copied().unwrap_or(true);
     let message_visible = p.island_anchor_visible.get("message").copied().unwrap_or(true);
     let lyric = projection.music.view.current_lyric.and_then(|i| projection.music.view.lyrics.get(i)).map(|line| line.0.clone());
+    let (plugin_ids, plugins) = island_sources::plugin_anchors(projection, local_messages).into_iter().filter(|plugin| crate::contracts::settings::island_plugin_anchor_visible(p, &plugin.component_id)).map(|plugin| (plugin.component_id, plugin.text)).unzip();
     let input = CapsuleInput {
         clock: format!("{:02}:{:02}", chrono::Local::now().hour(), chrono::Local::now().minute()),
         music: MusicInput { session: music_visible && projection.music.view.has_session, playing: projection.music.view.playback == "playing", lyric, title: (!projection.music.view.title.is_empty()).then(|| projection.music.view.title.clone()) },
@@ -276,18 +297,22 @@ fn build_config(projection: &IslandProjection, local_messages: &super::island_me
         {
             MessageInput::default()
         },
-        plugins: island_sources::plugin_anchors(projection, local_messages).into_iter().filter(|plugin| crate::contracts::settings::island_plugin_anchor_visible(p, &plugin.component_id)).map(|plugin| plugin.text).collect(),
+        plugins,
     };
     let mut combined = projection.messages.iter().map(|m| (m.received_at_ms, (m.source.clone(), m.content.clone(), String::new()), format!("native:{}", m.id), false)).chain(plugin_notices.iter().map(|m| (m.received_at_ms, (m.component_id.clone(), m.text.clone(), String::new()), m.key.clone(), m.uri.is_some()))).collect::<Vec<_>>();
     combined.sort_by_key(|item| std::cmp::Reverse(item.0));
     combined.truncate(5);
     let notices = combined.iter().map(|item| item.1.clone()).collect();
     let mut hover = Hover::new(input, notices, projection.music.view.artist.clone(), projection.music.view.source.clone());
+    hover.plugin_ids = plugin_ids;
     hover.media_controls = projection.music.view.enabled;
     hover.media_session = projection.music.session_id.clone();
     hover.notice_ids = combined.iter().map(|item| item.2.clone()).collect();
     hover.notice_links = combined.iter().map(|item| item.3).collect();
-    let capsule = hover.refresh(matches!(edge(&p.island_edge), IslandEdge::Left | IslandEdge::Right), |s, n| painter.measure_caption_width(s, n, 400))?;
+    let mut capsule = hover.refresh(matches!(edge(&p.island_edge), IslandEdge::Left | IslandEdge::Right), |s, n| painter.measure_caption_width(s, n, 400))?;
+    capsule.advancing = projection.music.view.playback == "playing";
+    capsule.sampled_at = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+    capsule.timeline = projection.music.position_ms.map(|pos| (pos, projection.music.lyric_span));
     let rows = MessageRow::recent(projection.messages.clone(), chrono::Local::now(), |s| painter.measure(s, 12., 400, 304.))?;
     let mut cards = Vec::new();
     for card in &projection.cards
@@ -300,7 +325,12 @@ fn build_config(projection: &IslandProjection, local_messages: &super::island_me
             CardBody::Messages => Body::Messages(rows.clone()),
             CardBody::Plugin(plugin) => Body::Plugin(if plugin.summary.is_empty() { plugin.name.clone() } else { plugin.summary.clone() }),
         };
-        cards.push(IslandCard::prepared(&card.id, &card.title, body, card.collapsed));
+        let mut prepared = IslandCard::prepared(&card.id, &card.title, body, card.collapsed);
+        if let CardBody::Plugin(plugin) = &card.body && plugin.component_id == "plugin.dsh-status" && plugin.ready
+        {
+            if let Some(super::island_messages::PluginSummaryState::Visible { status, uri, .. }) = local_messages.summary_for(&plugin.component_id).or(plugin.declared_summary.as_ref()) && status.as_deref() != Some("failed") { prepared.open_uri = uri.clone(); }
+        }
+        cards.push(prepared);
     }
     if cards.is_empty()
     {
@@ -356,7 +386,7 @@ fn start_collect_drag(app: &AppHandle, name: String)
     let _ = crate::backend::commands::desktop_item::execute_start_desktop_item_drag(app, &state, prepared.token, crate::contracts::WorkspacePoint { left: 0., top: 0. });
 }
 
-fn persist(app: &AppHandle, local_messages: &mut super::island_messages::IslandMessages, action: RuntimeAction)
+fn persist(app: &AppHandle, local_messages: &mut super::island_messages::IslandMessages, projection: &mut IslandProjection, session_folds: &mut std::collections::HashMap<String, bool>, action: RuntimeAction)
 {
     let settings = app.state::<crate::preferences::SettingsState>();
     let saved = match action
@@ -402,13 +432,20 @@ fn persist(app: &AppHandle, local_messages: &mut super::island_messages::IslandM
             {
                 return;
             };
-            if current.island_card_collapse_memory.get(&id) == Some(&false)
+            let saved = if current.island_card_collapse_memory.get(&id) == Some(&false)
             {
-                return;
+                session_folds.insert(id.clone(), collapsed);
+                current
             }
-            let mut flags = current.island_card_collapsed;
-            flags.insert(id, collapsed);
-            let _ = crate::backend::commands::island::save_island_card_collapsed(app.clone(), flags);
+            else
+            {
+                let mut flags = current.island_card_collapsed.clone();
+                flags.insert(id, collapsed);
+                crate::backend::commands::island::save_island_card_collapsed(app.clone(), flags).unwrap_or_else(|error| { crate::log_warn!("原生浮岛：保存卡片收起态失败：{error}"); current })
+            };
+            // 在处理下一个频谱或通知前采用实际保存结果，不等异步偏好回包。
+            let previous = std::mem::replace(&mut projection.preferences, saved);
+            refresh_card_folds(projection, &previous, session_folds);
             return;
         }
     };
@@ -457,10 +494,22 @@ fn graphics() -> Result<(Box<Devices>, Box<Painter>), String>
     Ok((Box::new(devices), Box::new(painter)))
 }
 
+/// 内容刷新与设置刷新都按同一规则合成会话选择；默认值或记忆开关变化即丢弃旧选择。
+fn refresh_card_folds(projection: &mut IslandProjection, previous: &ApplicationPreferences, session: &mut std::collections::HashMap<String, bool>)
+{
+    let p = &projection.preferences;
+    session.retain(|id, _| p.island_card_collapse_memory.get(id) == Some(&false) && previous.island_card_collapse_memory.get(id) == Some(&false) && island_sources::card_collapsed(previous, id) == island_sources::card_collapsed(p, id));
+    for card in &mut projection.cards { card.collapsed = session.get(&card.id).copied().unwrap_or_else(|| island_sources::card_collapsed(p, &card.id)); }
+}
+
 fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc::Sender<Signal>) -> Result<(), String>
 {
     let (mut devices, mut painter) = graphics()?;
     let mut projection = island_sources::project(&app)?;
+    let mut pending_cards = std::collections::BTreeSet::new();
+    let mut card_reading = false;
+    // 不记忆的卡只保留本次运行的选择，不能被频谱或通知刷新回默认态。
+    let mut session_folds = std::collections::HashMap::<String, bool>::new();
     let mut recovery = None;
     let mut last_rebuild: Option<Instant> = None;
     let mut retry_open_at = Instant::now(); // 显示器暂不可用等非设备错误不应永久停用。
@@ -482,7 +531,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
 
     loop
     {
-        let visibility = Visibility { enabled: projection.preferences.island_enabled && !invalid_state, hide_on_fullscreen: projection.preferences.island_hide_on_fullscreen, locked: policy.locked, fullscreen: policy.fullscreen, screenshot };
+        let visibility = Visibility { enabled: projection.preferences.island_enabled && !invalid_state, hide_on_fullscreen: projection.preferences.island_hide_on_fullscreen, locked: policy.locked, fullscreen: policy.fullscreen, screenshot: screenshot && screenshot_hide_enabled(cfg!(debug_assertions), projection.preferences.island_hide_on_screenshot) };
         if let Some(error) = recovery.take()
         {
             if let Some(old) = surface.take()
@@ -525,7 +574,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
             }
             for a in s.window.drain_actions()
             {
-                persist(&app, &mut local_messages, a);
+                persist(&app, &mut local_messages, &mut projection, &mut session_folds, a);
             }
             let changes = s.window.take_runtime_changes();
             topology_changed = changes.0;
@@ -552,7 +601,10 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
             plugin_notices = local_messages.view(now, reading);
             message_deadline = local_messages.next_deadline(now, reading);
         }
-        let signal = receiver.recv_timeout(Duration::from_millis(16));
+        let signal = match receiver.recv_timeout(Duration::from_millis(16)) {
+            Ok(Signal::SpectrumReady(slot)) => slot.lock().unwrap_or_else(|e|e.into_inner()).take().map(|bins| Signal::Source(SourceEvent::Spectrum(bins))).ok_or(mpsc::RecvTimeoutError::Timeout),
+            signal => signal,
+        };
         let mut refresh = deadline_due;
         let mut policy_event = false;
         match signal
@@ -564,7 +616,10 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
             }
             Ok(Signal::Preferences(p)) =>
             {
-                projection.preferences = p;
+                // 快速连续点击时，队首回包可能早于最后一次同步保存；不要倒退到旧偏好。
+                let p = app.state::<crate::preferences::SettingsState>().preferences().unwrap_or(p);
+                let previous = std::mem::replace(&mut projection.preferences, p);
+                refresh_card_folds(&mut projection, &previous, &mut session_folds);
                 refresh = true;
             }
             Ok(Signal::Policy(p)) =>
@@ -572,10 +627,36 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
                 policy = p;
                 policy_event = true;
             }
+            Ok(Signal::SpectrumReady(_)) => unreachable!("频谱槽已在出队时取走"),
+            Ok(Signal::MusicChanged(pending)) => {
+                pending.store(false,std::sync::atomic::Ordering::Release);
+                projection.music = island_sources::project_music();
+                refresh = true; // 音乐事件不重读天气、收集目录与缩略图。
+            }
+            Ok(Signal::CardChanged(id)) => { if projection.cards.iter().any(|c|c.id==id) { pending_cards.insert(id); } }
+            Ok(Signal::CardLoaded(id,binding,loaded)) => {
+                card_reading=false;
+                let p=&projection.preferences;
+                if id=="official.weather" && (binding.0!=p.island_weather_source || binding.1!=p.island_weather_city_id) {pending_cards.insert(id);}
+                if !pending_cards.contains(id) && let Some(card)=projection.cards.iter_mut().find(|c|c.id==id) {
+                    match loaded {Ok(mut data)=>{
+                        let body=match &mut data {
+                            CardBody::Weather(value)=>Some(Body::weather(value,chrono::Utc::now())),
+                            CardBody::Collect { items,collapsed_count }=>{*collapsed_count=(p.island_collect_collapsed_count as usize).clamp(1,10); Some(Body::Collect {items:items.clone(),limit:*collapsed_count})},
+                            _=>None,
+                        };card.body=data;
+                        if let (Some(surface),Some(body))=(&surface,body) && let Err(error)=surface.window.replace_card_body(id,body) { if device_lost(&error){recovery=Some(error);}else{crate::log_warn!("浮岛卡片更新失败：{error}");} }
+                    },Err(e)=>crate::log_warn!("浮岛 {id} 更新失败：{e}")}
+                }
+            }
             Ok(Signal::Source(SourceEvent::Spectrum(bins))) =>
             {
-                projection.music.view.bins = bins;
-                refresh = true;
+                if projection.music.view.bins != bins {
+                    if let Some(s) = surface.as_ref() && let Err(error) = s.window.update_spectrum(&bins) {
+                        if device_lost(&error) { recovery = Some(error); } else { crate::log_warn!("浮岛频谱更新失败：{error}"); }
+                    }
+                    projection.music.view.bins = bins;
+                }
             }
             Ok(Signal::Drop(kind)) =>
             {
@@ -654,7 +735,8 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
             {
                 Ok(next) =>
                 {
-                    projection = next;
+                    let previous = std::mem::replace(&mut projection, next).preferences;
+                    refresh_card_folds(&mut projection, &previous, &mut session_folds);
                     let ids = projection.cards.iter().filter_map(|c| if matches!(c.body, CardBody::Plugin(_)) { Some(c.id.as_str()) } else { None }).collect::<Vec<_>>();
                     local_messages.retain_summaries(ids);
                     refresh = true;
@@ -673,6 +755,15 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
             Err(mpsc::RecvTimeoutError::Timeout) =>
             {}
         }
+        if !card_reading && let Some(id)=pending_cards.pop_first() && projection.cards.iter().any(|c|c.id==id) {
+            card_reading=true; let app=app.clone();let p=projection.preferences.clone();let sender=sender.clone();
+            std::thread::spawn(move||{
+                let read=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| if id=="official.weather" {
+                    Ok(CardBody::Weather(island_sources::project_weather(&app,&p).unwrap_or_else(||serde_json::json!({}))))
+                } else {island_sources::project_collect(&app,p.island_collect_collapsed_count as usize).map(|(items,collapsed_count)| CardBody::Collect{items,collapsed_count})})).unwrap_or_else(|_|Err("卡片读取中断".into()));
+                let _=sender.send(Signal::CardLoaded(id,(p.island_weather_source,p.island_weather_city_id),read));
+            });
+        }
         if screenshot
         {
             let foreground = crate::backend::platform::windows::refresh_policy::screenshot_foreground();
@@ -683,7 +774,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
                 screenshot_at = None;
             }
         }
-        let visibility = Visibility { enabled: projection.preferences.island_enabled && !invalid_state, hide_on_fullscreen: projection.preferences.island_hide_on_fullscreen, locked: policy.locked, fullscreen: policy.fullscreen, screenshot };
+        let visibility = Visibility { enabled: projection.preferences.island_enabled && !invalid_state, hide_on_fullscreen: projection.preferences.island_hide_on_fullscreen, locked: policy.locked, fullscreen: policy.fullscreen, screenshot: screenshot && screenshot_hide_enabled(cfg!(debug_assertions), projection.preferences.island_hide_on_screenshot) };
         match lifecycle.reconcile(visibility, refresh, policy_event)
         {
             LifecycleAction::Open =>
@@ -738,6 +829,31 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
 mod tests
 {
     use super::*;
+    #[test]
+    fn screenshot_hiding_requires_release_and_opt_in() {
+        for debug in [true,false] { for pref in [true,false] { assert_eq!(screenshot_hide_enabled(debug,pref), !debug && pref); } }
+    }
+    #[test]
+    fn card_fold_survives_reprojection_without_writing_session_only_choices()
+    {
+        let id = "official.music-control";
+        let mut p = IslandProjection { preferences: Default::default(), cards: vec![island_sources::CardProjection { id: id.into(), title: "音乐".into(), collapsed: false, body: CardBody::Music }], music: Default::default(), messages: vec![] };
+        p.preferences.island_card_collapse_memory.insert(id.into(), false);
+        let previous = p.preferences.clone();
+        let mut session = std::collections::HashMap::from([(id.into(), true)]);
+        refresh_card_folds(&mut p, &previous, &mut session);
+        assert!(p.cards[0].collapsed && !p.preferences.island_card_collapsed.contains_key(id));
+        p.preferences.island_card_collapse_memory.insert(id.into(), true);
+        refresh_card_folds(&mut p, &previous, &mut session);
+        assert!(!p.cards[0].collapsed && session.is_empty());
+        // 默认开启记忆：模拟保存已完成但旧卡片投影先到，必须采用已保存偏好而非旧卡片。
+        p.preferences.island_card_collapse_memory.clear();
+        let stale = p.preferences.clone();
+        p.preferences.island_card_collapsed.insert(id.into(), true);
+        p.cards[0].collapsed = false;
+        refresh_card_folds(&mut p, &stale, &mut session);
+        assert!(p.cards[0].collapsed);
+    }
     #[test]
     fn lost_surface_answers_queued_commands_before_shutdown()
     {

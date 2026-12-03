@@ -9,8 +9,10 @@ mod tests;
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::native_ui::render) struct Weather
 {
-    font: f32, // 应用正文字号（DIP）。
-    fixed: Option<WeatherMode>, // 未固定时按内容尺寸选档。
+    pub(super) font: f32, // 应用正文字号（DIP）。
+    /// 预报来源：同一数字在两家供应商含义不同，图形种类必须按来源解释。
+    pub(super) source: Source,
+    pub(super) fixed: Option<WeatherMode>, // 未固定时按内容尺寸选档。
     title: Option<String>,
     detail: Option<String>,
     footer: Option<String>,
@@ -21,6 +23,8 @@ pub(in crate::native_ui::render) struct Weather
     today_range: Option<String>, // 「今天 10°–20°」；日预报缺失时不编造。
     hours: Vec<WeatherHour>,
     days: Vec<WeatherDay>,
+    /// 最近一次按内容区几何选出的档位：自动状态下菜单要反映看得见的档位。
+    pub(super) last_mode: std::cell::Cell<WeatherMode>,
     hourly_error: Option<String>, // `moduleErrors.hourly`：模块失败原因（页面在列表下方显示）。
     daily_error: Option<String>,  // `moduleErrors.daily`。
 }
@@ -49,7 +53,82 @@ pub(in crate::native_ui::render) struct WeatherDay
 fn condition_code(value: Option<&Value>) -> Option<String> { value.and_then(Value::as_str).map(str::trim).filter(|code| !code.is_empty() && code.chars().all(|character| character.is_ascii_digit())).map(str::to_string) }
 
 /// 天气图形：太阳（圆 + 四向射线）与 code ≥ 300 时的云。圆用整圆角矩形近似（半径为半边长）。
-fn weather_glyph(list: &mut DrawList, rect: Rect, code: Option<&str>, color: Color)
+/// 天气图形种类：按供应商官方代码分段区分，未知不伪装晴天。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WeatherGlyphKind
+{
+    /// 晴（含夜间晴）。
+    Clear,
+    /// 多云（日间多云、局部多云）。
+    Partly,
+    /// 阴、雾霾与沙尘：只画云，不画太阳。
+    Overcast,
+    /// 雨（含雷阵雨、雨夹雪按雨处理）。
+    Rain,
+    /// 雪（含阵雪、小到暴雪）。
+    Snow,
+    /// 没有可识别代码：画短横占位，不假装晴。
+    Unknown,
+}
+
+/// 档位的稳定标识（菜单与命中检查共用）。
+pub(super) fn mode_label(mode: WeatherMode) -> &'static str
+{
+    match mode
+    {
+        WeatherMode::Summary => "summary",
+        WeatherMode::Hourly => "hourly",
+        WeatherMode::Daily => "daily",
+        WeatherMode::Full => "full",
+    }
+}
+
+/// 按预报来源解释天气代码 → 图形种类。两家供应商的数字含义不同，必须在呈现投影这一步
+/// 按来源归一，而不是把同一组数字套同一套分段：
+/// - 和风：1xx 晴/多云/阴，3xx 雨，4xx 雪与雨夹雪，5xx 雾霾沙尘；
+/// - 彩云：无降水为云量档 `0..=4`，有降水为 `300 + 强度*10 + 类型`（0 雨、1 雨夹雪、2 雪）。
+/// 两家都没定义的数字一律 `Unknown`，不伪装晴天。
+pub(crate) fn weather_glyph_kind(source: Source, code: Option<&str>) -> WeatherGlyphKind
+{
+    let Some(code) = code.and_then(|code| code.trim().parse::<u32>().ok())
+    else
+    {
+        return WeatherGlyphKind::Unknown;
+    };
+    match source
+    {
+        Source::Qweather => match code
+        {
+            100 | 150 => WeatherGlyphKind::Clear,
+            101..=103 | 151..=153 => WeatherGlyphKind::Partly,
+            104 => WeatherGlyphKind::Overcast,
+            404..=406 | 456 => WeatherGlyphKind::Rain,
+            400..=403 | 407..=410 | 457 | 499 => WeatherGlyphKind::Snow,
+            300..=318 | 399 => WeatherGlyphKind::Rain,
+            500..=515 => WeatherGlyphKind::Overcast,
+            _ => WeatherGlyphKind::Unknown,
+        },
+        Source::Foreca => match code
+        {
+            // 云量档：0 晴、1–2 少云/半云、3–4 多云/阴。
+            0 => WeatherGlyphKind::Clear,
+            1..=2 => WeatherGlyphKind::Partly,
+            3..=4 => WeatherGlyphKind::Overcast,
+            // 降水档：末位是类型（0 雨、1 雨夹雪、2 雪），十位是强度。
+            300..=349 => match code % 10
+            {
+                0 | 1 => WeatherGlyphKind::Rain,
+                2 => WeatherGlyphKind::Snow,
+                _ => WeatherGlyphKind::Unknown,
+            },
+            _ => WeatherGlyphKind::Unknown,
+        },
+    }
+}
+
+/// 天气图形：太阳 / 太阳加云 / 云 / 云加雨 / 云加雪 / 未知短横，只产出绘制指令，
+/// 天气格与浮岛天气卡共用同一份几何（`weather_glyph_kind` 决定画哪一套）。
+pub(crate) fn weather_glyph(list: &mut DrawList, rect: Rect, source: Source, code: Option<&str>, color: Color)
 {
     let unit = rect.width.min(rect.height) / 24.;
     if unit <= 0.
@@ -58,20 +137,61 @@ fn weather_glyph(list: &mut DrawList, rect: Rect, code: Option<&str>, color: Col
     }
     let cx = rect.x + rect.width / 2.;
     let cy = rect.y + rect.height / 2.;
-    let circle = |radius: f32| Rect::new(cx - radius, cy - radius, radius * 2., radius * 2.);
-    let sun = 4. * unit;
-    list.push(DrawCommand::StrokeRoundRect { rect: circle(sun), radius: sun, width: (1.4 * unit).max(0.5), color });
-    for (dx, dy, w, h) in [(0., -10., 1.4, 4.), (0., 10., 1.4, 4.), (-10., 0., 4., 1.4), (10., 0., 4., 1.4)]
+    let circle = |cx: f32, cy: f32, radius: f32| Rect::new(cx - radius, cy - radius, radius * 2., radius * 2.);
+    // 太阳：描边圆 + 四向光芒。
+    let sun = |list: &mut DrawList, cx: f32, cy: f32, scale: f32|
     {
-        let bar = Rect::new(cx + dx * unit - w * unit / 2., cy + dy * unit - h * unit / 2., w * unit, h * unit);
-        list.push(DrawCommand::FillRoundRect { rect: bar, radius: (0.7 * unit).max(0.5), color });
-    }
-    if code.and_then(|code| code.parse::<i32>().ok()).is_some_and(|code| code >= 300)
+        let radius = 4. * unit * scale;
+        list.push(DrawCommand::StrokeRoundRect { rect: circle(cx, cy, radius), radius, width: (1.4 * unit * scale).max(0.5), color });
+        for (dx, dy, w, h) in [(0., -10., 1.4, 4.), (0., 10., 1.4, 4.), (-10., 0., 4., 1.4), (10., 0., 4., 1.4)]
+        {
+            let bar = Rect::new(cx + dx * unit * scale - w * unit * scale / 2., cy + dy * unit * scale - h * unit * scale / 2., w * unit * scale, h * unit * scale);
+            list.push(DrawCommand::FillRoundRect { rect: bar, radius: (0.7 * unit * scale).max(0.5), color });
+        }
+    };
+    // 云：底部横条 + 两个圆（与设计稿轮廓一致），可整体下移给雨雪留出落点。
+    let cloud = |list: &mut DrawList, cx: f32, cy: f32, scale: f32, offset: f32|
     {
-        // 云：底部横条 + 两个圆，近似设计稿的云轮廓。
-        list.push(DrawCommand::FillRoundRect { rect: Rect::new(cx - 5. * unit, cy + 4. * unit, 10. * unit, 3. * unit), radius: 1.5 * unit, color });
-        list.push(DrawCommand::FillRoundRect { rect: Rect::new(cx - 4. * unit, cy + 1. * unit, 4. * unit, 4. * unit), radius: 2. * unit, color });
-        list.push(DrawCommand::FillRoundRect { rect: Rect::new(cx - 0.5 * unit, cy - 1. * unit, 5. * unit, 5. * unit), radius: 2.5 * unit, color });
+        let y = cy + offset * unit;
+        list.push(DrawCommand::FillRoundRect { rect: Rect::new(cx - 5. * unit * scale, y + 4. * unit * scale, 10. * unit * scale, 3. * unit * scale), radius: 1.5 * unit * scale, color });
+        list.push(DrawCommand::FillRoundRect { rect: Rect::new(cx - 4. * unit * scale, y + 1. * unit * scale, 4. * unit * scale, 4. * unit * scale), radius: 2. * unit * scale, color });
+        list.push(DrawCommand::FillRoundRect { rect: Rect::new(cx - 0.5 * unit * scale, y - 1. * unit * scale, 5. * unit * scale, 5. * unit * scale), radius: 2.5 * unit * scale, color });
+    };
+    match weather_glyph_kind(source, code)
+    {
+        WeatherGlyphKind::Clear => sun(list, cx, cy, 1.),
+        WeatherGlyphKind::Partly =>
+        {
+            // 太阳缩到左上角，云压在右下：多云不等于晴。
+            sun(list, cx - 3. * unit, cy - 3. * unit, 0.72);
+            cloud(list, cx + 1. * unit, cy + 1. * unit, 0.82, 0.);
+        }
+        WeatherGlyphKind::Overcast => cloud(list, cx, cy - 1. * unit, 1., 0.),
+        WeatherGlyphKind::Rain =>
+        {
+            cloud(list, cx, cy - 4. * unit, 1., 0.);
+            for dx in [-4., 0., 4.]
+            {
+                let drop = Rect::new(cx + dx * unit - 0.7 * unit, cy + 4.5 * unit, 1.4 * unit, 3.6 * unit);
+                list.push(DrawCommand::FillRoundRect { rect: drop, radius: (0.7 * unit).max(0.5), color });
+            }
+        }
+        WeatherGlyphKind::Snow =>
+        {
+            cloud(list, cx, cy - 4. * unit, 1., 0.);
+            for dx in [-4., 0., 4.]
+            {
+                // 雪花用短横加竖条组成十字，避免与雨的斜点混同。
+                let center = (cx + dx * unit, cy + 6. * unit);
+                list.push(DrawCommand::FillRoundRect { rect: Rect::new(center.0 - 1.4 * unit, center.1 - 0.6 * unit, 2.8 * unit, 1.2 * unit), radius: 0.6 * unit, color });
+                list.push(DrawCommand::FillRoundRect { rect: Rect::new(center.0 - 0.6 * unit, center.1 - 1.4 * unit, 1.2 * unit, 2.8 * unit), radius: 0.6 * unit, color });
+            }
+        }
+        WeatherGlyphKind::Unknown =>
+        {
+            // 未知：一条短横占位，绝不画太阳。
+            list.push(DrawCommand::FillRoundRect { rect: Rect::new(cx - 5. * unit, cy - 0.8 * unit, 10. * unit, 1.6 * unit), radius: 0.8 * unit, color });
+        }
     }
 }
 
@@ -112,15 +232,15 @@ fn temperature_text(value: Option<f64>) -> String
     value.map_or_else(|| "--".to_string(), |v| format!("{}°", (v + 0.5).floor() as i32))
 }
 
-/// 本地时区的日期，用于判断日预报里的「今天」。
+/// 本地时区的日期，用于判断日预报里的「今天」；时间解析与来源校验、缓存窗口共用同一条入口。
 fn local_date(time: &str, tz: chrono_tz::Tz) -> Option<chrono::NaiveDate>
 {
-    chrono::DateTime::parse_from_rfc3339(time).ok().map(|value| value.with_timezone(&tz).date_naive())
+    crate::backend::features::weather::forecast_time(time).map(|value| value.with_timezone(&tz).date_naive())
 }
 
 impl Weather
 {
-    fn empty(condition: &str) -> Self { Self { font: 13., fixed: None, title: None, detail: None, footer: None, failure: None, temperature: temperature_text(None), condition: condition.into(), code: None, today_range: None, hours: Vec::new(), days: Vec::new(), hourly_error: None, daily_error: None } }
+    fn empty(condition: &str) -> Self { Self { font: 13., source: Source::Qweather, fixed: None, title: None, detail: None, footer: None, failure: None, temperature: temperature_text(None), condition: condition.into(), code: None, today_range: None, hours: Vec::new(), days: Vec::new(), last_mode: std::cell::Cell::new(WeatherMode::Summary), hourly_error: None, daily_error: None } }
     pub(super) fn read(state: &WeatherState, config: &Value, font: u8) -> Self
     {
         let fixed = (config["weatherModeFixed"].as_bool() == Some(true)).then(|| match config["weatherMode"].as_str() {
@@ -162,6 +282,7 @@ impl Weather
         };
         weather.title = Some(title);
         weather.detail = detail;
+        weather.source = source; // 图形种类按实际来源解释同一组数字（和风/彩云含义不同）。
         let attribution = match source { Source::Qweather => "和风", Source::Foreca => "Powered by Foreca" };
         weather.footer = Some(format!("{attribution} · {}", weather.footer.as_deref().unwrap_or("正在获取天气")));
         weather
@@ -204,7 +325,8 @@ impl Weather
         {
             for hour in hours.iter().take(24)
             {
-                let time = hour.get("forecastTime").and_then(Value::as_str).and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok()).map(|time| time.with_timezone(&tz).format("%H:%M").to_string()).unwrap_or_else(|| "--:--".to_string());
+                // 小时标签与来源校验、缓存窗口同一解析入口：省略秒的供应商时间也要显示真实时刻。
+                let time = hour.get("forecastTime").and_then(Value::as_str).and_then(crate::backend::features::weather::forecast_time).map(|time| time.with_timezone(&tz).format("%H:%M").to_string()).unwrap_or_else(|| "--:--".to_string());
                 let temperature = temperature_text(hour.pointer("/temperature/value").and_then(Value::as_f64));
                 weather.hours.push(WeatherHour { time, code: condition_code(hour.pointer("/condition/code")), temperature });
             }
@@ -236,6 +358,20 @@ impl Content
     pub(in crate::native_ui::render) fn weather_title(&self, instance: &str) -> Option<&str> { self.weather.get(instance)?.title.as_deref() }
     pub(in crate::native_ui::render) fn weather_detail_url(&self, instance: &str) -> Option<&str> { self.weather.get(instance)?.detail.as_deref() }
 
+    /// 天气格当前的显示模式：（是否固定档、模式标识）；没有该实例给 `None`。
+    /// 菜单据此画「固定显示模式」勾选与「切换显示模式」单选。
+    pub(in crate::native_ui::render) fn weather_display_mode(&self, instance: &str) -> Option<(bool, &'static str)>
+    {
+        let weather = self.weather.get(instance)?;
+        // 固定档读保存值；自动档读最近一次几何实际选中的档（不再是保存的 summary）。
+        let (fixed, mode) = match weather.fixed
+        {
+            Some(mode) => (true, mode),
+            None => (false, weather.last_mode.get()),
+        };
+        Some((fixed, mode_label(mode)))
+    }
+
     /// 小时模块的实际命中区与绘制共用同一个布局。
     pub(in crate::native_ui::render) fn weather_hourly_contains(&self, instance: &str, area: Rect, point: (f32, f32)) -> bool
     {
@@ -246,7 +382,10 @@ impl Content
     pub(in crate::native_ui::render) fn weather_hourly_button_at(&self, instance: &str, area: Rect, point: (f32, f32)) -> Option<isize>
     {
         let w = self.weather.get(instance)?;
-        let module = weather_layout::Layout::new(area, w).hourly?;
+        let layout = weather_layout::Layout::new(area, w);
+        // 摘要档的紧凑小时条没有翻页按钮，命中也不提供翻页。
+        if layout.compact { return None; }
+        let module = layout.hourly?;
         let (_, pages) = hourly_paging(module.width, w.hours.len());
         if pages <= 1
         {
@@ -276,6 +415,7 @@ impl Content
     /// 翻页：`step` 正负决定方向，越界钳位后返回新页。
     pub(in crate::native_ui::render) fn step_weather_page(&self, instance: &str, area: Rect, step: isize) -> usize
     {
+        self.bump_instance(instance); // 翻页后该块必须重建。
         let Some(module) = self.weather.get(instance).and_then(|w| weather_layout::Layout::new(area,w).hourly) else { return 0; };
         let width = module.width;
         let hours = self.weather.get(instance).map_or(0, |weather| weather.hours.len());
@@ -296,6 +436,38 @@ impl Content
             layout.paint(list,w,color,page,hover.as_deref(),press.as_deref());
         }
     }
+}
+
+#[cfg(feature = "ui-workbench")]
+impl Weather
+{
+    /// 只替换合成快照中的城市绑定，不改变天气是否就绪。
+    pub(super) fn override_fixture_city(&mut self, sample: &str) { if let Some(city) = self.title.as_mut() { *city = sample.into(); } }
+
+    /// 天气块的内容指纹：只有这些事实变化时才重建该块的绘制列表。
+    pub(super) fn fingerprint(&self) -> u64
+    {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.font.to_bits().hash(&mut hasher);
+        self.source.hash(&mut hasher);
+        self.fixed.map(mode_label).hash(&mut hasher);
+        mode_label(self.last_mode.get()).hash(&mut hasher);
+        self.code.hash(&mut hasher);
+        self.temperature.hash(&mut hasher);
+        self.condition.hash(&mut hasher);
+        self.today_range.hash(&mut hasher);
+        self.title.hash(&mut hasher);
+        self.detail.hash(&mut hasher);
+        self.footer.hash(&mut hasher);
+        self.failure.hash(&mut hasher);
+        self.hourly_error.hash(&mut hasher);
+        self.daily_error.hash(&mut hasher);
+        for hour in &self.hours { (hour.time.as_str(), hour.code.as_deref(), hour.temperature.as_str()).hash(&mut hasher); }
+        for day in &self.days { (day.weekday.as_str(), day.description.as_str(), day.code.as_deref(), day.range.as_str(), day.is_today).hash(&mut hasher); }
+        hasher.finish()
+    }
+
 }
 
 /// 天气夹具：`forecast = true` 时当前天气、12 小时与 7 天预报都有数据；

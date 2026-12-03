@@ -335,7 +335,7 @@
                 {
                     "键": "frame.header.collapse",
                     "名称": "折叠按钮",
-                    "选择器": ".desktop-tile-header__commands button"
+                    "选择器": ".desktop-tile-header__commands button:is([title='折叠格子'], [title='展开格子'])"
                 },
                 {
                     "键": "frame.viewport",
@@ -424,7 +424,7 @@
                 {
                     "键": "frame.header.collapse",
                     "名称": "折叠按钮",
-                    "选择器": ".desktop-tile-header__commands button"
+                    "选择器": ".desktop-tile-header__commands button:is([title='折叠围栏'], [title='展开围栏'])"
                 },
                 {
                     "键": "frame.viewport",

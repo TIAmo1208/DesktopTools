@@ -97,10 +97,10 @@ pub(crate) fn execute_apply_preferences(app: &AppHandle, state: &SettingsState, 
         None => crate::backend::platform::windows::enumerate_desktop_monitors().map_err(|error| error.to_string())?,
     };
     let workspace = app.state::<crate::backend::features::workspace::WorkspaceState>(); // 全部布局共同使用的权威状态。
-    let previous_lyrics = state.preferences().map(|value| value.music_lyrics_enabled).ok(); // 取词开关变化后需要重新请求第二事实。
+    let previous = state.preferences()?; // 取词开关变化后需要重新请求第二事实。
     crate::preferences::validate_preferences(&preferences)?; // 保存前先做完整校验，失败不进入布局事务。
     let saved = workspace.save_preferences(state, preferences, &monitors).inspect_err(|error| crate::log_error!("设置：{error}"))?; // 原子保存后的权威偏好。
-    if previous_lyrics != Some(saved.music_lyrics_enabled)
+    if previous.music_lyrics_enabled != saved.music_lyrics_enabled
     {
         crate::backend::platform::windows::music::request_convergence(); // 唤醒媒体监听线程，关闭时清空歌词、开启时重新取词。
     }
@@ -131,7 +131,7 @@ pub(crate) fn execute_apply_preferences(app: &AppHandle, state: &SettingsState, 
     {
         crate::log_warn!("设置：偏好事件发布失败，错误：{error}");
     }
-    if let Ok(snapshot) = workspace.snapshot()
+    if previous.desktop_grid != saved.desktop_grid && let Ok(snapshot) = workspace.snapshot()
         && let Err(error) = app.emit(crate::contracts::WORKSPACE_SNAPSHOT_CHANGED_EVENT, snapshot)
     {
         crate::log_warn!("设置：网格快照事件发布失败，错误：{error}");

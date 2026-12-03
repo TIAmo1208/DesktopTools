@@ -6,7 +6,7 @@ use super::geometry_dump::keys;
 mod motion;
 mod paint;
 pub use motion::MusicMotion;
-pub use paint::{collapse_icon, detail_icon, draw_music};
+pub use paint::{collapse_icon, collect_new_icon, detail_icon, draw_music, fence_layout_icon, fence_sort_icon};
 #[cfg(test)]
 mod tests;
 mod layout;

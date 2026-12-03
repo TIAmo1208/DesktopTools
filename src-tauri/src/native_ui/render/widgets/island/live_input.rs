@@ -47,7 +47,7 @@ impl Music
         {
             None
         };
-        Self { view: p.view.clone(), position_ms: p.position_ms, duration_ms: p.duration_ms, session: p.session_id.clone(), timeline_sample: p.timeline_sample, range }
+        Self { lyric_width: p.view.current_lyric.and_then(|i| p.view.lyrics.get(i)).map_or(0., |line| crate::native_ui::render::text_metrics::caption_width(&line.0,13.,400).ceil()), lyric_offset: 0., view: p.view.clone(), position_ms: p.position_ms, duration_ms: p.duration_ms, session: p.session_id.clone(), timeline_sample: p.timeline_sample, range }
     }
     pub(super) fn transport(&self, i: usize) -> Option<RuntimeAction>
     {

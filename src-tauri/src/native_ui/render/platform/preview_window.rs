@@ -186,7 +186,7 @@ fn shell_image(frame: PreviewFrame) -> crate::backend::platform::windows::shell_
 /// 画一帧预览：表面、边框与内容。
 fn draw_card(card: Card, palette: &crate::native_ui::render_tree::TokenPalette) -> DrawList
 {
-    let surface = palette.resolve_name("--fence-surface").unwrap_or(Color::rgba(0x20, 0x26, 0x28, 0xF2));
+    let surface = preview_surface(palette);
     let border = palette.resolve_name("--fence-border").unwrap_or(Color::rgba(0xD2, 0xE0, 0xE3, 0x3D));
     let text = palette.resolve_name("--fence-text").unwrap_or(Color::rgba(0xE8, 0xEF, 0xF0, 0xFF));
     let muted = palette.resolve_name("--fence-muted").unwrap_or(Color::rgba(0xA8, 0xB4, 0xB6, 0xFF));
@@ -220,8 +220,19 @@ fn draw_card(card: Card, palette: &crate::native_ui::render_tree::TokenPalette) 
     list
 }
 
+/// 预览浮层表面：在格子表面色上把不透明度抬到 94%，保证正文在壁纸与桌面项目上可读。
+///
+/// 旧基线只有 60% 半透明表面；这里只改预览浮层，不改主题里格子表面的既有取值，也不新增主题令牌。
+fn preview_surface(palette: &crate::native_ui::render_tree::TokenPalette) -> Color
+{
+    let surface = palette.resolve_name("--fence-surface").unwrap_or(Color::rgba(0x20, 0x26, 0x28, 0xF2));
+    surface.with_alpha(surface.to_unit()[3].max(0.94))
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
 {
+    if message == WM_NCHITTEST { return LRESULT(HTTRANSPARENT as isize); }
+    if message == WM_MOUSEACTIVATE { return LRESULT(MA_NOACTIVATE as isize); }
     if message == WM_DPICHANGED
     {
         return LRESULT(0); // 预览不跟随 DPI 变化重排，直接忽略。
@@ -242,7 +253,9 @@ impl PreviewWindow
     /// 建窗、附着合成表面并画一帧；窗口不接收焦点。
     pub(super) fn show(content: &PreviewContent, work: Rect, pointer: (f32, f32), dpi: DpiScale, offset_px: (i32, i32), palette: &crate::native_ui::render_tree::TokenPalette, devices: &Devices, painter: &mut Painter) -> Result<Self>
     {
-        let card = build_card(content, painter)?;
+        Self::show_card(build_card(content, painter)?, work, pointer, dpi, offset_px, palette, devices, painter)
+    }
+    fn show_card(card: Card, work: Rect, pointer: (f32, f32), dpi: DpiScale, offset_px: (i32,i32), palette: &crate::native_ui::render_tree::TokenPalette, devices: &Devices, painter: &mut Painter) -> Result<Self> {
         let rect = card_rect(work, pointer, card.width, card.height);
         let class = w!("DesktopToolsNativePreview");
         let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }?.0);
@@ -384,31 +397,63 @@ pub(super) const PREVIEW_IDLE: std::time::Duration = std::time::Duration::from_s
 /// 空闲销毁判定：距显示时刻达到上限即过期（纯函数，便于单测边界）。
 pub(super) fn preview_idle_expired(shown_at: Instant, now: Instant) -> bool { now.duration_since(shown_at) >= PREVIEW_IDLE }
 
-/// 悬停预览的运行期状态：独立设备链，避免与主窗口的绘制器互相借用。
+/// 预览窗口沿用桌面线程的设备和画笔，不为每次预览额外保留一套图形设备。
 pub(super) struct PreviewState
 {
-    devices: Devices,
-    painter: Painter,
     palette: crate::native_ui::render_tree::TokenPalette,
     window: Option<PreviewWindow>,
+    generation: u64,
+    decoding: Option<(u64, std::sync::mpsc::Receiver<std::result::Result<PreviewFrame, String>>)>,
+    next_image: Option<std::path::PathBuf>,
+    anchor: Option<(Rect,(f32,f32),DpiScale,(i32,i32))>,
     shown_at: Instant, // 最近一次显示时刻，用于空闲销毁。
 }
 impl PreviewState
 {
-    pub(super) fn new(preferences: &ApplicationPreferences) -> Result<Self>
+    pub(super) fn new(preferences: &ApplicationPreferences) -> Self
     {
-        Ok(Self { devices: Devices::new()?, painter: Painter::new()?, palette: super::theme::resolve(preferences).palette, window: None, shown_at: Instant::now() })
+        Self { palette: super::theme::resolve(preferences).palette, window: None, generation: 0, decoding: None, next_image: None, anchor: None, shown_at: Instant::now() }
     }
 
+    pub(super) fn set_theme(&mut self, preferences: &ApplicationPreferences) { self.palette = super::theme::resolve(preferences).palette; }
+
     /// 显示一张预览卡；已有预览先关，单实例。
-    pub(super) fn show(&mut self, content: &PreviewContent, work: Rect, pointer: (f32, f32), dpi: DpiScale, offset_px: (i32, i32)) -> Result<()>
+    pub(super) fn show(&mut self, content: &PreviewContent, work: Rect, pointer: (f32, f32), dpi: DpiScale, offset_px: (i32, i32), devices: &Devices, painter: &mut Painter) -> Result<()>
     {
         self.hide();
-        self.window = Some(PreviewWindow::show(content, work, pointer, dpi, offset_px, &self.palette, &self.devices, &mut self.painter)?);
+        if let PreviewContent::Image(path) = content {
+            self.next_image = Some(path.clone());
+            self.anchor = Some((work,pointer,dpi,offset_px));
+            self.finish_decode(devices,painter);
+            return Ok(());
+        }
+        self.window = Some(PreviewWindow::show(content, work, pointer, dpi, offset_px, &self.palette, devices, painter)?);
         self.shown_at = Instant::now();
         Ok(())
     }
 
+    /// 一次只解一张，排队只留最新目标；移出后旧结果不能再开窗。
+    pub(super) fn finish_decode(&mut self, devices: &Devices, painter: &mut Painter) {
+        if let Some((generation, rx)) = &self.decoding {
+            match rx.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Ok(Ok(frame)) if *generation == self.generation => if let Some((work, pointer, dpi, offset)) = self.anchor.take() {
+                    let card = Card { width: MAX_WIDTH, height: MAX_HEIGHT, markdown: None, image: Some(Arc::new(shell_image(frame))) };
+                    match PreviewWindow::show_card(card, work, pointer, dpi, offset, &self.palette, devices, painter) {
+                        Ok(window) => { self.window = Some(window); self.shown_at = Instant::now(); }, Err(e) => crate::log_warn!("图片预览：{e}")
+                    }
+                },
+                Ok(Err(e)) if *generation == self.generation => crate::log_warn!("图片预览：{e}"),
+                _ => (),
+            }
+            self.decoding = None;
+        }
+        if let Some(path) = self.next_image.take() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.decoding = Some((self.generation, rx));
+            std::thread::spawn(move || { let _ = tx.send(decode_first_frame(&path)); super::resident::wake_pump(); });
+        }
+    }
     /// 指针是否落在预览窗上（透明窗按屏幕矩形判断）。
     pub(super) fn is_over_cursor(&self) -> bool { self.window.as_ref().map(|window| window.is_over_cursor()).unwrap_or(false) }
 
@@ -417,6 +462,7 @@ impl PreviewState
     /// 关闭并销毁预览窗。
     pub(super) fn hide(&mut self)
     {
+        self.generation = self.generation.wrapping_add(1); self.next_image = None; self.anchor = None;
         if let Some(window) = self.window.take()
         {
             window.close();

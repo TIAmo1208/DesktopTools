@@ -319,7 +319,7 @@ pub(super) fn validate_weather(module: &str, value: &Value, city: &City, now: Da
 {
     let temperature = |v: &Value| v.get("value").and_then(Value::as_f64).is_some_and(f64::is_finite) && v.get("unit").and_then(Value::as_str) == Some("°C"); // 明确摄氏单位。
     let condition = |v: &Value| ["text", "code"].iter().all(|key| v.get(key).and_then(Value::as_str).is_some_and(|s| !s.is_empty())); // 内容所需字段。
-    let time = |v: &Value, key| v.get(key).and_then(Value::as_str).and_then(|s| DateTime::parse_from_rfc3339(s).ok().or_else(|| DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M%#z").ok())); // 官方示例允许省略秒。
+    let time = |v: &Value, key| v.get(key).and_then(Value::as_str).and_then(super::forecast_time); // 与缓存窗口、桌面呈现共用同一解析入口（官方示例允许省略秒）。
     match module
     {
         "current" if temperature(&value["temperature"]) && condition(&value["condition"]) => Ok(()),

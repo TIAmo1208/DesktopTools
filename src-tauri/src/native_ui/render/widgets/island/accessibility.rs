@@ -30,6 +30,7 @@ fn entries(rt: &IslandRuntime) -> Vec<(Focus, Rect)>
         {
             add(Some(Action::Fold), fold);
         }
+        if c.open_uri.is_some() { add(Some(Action::OpenPlugin), IslandCard::open_box(*r)); }
         let body = c.body_box(*r);
         match &c.body
         {
@@ -177,6 +178,7 @@ fn status(rt: &IslandRuntime) -> String
                 None => "排序手柄，上下键移动",
                 Some(Action::Fold) if c.folded => "展开卡片",
                 Some(Action::Fold) => "收起卡片",
+                Some(Action::OpenPlugin) => "打开 DSH",
                 Some(Action::Seek) => "播放进度",
                 Some(Action::Next) => "下一曲",
                 Some(Action::Previous) => "上一曲",

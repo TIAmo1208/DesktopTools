@@ -1,4 +1,23 @@
 use super::*;
+use crate::backend::features::collect::CollectKind;
+
+/// 收起态标题与摘要取创建时间最新的一条（与置顶无关）：最新条目没有正文时摘要为空，不拿列表行的
+/// 占位文案（「源路径无法访问」）冒充第二行；文本给正文首行，图片与文件给类型名。
+#[test]
+fn latest_peek_follows_newest_item_content()
+{
+    let item = |name: &str, created_unix_ms: i64, content: &str, kind: CollectKind, available: bool| crate::backend::features::collect::CollectItem { name: name.into(), kind, display_name: name.trim_end_matches(".md").into(), path: None, content: content.into(), created_unix_ms, pinned: false, available };
+    let items = vec![
+        item("旧条目.md", 10, "# 旧标题\n\n旧摘要首行", CollectKind::Text, true),
+        item("不可用条目.md", 20, "", CollectKind::Text, false),
+    ];
+    assert_eq!(latest_peek(&items), Some(("不可用条目".to_string(), String::new())), "最新一条没有正文就没有摘要");
+    assert_eq!(latest_peek(&[]), None, "没有条目给 None");
+    // 页面 collectExcerpt 把标题也算正文，摘要首行因此可能和标题相同；这里保持同一口径。
+    assert_eq!(latest_peek(&items[..1]), Some(("旧标题".to_string(), "旧标题".to_string())), "文本取 Markdown 标题与正文首行");
+    assert_eq!(latest_peek(&[item("桌面截图.png", 1, "", CollectKind::Image, true)]), Some(("桌面截图.png".to_string(), "图片".to_string())));
+    assert_eq!(latest_peek(&[item("资料映射.lnk", 1, "", CollectKind::File, true)]), Some(("资料映射.lnk".to_string(), "文件映射".to_string())));
+}
 
 /// 收集箱：标题与压缩后的摘要按顺序绘制，超出内容盒的行被高度截断；列表失败与空列表分开显示。
 #[test]
@@ -8,29 +27,30 @@ fn collect_box_draws_rows_and_separates_failure_from_empty()
         CollectRow { title: "第一条".into(), summary: compact_summary("第一行\n\n第二行"), source: CollectSource::Markdown("第一行正文".into()), image: None },
         CollectRow { title: "第二条".into(), summary: "只在够高时出现".into(), source: CollectSource::Markdown("第二段".into()), image: None },
     ];
-    let content = Content { clock: String::new().into(), weather: HashMap::new(), collect: rows, collect_names: Vec::new(), collect_note: None, collect_image_width: 78., ..Default::default() };
-    let r = Rect::new(0., 0., 320., 200.);
+    let content = Content { clock: String::new().into(), weather: HashMap::new(), collect: rows, collect_meta: Vec::new(), collect_note: None, collect_image_width: 78., ..Default::default() };
+    // 条目盒按旧 CSS：标题 20 + 摘要 13×1.5×行数 + 内距 12 + 边框 2，行距 6；两条都要完整放下。
+    let r = Rect::new(0., 0., 320., 240.);
     let mut list = DrawList::new();
     content.draw(&mut list, "official.collect-box", "id", r, 28., Color::TRANSPARENT);
     let texts: Vec<&str> = list.commands().iter().filter_map(|command| match command {
-        DrawCommand::Caption { text, .. } => Some(text.as_str()),
+        DrawCommand::Caption { text, .. } | DrawCommand::Text { text, .. } => Some(text.as_str()),
         _ => None,
     }).collect();
     assert_eq!(texts, vec!["第一条", "第一行\n第二行", "第二条", "只在够高时出现", "2 项"], "顺序与摘要压缩按行模型，底部是状态栏");
-    // 高度不足时只画放得下的行：标题 18 必须完整，摘要至少要有 1 行高度。
+    // 高度不足时只画放得下的行：标题最小高 20，摘要放不下就不画。
     let mut short = DrawList::new();
     content.draw(&mut short, "official.collect-box", "id", Rect::new(0., 0., 320., 28. + 12. + 14.), 28., Color::TRANSPARENT);
     let short_texts: Vec<&str> = short.commands().iter().filter_map(|command| match command {
-        DrawCommand::Caption { text, .. } => Some(text.as_str()),
+        DrawCommand::Caption { text, .. } | DrawCommand::Text { text, .. } => Some(text.as_str()),
         _ => None,
     }).collect();
     assert_eq!(short_texts, vec!["第一条"], "放不下的条目与摘要不画：{short_texts:?}");
     // 列表失败不伪装成空列表；空列表给「暂无收集项」。
-    let failed = Content { clock: String::new().into(), weather: HashMap::new(), collect: Vec::new(), collect_names: Vec::new(), collect_note: Some("收集项暂不可用".into()), collect_image_width: 78., ..Default::default() };
+    let failed = Content { clock: String::new().into(), weather: HashMap::new(), collect: Vec::new(), collect_meta: Vec::new(), collect_note: Some("收集项暂不可用".into()), collect_image_width: 78., ..Default::default() };
     let mut failure = DrawList::new();
     failed.draw(&mut failure, "official.collect-box", "id", r, 28., Color::TRANSPARENT);
     assert!(failure.commands().iter().any(|command| matches!(command, DrawCommand::Caption { text, .. } if text == "收集项暂不可用")));
-    let empty = Content { clock: String::new().into(), weather: HashMap::new(), collect: Vec::new(), collect_names: Vec::new(), collect_note: None, collect_image_width: 78., ..Default::default() };
+    let empty = Content { clock: String::new().into(), weather: HashMap::new(), collect: Vec::new(), collect_meta: Vec::new(), collect_note: None, collect_image_width: 78., ..Default::default() };
     let mut blank = DrawList::new();
     empty.draw(&mut blank, "official.collect-box", "id", r, 28., Color::TRANSPARENT);
     assert!(blank.commands().iter().any(|command| matches!(command, DrawCommand::Caption { text, .. } if text == "暂无收集项")));
@@ -42,7 +62,8 @@ fn collect_box_draws_rows_and_separates_failure_from_empty()
 fn collect_names_follow_row_order()
 {
     let row = |title: &str| CollectRow { title: title.into(), summary: String::new(), source: CollectSource::Markdown(String::new()), image: None };
-    let content = Content { clock: String::new().into(), weather: HashMap::new(), collect: vec![row("甲"), row("乙")], collect_names: vec!["a.md".into(), "b.md".into()], collect_note: None, collect_image_width: 78., ..Default::default() };
+    let meta = |name: &str| CollectMeta { name: name.to_string(), pinned: false, kind: CollectKind::Text };
+    let content = Content { clock: String::new().into(), weather: HashMap::new(), collect: vec![row("甲"), row("乙")], collect_meta: vec![meta("a.md"), meta("b.md")], collect_note: None, collect_image_width: 78., ..Default::default() };
     assert_eq!(content.collect_name(0), Some("a.md"));
     assert_eq!(content.collect_name(1), Some("b.md"));
     assert_eq!(content.collect_name(2), None);
@@ -52,7 +73,7 @@ fn collect_names_follow_row_order()
 fn collect_scrollbar_appears_only_when_content_overflows()
 {
     let rows = (0..10).map(|index| CollectRow { title: format!("第{index}条"), summary: String::new(), source: CollectSource::Markdown(String::new()), image: None }).collect::<Vec<_>>();
-    let content = Content { clock: String::new().into(), weather: HashMap::new(), collect: rows, collect_names: Vec::new(), collect_note: None, collect_image_width: 78., ..Default::default() };
+    let content = Content { clock: String::new().into(), weather: HashMap::new(), collect: rows, collect_meta: Vec::new(), collect_note: None, collect_image_width: 78., ..Default::default() };
     let outer = Rect::new(0., 0., 200., 220.); // 组件外框。
     let content_box = Rect::new(10., 34., 180., 180.); // 内容盒：10 内边距、28 标题、底部 6（外框 220 高）。
     let area = collect_bands(content_box).0; // 列表区：去掉投放带与状态栏各 24。
@@ -69,13 +90,13 @@ fn collect_scrollbar_appears_only_when_content_overflows()
     assert_eq!(top.len(), 1, "可滚动时有一条滑块");
     assert!((top[0].x - (area.right() - 4.)).abs() < 0.01 && (top[0].width - 4.).abs() < 0.01, "滑块贴列表区右侧 4 DIP：{:?}", top[0]);
     assert!((top[0].y - area.y).abs() < 0.01, "未滚动时滑块在顶部：{:?}", top[0]);
-    content.set_collect_scroll("c1", content.collect_scroll_max(area));
+    content.set_collect_scroll("c1", content.collect_scroll_max(area, "c1"));
     let bottom = bars(&content);
     assert!((bottom[0].bottom() - area.bottom()).abs() < 0.01, "滚到底时滑块贴列表区底部：{:?}", bottom[0]);
-    let single = Content { clock: String::new().into(), weather: HashMap::new(), collect: vec![CollectRow { title: "只有一条".into(), summary: String::new(), source: CollectSource::Markdown(String::new()), image: None }], collect_names: Vec::new(), collect_note: None, collect_image_width: 78., ..Default::default() };
+    let single = Content { clock: String::new().into(), weather: HashMap::new(), collect: vec![CollectRow { title: "只有一条".into(), summary: String::new(), source: CollectSource::Markdown(String::new()), image: None }], collect_meta: Vec::new(), collect_note: None, collect_image_width: 78., ..Default::default() };
     assert!(bars(&single).is_empty(), "内容不超出时不画滑块");
     // 拖动换算：顶部给 0、底部给满偏移、中间按比例。
-    let scroll_max = content.collect_scroll_max(area);
+    let scroll_max = content.collect_scroll_max(area, "c1");
     let (track, thumb) = content.collect_scrollbar(area, "c1").expect("可滚动时应有滑块");
     assert_eq!(track.height, area.height, "轨道占满列表区高");
     let top = collect_scroll_from_pointer(area, scroll_max, area.y + thumb.height / 2., thumb.height / 2.);
@@ -90,18 +111,83 @@ fn collect_scrollbar_appears_only_when_content_overflows()
 fn collect_scroll_moves_rows_and_clamps()
 {
     let rows = (0..6).map(|index| CollectRow { title: format!("第{index}条"), summary: String::new(), source: CollectSource::Markdown(String::new()), image: None }).collect::<Vec<_>>();
-    let content = Content { clock: String::new().into(), weather: HashMap::new(), collect: rows, collect_names: Vec::new(), collect_note: None, collect_image_width: 78., ..Default::default() };
+    let content = Content { clock: String::new().into(), weather: HashMap::new(), collect: rows, collect_meta: Vec::new(), collect_note: None, collect_image_width: 78., ..Default::default() };
     let area = Rect::new(0., 0., 300., 100.);
-    let total = content.collect_total_height(area);
-    assert_eq!(total, 6. * (18. + 6.), "每条标题 18 加间距 6");
-    assert_eq!(content.collect_scroll_max(area), total - 100., "滚动范围 = 内容高 - 内容盒高");
+    let total = content.collect_total_height("c1");
+    // 无摘要的条目：标题 20 + 内距 12 + 边框 2 = 34，行距 6。
+    assert_eq!(total, 6. * (34. + 6.), "每条 34 加间距 6");
+    assert_eq!(content.collect_scroll_max(area, "c1"), total - 100., "滚动范围 = 内容高 - 内容盒高");
     assert_eq!(content.collect_row_at(area, "c1", (10., 10.)), Some(0), "未滚动时第一条在顶部");
-    content.set_collect_scroll("c1", 26.);
-    assert_eq!(content.collect_row_at(area, "c1", (10., 10.)), Some(1), "滚 26 DIP 后第一条移出、第二条到顶");
+    content.set_collect_scroll("c1", 40.);
+    assert_eq!(content.collect_row_at(area, "c1", (10., 10.)), Some(1), "滚一行 40 DIP 后第一条移出、第二条到顶");
     content.set_collect_scroll("c1", 9999.);
     let last = content.collect_layout_for(area, "c1");
     assert!(last.iter().all(|(_, rect)| rect.bottom() <= area.bottom() + 0.01), "行不越出内容盒：{last:?}");
     assert_eq!(content.collect_scroll("c2"), 0., "不同实例互不影响");
+}
+
+/// 名称排序走系统默认语言的排序（旧界面 `localeCompare`）：中文按拼音，「阿」(a) 在「白」(bai) 之前；
+/// 码点顺序相反（白 U+767D < 阿 U+963F），因此这条用例能区分拼音排序与字节序/码点近似。
+/// 与旧界面同一前提：结果跟随系统默认语言（本机 zh-CN），换非中文系统两边都会变。
+#[test]
+fn collect_name_sort_uses_system_collation_not_code_points()
+{
+    assert_eq!(compare_collect_names("阿.md", "白.md"), std::cmp::Ordering::Less, "拼音：阿(a) < 白(bai)");
+    assert_eq!("白.md".cmp("阿.md"), std::cmp::Ordering::Less, "码点顺序相反，说明这条用例确实能区分两种规则");
+    // 置顶仍优先、并列保持来源顺序（稳定排序）。
+    let row = |title: &str| CollectRow { title: title.into(), summary: String::new(), source: CollectSource::Markdown(String::new()), image: None };
+    let meta = |name: &str, pinned: bool| CollectMeta { name: name.into(), pinned, kind: CollectKind::Text };
+    let mut content = Content {
+        clock: String::new().into(),
+        weather: HashMap::new(),
+        collect: vec![row("白"), row("阿"), row("并列甲"), row("并列乙")],
+        collect_meta: vec![meta("白.md", false), meta("阿.md", false), meta("same.md", false), meta("same.md", false)],
+        collect_note: None,
+        collect_image_width: 78.,
+        ..Default::default()
+    };
+    content.set_collect_view("c1", CollectView { sort: CollectSort::Name, ..CollectView::default() });
+    let area = Rect::new(0., 0., 300., 400.);
+    let order = |content: &Content| content.collect_layout_for(area, "c1").iter().map(|(index, _)| *index).collect::<Vec<_>>();
+    // 系统排序里拉丁字母在汉字之前（ICU 与 NLS 同口径），汉字之间按拼音：same < 阿 < 白；
+    // 两条同名 "same.md" 保持来源顺序（稳定排序）。
+    assert_eq!(order(&content), vec![2, 3, 1, 0], "同名保持来源顺序，阿 在 白 之前");
+    // 置顶仍优先：把「白」置顶后它排到最前，其余规则不变。
+    content.collect_meta[0].pinned = true;
+    assert_eq!(order(&content), vec![0, 2, 3, 1], "置顶优先，其余仍按系统排序");
+}
+
+/// 视图按实例：筛选只影响该实例；名称排序置顶优先；分离布局按 文本 → 图片 → 文件映射 分组
+/// （旧界面 `orderCollectViewItems` 同口径，排列/筛选来自组件 state，排序只在会话内）。
+#[test]
+fn collect_view_filters_and_orders_per_instance()
+{
+    let row = |title: &str| CollectRow { title: title.into(), summary: String::new(), source: CollectSource::Markdown(String::new()), image: None };
+    let meta = |name: &str, pinned: bool, kind: CollectKind| CollectMeta { name: name.into(), pinned, kind };
+    let mut content = Content {
+        clock: String::new().into(),
+        weather: HashMap::new(),
+        collect: vec![row("乙图"), row("甲文"), row("丙文")],
+        collect_meta: vec![meta("b.png", false, CollectKind::Image), meta("a.md", false, CollectKind::Text), meta("c.md", true, CollectKind::Text)],
+        collect_note: None,
+        collect_image_width: 78.,
+        ..Default::default()
+    };
+    let area = Rect::new(0., 0., 300., 400.);
+    let order = |content: &Content, instance: &str| content.collect_layout_for(area, instance).iter().map(|(index, _)| *index).collect::<Vec<_>>();
+    // 默认：混排、全部显示、沿用后端顺序（时间倒序）。
+    assert_eq!(order(&content, "c1"), vec![0, 1, 2]);
+    // 隐藏图片类型只作用于该实例。
+    content.set_collect_view("c1", CollectView { filters: [true, false, true], ..CollectView::default() });
+    assert_eq!(order(&content, "c1"), vec![1, 2], "图片被该实例筛掉");
+    assert_eq!(order(&content, "c2"), vec![0, 1, 2], "其他实例不受影响");
+    assert_eq!(content.collect_visible("c1"), 2);
+    // 名称排序：置顶优先，再按不区分大小写的文件名。
+    content.set_collect_view("c1", CollectView { sort: CollectSort::Name, ..CollectView::default() });
+    assert_eq!(order(&content, "c1"), vec![2, 1, 0], "置顶 c.md 在前，其后 a.md、b.png");
+    // 分离布局：按 文本 → 图片 → 文件映射 分组，组内沿用当前顺序。
+    content.set_collect_view("c1", CollectView { separated: true, ..CollectView::default() });
+    assert_eq!(order(&content, "c1"), vec![1, 2, 0], "文本组在前、图片组在后");
 }
 
 /// 行命中：指针落在某条收集项的可见范围内才给出下标；行几何与绘制同源。
@@ -112,9 +198,9 @@ fn collect_row_hit_matches_drawn_rows()
         CollectRow { title: "第一条".into(), summary: "摘要一".into(), source: CollectSource::Markdown("正文一".into()), image: None },
         CollectRow { title: "第二条".into(), summary: "摘要二".into(), source: CollectSource::Image(std::path::PathBuf::from("C:/tmp/pic.png")), image: None },
     ];
-    let content = Content { clock: String::new().into(), weather: HashMap::new(), collect: rows, collect_names: Vec::new(), collect_note: None, collect_image_width: 78., ..Default::default() };
+    let content = Content { clock: String::new().into(), weather: HashMap::new(), collect: rows, collect_meta: Vec::new(), collect_note: None, collect_image_width: 78., ..Default::default() };
     let area = Rect::new(10., 40., 300., 200.);
-    let layout = content.collect_layout(area);
+    let layout = content.collect_layout_for(area, "id");
     assert_eq!(layout.len(), 2);
     let first = layout[0].1;
     let second = layout[1].1;
@@ -146,7 +232,7 @@ fn image_collect_row_draws_thumbnail_in_slot()
     let outer = Rect::new(0., 0., 360., 280.);
     let area = Rect::new(10., 34., 340., 234.); // 内容盒（不含底部两条带）。
     let list_area = collect_bands(area).0;
-    assert_eq!(content.collect_total_height(list_area), 52. + 6., "图片行高 = 78 × 2/3 = 52，加间距 6");
+    assert_eq!(content.collect_total_height("c1"), 52. + 12. + 2. + 6., "图片行高 = 图像槽 52 + 内距 12 + 边框 2，加间距 6");
     let mut list = DrawList::new();
     content.draw(&mut list, "official.collect-box", "c1", outer, 28., Color::TRANSPARENT);
     let image = list.commands().iter().find_map(|command| match command {
@@ -154,7 +240,7 @@ fn image_collect_row_draws_thumbnail_in_slot()
         _ => None,
     }).expect("应画缩略图");
     assert!((image.width - 78.).abs() < 0.01 && (image.height - 32.5).abs() < 0.01, "96×40 等比 78×32.5：{image:?}");
-    assert!((image.y - (list_area.y + (52. - 32.5) / 2.)).abs() < 0.01, "缩略图在槽内竖向居中：{image:?}");
+    assert!((image.y - (list_area.y + 1. + (66. - 52.) / 2. + (52. - 32.5) / 2.)).abs() < 0.01, "缩略图在图像槽内竖向居中：{image:?}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -195,4 +281,96 @@ fn collect_summary_keeps_three_non_empty_lines()
 {
     assert_eq!(compact_summary("  # 标题\n\n\n正文一\n  正文二  \n正文三\n正文四"), "# 标题\n正文一\n正文二");
     assert_eq!(compact_summary(""), "");
+}
+
+/// 真实保存 → 重读内容 → 绘制：同一收集项的新正文替换旧行，不残留旧内容。
+///
+/// 走真实的磁盘事实：`collect::create`/`save` 写入临时配置目录，`Content::read` 重读，
+/// 再用同一条绘制入口产出文本指令（不是静态核对字段）。
+#[test]
+fn saved_collect_body_reaches_the_drawn_row()
+{
+    use crate::native_ui::render::content::Content;
+    let root = std::env::temp_dir().join(format!("desktop-collect-save-{}", crate::backend::infrastructure::tools::time::next_timeline_timestamp()));
+    std::fs::create_dir_all(&root).unwrap();
+    let first = crate::backend::features::collect::create(&root, "第一版正文").expect("创建临时收集项");
+    let scene: crate::contracts::WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [],
+        "components": [{ "instanceId": "c1", "componentId": "official.collect-box", "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 360, "height": 280 }, "stateVersion": 1, "state": {} }],
+    }))
+    .expect("收集箱场景");
+    let preferences = crate::contracts::settings::ApplicationPreferences::default();
+    let drawn = |content: &Content| {
+        let mut list = DrawList::new();
+        content.draw(&mut list, "official.collect-box", "c1", Rect::new(0., 0., 360., 280.), 28., Color::TRANSPARENT);
+        list.commands()
+            .iter()
+            .filter_map(|command| match command
+            {
+                DrawCommand::Text { text, .. } | DrawCommand::Caption { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = Content::read(&root, &scene, &preferences);
+    let before_texts = drawn(&before);
+    assert!(before_texts.iter().any(|text| text.contains("第一版正文")), "首次读取应画旧正文：{before_texts:?}");
+    // 编辑窗保存（真实写盘）。
+    crate::backend::features::collect::save(&root, &first.name, "第二版正文，保存后应刷新").expect("保存收集项");
+    let after = Content::read(&root, &scene, &preferences);
+    let after_texts = drawn(&after);
+    assert!(after_texts.iter().any(|text| text.contains("第二版正文")), "保存后重读应画新正文：{after_texts:?}");
+    assert!(!after_texts.iter().any(|text| text.contains("第一版正文")), "旧正文不应留在同一行：{after_texts:?}");
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// 事件只重读目标类别：天气刷新不动收集列表，收集刷新只换收集行。
+#[test]
+fn scoped_reload_preserves_other_content()
+{
+    use crate::native_ui::render::content::{Content, RELOAD_COLLECT, RELOAD_WEATHER};
+    let root = std::env::temp_dir().join(format!("desktop-scoped-reload-{}", crate::backend::infrastructure::tools::time::next_timeline_timestamp()));
+    std::fs::create_dir_all(&root).unwrap();
+    let item = crate::backend::features::collect::create(&root, "第一版正文").expect("创建临时收集项");
+    let scene: crate::contracts::WorkspaceSnapshot = serde_json::from_value(serde_json::json!({ "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [], "components": [] })).expect("空场景");
+    let preferences = crate::contracts::settings::ApplicationPreferences::default();
+    let mut content = Content::read(&root, &scene, &preferences);
+    assert!(content.collect_name(0).is_some(), "初始内容有收集项");
+    // 只重读天气：收集列表原样保留。
+    let mut weather_only = Content::read_kinds(&root, &scene, &preferences, RELOAD_WEATHER);
+    content.merge_kinds(&mut weather_only, RELOAD_WEATHER);
+    assert!(content.collect_name(0).is_some(), "天气刷新不动收集列表");
+    // 删除后再只重读收集：收集列表跟着变空，其它块不受影响。
+    std::fs::remove_file(crate::backend::features::collect::directory(&root).join(&item.name)).ok();
+    let mut collect_only = Content::read_kinds(&root, &scene, &preferences, RELOAD_COLLECT);
+    content.merge_kinds(&mut collect_only, RELOAD_COLLECT);
+    assert!(content.collect_name(0).is_none(), "收集事件只换收集行");
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// 真实悬停与滚动后收集块指纹必须变化：逐块缓存不能复用旧列表。
+#[test]
+fn collect_key_tracks_hover_and_scroll()
+{
+    use crate::native_ui::render::content::{Content, RELOAD_COLLECT};
+    let root = std::env::temp_dir().join(format!("desktop-collect-key-{}", crate::backend::infrastructure::tools::time::next_timeline_timestamp()));
+    std::fs::create_dir_all(&root).unwrap();
+    crate::backend::features::collect::create(&root, "第一版正文").expect("创建临时收集项");
+    let scene: crate::contracts::WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [],
+        "components": [{ "instanceId": "c1", "componentId": "official.collect-box", "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 360, "height": 280 }, "stateVersion": 1, "state": {} }],
+    })).expect("收集箱场景");
+    let preferences = crate::contracts::settings::ApplicationPreferences::default();
+    let mut content = Content::read(&root, &scene, &preferences);
+    let idle = content.collect_key("c1");
+    content.set_hover("c1", Some("sort"));
+    let hovered = content.collect_key("c1");
+    assert_ne!(idle, hovered, "悬停变化必须换块指纹");
+    content.set_collect_scroll("c1", 40.);
+    assert_ne!(hovered, content.collect_key("c1"), "滚动后必须换块指纹");
+    let before_merge = content.collect_key("c1");
+    let mut partial = Content::read_kinds(&root, &scene, &preferences, RELOAD_COLLECT);
+    content.merge_kinds(&mut partial, RELOAD_COLLECT);
+    assert_ne!(before_merge, content.collect_key("c1"), "收集事件重读后必须换块指纹");
+    std::fs::remove_dir_all(root).ok();
 }

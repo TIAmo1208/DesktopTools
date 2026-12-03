@@ -121,6 +121,8 @@ pub struct ApplicationPreferences
     pub island_enabled: bool,                  // 岛总开关，关闭时隐藏并保留窗口，退出时释放。
     pub island_edge: String,                   // 岛贴边方向，空字符串按顶部处理，偏移为 0 时居中。
     pub island_offset: f64,                    // 沿贴边方向的偏移，单位 DIP。
+    #[serde(default = "default_true")]
+    pub island_hide_on_screenshot: bool,       // 发布版截图时隐藏岛。
     pub island_hide_on_fullscreen: bool,       // 前台全屏时隐藏岛。
     #[serde(default, deserialize_with = "deserialize_island_anchor_visible")]
     pub island_anchor_visible: std::collections::BTreeMap<String, bool>, // 逐功能「上浮岛显示」开关：键只允许 music、message、plugin，缺字段按空映射，前端逐项默认显示。
@@ -208,6 +210,7 @@ impl Default for ApplicationPreferences
             island_enabled: false,
             island_edge: String::new(),
             island_offset: 0.0,
+            island_hide_on_screenshot: true,
             island_hide_on_fullscreen: true,
             island_anchor_visible: std::collections::BTreeMap::new(),
             island_plugin_anchor_visible: std::collections::BTreeMap::new(),

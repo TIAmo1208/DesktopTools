@@ -15,7 +15,7 @@ status: accepted
 - `Curve` 实现 keyframe 的 `EasingFunction`：关键字曲线、`cubic-bezier(x1,y1,x2,y2)`、`steps(n)` 都由规格表的 `TimingFunction` 换算，未知曲线按线性兜底；
 - `Motion<T>` 包一层 `AnimationSequence<T>`，对外给：`tween(from, to, duration, curve)`、`keyframes(&[(进度, 值, 曲线)], 时长)`、`delayed(ms)`、`retarget(elapsed, to, duration, curve)`、`value_at(elapsed)`、`done_at(elapsed)`、`from_segment(规格表动效段, ...)`；
 - 值类型泛化：`f32`、`[f32; 4]`（矩形，供布局切换）等满足 `CanTween + Clone + Default` 的类型都能直接用；
-- 先换库、后接线：现在只接单测，还没有绘制消费者。
+- 音乐与天气格子已有的 `frame.header.commands` 命令组按 200 ms `EaseOut` 淡入淡出。常驻循环按实例维护悬停目标、传入单调时间并触发所属屏重绘；反向时从当前采样值 `retarget`，结束后不再为该动效请求重绘。固定按钮直接取不透明终态。
 
 ## 为什么现在换
 
@@ -29,6 +29,6 @@ status: accepted
 
 ## 待验证
 
-- 尚未接线：标题工具列与折叠按钮还没有绘制路径，接上时把「悬停开始时间」与「重绘触发」放同一处。
-- 插件自定义动画的通道（插件给关键帧与曲线）还没定形状；`Curve` 目前只认 `TimingFunction` 能表达的值。
+- 围栏标题工具列已走同一条 `HeaderCommands` 悬停轨道（展开透明、悬停 200 ms 淡入，固定按钮直接取终态）；排序/平铺按钮的点击命令尚未接线。
+- 插件自定义动画目前只有「格子根节点整格透明度」一个通道：插件在帧数据里给关键帧、总时长与逐段曲线，宿主翻译成 `Motion::keyframes` 并按常驻循环的单调时间采样；采样不重跑插件代码、不重新布局，走完保持末帧。`cubic-bezier(...)` 与 `steps(n)` 支持；其它曲线按线性降级并记一次带插件与实例身份的日志。
 - 真机 125% 光栅下的观感仍需人眼确认。

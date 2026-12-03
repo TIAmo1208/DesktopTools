@@ -7,7 +7,7 @@ test("应用内重命名清除所有格子的旧身份，监听先行、迟到�
     const { readFile } = await import("node:fs/promises"); // 读取真实命令事件和列表刷新入口。
     const { runInNewContext } = await import("node:vm"); // 沿用现有无浏览器回归执行方式。
     const { stripTypeScriptTypes } = await import("node:module"); // 执行生产 TypeScript 函数。
-    const commands = await readFile(new URL("../../src-tauri/src/commands/collect.rs", import.meta.url), "utf8"); // 共享后端入口。
+    const commands = await readFile(new URL("../../src-tauri/src/backend/commands/collect.rs", import.meta.url), "utf8"); // 共享后端入口。
     const rename = commands.slice(commands.indexOf("pub(crate) fn execute_rename_collect_item"), commands.indexOf("pub fn set_collect_item_pinned")); // 改名成功通知。
     const event = rename.match(/app\.emit\("collect-items-changed", serde_json::json!\((\{[^}]*\})\)\)/); // 提取真实载荷，普通刷新没有旧身份。
     assert.ok(event || rename.includes("changed(&app)"), "重命名必须发送列表变化事件");
@@ -193,8 +193,8 @@ test("编辑窗清理只在成功保存关闭或明确放弃后执行", async ()
 
 test("收集项打开共用失败刷新入口", async () => {
     const { readFile } = await import("node:fs/promises");
-    const native = await readFile(new URL("../../src-tauri/src/commands/router.rs", import.meta.url), "utf8");
-    const commands = await readFile(new URL("../../src-tauri/src/commands/collect.rs", import.meta.url), "utf8");
+    const native = await readFile(new URL("../../src-tauri/src/backend/commands/router.rs", import.meta.url), "utf8");
+    const commands = await readFile(new URL("../../src-tauri/src/backend/commands/collect.rs", import.meta.url), "utf8");
     assert.match(native, /"open_collect_item"\s*=>\s*Some\(\(\|\| -> Result<Value, Value> \{[\s\S]*?collect::execute_open_collect_item\(app, name\)/);
     assert.match(commands, /spawn_blocking\(move \|\| execute_open_collect_item\(&app, name\)\)/);
     assert.match(commands, /if let Err\(error\) = &result\s*\{\s*changed\(app\)/);
@@ -202,7 +202,7 @@ test("收集项打开共用失败刷新入口", async () => {
 
 test("收集箱图片与拖动命令同时接入 Tauri 和独立宿主", async () => {
     const { readFile } = await import("node:fs/promises"); // 核对两个真实 transport 的注册，避免替代桥隐藏路由遗漏。
-    const native = await readFile(new URL("../../src-tauri/src/commands/router.rs", import.meta.url), "utf8");
+    const native = await readFile(new URL("../../src-tauri/src/backend/commands/router.rs", import.meta.url), "utf8");
     const tauri = await readFile(new URL("../../src-tauri/src/lib.rs", import.meta.url), "utf8");
     for (const command of ["read_collect_image", "prepare_collect_drag"]) {
         assert.match(native, new RegExp(`"${command}"\\s*=>`), `独立宿主缺少 ${command}`);

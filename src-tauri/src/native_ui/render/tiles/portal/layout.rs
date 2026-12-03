@@ -11,7 +11,7 @@ pub struct CrumbNode
     pub index: Option<usize>,
     /// 文本绘制盒。
     pub text: Rect,
-    /// 祖先节点的按钮盒（当前节点没有按钮）。
+    /// 祖先节点的按钮盒（当前节点没有按钮；折叠省略号也是按钮，按同一套导航按钮几何）。
     pub button: Option<Rect>,
 }
 
@@ -43,6 +43,10 @@ pub struct PortalLayout
     pub root: Rect,
     /// 面包屑节点（绘制顺序）。
     pub crumbs: Vec<CrumbNode>,
+    /// 折叠省略号的按钮盒；没有折叠时为 `None`（根目录与不超过三段的路径）。
+    pub folded: Option<Rect>,
+    /// 被省略号折叠掉的完整面包屑下标（由浅到深），与 [`Self::folded_targets`] 同序。
+    pub hidden: Vec<usize>,
     /// 独立滚动区域。
     pub scroll_area: Rect,
     /// 列表盒；加载中与错误态没有列表（`None`），空目录是 0 高。
@@ -73,7 +77,7 @@ impl Default for PortalLayout
     fn default() -> Self
     {
         let zero = Rect::new(0.0, 0.0, 0.0, 0.0);
-        Self { content: zero, nav: zero, back: zero, root: zero, crumbs: Vec::new(), scroll_area: zero, items: None, rows: Vec::new(), state: None, retry: None, scrollbar: None, scroll: 0.0, scroll_max: 0.0, row_height: 0.0, line_height: 0.0, font_size: 0.0 }
+        Self { content: zero, nav: zero, back: zero, root: zero, crumbs: Vec::new(), folded: None, hidden: Vec::new(), scroll_area: zero, items: None, rows: Vec::new(), state: None, retry: None, scrollbar: None, scroll: 0.0, scroll_max: 0.0, row_height: 0.0, line_height: 0.0, font_size: 0.0 }
     }
 }
 
@@ -87,6 +91,8 @@ pub enum PortalHit
     Root,
     /// 面包屑某一段（完整面包屑下标）。
     Crumb(usize),
+    /// 折叠省略号：列出被折叠的祖先层级。
+    Folded,
     /// 列表行。
     Row(usize),
     /// 错误态「重试」。
@@ -127,7 +133,7 @@ pub fn layout_with(view: &PortalView, content: Rect, scroll: f32, font_size: f32
     let root = Rect::new(back.right() + NAV_GAP, button_y, NAV_BUTTON_WIDTH, NAV_BUTTON_HEIGHT);
     layout.back = back;
     layout.root = root;
-    // 面包屑：超过三段折叠为「首 / … / 末两段」（旧实现按段数折叠，不按宽度）。
+    // 面包屑：超过三段折叠为「首 / … / 末两段」（旧实现按段数折叠，不按宽度）；省略号也是导航按钮。
     let display: Vec<(usize, &Breadcrumb)> = if view.breadcrumb.len() > 3
     {
         let last = view.breadcrumb.len();
@@ -154,11 +160,18 @@ pub fn layout_with(view: &PortalView, content: Rect, scroll: f32, font_size: f32
         {
             break;
         }
-        let node_width = if ellipsis || current { text_width } else { text_width + CRUMB_BUTTON_PADDING * 2.0 }.min(available);
+        let node_width = if current { text_width } else { text_width + CRUMB_BUTTON_PADDING * 2.0 }.min(available);
         let text_top = nav.y + (nav_height - CRUMB_LINE_HEIGHT) / 2.0;
-        let button = (!ellipsis && !current).then(|| Rect::new(x, nav.y + (nav_height - CRUMB_LINE_HEIGHT - 3.0) / 2.0, node_width, CRUMB_LINE_HEIGHT + 3.0));
+        // 祖先段与折叠省略号都是导航按钮：旧页面 `li button` 统一 20 高、左右内距 2、无边框。
+        let button = (!current).then(|| Rect::new(x, nav.y + (nav_height - CRUMB_LINE_HEIGHT - 3.0) / 2.0, node_width, CRUMB_LINE_HEIGHT + 3.0));
         let text_x = if button.is_some() { x + CRUMB_BUTTON_PADDING } else { x };
         let text = Rect::new(text_x, text_top, (node_width - (text_x - x)).max(0.0).min(text_width + 0.1), CRUMB_LINE_HEIGHT);
+        if ellipsis
+        {
+            // 省略号真的画出来了才给菜单目标：根目录与不超过三段的路径没有折叠，不产生「隐藏层级」动作。
+            layout.folded = button;
+            layout.hidden = (1..view.breadcrumb.len().saturating_sub(2)).collect();
+        }
         nodes.push(CrumbNode { label, index: (!ellipsis).then_some(*index), text, button });
         x += node_width;
         if position + 1 < display.len()
@@ -179,7 +192,29 @@ pub fn layout_with(view: &PortalView, content: Rect, scroll: f32, font_size: f32
     let list_y = scroll_area.y + CONTENT_PADDING;
     let list_width = (scroll_area.width - CONTENT_PADDING * 2.0).max(0.0);
     let list_height = (scroll_area.height - CONTENT_PADDING * 2.0).max(0.0);
-    let total_height = view.items.len() as f32 * layout.row_height;
+    // 平铺：旧页面 `.folder-portal--tile` 的 auto-fill `minmax(68px,1fr)`、gap `8px 6px`，
+    // 每格 48px 图标 + 名称、最小高 90、内距 4；列表仍按行高逐行。
+    let tile = view.view == PortalViewMode::Tile;
+    const TILE_MIN_WIDTH: f32 = 68.0;
+    const TILE_HEIGHT: f32 = 90.0;
+    const TILE_ICON: f32 = 48.0;
+    const TILE_GAP_X: f32 = 6.0;
+    const TILE_GAP_Y: f32 = 8.0;
+    let columns = if tile { (((list_width + TILE_GAP_X) / (TILE_MIN_WIDTH + TILE_GAP_X)).floor() as usize).max(1) } else { 1 };
+    let cell_width = if tile { ((list_width - TILE_GAP_X * columns.saturating_sub(1) as f32) / columns as f32).max(0.0) } else { list_width };
+    let total_height = if tile
+    {
+        let rows = view.items.len().div_ceil(columns);
+        if rows == 0 { 0.0 } else { rows as f32 * TILE_HEIGHT + (rows - 1) as f32 * TILE_GAP_Y }
+    }
+    else
+    {
+        view.items.len() as f32 * layout.row_height
+    };
+    if tile
+    {
+        layout.row_height = TILE_HEIGHT;
+    }
     let scroll_max = (total_height - list_height).max(0.0);
     layout.scroll_max = scroll_max;
     layout.scroll = scroll.clamp(0.0, scroll_max);
@@ -192,19 +227,36 @@ pub fn layout_with(view: &PortalView, content: Rect, scroll: f32, font_size: f32
             layout.items = Some(Rect::new(list_x, list_y, list_width, total_height));
             for (index, item) in view.items.iter().enumerate()
             {
-                let y = list_y + index as f32 * layout.row_height - layout.scroll;
-                if y + layout.row_height <= scroll_area.y || y >= scroll_area.bottom()
+                let (row, icon, name) = if tile
                 {
-                    continue;
+                    let (col, line) = (index % columns, index / columns);
+                    let y = list_y + line as f32 * (TILE_HEIGHT + TILE_GAP_Y) - layout.scroll;
+                    if y + TILE_HEIGHT <= scroll_area.y || y >= scroll_area.bottom()
+                    {
+                        continue;
+                    }
+                    let row = Rect::new(list_x + col as f32 * (cell_width + TILE_GAP_X), y, cell_width, TILE_HEIGHT);
+                    let icon = Rect::new(row.x + (cell_width - TILE_ICON) / 2.0, row.y + 4.0, TILE_ICON, TILE_ICON);
+                    let name = Rect::new(row.x + 4.0, icon.bottom() + 4.0, (cell_width - 8.0).max(0.0), layout.line_height * 2.0);
+                    (row, icon, name)
                 }
-                let row = Rect::new(list_x, y, list_width, layout.row_height);
-                // 图标槽：行内边距 + 边框内，按名称行高居中；文件夹图形高 12，另加 3 的上外边距。
-                let icon_height = if item.is_dir { ITEM_FOLDER_HEIGHT } else { ITEM_ICON };
-                let offset = (layout.line_height - icon_height - if item.is_dir { ITEM_FOLDER_TOP } else { 0.0 }) / 2.0 + if item.is_dir { ITEM_FOLDER_TOP } else { 0.0 };
-                let icon = Rect::new(row.x + 1.0 + ITEM_PADDING_X, row.y + 1.0 + ITEM_PADDING_Y + offset, ITEM_ICON, icon_height);
-                let name_x = row.x + 1.0 + ITEM_PADDING_X + ITEM_ICON + ITEM_GAP;
-                let name_width = (row.right() - 1.0 - ITEM_PADDING_X - name_x).max(0.0);
-                let name = Rect::new(name_x, row.y + 1.0 + ITEM_PADDING_Y, name_width.min(measure(&item.name, font_size, 400)), layout.line_height);
+                else
+                {
+                    let y = list_y + index as f32 * layout.row_height - layout.scroll;
+                    if y + layout.row_height <= scroll_area.y || y >= scroll_area.bottom()
+                    {
+                        continue;
+                    }
+                    let row = Rect::new(list_x, y, list_width, layout.row_height);
+                    // 图标槽：行内边距 + 边框内，按名称行高居中；文件夹图形高 12，另加 3 的上外边距。
+                    let icon_height = if item.is_dir { ITEM_FOLDER_HEIGHT } else { ITEM_ICON };
+                    let offset = (layout.line_height - icon_height - if item.is_dir { ITEM_FOLDER_TOP } else { 0.0 }) / 2.0 + if item.is_dir { ITEM_FOLDER_TOP } else { 0.0 };
+                    let icon = Rect::new(row.x + 1.0 + ITEM_PADDING_X, row.y + 1.0 + ITEM_PADDING_Y + offset, ITEM_ICON, icon_height);
+                    let name_x = row.x + 1.0 + ITEM_PADDING_X + ITEM_ICON + ITEM_GAP;
+                    let name_width = (row.right() - 1.0 - ITEM_PADDING_X - name_x).max(0.0);
+                    let name = Rect::new(name_x, row.y + 1.0 + ITEM_PADDING_Y, name_width.min(measure(&item.name, font_size, 400)), layout.line_height);
+                    (row, icon, name)
+                };
                 layout.rows.push(RowLayout { index, rect: row, icon, name });
             }
         }
@@ -256,6 +308,12 @@ pub fn hit(layout: &PortalLayout, view: &PortalView, point: (f32, f32)) -> Optio
     {
         return Some(PortalHit::Root);
     }
+    // 折叠省略号：与祖先段共用导航按钮几何，命中先于各段判断。
+    if let Some(folded) = layout.folded
+        && folded.contains(x, y)
+    {
+        return Some(PortalHit::Folded);
+    }
     for node in &layout.crumbs
     {
         if let (Some(index), Some(button)) = (node.index, node.button)
@@ -275,4 +333,22 @@ pub fn hit(layout: &PortalLayout, view: &PortalView, point: (f32, f32)) -> Optio
         return None;
     }
     layout.rows.iter().find(|row| row.rect.contains(x, y)).map(|row| PortalHit::Row(row.index))
+}
+
+impl PortalLayout
+{
+    /// 折叠省略号要列出的祖先层级：显示名 + 绝对路径，由浅到深。
+    ///
+    /// 只有真的画出了省略号按钮（[`Self::folded`]）才给目标；根目录、不超过三段的路径、
+    /// 或窄到省略号被挤掉时返回 `None`，短路径因此不会凭空多出「隐藏层级」动作。
+    /// 菜单项顺序与旧界面 `crumb.slice(1, -2)` 一致，选择项用该门户实例自己的导航动作切换。
+    pub fn folded_targets(&self, breadcrumb: &[Breadcrumb]) -> Option<Vec<(String, String)>>
+    {
+        if self.folded.is_none() || self.hidden.is_empty()
+        {
+            return None;
+        }
+        let targets: Vec<(String, String)> = self.hidden.iter().filter_map(|index| breadcrumb.get(*index)).map(|node| (node.label.clone(), node.path.clone())).collect();
+        (!targets.is_empty()).then_some(targets)
+    }
 }

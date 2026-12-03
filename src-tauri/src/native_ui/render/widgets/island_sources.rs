@@ -171,6 +171,7 @@ pub(crate) struct MusicProjection
     pub duration_ms: Option<u64>,
     /// 系统时间轴样本标识，直接取 `lastUpdatedTimeTicks`；不使用本次读取的墙钟时间推断。
     pub timeline_sample: Option<u64>,
+    pub lyric_span: Option<(u64, u64)>,
     pub can_seek: bool,
     pub seek_min_ms: Option<u64>,
     pub seek_max_ms: Option<u64>,
@@ -313,7 +314,7 @@ pub(crate) fn execute(app: &AppHandle, action: IslandAction) -> Result<(), Strin
 }
 
 /// 音乐主快照与第二事实只有身份完全一致时合并，避免把上一首歌词投给新会话。
-fn project_music() -> MusicProjection
+pub(super) fn project_music() -> MusicProjection
 {
     let snapshot = crate::backend::platform::windows::music::snapshot().unwrap_or_default();
     let media = &snapshot["media"];
@@ -344,7 +345,9 @@ fn project_music() -> MusicProjection
                 if start <= position
                 {
                     result.view.current_lyric = Some(result.view.lyrics.len());
+                    result.lyric_span = Some((start, result.duration_ms.unwrap_or(start)));
                 }
+                else if let Some((begin, end)) = &mut result.lyric_span { *end = if *end <= *begin { start } else { (*end).min(start) }; }
                 result.view.lyrics.push((text.to_string(), line["translation"].as_str().map(str::to_string)));
             }
         }
@@ -358,7 +361,7 @@ fn finite_ms(value: &Value) -> Option<u64>
     (value.is_finite() && value >= 0.0 && value <= u64::MAX as f64).then_some(value.round() as u64)
 }
 
-fn project_weather(app: &AppHandle, preferences: &ApplicationPreferences) -> Option<Value>
+pub(super) fn project_weather(app: &AppHandle, preferences: &ApplicationPreferences) -> Option<Value>
 {
     if preferences.island_weather_source.is_empty() || preferences.island_weather_city_id.is_empty()
     {
@@ -368,7 +371,7 @@ fn project_weather(app: &AppHandle, preferences: &ApplicationPreferences) -> Opt
     app.state::<crate::backend::features::weather::WeatherState>().forecast_for_city(source, &preferences.island_weather_city_id).ok()
 }
 
-fn project_collect(app: &AppHandle, collapsed_count: usize) -> Result<(Vec<(CollectItem, Option<ImageRef>)>, usize), String>
+pub(super) fn project_collect(app: &AppHandle, collapsed_count: usize) -> Result<(Vec<(CollectItem, Option<ImageRef>)>, usize), String>
 {
     let settings = app.state::<crate::preferences::SettingsState>();
     let config = crate::preferences::resolve_config_directory(&settings.preferences()?.config_directory)?;
@@ -422,7 +425,7 @@ fn plugin_summary_state(state: &Value) -> Option<super::island_messages::PluginS
     Some(super::island_messages::PluginSummaryState::Visible { text, status, uri })
 }
 
-fn card_collapsed(preferences: &ApplicationPreferences, id: &str) -> bool
+pub(super) fn card_collapsed(preferences: &ApplicationPreferences, id: &str) -> bool
 {
     let default = preferences.island_card_default_collapsed.get(id).copied().unwrap_or_else(|| match id
     {

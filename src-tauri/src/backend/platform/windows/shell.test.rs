@@ -333,7 +333,7 @@ fn native_menu_reopens_after_cancel()
         let timer = unsafe { SetTimer(Some(owner.hwnd), 1, 150, Some(cancel_menu)) }; // 每轮自动取消。
         assert_ne!(timer, 0);
         let started = std::time::Instant::now(); // 立即返回意味着菜单没有保持打开。
-        let result = super::show_native_context_menu(&mut owner, super::NativeMenuTarget::ProductOnly, 20, 20, &[super::NativeMenuCommand { id: 0x7000, label: "菜单循环检查".into(), enabled: true }]);
+        let result = super::show_native_context_menu(&mut owner, super::NativeMenuTarget::ProductOnly, 20, 20, &[super::NativeMenuCommand { id: 0x7000, label: "菜单循环检查".into(), enabled: true, checked: None, danger: false, separator_before: false }]);
         unsafe { KillTimer(Some(owner.hwnd), timer) }.unwrap();
         assert_eq!(result.unwrap(), None);
         assert!(started.elapsed().as_millis() >= 100, "第 {attempt} 次菜单提前关闭");
@@ -578,4 +578,37 @@ fn menu_owner_is_topmost_only_while_menu_is_open()
         assert!(!super::menu_owner_topmost(owner.hwnd));
     }
     super::uninitialize_shell_apartment();
+}
+
+/// 其他文件格式同样要有系统图标：桌面项目按 PIDL 走 `SHGetFileInfoW` + `SHIL_EXTRALARGE`，
+/// 与扩展名无关。用临时目录里三种后缀的真实文件验证（跑完清理，不动用户桌面）。
+#[test]
+fn other_file_formats_have_system_icons()
+{
+    use super::*;
+    initialize_shell_apartment().unwrap();
+    let directory = std::env::temp_dir().join(format!("desktop-icon-formats-{}", crate::backend::infrastructure::tools::time::next_timeline_timestamp()));
+    std::fs::create_dir_all(&directory).unwrap();
+    for name in ["样例.txt", "样例.pdf", "样例.unknownext"]
+    {
+        let path = directory.join(name);
+        std::fs::write(&path, b"icon fixture").unwrap();
+        let pidl = parse_desktop_item_reference(&path.to_string_lossy()).unwrap_or_else(|error| panic!("{name} 应能解析成 Shell 项目：{error}"));
+        let image = system_image_data_url(pidl.0).unwrap_or_else(|| panic!("{name} 没有系统图标"));
+        assert!(image.starts_with("data:image/png;base64,"), "{name} 的图标应是 PNG 数据");
+    }
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// 关联图标缺失时要有系统通用文件/文件夹图标可回退，而不是只剩占位方块。
+#[test]
+fn generic_system_icons_exist_for_files_and_folders()
+{
+    use super::*;
+    initialize_shell_apartment().unwrap();
+    for (directory, label) in [(false, "通用文件"), (true, "通用文件夹")]
+    {
+        let image = generic_system_image(directory).unwrap_or_else(|| panic!("{label}图标应可由系统提供"));
+        assert!(image.starts_with("data:image/png;base64,"), "{label}图标应是 PNG 数据");
+    }
 }

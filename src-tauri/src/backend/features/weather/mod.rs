@@ -76,6 +76,15 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+/// 预报时间的统一解析入口：接受完整 RFC 3339（含秒）与供应商示例里省略秒的 `YYYY-MM-DDTHH:MM+08:00`。
+///
+/// 来源校验、缓存刷新窗口与桌面/浮岛呈现必须走同一条规则：只有一处宽松解析时，会出现
+/// 「来源校验通过、缓存命中」但界面画不出逐小时与 7 天时间标签的结论冲突。
+pub fn forecast_time(value: &str) -> Option<chrono::DateTime<chrono::FixedOffset>>
+{
+    chrono::DateTime::parse_from_rfc3339(value).ok().or_else(|| chrono::DateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%:z").ok()).or_else(|| chrono::DateTime::parse_from_str(value, "%Y-%m-%dT%H:%M%:z").ok()).or_else(|| chrono::DateTime::parse_from_str(value, "%Y-%m-%dT%H:%M%z").ok()).or_else(|| chrono::DateTime::parse_from_str(value, "%Y-%m-%dT%H:%M%#z").ok())
+}
+
 /// 设置页可提交的天气用例；保存命令不接受前端验证标记。
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", rename_all_fields = "camelCase")]
@@ -743,8 +752,8 @@ impl WeatherState
                 let age_deadline = value["moduleFetchedAt"][module].as_i64().map(|time| time + minutes * 60_000).unwrap_or(now + 60_000);
                 let window = match module
                 {
-                    "hourly" => value["hourly"]["hours"][0]["forecastTime"].as_str().and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok()).map(|time| time.timestamp_millis() + 3_600_000),
-                    "daily" => value["daily"]["days"][0]["forecastEndTime"].as_str().and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok()).map(|time| time.timestamp_millis()),
+                    "hourly" => value["hourly"]["hours"][0]["forecastTime"].as_str().and_then(forecast_time).map(|time| time.timestamp_millis() + 3_600_000),
+                    "daily" => value["daily"]["days"][0]["forecastEndTime"].as_str().and_then(forecast_time).map(|time| time.timestamp_millis()),
                     _ => None,
                 };
                 Some(window.map_or(age_deadline, |time| time.min(age_deadline)).max(now + 1000))

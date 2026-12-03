@@ -13,7 +13,7 @@ pub(in crate::native_ui::render) fn component_control_at(s: &WorkspaceSnapshot, 
     let instance = &component.instance_id;
     let appearance = s.tile_appearances.get(&format!("component:{instance}"));
     let collapsed = appearance.is_some_and(|a| a.collapsed);
-    let (r, header) = shell_rects(component_bounds(component, appearance, p), desktop, appearance, collapsed, HEADER);
+    let (r, header) = shell_rects(component_bounds(component, appearance, p), desktop, appearance, collapsed, component_closed_height(&component.component_id));
     if component.component_id == "official.weather" && p.weather_enabled {
         let hot = content.header_commands.presented(instance);
         if (header > 0. || hot) && point.1 < r.y + 2. + HEADER {
@@ -26,6 +26,16 @@ pub(in crate::native_ui::render) fn component_control_at(s: &WorkspaceSnapshot, 
         }
     }
     let area = component_area(&component.component_id, r, header);
+    // 收集箱标题工具列：排序 / 新建 / 折叠三枚按钮与绘制同一份工具列几何（排序、新建、折叠的视觉顺序）。
+    // 悬停淡入只影响可见性，不改变热区；新建按钮在首次读取成功前不可用（旧界面 `disabled={!toolbar.ready}`）。
+    // 排序按钮在按钮下沿弹出排序/筛选菜单（会话内排序 + 写回组件 state 的筛选）。
+    if component.component_id == "official.collect-box" && (header > 0. || content.header_commands.presented(instance))
+    {
+        let layout = collect_header_layout(r, header, p.font_size as f32, false);
+        if layout.collapse.contains(point.0, point.1) { return Some("collect-collapse".into()); }
+        if layout.create.contains(point.0, point.1) && content.collect_ready() { return Some("collect-create".into()); }
+        if layout.sort.contains(point.0, point.1) { return Some("collect-sort".into()); }
+    }
     if collapsed || !area.contains(point.0, point.1) { return None; }
     if component.component_id == "official.collect-box"
     {
@@ -109,7 +119,10 @@ pub(in crate::native_ui::render) fn scene_hits(s: &WorkspaceSnapshot, p: &Applic
             .collect();
         // 动作区在生成时已按内容盒裁剪，这里只需再和视口求交。
         let actions = block.actions.into_iter().filter_map(|(action, rect)| intersect(rect, viewport).map(|visible| (action, visible))).collect();
-        entries.push(HitEntry::new(block.id, block.kind, block.rect, block.header, members, block.priority, block.z, Some(viewport)).with_actions(actions));
+        // 标题轨道隐藏（hover 模式 header=0）时仍要留出一条标题带：命中先归标题，
+        // 否则点在即将浮现的标题上会落到下面的成员，看起来像「标题没接住点击」。
+        let header = if block.header > 0. { block.header } else { crate::native_ui::render::input::HEADER };
+        entries.push(HitEntry::new(block.id, block.kind, block.rect, header, members, block.priority, block.z, Some(viewport)).with_actions(actions));
     }
     entries
 }

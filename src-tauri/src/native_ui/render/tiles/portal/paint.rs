@@ -88,9 +88,17 @@ fn draw_items(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, sty
         list.push(DrawCommand::StrokeRoundRect { rect: Rect::new(row.icon.x + 0.5, row.icon.y + 0.5, (row.icon.width - 1.0).max(0.0), (row.icon.height - 1.0).max(0.0)), radius: 0.0, width: 1.0, color: stroke });
         // 名称单行：旧列表是 span 自适应宽度、不换行。绘制用整行可用宽（页面不会在空格处提前断行），
         // 布局盒另记一条空文本注释：宽度是页面 span 的固有宽度，供几何契约逐项对账。
-        let paint = Rect::new(row.name.x, row.name.y, (row.rect.right() - 1.0 - ITEM_PADDING_X - row.name.x).max(0.0), row.name.height);
-        list.push(DrawCommand::Caption { rect: paint, text: item.name.clone(), size: layout.font_size, weight: 400, color: style.text, align: TextAlign::Start });
-        list.push_tagged(crate::native_ui::render::geometry_dump::keys::PORTAL_ITEM_NAME, DrawCommand::Text { rect: row.name, text: String::new(), size: layout.font_size, weight: 400, color: style.text, align: TextAlign::Start, max_lines: 1 });
+        if view.view == PortalViewMode::Tile
+        {
+            // 平铺：名称在图标下居中，最多两行（旧 `text-align: center`）；可见盒与契约盒同一个。
+            list.push_tagged(crate::native_ui::render::geometry_dump::keys::PORTAL_ITEM_NAME, DrawCommand::Text { rect: row.name, text: item.name.clone(), size: layout.font_size, weight: 400, color: style.text, align: TextAlign::Center, max_lines: 2 });
+        }
+        else
+        {
+            let paint = Rect::new(row.name.x, row.name.y, (row.rect.right() - 1.0 - ITEM_PADDING_X - row.name.x).max(0.0), row.name.height);
+            list.push(DrawCommand::Caption { rect: paint, text: item.name.clone(), size: layout.font_size, weight: 400, color: style.text, align: TextAlign::Start });
+            list.push_tagged(crate::native_ui::render::geometry_dump::keys::PORTAL_ITEM_NAME, DrawCommand::Text { rect: row.name, text: String::new(), size: layout.font_size, weight: 400, color: style.text, align: TextAlign::Start, max_lines: 1 });
+        }
     }
 }
 

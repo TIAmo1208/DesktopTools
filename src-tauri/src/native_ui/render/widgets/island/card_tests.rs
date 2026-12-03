@@ -69,13 +69,28 @@ fn message_fold_shows_latest_only_then_five_and_dismiss_promotes_next()
     assert_eq!(labels(&frame(c)).iter().filter(|s| s.starts_with("条目")).copied().collect::<Vec<_>>(), ["条目1", "条目2", "条目3", "条目4", "条目5"]);
 }
 #[test]
+fn plugin_toolbar_keeps_fold_and_requires_a_declared_navigation_target()
+{
+    let mut c = IslandCard::prepared("plugin.dsh-status", "DSH", cards::Body::Plugin("摘要".into()), false);
+    let r = Rect::new(0., 0., 400., c.height);
+    assert_eq!(c.hit(r, 370., 30.), Some(cards::Action::Fold));
+    assert_eq!(c.hit(r, 338., 30.), None);
+    c.open_uri = Some("dsh:home".into());
+    assert_eq!(c.hit(r, 338., 30.), Some(cards::Action::OpenPlugin));
+    assert!(labels(&frame(&c)).contains(&"↗"));
+    let expanded_height = c.height;
+    c.apply(cards::Action::Fold);
+    assert!(c.height < expanded_height && !labels(&frame(&c)).contains(&"摘要"));
+    c.apply(cards::Action::Fold);
+    assert!(c.height == expanded_height && labels(&frame(&c)).contains(&"摘要"));
+}
+#[test]
 fn weather_collection_plugin_use_local_facts_only()
 {
     let cards = fixture();
     let weather = frame(&cards[1]);
-    assert!(labels(&weather).iter().any(|s| s.contains("南沙") && s.contains("26°")));
-    assert!(labels(&weather).iter().any(|s| s.contains("11:00 27°")));
-    assert!(labels(&weather).iter().any(|s| s.contains("22° – 28°")));
+    let values = labels(&weather);
+    for label in ["南沙 · 今天 22°–28°", "26°", "11:00", "27°", "28° / 22°"] { assert!(values.contains(&label), "缺少天气实测值：{label}"); }
     let collect = frame(&cards[2]);
     for s in ["诊断便笺", "暂无缩略图", "源路径无法访问"]
     {
@@ -83,4 +98,53 @@ fn weather_collection_plugin_use_local_facts_only()
     }
     let plugin = frame(&cards[4]);
     assert_eq!(labels(&plugin), ["示例插件", "只读插件摘要"]);
+}
+
+/// 浮岛天气卡：折叠显示当前天气 + 6 个小时格 + 城市；展开再出 7 天与来源署名，
+/// 高度与绘制同源（所有文字/图形都落在卡片内）。
+#[test]
+fn weather_card_restores_current_hours_days_and_source()
+{
+    let mut cards = fixture();
+    let index = cards.iter().position(|c| c.id == "official.weather").expect("样本应含天气卡");
+    let card = &mut cards[index];
+    if !card.folded { card.apply(cards::Action::Fold); }
+    let folded_height = card.height;
+    let folded = frame(card);
+    let folded_labels = labels(&folded);
+    for expected in ["26°", "多云", "南沙"]
+    {
+        assert!(folded_labels.contains(&expected), "折叠态应有 {expected}：{folded_labels:?}");
+    }
+    // 折叠态：6 个小时格（时间 + 温度），没有日预报，也不显示来源署名。
+    let hour_labels = folded_labels.iter().filter(|label| label.chars().all(|c| c.is_ascii_digit() || c == ':') && label.len() == 5).count();
+    assert_eq!(hour_labels, 6, "折叠态显示 6 个小时格：{folded_labels:?}");
+    assert!(!folded_labels.iter().any(|label| label.starts_with("10-02")), "折叠态不画日预报");
+    assert!(!folded_labels.contains(&"diagnostic-forecast"), "折叠态不显示来源署名");
+    // 每格都自带图形：16 DIP 的图元不应少于 6 个（当前 + 小时）。
+    let glyphs = folded
+        .commands()
+        .iter()
+        .filter(|command| matches!(command, DrawCommand::FillRoundRect { rect, .. } | DrawCommand::StrokeRoundRect { rect, .. } if rect.width <= 16.01 && rect.height <= 16.01))
+        .count();
+    assert!(glyphs >= 7, "当前与 6 个小时格都要有图形：{glyphs}");
+    // 展开：7 天（日期 / 天况 / 最高最低）、来源与详情行，高度随内容增高。
+    card.apply(cards::Action::Fold);
+    assert!(card.height > folded_height, "展开态更高");
+    let expanded = frame(card);
+    let expanded_labels = labels(&expanded);
+    for date in ["10-01", "10-02", "10-03", "10-04", "10-05", "10-06", "10-07"]
+    {
+        assert!(expanded_labels.contains(&date), "展开态应有日期 {date}：{expanded_labels:?}");
+    }
+    assert!(expanded_labels.contains(&"diagnostic-forecast"), "展开态显示来源署名");
+    assert!(expanded_labels.iter().any(|label| label.contains("南沙 · 今天 22°–28°")), "展开态详情行：{expanded_labels:?}");
+    // 高度与绘制同源：任何文字的底边都不超过卡片高度。
+    for command in expanded.commands()
+    {
+        if let DrawCommand::Text { rect, .. } | DrawCommand::Caption { rect, .. } = command
+        {
+            assert!(rect.bottom() <= card.height + 0.01, "文字超出卡片高度：{rect:?} > {}", card.height);
+        }
+    }
 }

@@ -1,6 +1,16 @@
 use super::*;
 
 #[test]
+fn debug_tile_draws_visible_workspace_counts()
+{
+    let data = Content { debug: (11, 2, 3, 4), ..Default::default() };
+    let mut list = DrawList::new();
+    data.draw(&mut list, "official.debug-test", "fixture", Rect::new(0., 0., 260., 160.), 32., Color(0xffffffff));
+    let captions: Vec<_> = list.commands().iter().filter_map(|command| if let DrawCommand::Caption { text, .. } = command { Some(text.as_str()) } else { None }).collect();
+    assert_eq!(captions, ["布局修订", "11", "桌面项目", "2 个", "围栏", "3 个", "组件", "4 个"]);
+}
+
+#[test]
 fn diagnostic_projection_rejects_ambiguous_or_offscreen_layout()
 {
     let bounds = serde_json::json!({"left":0,"top":0,"width":200,"height":90});
@@ -43,7 +53,7 @@ fn clock_matches_shared_intl_fixture()
 #[test]
 fn clock_draws_current_text_and_refreshes()
 {
-    let content = Content { clock: "10:00".to_string().into(), weather: HashMap::new(), collect: Vec::new(), collect_names: Vec::new(), collect_note: None, collect_image_width: 78., ..Default::default() };
+    let content = Content { clock: "10:00".to_string().into(), weather: HashMap::new(), collect: Vec::new(), collect_meta: Vec::new(), collect_note: None, collect_image_width: 78., ..Default::default() };
     let mut list = DrawList::new();
     content.draw(&mut list, "official.local-clock", "id", Rect::new(0., 0., 200., 120.), 28., Color::TRANSPARENT);
     let shown = list.commands().iter().any(|command| matches!(command, DrawCommand::TabularCaption { text, size, .. } if text == "10:00" && (*size - 20.).abs() < 0.01));

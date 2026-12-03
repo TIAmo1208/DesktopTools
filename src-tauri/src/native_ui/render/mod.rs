@@ -35,6 +35,8 @@ mod live;
 mod resident;
 #[path = "platform/menu_popup.rs"]
 mod menu_popup;
+#[path = "platform/rename_edit.rs"]
+mod rename_edit;
 #[path = "platform/island_runtime.rs"]
 pub(crate) mod island_runtime;
 #[path = "platform/preview_window.rs"]
@@ -50,7 +52,7 @@ pub mod portal_tile;
 mod portal_session;
 
 #[path = "diag/geometry_dump.rs"]
-mod geometry_dump;
+pub(crate) mod geometry_dump;
 #[path = "layout.rs"]
 pub mod layout;
 #[path = "motion.rs"]
@@ -90,7 +92,9 @@ mod theme;
 #[path = "widgets/thumbs.rs"]
 pub mod thumbs;
 
-pub use geometry_dump::run_geometry_dump;
+pub use geometry_dump::{run_geometry_dump, run_ui_fixture};
+#[cfg(feature = "ui-workbench")]
+pub use geometry_dump::workbench_frame;
 pub use spec_diff::run_spec_diff;
 pub use live::run_live;
 pub use resident::{run_resident, spawn_native_desktop};

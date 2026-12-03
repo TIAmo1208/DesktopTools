@@ -37,7 +37,7 @@ mod model;
 mod window;
 #[path = "../diag/menu_scene.rs"]
 mod scenario;
-pub use model::{MenuStyle, MenuEntry, MenuRow, MenuLayout, layout, MenuEvent, MenuState, menu_contains_screen_point, client_to_screen_point};
+pub use model::{MenuStyle, MenuEntry, MenuRow, MenuLayout, layout, child_layout, MenuEvent, MenuState, menu_contains_screen_point, client_to_screen_point};
 pub use window::{live_runtimes, OpenFault, MenuRuntime, MenuWindow, activation_should_close, window_styles};
 #[cfg(test)]
 use scenario::{menu_entries, count_menu_windows};

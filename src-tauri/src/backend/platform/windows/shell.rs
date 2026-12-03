@@ -19,7 +19,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, S_OK, SetLastError, WIN32_ERROR, WPARAM};
 use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HGDIOBJ, SelectObject};
-use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemAlloc, CoTaskMemFree, DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL};
 use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -31,7 +31,7 @@ use windows::Win32::UI::Shell::CFSTR_LOGICALPERFORMEDDROPEFFECT;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::IShellFolder;
 use windows::Win32::UI::Shell::{
-    CFSTR_PREFERREDDROPEFFECT, CMF_NORMAL, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, CSIDL_DESKTOP, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FOLDERID_Desktop, FOLDERID_PublicDesktop, FileOperation, IContextMenu, IContextMenu2, IContextMenu3, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, ILGetSize, IShellItem, SEE_MASK_IDLIST, SEE_MASK_UNICODE, SHCNE_ALLEVENTS, SHCNE_RENAMEFOLDER, SHCNE_RENAMEITEM, SHCNRF_NewDelivery, SHCNRF_ShellLevel, SHCONTF_FOLDERS, SHCONTF_INCLUDEHIDDEN, SHCONTF_NONFOLDERS, SHChangeNotification_Lock, SHChangeNotification_Unlock, SHChangeNotifyDeregister, SHChangeNotifyEntry, SHChangeNotifyRegister, SHCreateItemFromIDList, SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SHFILEINFOW, SHGFI_PIDL, SHGFI_SYSICONINDEX, SHGetDesktopFolder, SHGetFileInfoW, SHGetImageList, SHGetKnownFolderIDList, SHGetNameFromIDList, SHGetSpecialFolderLocation, SHIL_EXTRALARGE, SHParseDisplayName, SIGDN,
+    CFSTR_PREFERREDDROPEFFECT, CMF_NORMAL, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, CSIDL_DESKTOP, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FOLDERID_Desktop, FOLDERID_PublicDesktop, FileOperation, IContextMenu, IContextMenu2, IContextMenu3, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, ILGetSize, IShellItem, SEE_MASK_IDLIST, SEE_MASK_UNICODE, SHCNE_ALLEVENTS, SHCNE_RENAMEFOLDER, SHCNE_RENAMEITEM, SHCNRF_NewDelivery, SHCNRF_ShellLevel, SHCONTF_FOLDERS, SHCONTF_INCLUDEHIDDEN, SHCONTF_NONFOLDERS, SHChangeNotification_Lock, SHChangeNotification_Unlock, SHChangeNotifyDeregister, SHChangeNotifyEntry, SHChangeNotifyRegister, SHCreateItemFromIDList, SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SHFILEINFOW, SHGFI_PIDL, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetDesktopFolder, SHGetFileInfoW, SHGetImageList, SHGetKnownFolderIDList, SHGetNameFromIDList, SHGetSpecialFolderLocation, SHIL_EXTRALARGE, SHParseDisplayName, SIGDN,
     SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEEDITING, ShellExecuteExW,
 };
 use windows::Win32::UI::Shell::{ILFindLastID, SHBindToParent};
@@ -429,6 +429,12 @@ pub struct NativeMenuCommand
     pub label: String,
     /// 完整选择集合是否共同支持该命令。
     pub enabled: bool,
+    /// 自绘菜单的复选状态（`Some` 在勾选列画 ✓）；Windows 原生菜单不消费此项。
+    pub checked: Option<bool>,
+    /// 自绘菜单是否按危险命令着色；Windows 原生菜单不消费此项。
+    pub danger: bool,
+    /// 自绘菜单是否在这一项之前画一条分组分隔线；Windows 原生菜单不消费此项。
+    pub separator_before: bool,
 }
 
 /// 当前 Shell 菜单需要转发消息的接口版本。
@@ -1973,8 +1979,9 @@ pub fn enumerate_desktop_items() -> Result<Vec<DesktopItem>, String>
         };
         // 当前项目的系统图像读取结果。
         let system_image = resolved_pidl.as_ref().ok().and_then(|resolved| system_image_data_url(resolved.0));
-        // 当前项目元数据可解析状态。
-        let availability = if display_name.is_ok() && system_image.is_some()
+        // 可访问性只看名称是否解析成功（能不能打开）：图标缺失只影响呈现，不把项目标成不可用。
+        // 旧界面也是「没有关联图标就用通用图标」，而不是把项目判成不可用。
+        let availability = if display_name.is_ok()
         {
             DesktopItemAvailability::Available
         }
@@ -1982,6 +1989,10 @@ pub fn enumerate_desktop_items() -> Result<Vec<DesktopItem>, String>
         {
             DesktopItemAvailability::Unavailable
         };
+        if system_image.is_none()
+        {
+            crate::log_debug!("桌面项目缺少关联图标，绘制时回退通用图标：{stable_reference}");
+        }
         // 元数据失败时仍可呈现并恢复的项目名称。
         let display_name = display_name.unwrap_or_else(|_| stable_reference.clone());
 
@@ -2091,6 +2102,29 @@ fn system_image_data_url(pidl: *const ITEMIDLIST) -> Option<String>
     // 与 Explorer 桌面大图标模式一致的 HICON。
     let icon = unsafe { SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32).ok()?.GetIcon(file_info.iIcon, ILD_TRANSPARENT.0).ok()? };
     // 供浏览器直接呈现的 PNG data URL。
+    let encoded = unsafe { icon_data_url(icon) };
+    unsafe {
+        let _ = DestroyIcon(icon);
+    }
+    encoded
+}
+
+/// 系统通用文件/文件夹图标（与扩展名无关）：关联图标读不到时的兜底。
+///
+/// 用 `SHGFI_USEFILEATTRIBUTES` 直接问系统要“一个普通文件 / 一个文件夹”的图标，
+/// 不依赖真实路径存在，也不会因为某项关联图标损坏而连通用图标一起丢。
+pub(crate) fn generic_system_image(directory: bool) -> Option<String>
+{
+    let mut file_info = SHFILEINFOW::default();
+    // 虚拟路径只用于让系统按属性取图标，不会访问磁盘。
+    let path = HSTRING::from(if directory { "folder" } else { "file" });
+    let attributes = if directory { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL };
+    let query = unsafe { SHGetFileInfoW(windows::core::PCWSTR(path.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(attributes.0), Some(&mut file_info), size_of::<SHFILEINFOW>() as u32, SHGFI_USEFILEATTRIBUTES | SHGFI_SYSICONINDEX) };
+    if query == 0
+    {
+        return None;
+    }
+    let icon = unsafe { SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32).ok()?.GetIcon(file_info.iIcon, ILD_TRANSPARENT.0).ok()? };
     let encoded = unsafe { icon_data_url(icon) };
     unsafe {
         let _ = DestroyIcon(icon);

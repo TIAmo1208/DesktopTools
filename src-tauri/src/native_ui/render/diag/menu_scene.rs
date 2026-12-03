@@ -20,7 +20,7 @@ pub struct MenuReport
 }
 
 /// 打开菜单状态：布局被拒绝（工作区放不下）时把原因转成 windows 错误返回，不建窗。
-fn open_state(entries: &[MenuEntry], anchor: Rect, style: &MenuStyle, work: Rect) -> Result<MenuState>
+fn open_state(entries: &[MenuEntry], anchor: (f32, f32), style: &MenuStyle, work: Rect) -> Result<MenuState>
 {
     MenuState::open(entries.to_vec(), anchor, style, work).map_err(|reason| Error::new(E_FAIL, reason))
 }
@@ -56,29 +56,29 @@ pub fn run_menu() -> Result<MenuReport>
     // 定位与越界用例（纯逻辑，逐条记进报告）。
     let tiles = fixture_tiles(work);
     let layout_cases = vec![
-        match layout(tiles[0].1, &menu_entries(), &style, work)
+        match layout((tiles[0].1.x + 10.0, tiles[0].1.y + 10.0), &menu_entries(), &style, work)
         {
             Ok(case) => format!("贴右侧正常展开：({:.0},{:.0}) {:.0}x{:.0} flip=({},{}) push={} hidden={}", case.rect.x, case.rect.y, case.rect.width, case.rect.height, case.flipped_x, case.flipped_y, case.pushed, case.hidden_rows),
             Err(reason) => format!("拒绝：{reason}"),
         },
-        match layout(Rect::new(work.right() - 40.0, work.y + 100.0, 60.0, 120.0), &menu_entries(), &style, work)
+        match layout((work.right() - 40.0, work.y + 100.0), &menu_entries(), &style, work)
         {
             Ok(case) => format!("右侧不足向左翻：({:.0},{:.0}) flip=({},{}) right<=work.right {}", case.rect.x, case.rect.y, case.flipped_x, case.flipped_y, case.rect.right() <= work.right()),
             Err(reason) => format!("拒绝：{reason}"),
         },
-        match layout(Rect::new(work.x + 100.0, work.bottom() - 60.0, 200.0, 50.0), &menu_entries(), &style, work)
+        match layout((work.x + 100.0, work.bottom() - 60.0), &menu_entries(), &style, work)
         {
             Ok(case) => format!("底部不足向上翻：({:.0},{:.0}) flip=({},{}) bottom<=work.bottom {}", case.rect.x, case.rect.y, case.flipped_x, case.flipped_y, case.rect.bottom() <= work.bottom()),
             Err(reason) => format!("拒绝：{reason}"),
         },
         // 极小工作区：拒绝打开（不硬算负数起点）。
-        match layout(tiles[0].1, &menu_entries(), &style, Rect::new(0.0, 0.0, 60.0, 40.0))
+        match layout((tiles[0].1.x + 10.0, tiles[0].1.y + 10.0), &menu_entries(), &style, Rect::new(0.0, 0.0, 60.0, 40.0))
         {
             Ok(case) => format!("极小工作区竟然通过了：{:?}", case.rect),
             Err(reason) => format!("极小工作区拒绝打开：{reason}"),
         },
         // 超长菜单在常规工作区里被截断：记录未绘出的行数。
-        match layout(tiles[0].1, &(0..30).map(|index| MenuEntry::item(&format!("i{index}"), "菜单项")).collect::<Vec<_>>(), &style, work)
+        match layout((tiles[0].1.x + 10.0, tiles[0].1.y + 10.0), &(0..30).map(|index| MenuEntry::item(&format!("i{index}"), "菜单项")).collect::<Vec<_>>(), &style, work)
         {
             Ok(case) => format!("超长菜单截断：高 {:.0} hidden_rows={}", case.rect.height, case.hidden_rows),
             Err(reason) => format!("拒绝：{reason}"),
@@ -117,8 +117,8 @@ pub fn run_menu() -> Result<MenuReport>
     };
     let _ = entries;
 
-    // ② 打开菜单（在第二块格子旁展开），记录打开前后的前台窗口。
-    let anchor = tiles[1].1;
+    // ② 打开菜单（锚点是右键的那一点，与生产路径一致），记录打开前后的前台窗口。
+    let anchor = (tiles[1].1.x + 10.0, tiles[1].1.y + 10.0);
     let mut window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, colors, &mut painter, &mut devices, work_px, dpi)?;
     events.push(format!("menu opened at ({:.0},{:.0}) {:.0}x{:.0}", window.state().layout.rect.x, window.state().layout.rect.y, window.state().layout.rect.width, window.state().layout.rect.height));
     let (ex_style, window_style) = window_styles(window.hwnd);
@@ -286,7 +286,7 @@ pub fn run_menu() -> Result<MenuReport>
         exit_code: 0,
         notes: vec![
             "诊断期菜单窗口用 WS_EX_NOACTIVATE：键盘靠定向消息投递（与 t44/t45 同源的 PostMessage→WndProc 链路）；ADR-0040 的正式弹层需要键盘，不设该位，两者差异见记录".to_string(),
-            "图标列用 16 DIP 占位方块，尚未接入 resources/ 的图标资源".to_string(),
+            "勾选列按旧基线只画 ✓（不画占位图标方块）；resources/ 的菜单图标尚未接入".to_string(),
             "未接真实桌面、未接真实输入路由；多屏/混合 DPI、IME、无障碍未验证".to_string(),
         ],
     })

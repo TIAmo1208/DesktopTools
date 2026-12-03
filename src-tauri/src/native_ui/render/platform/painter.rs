@@ -40,7 +40,7 @@ pub fn set_preferred_family(family: &str)
 }
 
 /// 当前偏好字体（设置过且非空）。
-fn preferred_family() -> Option<String> { PREFERRED_FAMILY.lock().unwrap_or_else(|error| error.into_inner()).clone() }
+pub(crate) fn preferred_family() -> Option<String> { PREFERRED_FAMILY.lock().unwrap_or_else(|error| error.into_inner()).clone() }
 
 /// 文本格式缓存上限：超出就整体清空（字体档位本来就少，不做 LRU）。
 const MAX_FORMATS: usize = 32;
@@ -58,7 +58,8 @@ pub struct Painter
     formats: HashMap<(u16, u32, u8), IDWriteTextFormat>, // (字重, 字号×10, 对齐) → 文本格式。
     tabular: Option<IDWriteTypography>,                 // 表格数字排版特性（时钟用），懒创建。
     brushes: HashMap<u32, ID2D1SolidColorBrush>,         // 颜色 → 画刷（每帧清空）。
-    bitmaps: HashMap<usize, ID2D1Bitmap>,                // 图像身份 → 位图（跨帧复用，有上界）。
+    bitmap_use: u64, // 最近命中顺序，超限只淘汰最久未使用的位图。
+    bitmaps: HashMap<usize, (std::sync::Weak<crate::backend::platform::windows::shell_image::ShellImage>, ID2D1Bitmap, usize, u64)>,                // 图像身份 → 位图（跨帧复用，有上界）。
     layers: Vec<Option<ID2D1Layer>>,                     // 本帧实际压入的栈（None 是裁剪）。
     layouts: HashMap<u64, (IDWriteTextLayout, f32)>,     // (文本, 字号, 字重, 对齐, 宽高, 行数) → 排版与实测可见高（跨帧复用，有上界）。
 }
@@ -86,7 +87,7 @@ impl Painter
             }
             None => resolve_ui_family(&write)?,
         };
-        Ok(Self { #[cfg(test)] layout_requests: 0, write, family, formats: HashMap::new(), brushes: HashMap::new(), bitmaps: HashMap::new(), layers: Vec::new(), layouts: HashMap::new(), tabular: None })
+        Ok(Self { #[cfg(test)] layout_requests: 0, write, family, formats: HashMap::new(), brushes: HashMap::new(), bitmap_use: 0, bitmaps: HashMap::new(), layers: Vec::new(), layouts: HashMap::new(), tabular: None })
     }
 
     /// 测量一段文本在给定宽度下按当前字体排版的自然高度（预览排版用；不改变绘制状态）。
@@ -119,6 +120,18 @@ impl Painter
             layout.GetMetrics(&mut metrics)?;
         }
         Ok(metrics.widthIncludingTrailingWhitespace)
+    }
+
+    /// 夹具读取与正式指令同格式的布局；不创建绘图设备，也不改动绘制路径。
+    pub(in crate::native_ui::render) fn fixture_text_layout(&mut self, text: &str, size: f32, weight: u16, align: TextAlign, rect: Rect, caption: bool, tabular: bool) -> Result<IDWriteTextLayout>
+    {
+        if tabular
+        {
+            return self.cached_layout(text, size, weight, align, rect.width, rect.height, u16::MAX, true).map(|(layout, _)| layout);
+        }
+        let format = self.format_mode(size, weight, align, caption)?;
+        let utf16: Vec<_> = text.encode_utf16().collect();
+        unsafe { self.write.CreateTextLayout(&utf16, &format, rect.width, rect.height) }
     }
 
     /// 实际使用的字体族（诊断与记录用）。
@@ -374,8 +387,10 @@ impl Painter
     fn bitmap(&mut self, target: &ID2D1RenderTarget, image: &super::draw::ImageRef) -> Result<ID2D1Bitmap>
     {
         let identity = image.identity();
-        if let Some(bitmap) = self.bitmaps.get(&identity)
+        self.bitmap_use = self.bitmap_use.wrapping_add(1);
+        if let Some((_, bitmap, _, last)) = self.bitmaps.get_mut(&identity)
         {
+            *last = self.bitmap_use;
             return Ok(bitmap.clone());
         }
         let expected = image.width() as usize * image.height() as usize * 4;
@@ -386,11 +401,17 @@ impl Painter
         let properties = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 };
         let size = D2D_SIZE_U { width: image.width(), height: image.height() };
         let bitmap = unsafe { target.CreateBitmap(size, Some(image.pixels().as_ptr().cast()), image.width() * 4, &properties) }?;
-        if self.bitmaps.len() >= MAX_BITMAPS
-        {
-            self.bitmaps.clear();
+        // 大封面/预览按像素字节限额，不能与小图标共用单纯的条数上限。
+        const BUDGET: usize = 32 * 1024 * 1024;
+        self.bitmaps.retain(|_, (owner, _, _, _)| owner.strong_count() != 0);
+        if expected <= BUDGET {
+            let mut used=self.bitmaps.values().map(|v|v.2).sum::<usize>();
+            while self.bitmaps.len() >= MAX_BITMAPS || used > BUDGET - expected {
+                let Some(key)=self.bitmaps.iter().min_by_key(|(_,v)|v.3).map(|(key,_)|*key) else { break; };
+                if let Some((_,_,bytes,_)) = self.bitmaps.remove(&key) { used -= bytes; }
+            }
+            self.bitmaps.insert(identity, (image.weak(), bitmap.clone(), expected, self.bitmap_use));
         }
-        self.bitmaps.insert(identity, bitmap.clone());
         Ok(bitmap)
     }
 
@@ -577,12 +598,16 @@ fn family_exists(write: &IDWriteFactory, family: &str) -> bool
 }
 
 /// 在系统字体集合里挑一个能显示中文的界面字体。
+/// 无偏好字体时的回退链：先中文界面字体，最后才是拉丁界面字体。
+/// 布局测量与绘制必须共用这一份顺序，否则「按窄字体量宽、按宽字体绘制」会让末尾字符被裁。
+pub(crate) const UI_FAMILIES: [&str; 4] = ["Microsoft YaHei UI", "Microsoft YaHei", "SimSun", "Segoe UI"];
+
 fn resolve_ui_family(write: &IDWriteFactory) -> Result<String>
 {
     let mut collection = None;
     unsafe { write.GetSystemFontCollection(&mut collection, false)? };
     let collection = collection.ok_or_else(|| Error::new(E_FAIL, "取不到系统字体集合"))?;
-    for candidate in ["Microsoft YaHei UI", "Microsoft YaHei", "SimSun", "Segoe UI"]
+    for candidate in UI_FAMILIES
     {
         let mut index = 0u32;
         let mut exists = windows::core::BOOL(0);
@@ -618,6 +643,17 @@ mod text_tests
             assert!(painter.cached_formats() <= MAX_FORMATS);
         }
         Ok(())
+    }
+    #[test]
+    fn large_bitmap_churn_releases_stale_surfaces_and_caps_bytes() -> Result<()> {
+        use crate::native_ui::render::{draw::ImageRef,host::{ComApartment,Devices}};
+        use crate::backend::platform::windows::shell_image::ShellImage;
+        let _apt=ComApartment::enter()?; let d=Devices::new()?; let mut p=Painter::new()?;
+        let image=||ImageRef::new(std::sync::Arc::new(ShellImage{width:512,height:512,bgra:vec![127;512*512*4],data_url:String::new()}));
+        let mut held=Vec::new(); let mut peak=0;
+        for _ in 0..40 { let img=image(); p.bitmap(&d.context,&img)?; held.push(img); let used:usize=p.bitmaps.values().map(|v|v.2).sum(); peak=peak.max(used); assert!(used<=32*1024*1024); }
+        drop(held); let last=image(); p.bitmap(&d.context,&last)?; assert_eq!(p.bitmaps.len(),1);
+        eprintln!("40 个 1 MiB 封面：缓存像素峰值={} MiB，原图释放后下一次插入剩 1 MiB（不含驱动开销）",peak/1024/1024); Ok(())
     }
     /// 偏好字体优先于系统默认；清掉偏好后回到解析结果。
     #[test]

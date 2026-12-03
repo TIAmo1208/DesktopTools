@@ -140,11 +140,23 @@ pub enum DrawCommand
     /// 出栈透明度。
     PopOpacity,
     /// 位图按目标矩形绘制（预乘 Alpha）；比例由调用方用 [`fit_center`] 保证，painter 不拉伸。
-    #[serde(skip)]
+    #[serde(skip_deserializing)]
     Image
     {
-        rect: Rect, image: ImageRef
+        rect: Rect,
+        #[serde(serialize_with = "serialize_image_size")]
+        image: ImageRef,
     },
+}
+
+/// 结构快照只描述位图尺寸，不输出像素、地址或源路径，也不能用于重建位图。
+fn serialize_image_size<S: serde::Serializer>(image: &ImageRef, serializer: S) -> Result<S::Ok, S::Error>
+{
+    use serde::ser::SerializeStruct;
+    let mut size = serializer.serialize_struct("ImageSize", 2)?;
+    size.serialize_field("width", &image.width())?;
+    size.serialize_field("height", &image.height())?;
+    size.end()
 }
 
 /// 一张已解码位图的共享引用：像素是预乘 BGRA，跨线程只读。
@@ -169,6 +181,7 @@ impl ImageRef
     pub fn pixels(&self) -> &[u8] { &self.0.bgra }
 
     /// 身份：同一份像素共享同一个值，判等与 painter 位图缓存都用它。
+    pub(super) fn weak(&self) -> std::sync::Weak<crate::backend::platform::windows::shell_image::ShellImage> { std::sync::Arc::downgrade(&self.0) }
     pub fn identity(&self) -> usize { std::sync::Arc::as_ptr(&self.0) as usize }
 }
 
@@ -209,6 +222,9 @@ pub fn fit_center(image: (u32, u32), cell: Rect) -> Rect
 pub struct DrawList
 {
     commands: Vec<DrawCommand>,
+    /// 按稳定功能块分段的指令末尾；全屏装饰位于末块之后。
+    #[serde(skip)]
+    blocks: Vec<(String,usize)>,
     /// 语义标签（键来自共享几何元素清单）；`None` 表示该指令不属于任何清单元素。
     #[serde(skip)]
     tags: Vec<Option<String>>,
@@ -229,43 +245,58 @@ impl PartialEq for DrawList
     fn eq(&self, other: &Self) -> bool { self.commands == other.commands }
 }
 
-/// 两条绘制列表的差异包围盒（DIP）：完全相同时返回 `Some(None)` 表示无需重绘；
-/// 只有带矩形的指令变化时返回变化区的并集；出现栈类指令差异或长度变化时返回整屏。
-pub fn dirty_region(previous: &DrawList, next: &DrawList, viewport: Rect) -> (bool, Option<Rect>)
-{
-    if previous.commands == next.commands
-    {
-        return (false, None);
-    }
-    let mut union: Option<Rect> = None;
-    let mut merge = |rect: Rect| {
-        union = Some(match union
-        {
-            Some(existing) => Rect::new(existing.x.min(rect.x), existing.y.min(rect.y), existing.right().max(rect.right()) - existing.x.min(rect.x), existing.bottom().max(rect.bottom()) - existing.y.min(rect.y)),
-            None => rect,
-        });
-    };
-    for index in 0..previous.commands.len().max(next.commands.len())
-    {
-        let before = previous.commands.get(index);
-        let after = next.commands.get(index);
-        if before == after
-        {
-            continue;
+/// 两次可见绘制的差异区域。按相同前后缀对齐，列表插入/删除一行不会把后续所有格子算作变化。
+/// 栈身份也要匹配：同样的文字切到另一裁剪或透明组时，旧、新两处都必须重画。
+pub(super) fn dirty_regions(before:&DrawList, after:&DrawList, viewport:Rect) -> Vec<Rect> {
+    let mut damage=Vec::new();
+    if !before.blocks.is_empty() && before.blocks.len()==after.blocks.len() && before.blocks.iter().zip(&after.blocks).all(|(x,y)|x.0==y.0) {
+        let (mut a,mut b)=(0,0);
+        for ((_,ae),(_,be)) in before.blocks.iter().zip(&after.blocks) {
+            command_damage(&before.commands[a..*ae],&after.commands[b..*be],viewport,&mut damage);a=*ae;b=*be;
         }
-        // 任一侧缺失或差异涉及无矩形指令（压栈/裁剪/透明度）：整屏重绘最稳。
-        match (before.and_then(command_rect), after.and_then(command_rect))
-        {
-            (Some(a), Some(b)) =>
-            {
-                merge(a);
-                merge(b);
-            }
-            _ => return (true, Some(viewport)),
-        }
-    }
-    (true, union.or(Some(viewport)))
+        command_damage(&before.commands[a..],&after.commands[b..],viewport,&mut damage);
+    } else {command_damage(&before.commands,&after.commands,viewport,&mut damage);}
+    damage
 }
+fn command_damage(a:&[DrawCommand],b:&[DrawCommand],viewport:Rect,damage:&mut Vec<Rect>) {
+    let prefix=a.iter().zip(b).take_while(|(x,y)|x==y).count();
+    if prefix==a.len() && prefix==b.len() { return; }
+    let suffix=a[prefix..].iter().rev().zip(b[prefix..].iter().rev()).take_while(|(x,y)|x==y).count();
+    let (ae,be)=(a.len()-suffix,b.len()-suffix);
+    let mut left=InkScope::new(viewport); let mut right=InkScope::new(viewport);
+    let mut visit=|old:Option<(usize,&DrawCommand)>,new:Option<(usize,&DrawCommand)>| {
+        let same=old.zip(new).is_some_and(|((_,x),(_,y))|x==y);
+        let changed=!same || left.stack!=right.stack;
+        let key=old.map_or(0,|(i,_)| i as isize+1);
+        if let Some((_,cmd))=old { left.step(cmd,key,changed,damage); }
+        if let Some((i,cmd))=new { right.step(cmd,if same {key} else {-(i as isize)-1},changed,damage); }
+    };
+    for i in 0..prefix { visit(Some((i,&a[i])),Some((i,&b[i]))); }
+    for n in 0..(ae-prefix).max(be-prefix) { let i=prefix+n; visit((i<ae).then(||(i,&a[i])),(i<be).then(||(i,&b[i]))); }
+    for n in 0..suffix { visit(Some((ae+n,&a[ae+n])),Some((be+n,&b[be+n]))); }
+}
+
+struct InkScope { clip:Rect, stack: Vec<(isize,Rect)> }
+impl InkScope {
+    fn new(clip:Rect)->Self {Self {clip,stack:Vec::new()}}
+    fn step(&mut self, cmd:&DrawCommand, key:isize, changed:bool, damage:&mut Vec<Rect>) {
+        match cmd {
+            DrawCommand::PushClip {rect}=> {self.stack.push((key,self.clip));self.clip=intersection(self.clip,*rect);}
+            DrawCommand::PushOpacity {..}=>self.stack.push((key,self.clip)),
+            DrawCommand::PopClip|DrawCommand::PopOpacity=>if let Some((_,previous))=self.stack.pop(){self.clip=previous},
+            _ if changed=> if let Some(mut r)=command_rect(cmd) {
+                if let DrawCommand::StrokeRoundRect{width,..}|DrawCommand::StrokePolygon{width,..}=cmd { let m=*width/2.+1.; r=Rect::new(r.x-m,r.y-m,r.width+2.*m,r.height+2.*m); }
+                let mut r=intersection(r,self.clip); if r.width<=0. || r.height<=0. {return;}
+                // 邻接小块（如频谱柱）合并；远处钟面或另一个格子的更新不穿过中间静态内容。
+                let mut i=0; while i<damage.len() {let q=damage[i]; if r.x<=q.right()+4. && q.x<=r.right()+4. && r.y<=q.bottom()+4. && q.y<=r.bottom()+4. {r=union_rect(r,damage.swap_remove(i));i=0;}else{i+=1;}}
+                damage.push(r);
+            }, _=>()
+        }
+    }
+}
+fn intersection(a:Rect,b:Rect)->Rect {let x=a.x.max(b.x);let y=a.y.max(b.y);Rect::new(x,y,(a.right().min(b.right())-x).max(0.),(a.bottom().min(b.bottom())-y).max(0.))}
+pub(super) fn union_rect(a:Rect,b:Rect)->Rect {let x=a.x.min(b.x);let y=a.y.min(b.y);Rect::new(x,y,a.right().max(b.right())-x,a.bottom().max(b.bottom())-y)}
+pub fn dirty_region(previous:&DrawList,next:&DrawList,viewport:Rect)->(bool,Option<Rect>){let region=dirty_regions(previous,next,viewport).into_iter().reduce(union_rect);(region.is_some(),region)}
 
 /// 指令覆盖的矩形；栈类指令没有几何，返回 `None`。
 fn command_rect(command: &DrawCommand) -> Option<Rect>
@@ -325,6 +356,19 @@ impl DrawList
     pub fn note_rounded_box(&mut self, key: &str, rect: Rect, radius: f32) { self.boxes.push((key.to_string(), rect, radius)); }
 
     /// 追加另一个列表的全部指令与语义注解（诊断导出拼装用；绘制结果与逐条 `push` 相同）。
+    pub(super) fn has_block(&self,id:&str)->bool {self.blocks.iter().any(|(key,_)| key==id)}
+    /// 原地更新一张已发布的卡，不为其余卡片复制绘制命令。只用于窗口几何及层级未变的内容更新。
+    pub(super) fn replace_block(&mut self,id:&str,mut next:DrawList,viewport:Rect)->Vec<Rect> {
+        let index=self.blocks.iter().position(|(key,_)|key==id).expect("已核对旧帧包含该卡");
+        let a=if index==0 {0}else{self.blocks[index-1].1}; let b=self.blocks[index].1;
+        let mut damage=Vec::new(); command_damage(&self.commands[a..b],&next.commands,viewport,&mut damage);
+        let len=next.commands.len(); self.commands.splice(a..b,next.commands.drain(..)); self.tags.splice(a..b,next.tags.drain(..));
+        for (_,end) in &mut self.blocks[index..] {*end=*end-(b-a)+len;}
+        damage
+    }
+
+    pub(super) fn finish_block(&mut self, id:&str) {self.blocks.push((id.to_owned(),self.commands.len()));}
+
     pub fn append(&mut self, other: &DrawList)
     {
         while self.tags.len() < self.commands.len()
@@ -381,6 +425,16 @@ impl DrawList
     /// 只读访问全部指令。
     pub fn commands(&self) -> &[DrawCommand] { &self.commands }
 
+    /// 只更新动画帧已经包好的最外层透明度，静态帧和相同采样值均不触发重绘。
+    pub(crate) fn set_leading_opacity(&mut self, value: f32) -> bool
+    {
+        if let Some(DrawCommand::PushOpacity { opacity }) = self.commands.first_mut() && *opacity != value {
+            *opacity = value;
+            return true;
+        }
+        false
+    }
+
     /// 第 `index` 条指令的语义标签（没有标签或越界都返回 `None`）。
     pub fn tag_at(&self, index: usize) -> Option<&str> { self.tags.get(index).and_then(|tag| tag.as_deref()) }
 
@@ -404,6 +458,29 @@ impl DrawList
 
     /// 校验失败时的原因（用于错误信息与单测）。
     pub fn validate(&self) -> std::result::Result<(), StackError> { validate_stacks(self.commands.iter()) }
+
+    /// 局部提交不重放远处图标与文字。保留裁剪/透明度栈，描边和抗锯齿外扩后再剔除。
+    pub(super) fn patch(&self, area: Rect) -> Self {
+        let mut list = Self::new(); let mut clip=area;
+        let mut stack:Vec<(&DrawCommand,Rect)>=Vec::new(); let mut emitted=0;
+        for cmd in &self.commands {
+            match cmd {
+                DrawCommand::PushClip{rect} => { stack.push((cmd,clip)); clip=intersection(clip,*rect); continue; }
+                DrawCommand::PushOpacity{..} => { stack.push((cmd,clip)); continue; }
+                DrawCommand::PopClip | DrawCommand::PopOpacity => { if emitted==stack.len() && emitted>0 { list.push(cmd.clone()); emitted-=1; } if let Some((_,parent))=stack.pop(){clip=parent;} continue; }
+                _ => ()
+            }
+            if clip.width<=0. || clip.height<=0. {continue;}
+            if let Some(r) = command_rect(cmd) {
+                let margin = match cmd { DrawCommand::StrokeRoundRect { width, .. } | DrawCommand::StrokePolygon { width, .. } => width * 0.5 + 2., _ => 2. };
+                if r.right() + margin < clip.x || r.x - margin > clip.right() || r.bottom() + margin < clip.y || r.y - margin > clip.bottom() { continue; }
+            }
+            // 遇到首条可见墨迹才创建其裁剪/透明组，空组不进入 D2D。
+            for (push,_) in &stack[emitted..] { list.push((*push).clone()); }
+            emitted=stack.len(); list.push(cmd.clone());
+        }
+        list
+    }
 
     /// 返回整体平移后的副本：宿主按 `BeginDraw` 的更新偏移把整帧挪回原点时用它。
     pub fn translated(&self, dx: f32, dy: f32) -> Self
@@ -436,7 +513,7 @@ impl DrawList
             .collect();
         // 语义注解随整体偏移同步平移，导出方拿到的仍是同一套坐标口径。
         let boxes = self.boxes.iter().map(|(key, rect, radius)| (key.clone(), shift(rect), *radius)).collect();
-        Self { commands, tags: self.tags.clone(), boxes, text_styles: self.text_styles.clone(), groups: Vec::new() }
+        Self { commands, blocks: self.blocks.clone(), tags: self.tags.clone(), boxes, text_styles: self.text_styles.clone(), groups: Vec::new() }
     }
 }
 
@@ -499,7 +576,7 @@ mod stack_tests
     //!
     // 契约与用例放在同一个可审查单元里，不单独开测试文件。
 
-    use super::{Color, DrawCommand, DrawList, Rect, StackError, StackKind, TextAlign, dirty_region};
+    use super::{Color, DrawCommand, DrawList, Rect, StackError, StackKind, TextAlign, dirty_region, dirty_regions};
 
     /// 造一条裁剪或透明度的最小指令。
     fn clip() -> DrawCommand { DrawCommand::PushClip { rect: Rect::new(0.0, 0.0, 10.0, 10.0) } }
@@ -635,9 +712,24 @@ mod stack_tests
         assert_eq!(region, Some(Rect::new(10., 10., 40., 16.)), "只覆盖变化的文本块");
     }
 
-    /// 栈指令变化（裁剪/透明度）无法用矩形表达：退回整屏。
     #[test]
-    fn dirty_region_falls_back_to_viewport_for_stack_commands()
+    fn disjoint_widgets_and_clipped_list_edits_stay_local() {
+        let viewport=Rect::new(0.,0.,800.,600.);
+        let rect=|x| Rect::new(x,10.,80.,40.);
+        let frame=|more:bool| {let mut l=DrawList::new();for (i,x) in [10.,300.,600.].into_iter().enumerate(){l.push(DrawCommand::PushClip{rect:rect(x)});l.push(DrawCommand::PushOpacity{opacity:if more&&i==2 {0.8}else{1.}});l.push(DrawCommand::FillRoundRect{rect:Rect::new(x,10.,150.,50.),radius:1.,color:Color(0xffffffff)});if more&&i==0 {l.push(DrawCommand::Caption{rect:rect(x),text:"新增".into(),size:13.,weight:400,color:Color(0xffffffff),align:TextAlign::Start});} l.push(DrawCommand::PopOpacity);l.push(DrawCommand::PopClip);}l};
+        // 分开触发的局部变化均不应碰邻居。
+        let a=frame(false);let mut b=a.clone();b.commands.insert(3,DrawCommand::FillRoundRect{rect:rect(10.),radius:4.,color:Color(0xffff00ff)});
+        assert_eq!(dirty_regions(&a,&b,viewport),[rect(10.)]);
+        let mut c=a.clone();c.commands[1]=DrawCommand::PushOpacity{opacity:0.5};c.commands[11]=DrawCommand::PushOpacity{opacity:0.5};
+        let mut regions=dirty_regions(&a,&c,viewport);regions.sort_by(|a,b|a.x.total_cmp(&b.x));assert_eq!(regions,[rect(10.),rect(600.)]);
+        assert_eq!(dirty_regions(&b,&a,viewport),[rect(10.)]);
+        let widgets=|more:bool| {let mut list=DrawList::new(); for (id,x) in [("collect",10.),("portal",300.),("weather",600.)] {list.push(DrawCommand::PushClip{rect:rect(x)});list.push(DrawCommand::FillRoundRect{rect:rect(x),radius:2.,color:Color(0xffffffff)}); if more && id!="portal" {list.push(DrawCommand::Caption{rect:rect(x),text:id.into(),size:12.,weight:400,color:Color(0xffffffff),align:TextAlign::Start});} list.push(DrawCommand::PopClip);list.finish_block(id);}list};
+        let mut split=dirty_regions(&widgets(false),&widgets(true),viewport);split.sort_by(|a,b|a.x.total_cmp(&b.x));assert_eq!(split,[rect(10.),rect(600.)],"两张卡各增一行也不能连带重画中间门户");
+    }
+
+    /// 裁剪组没有内容时，改变其大小不影响已显示像素。
+    #[test]
+    fn empty_clip_groups_have_no_visible_damage()
     {
         let viewport = Rect::new(0., 0., 200., 200.);
         let mut before = DrawList::new();
@@ -647,7 +739,7 @@ mod stack_tests
         after.push(DrawCommand::PushClip { rect: Rect::new(0., 0., 80., 50.) });
         after.push(DrawCommand::PopClip);
         let (changed, region) = dirty_region(&before, &after, viewport);
-        assert!(changed);
-        assert_eq!(region, Some(viewport));
+        assert!(!changed);
+        assert_eq!(region, None);
     }
 }

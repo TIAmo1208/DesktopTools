@@ -36,6 +36,8 @@ pub struct Hover
     artist: String,
     app: String,
     pub(super) anchors: Vec<AnchorKind>,
+    /// 插件的组件身份，顺序与输入中的插件摘要一致；摘要本身可能变化或重名。
+    pub(crate) plugin_ids: Vec<String>,
     pub(super) selected: Option<usize>,
     pub(super) width: f32,
     pub(crate) media_controls: [bool; 3],
@@ -46,7 +48,7 @@ pub struct Hover
 }
 impl Hover
 {
-    pub(crate) fn new(input: CapsuleInput, notices: Vec<(String, String, String)>, artist: String, app: String) -> Self { Self { input, notices, artist, app, anchors: vec![], selected: None, width: 0., media_controls: [false, true, false], media_session: String::new(), notice_ids: vec![], notice_links: vec![], receiving: None } }
+    pub(crate) fn new(input: CapsuleInput, notices: Vec<(String, String, String)>, artist: String, app: String) -> Self { Self { input, notices, artist, app, anchors: vec![], plugin_ids: vec![], selected: None, width: 0., media_controls: [false, true, false], media_session: String::new(), notice_ids: vec![], notice_links: vec![], receiving: None } }
     /// 删除最长项后重新实测，不保留历史峰值；只切选中项不测宽。
     pub(crate) fn refresh(&mut self, vertical: bool, mut measure: impl FnMut(&str, f32) -> Result<f32>) -> Result<Capsule>
     {
@@ -102,6 +104,33 @@ impl Hover
         self.width = (natural.ceil() + 2. * PAD).max(if vertical { 44. } else { capsule.length }).clamp(76., MAX);
         Ok(capsule)
     }
+    /// 重建投影时按锚点身份迁移选择，用户选中的项仍存在就不回退到第一枚。
+    pub(super) fn preserve_selection(&mut self, previous: &Self)
+    {
+        if let Some(id) = previous.selected.and_then(|index| previous.anchor_id(index))
+        {
+            if let Some(index) = (0..self.anchors.len()).find(|&index| self.anchor_id(index) == Some(id))
+            {
+                self.selected = Some(index);
+            }
+        }
+    }
+
+    /// 内置锚点用固定身份；插件用组件 ID，只有诊断夹具才回退到摘要。
+    fn anchor_id(&self, index: usize) -> Option<(&'static str, &str)>
+    {
+        Some(match self.anchors.get(index)?
+        {
+            AnchorKind::Music => ("music", ""),
+            AnchorKind::Messages => ("messages", ""),
+            AnchorKind::Plugin(text) =>
+            {
+                let first = self.anchors.iter().position(|anchor| matches!(anchor, AnchorKind::Plugin(_)))?;
+                ("plugin", self.plugin_ids.get(index - first).map_or(text.as_str(), String::as_str))
+            }
+        })
+    }
+
     pub(super) fn enter(&mut self)
     {
         let source = island_content::capsule(&self.input, false).main.source;

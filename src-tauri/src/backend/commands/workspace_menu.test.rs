@@ -110,20 +110,61 @@ fn menu_selection_preserves_target_and_rejects_disabled_actions()
         }))
         .unwrap(),
     ); // 菜单打开时固定的目标围栏。
-    // 禁用项仍必须被解释层拒绝：已折叠的围栏没有「折叠围栏」这一项。
+    // 围栏菜单内容与顺序按 `CONTEXT.md` 的旧基线：
+    // 重命名 + 公共外观组（标题显示方式、功能选项显示）→ 折叠组（折叠时自动展开、折叠/展开）→ 排序组（排序方式）→ 解除围栏。
     let mut folded = snapshot.clone(); // 折叠态副本，保持其余布局不变。
     folded.fences[0].collapsed = true;
-    assert!(choose_workspace_menu(&folded, &monitor, WorkspaceContextMenuTarget::Fence { fence_id: "f".into() }, 0.0, 0.0, |_, _, _, commands| Ok(commands.iter().find(|command| !command.enabled).map(|command| command.id))).is_err());
+    assert!(
+        choose_workspace_menu(&folded, &monitor, WorkspaceContextMenuTarget::Fence { fence_id: "f".into() }, 0.0, 0.0, |target, _, _, commands| {
+            assert!(matches!(target, NativeMenuTarget::ProductOnly), "围栏菜单只有产品命令");
+            let labels: Vec<&str> = commands.iter().map(|command| command.label.as_str()).collect();
+            assert_eq!(labels, vec!["重命名", "标题显示方式", "功能选项显示", "折叠时自动展开", "展开", "排序方式", "解除围栏"], "围栏菜单按旧基线分组与顺序");
+            // 分组线：折叠组、排序组、解除围栏三处各一条，前两项同组。
+            let separators: Vec<bool> = commands.iter().map(|command| command.separator_before).collect();
+            assert_eq!(separators, vec![false, false, false, true, false, true, true], "分组线与旧基线同源");
+            assert_eq!(commands[3].checked, Some(false), "自动展开未开启");
+            assert_eq!(commands[1].checked, None, "外观入口不是复选项");
+            assert!(commands.iter().take(6).all(|command| !command.danger) && commands[6].danger, "只有解除围栏是危险命令");
+            assert!(commands.iter().all(|command| command.enabled), "固定标题下三个入口都可用");
+            Ok(None)
+        })
+        .is_ok()
+    );
+    // 三个选择菜单入口走同一条映射，且编号不与领域动作混用。
+    assert_eq!(fence_menu_opener(OPEN_FENCE_TITLE_MODE), Some(FenceMenuOpener::TitleMode));
+    assert_eq!(fence_menu_opener(OPEN_FENCE_BUTTON_MODE), Some(FenceMenuOpener::ButtonMode));
+    assert_eq!(fence_menu_opener(OPEN_FENCE_SORT), Some(FenceMenuOpener::Sort));
+    assert_eq!(fence_menu_opener(TOGGLE_FENCE), None, "领域动作不是菜单入口");
+    // 悬浮标题下「功能选项显示」置灰（旧基线同一规则，领域层也会拒绝）。
+    let mut hovered = snapshot.clone();
+    hovered.tile_appearances.insert("fence:f".into(), serde_json::from_value(serde_json::json!({ "title": null, "titleMode": "hover", "buttonMode": "hover", "collapsed": false, "autoExpand": false })).expect("外观"));
+    assert!(
+        choose_workspace_menu(&hovered, &monitor, WorkspaceContextMenuTarget::Fence { fence_id: "f".into() }, 0.0, 0.0, |_, _, _, commands| {
+            let button_mode = commands.iter().find(|command| command.label == "功能选项显示").expect("菜单含功能选项显示");
+            assert!(!button_mode.enabled, "悬浮标题下功能选项显示必须置灰");
+            assert!(commands.iter().filter(|command| command.label != "功能选项显示").all(|command| command.enabled), "其余项保持可用");
+            Ok(None)
+        })
+        .is_ok()
+    );
+    // 禁用项仍必须被解释层拒绝：未归属任何围栏的项目不能「移出围栏」。
+    assert!(
+        choose_workspace_menu(&snapshot, &monitor, WorkspaceContextMenuTarget::Items { item_ids: vec!["item".into()] }, 0.0, 0.0, |_, _, _, commands| {
+            assert!(commands.iter().any(|command| command.label == "移出围栏" && !command.enabled), "未归属项目时移出围栏必须禁用");
+            Ok(commands.iter().find(|command| !command.enabled).map(|command| command.id))
+        })
+        .is_err()
+    );
     let moved = choose_workspace_menu(&snapshot, &monitor, WorkspaceContextMenuTarget::Items { item_ids: vec!["item".into()] }, 0.0, 0.0, |target, _, _, commands| {
         assert!(matches!(target, NativeMenuTarget::Items(ref ids) if ids == &["item"]));
         Ok(Some(commands[0].id))
     })
     .unwrap(); // 动态编号必须解析回稳定围栏身份。
     assert!(matches!(moved, WorkspaceMenuAction::Layout(WorkspaceCommand::CommitItemDrag { target_fence_id: Some(ref id), .. }) if id == "f"));
-    let collapsed = choose_workspace_menu(&snapshot, &monitor, WorkspaceContextMenuTarget::Fence { fence_id: "f".into() }, 0.0, 0.0, |target, _, _, commands| {
-        assert!(matches!(target, NativeMenuTarget::ProductOnly));
-        Ok(Some(commands[0].id))
+    // 围栏菜单选择：按命令编号找回（第一项现在是复选项，不能按位置假定折叠命令）。
+    let fence_commands = choose_workspace_menu(&snapshot, &monitor, WorkspaceContextMenuTarget::Fence { fence_id: "f".into() }, 0.0, 0.0, |_, _, _, commands| {
+        Ok(commands.iter().find(|command| command.label == "折叠").map(|command| command.id))
     })
-    .unwrap(); // 围栏表面语义选择。
-    assert!(matches!(collapsed, WorkspaceMenuAction::Layout(WorkspaceCommand::SetFenceCollapsed { collapsed: true, .. })));
+    .unwrap();
+    assert!(matches!(fence_commands, WorkspaceMenuAction::Layout(WorkspaceCommand::SetFenceCollapsed { collapsed: true, .. })), "折叠命令解释成折叠事务");
 }

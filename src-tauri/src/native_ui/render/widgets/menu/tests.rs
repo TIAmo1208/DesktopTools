@@ -8,13 +8,13 @@ fn entries() -> Vec<MenuEntry>
     vec![MenuEntry::item("detail", "查看详情"), MenuEntry::item("api", "切换 API"), MenuEntry::Separator, MenuEntry::item("pin", "固定显示模式"), MenuEntry::danger("remove", "移除")]
 }
 
-/// 布局：行高 28、内距 4、分隔线 9，整体高度与行位置都要对得上。
+/// 布局：行高 28、内距 4、分隔线 9，整体高度与行位置都要对得上；锚点就是菜单左上角。
 #[test]
 fn layout_uses_spec_metrics()
 {
     let style = MenuStyle::default();
     let work = Rect::new(0.0, 0.0, 1920.0, 1080.0);
-    let layout = layout(Rect::new(100.0, 100.0, 360.0, 280.0), &entries(), &style, work).expect("常规工作区应通过");
+    let layout = layout((300.0, 200.0), &entries(), &style, work).expect("常规工作区应通过");
     assert_eq!(layout.rect.width, 232.0, "菜单宽度取规范 232");
     let expected: f32 = 28.0 * 4.0 + 9.0 + 4.0 * 2.0;
     assert_eq!(layout.rect.height, expected);
@@ -22,29 +22,42 @@ fn layout_uses_spec_metrics()
     assert_eq!(layout.rows[0].rect.y, 4.0);
     assert_eq!(layout.rows[1].rect.y, 32.0);
     assert_eq!(layout.rows[2].rect.height, 9.0, "分隔线高度按 9 DIP");
-    // 贴格子右侧 2 DIP。
-    assert_eq!(layout.rect.x, 100.0 + 360.0 + 2.0);
+    // 旧基线锚点：菜单左上角就是右键的那一点，不再按「格子右侧 + 2 DIP」偏移。
+    assert_eq!((layout.rect.x, layout.rect.y), (300.0, 200.0), "菜单贴指针向右下展开");
 }
 
-/// 定位：右侧放不下向左翻、底部放不下向上翻、两端都放不下再推回工作区。
+/// 定位：右侧放不下推回工作区右缘、底部放不下推回下缘，两端都超时整体收敛且完整可见。
 #[test]
 fn layout_flips_and_clamps_into_work_area()
 {
     let style = MenuStyle::default();
     let work = Rect::new(0.0, 0.0, 800.0, 600.0);
-    let right_edge = layout(Rect::new(600.0, 100.0, 180.0, 200.0), &entries(), &style, work).expect("应通过");
-    assert!(right_edge.flipped_x);
-    assert_eq!(right_edge.rect.right(), 600.0 - 2.0, "向左展开贴格子左边");
-    let bottom = layout(Rect::new(100.0, 500.0, 200.0, 80.0), &entries(), &style, work).expect("应通过");
+    let right_edge = layout((600.0, 100.0), &entries(), &style, work).expect("应通过");
+    assert!(right_edge.flipped_x, "右侧放不下要标记向左推回");
+    assert_eq!(right_edge.rect.right(), work.right(), "右边缘对齐工作区");
+    assert!(right_edge.rect.x < 600.0, "菜单被推到指针左侧");
+    let bottom = layout((100.0, 500.0), &entries(), &style, work).expect("应通过");
     assert!(bottom.flipped_y);
-    assert_eq!(bottom.rect.bottom(), 580.0, "向上展开贴格子底边");
-    // 格子几乎占满整屏：两个方向都翻不动，必须整体推回工作区且完整可见。
-    let huge = layout(Rect::new(10.0, 10.0, 780.0, 580.0), &entries(), &style, work).expect("应通过");
-    assert!(huge.rect.x >= work.x && huge.rect.right() <= work.right());
-    assert!(huge.rect.y >= work.y && huge.rect.bottom() <= work.bottom());
+    assert_eq!(bottom.rect.bottom(), work.bottom(), "底边对齐工作区");
+    // 锚点贴近右下角：两个方向都要推回，且完整可见。
+    let corner = layout((799.0, 599.0), &entries(), &style, work).expect("应通过");
+    assert!(corner.rect.x >= work.x && corner.rect.right() <= work.right());
+    assert!(corner.rect.y >= work.y && corner.rect.bottom() <= work.bottom());
+    assert!(corner.flipped_x && corner.flipped_y);
 }
 
-
+/// 副屏在主屏左侧时工作区原点是负数：锚点与推回都不能丢符号。
+#[test]
+fn layout_keeps_negative_work_origin()
+{
+    let style = MenuStyle::default();
+    let work = Rect::new(-1920.0, -200.0, 1920.0, 1040.0);
+    let normal = layout((-1500.0, -100.0), &entries(), &style, work).expect("应通过");
+    assert_eq!((normal.rect.x, normal.rect.y), (-1500.0, -100.0), "负坐标锚点直接用");
+    let pushed = layout((-10.0, -20.0), &entries(), &style, work).expect("应通过");
+    assert!(pushed.rect.right() <= work.right() && pushed.rect.bottom() <= work.bottom());
+    assert!(pushed.rect.x < -10.0, "右边缘不足时向左推回，仍在负坐标区间");
+}
 
 /// F3：guard 同时托管 HWND 与 Box —— 显示阶段故障必须回滚窗口并释放两个运行时。
 #[test]
@@ -55,7 +68,7 @@ fn open_fault_after_window_creation_reclaims_everything()
     let mut painter = Painter::new().expect("画笔");
     let style = MenuStyle::default();
     let work = Rect::new(0.0, 0.0, 1200.0, 800.0);
-    let state = MenuState::open(menu_entries(), Rect::new(10.0, 10.0, 100.0, 60.0), &style, work).expect("应能打开");
+    let state = MenuState::open(menu_entries(), (10.0, 10.0), &style, work).expect("应能打开");
     let before_runtimes = live_runtimes();
     let before_windows = count_menu_windows();
     let pixel = PixelRect::new(0, 0, 1200, 800);
@@ -103,12 +116,12 @@ fn activation_only_closes_on_inactive()
 fn layout_rejects_tiny_work_area()
 {
     let style = MenuStyle::default();
-    let anchor = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let anchor = (0.0, 0.0);
     let tiny = layout(anchor, &entries(), &style, Rect::new(0.0, 0.0, 60.0, 40.0));
     assert!(tiny.is_err(), "60x40 的工作区必须拒绝");
     assert!(tiny.unwrap_err().contains("太小"));
     let narrow = layout(anchor, &entries(), &style, Rect::new(0.0, 0.0, 100.0, 600.0));
-    assert!(narrow.is_err(), "宽度不足以放下图标列与文字时必须拒绝");
+    assert!(narrow.is_err(), "宽度不足以放下勾选列与文字时必须拒绝");
     assert!(MenuState::open(entries(), anchor, &style, Rect::new(0.0, 0.0, 60.0, 40.0)).is_err(), "状态机也不能在拒绝的布局上打开");
 }
 
@@ -117,7 +130,7 @@ fn layout_rejects_tiny_work_area()
 fn tall_menu_truncates_and_hidden_rows_are_not_reachable()
 {
     let style = MenuStyle::default();
-    let anchor = Rect::new(10.0, 10.0, 100.0, 60.0);
+    let anchor = (10.0, 10.0);
     let many: Vec<MenuEntry> = (0..30).map(|index| MenuEntry::item(&format!("i{index}"), "项")).collect();
     // 工作区只够两行多一点：内距 4×2 + 28×2 = 64。
     let work = Rect::new(0.0, 0.0, 600.0, 70.0);
@@ -139,7 +152,7 @@ fn tall_menu_truncates_and_hidden_rows_are_not_reachable()
 
 fn layout_of(entries: &[MenuEntry], style: &MenuStyle, work: Rect) -> std::result::Result<MenuLayout, String>
 {
-    layout(Rect::new(0.0, 0.0, 40.0, 40.0), entries, style, work)
+    layout((0.0, 0.0), entries, style, work)
 }
 
 /// 键盘：方向键在可点击项间移动（跳过分隔线与禁用项）、回车触发、Esc 关闭。
@@ -148,8 +161,11 @@ fn keyboard_navigation_and_activation()
 {
     let style = MenuStyle::default();
     let work = Rect::new(0.0, 0.0, 1920.0, 1080.0);
-    let mut state = MenuState::open(entries(), Rect::new(0.0, 0.0, 100.0, 100.0), &style, work).expect("应打开");
-    assert_eq!(state.highlighted_id(), Some("detail"), "打开时高亮第一个可点击项");
+    let mut state = MenuState::open(entries(), (0.0, 0.0), &style, work).expect("应打开");
+    assert_eq!(state.highlighted_id(), None, "指针打开不预设高亮（旧基线不画选中框）");
+    assert_eq!(state.key(0x0D), None, "没有高亮时回车不触发任何命令");
+    state.key(0x28);
+    assert_eq!(state.highlighted_id(), Some("detail"), "第一次下移落到首项");
     state.key(0x28);
     assert_eq!(state.highlighted_id(), Some("api"));
     state.key(0x28);
@@ -166,7 +182,7 @@ fn mouse_hover_and_click()
 {
     let style = MenuStyle::default();
     let work = Rect::new(0.0, 0.0, 1920.0, 1080.0);
-    let mut state = MenuState::open(entries(), Rect::new(0.0, 0.0, 100.0, 100.0), &style, work).expect("应打开");
+    let mut state = MenuState::open(entries(), (0.0, 0.0), &style, work).expect("应打开");
     // 第三行（固定显示模式）中心：4 + 28 + 28 + 9 + 14 = 83。
     assert!(matches!(state.hover(20.0, 83.0), Some(MenuEvent::Highlight(_, 3))));
     assert_eq!(state.highlighted_id(), Some("pin"));
@@ -175,13 +191,13 @@ fn mouse_hover_and_click()
     assert_eq!(state.click(500.0, 5.0), None, "菜单外坐标不算命中行");
 }
 
-/// 绘制：圆角 6、1 DIP 描边、每条可点击项都有图标列与文字，危险项用错误色。
+/// 绘制：圆角 6、1 DIP 描边、文字按旧基线起点 37 DIP、行悬停圆角 2、危险项用错误色。
 #[test]
 fn draw_list_matches_spec_shape()
 {
     let style = MenuStyle::default();
     let work = Rect::new(0.0, 0.0, 1920.0, 1080.0);
-    let state = MenuState::open(entries(), Rect::new(0.0, 0.0, 100.0, 100.0), &style, work).expect("应打开");
+    let state = MenuState::open(entries(), (0.0, 0.0), &style, work).expect("应打开");
     let list = state.draw(&style, &super::super::theme::MenuColors::builtin(true, Color::rgba(0xFF, 0xB0, 0x3A, 0xFF)));
     assert!(list.is_balanced());
     match list.commands()[0]
@@ -204,11 +220,61 @@ fn draw_list_matches_spec_shape()
         })
         .collect();
     assert_eq!(texts, vec!["查看详情", "切换 API", "固定显示模式", "移除"]);
-    // 图标列：每个可点击项一个 16 DIP 方块描边。
-    let icons = list
+    // 旧基线不画占位图标：除菜单描边外没有任何圆角矩形描边。
+    let strokes = list
         .commands()
         .iter()
-        .filter(|command| matches!(command, DrawCommand::StrokeRoundRect { width, .. } if (*width - 1.0).abs() < f32::EPSILON))
+        .filter(|command| matches!(command, DrawCommand::StrokeRoundRect { .. }))
         .count();
-    assert_eq!(icons, 5, "菜单描边 + 4 个图元方块");
+    assert_eq!(strokes, 1, "只有菜单边框，不再给每行画占位图标方块");
+    // 文字起点 = 内距 4 + 勾选列 25 + 列后间距 8 = 37；行高 28、字号 13 → 行内顶 4 + 4.25。
+    let first_text = list
+        .commands()
+        .iter()
+        .find_map(|command| match command
+        {
+            DrawCommand::Text { rect, text, size, .. } if text == "查看详情" => Some((*rect, *size)),
+            _ => None,
+        })
+        .expect("应有第一行文字");
+    assert_eq!(first_text.0.x, 37.0, "文字起点按旧基线 padding-left 33 + 内距 4");
+    assert_eq!(first_text.0.y, 8.25, "行内垂直居中");
+    // 悬停行底色圆角 2（旧基线按钮圆角），不是卡片化的大圆角。
+    let mut hovered = MenuState::open(entries(), (0.0, 0.0), &style, work).expect("应打开");
+    hovered.hover(20.0, 5.0);
+    let hover_list = hovered.draw(&style, &super::super::theme::MenuColors::builtin(true, Color::rgba(0xFF, 0xB0, 0x3A, 0xFF)));
+    let wash = hover_list
+        .commands()
+        .iter()
+        .find_map(|command| match command
+        {
+            DrawCommand::FillRoundRect { rect, radius, .. } if rect.height == 28.0 => Some(*radius),
+            _ => None,
+        })
+        .expect("悬停行应有底色");
+    assert_eq!(wash, 2.0, "行悬停圆角 2 DIP");
+}
+
+/// 勾选项：旧基线在同一列画 ✓，未勾选不画标记；危险项用错误色。
+#[test]
+fn checked_entry_draws_a_check_mark()
+{
+    let style = MenuStyle::default();
+    let work = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+    let entries = vec![MenuEntry::checked("auto", "折叠时自动展开", true), MenuEntry::checked("off", "未勾选项", false), MenuEntry::danger("remove", "移除")];
+    let state = MenuState::open(entries, (0.0, 0.0), &style, work).expect("应打开");
+    let colors = menu_colors();
+    let list = state.draw(&style, &colors);
+    let texts: Vec<&str> = list
+        .commands()
+        .iter()
+        .filter_map(|command| match command
+        {
+            DrawCommand::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, vec!["✓", "折叠时自动展开", "未勾选项", "移除"], "只有勾选项画 ✓");
+    let danger_colored = list.commands().iter().any(|command| matches!(command, DrawCommand::Text { text, color, .. } if text == "移除" && *color == colors.danger));
+    assert!(danger_colored, "危险项用错误色");
 }

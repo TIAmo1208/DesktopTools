@@ -11,6 +11,16 @@ const TOGGLE_FENCE: u32 = 0x7801;
 const TOGGLE_FENCE_LAYOUT: u32 = 0x7802;
 /// 解散围栏命令编号。
 const DISSOLVE_FENCE: u32 = 0x7803;
+/// 切换围栏「折叠时自动展开」命令编号。
+const TOGGLE_FENCE_AUTO_EXPAND: u32 = 0x780D;
+/// 打开围栏「标题显示方式」选择菜单的命令编号（不是领域动作）。
+const OPEN_FENCE_TITLE_MODE: u32 = 0x780E;
+/// 打开围栏「功能选项显示」选择菜单的命令编号（不是领域动作）。
+const OPEN_FENCE_BUTTON_MODE: u32 = 0x780F;
+/// 打开围栏「排序方式」选择菜单的命令编号（复用标题栏排序下拉的同一份菜单）。
+const OPEN_FENCE_SORT: u32 = 0x7810;
+/// 打开围栏标题重命名编辑窗的命令编号（不是领域动作：编辑窗由常驻层创建，提交才走 `RenameFence`）。
+pub(crate) const RENAME_FENCE: u32 = 0x7811;
 /// 在菜单锚点创建围栏命令编号。
 const CREATE_FENCE: u32 = 0x7804;
 /// 在菜单锚点创建文件夹门户命令编号。
@@ -78,6 +88,30 @@ pub(super) fn choose_workspace_menu(snapshot: &WorkspaceSnapshot, monitor: &Desk
     Ok(WorkspaceMenuAction::None)
 }
 
+/// 围栏一级菜单里「换成下一级选择菜单」的入口；它本身不是领域动作。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FenceMenuOpener
+{
+    /// 标题显示方式（固定显示 / 悬浮隐藏）。
+    TitleMode,
+    /// 功能选项显示（固定显示 / 悬停显示）。
+    ButtonMode,
+    /// 排序方式（名称升序 / 名称降序 / 手动）。
+    Sort,
+}
+
+/// 命令编号 → 围栏下一级菜单入口；不是入口返回 `None`。
+pub(crate) fn fence_menu_opener(id: u32) -> Option<FenceMenuOpener>
+{
+    match id
+    {
+        OPEN_FENCE_TITLE_MODE => Some(FenceMenuOpener::TitleMode),
+        OPEN_FENCE_BUTTON_MODE => Some(FenceMenuOpener::ButtonMode),
+        OPEN_FENCE_SORT => Some(FenceMenuOpener::Sort),
+        _ => None,
+    }
+}
+
 /// 构造一次右键菜单的计划；渲染、选择与动作解释都在外面，两边共用同一份规则。
 pub(crate) fn menu_plan(snapshot: &WorkspaceSnapshot, target: WorkspaceContextMenuTarget) -> Result<MenuPlan, DesktopItemError>
 {
@@ -93,41 +127,41 @@ pub(crate) fn menu_plan(snapshot: &WorkspaceSnapshot, target: WorkspaceContextMe
                 return Err(DesktopItemError::invalid_selection("菜单选择为空"));
             }
             // 当前选择集合全部成员共同支持的产品命令。
-            let mut commands = snapshot.fences.iter().take((REMOVE_FROM_FENCE - MOVE_TO_FENCE_FIRST) as usize).enumerate().map(|(index, fence)| NativeMenuCommand { id: MOVE_TO_FENCE_FIRST.saturating_add(index as u32), label: format!("移动到围栏：{}", fence.title), enabled: item_ids.iter().any(|item_id| !fence.members.contains(item_id)) }).collect::<Vec<_>>();
+            let mut commands = snapshot.fences.iter().take((REMOVE_FROM_FENCE - MOVE_TO_FENCE_FIRST) as usize).enumerate().map(|(index, fence)| NativeMenuCommand { id: MOVE_TO_FENCE_FIRST.saturating_add(index as u32), label: format!("移动到围栏：{}", fence.title), enabled: item_ids.iter().any(|item_id| !fence.members.contains(item_id)), checked: None, danger: false, separator_before: false }).collect::<Vec<_>>();
             // 当前完整选择集合是否都具有移出围栏能力。
             let can_remove = item_ids.iter().all(|item_id| snapshot.fences.iter().any(|fence| fence.members.contains(item_id)));
-            commands.push(NativeMenuCommand { id: REMOVE_FROM_FENCE, label: "移出围栏".to_string(), enabled: can_remove });
-            commands.push(NativeMenuCommand { id: CREATE_FENCE_WITH_ITEMS, label: "新建围栏并移入".to_string(), enabled: true });
+            commands.push(NativeMenuCommand { id: REMOVE_FROM_FENCE, label: "移出围栏".to_string(), enabled: can_remove, checked: None, danger: false, separator_before: false });
+            commands.push(NativeMenuCommand { id: CREATE_FENCE_WITH_ITEMS, label: "新建围栏并移入".to_string(), enabled: true, checked: None, danger: false, separator_before: false });
             (NativeMenuTarget::Items(references), commands, item_ids, None)
         }
         WorkspaceContextMenuTarget::Fence { fence_id } =>
         {
             // 当前菜单目标围栏权威快照。
             let fence = snapshot.fences.iter().find(|fence| fence.id == fence_id).ok_or_else(|| DesktopItemError::invalid_selection("围栏不存在"))?;
+            // 围栏的标题显示方式、功能选项显示与自动展开都读同一张共享外观表，缺省用围栏快照里的值。
+            let appearance = snapshot.tile_appearances.get(&format!("fence:{fence_id}"));
+            let title_mode = appearance.map_or(crate::contracts::TileTitleMode::Fixed, |appearance| appearance.title_mode);
+            let auto_expand = appearance.map_or(fence.auto_expand, |appearance| appearance.auto_expand);
+            // 内容与顺序按旧基线 `FenceTile` + `DesktopTileBase`：重命名 → 公共外观组 → 折叠组 → 排序组 → 围栏组。
+            // 「重命名」不是领域动作：常驻层打开临时可激活的标题编辑窗，提交才走 `RenameFence`。
+            // 「标题显示方式」「功能选项显示」「排序方式」是下一级选择菜单的入口，由常驻层换成对应菜单后再提交。
             (
                 NativeMenuTarget::ProductOnly,
                 vec![
-                    NativeMenuCommand { id: TOGGLE_FENCE, label: if fence.collapsed { "展开围栏" } else { "折叠围栏" }.to_string(), enabled: true },
-                    NativeMenuCommand {
-                        id: TOGGLE_FENCE_LAYOUT,
-                        label: if fence.layout_mode == crate::contracts::FenceLayoutMode::Tile
-                        {
-                            "切换为列表"
-                        }
-                        else
-                        {
-                            "切换为平铺"
-                        }
-                        .to_string(),
-                        enabled: !fence.collapsed,
-                    },
-                    NativeMenuCommand { id: DISSOLVE_FENCE, label: "解散围栏".to_string(), enabled: true },
+                    NativeMenuCommand { id: RENAME_FENCE, label: "重命名".to_string(), enabled: true, checked: None, danger: false, separator_before: false },
+                    NativeMenuCommand { id: OPEN_FENCE_TITLE_MODE, label: "标题显示方式".to_string(), enabled: true, checked: None, danger: false, separator_before: false },
+                    // 旧基线：悬浮标题下不能修改功能选项显示（领域层同样拒绝），置灰并保留该项。
+                    NativeMenuCommand { id: OPEN_FENCE_BUTTON_MODE, label: "功能选项显示".to_string(), enabled: title_mode != crate::contracts::TileTitleMode::Hover, checked: None, danger: false, separator_before: false },
+                    NativeMenuCommand { id: TOGGLE_FENCE_AUTO_EXPAND, label: "折叠时自动展开".to_string(), enabled: true, checked: Some(auto_expand), danger: false, separator_before: true },
+                    NativeMenuCommand { id: TOGGLE_FENCE, label: if fence.collapsed { "展开" } else { "折叠" }.to_string(), enabled: true, checked: None, danger: false, separator_before: false },
+                    NativeMenuCommand { id: OPEN_FENCE_SORT, label: "排序方式".to_string(), enabled: true, checked: None, danger: false, separator_before: true },
+                    NativeMenuCommand { id: DISSOLVE_FENCE, label: "解除围栏".to_string(), enabled: true, checked: None, danger: true, separator_before: true },
                 ],
                 Vec::new(),
                 Some(fence_id),
             )
         }
-        WorkspaceContextMenuTarget::Background => (NativeMenuTarget::Background, vec![NativeMenuCommand { id: CREATE_FENCE, label: "新建围栏".to_string(), enabled: true }, NativeMenuCommand { id: CREATE_FOLDER_PORTAL, label: "新建文件夹门户".to_string(), enabled: true }, NativeMenuCommand { id: CREATE_WEATHER_TILE, label: "添加天气".to_string(), enabled: true }, NativeMenuCommand { id: REFRESH_ITEMS, label: "刷新桌面项目".to_string(), enabled: true }, NativeMenuCommand { id: OPEN_SETTINGS, label: "打开设置".to_string(), enabled: true }], Vec::new(), None),
+        WorkspaceContextMenuTarget::Background => (NativeMenuTarget::Background, vec![NativeMenuCommand { id: CREATE_FENCE, label: "新建围栏".to_string(), enabled: true, checked: None, danger: false, separator_before: false }, NativeMenuCommand { id: CREATE_FOLDER_PORTAL, label: "新建文件夹门户".to_string(), enabled: true, checked: None, danger: false, separator_before: false }, NativeMenuCommand { id: CREATE_WEATHER_TILE, label: "添加天气".to_string(), enabled: true, checked: None, danger: false, separator_before: false }, NativeMenuCommand { id: REFRESH_ITEMS, label: "刷新桌面项目".to_string(), enabled: true, checked: None, danger: false, separator_before: false }, NativeMenuCommand { id: OPEN_SETTINGS, label: "打开设置".to_string(), enabled: true, checked: None, danger: false, separator_before: false }], Vec::new(), None),
     };
     let enabled = product_commands.iter().filter(|command| command.enabled).map(|command| command.id).collect::<Vec<_>>();
     Ok(MenuPlan { native_target, commands: product_commands, enabled, item_ids, fence_id })
@@ -168,6 +202,12 @@ pub(crate) fn action_for_choice(plan: &MenuPlan, selected: u32, snapshot: &Works
                 let fence_id = fence_id.expect("围栏菜单命令包含目标围栏");
                 let fence = snapshot.fences.iter().find(|fence| fence.id == fence_id).expect("围栏菜单目标已完成校验");
                 WorkspaceCommand::SetFenceCollapsed { fence_id, collapsed: !fence.collapsed }
+            }
+            TOGGLE_FENCE_AUTO_EXPAND =>
+            {
+                let fence_id = fence_id.expect("围栏菜单命令包含目标围栏");
+                let fence = snapshot.fences.iter().find(|fence| fence.id == fence_id).expect("围栏菜单目标已完成校验");
+                WorkspaceCommand::SetFenceAutoExpand { fence_id, enabled: !fence.auto_expand }
             }
             TOGGLE_FENCE_LAYOUT =>
             {
@@ -233,15 +273,21 @@ pub(crate) fn selftest_report() -> serde_json::Value
         let mut entries = Vec::new();
         for command in plan.commands.iter().filter(|command| command.enabled)
         {
-            let action = match action_for_choice(&plan, command.id, &snapshot, &monitor, 100.0, 100.0)
+            // 围栏一级菜单里的三个入口会在常驻层换成下一级选择菜单，不是领域动作，单独标注。
+            let action = match crate::backend::commands::workspace_menu::fence_menu_opener(command.id)
             {
-                Ok(WorkspaceMenuAction::Layout(_)) => "layout",
-                Ok(WorkspaceMenuAction::Refresh) => "refresh",
-                Ok(WorkspaceMenuAction::Weather) => "weather",
-                Ok(WorkspaceMenuAction::FolderPortal) => "folder-portal",
-                Ok(WorkspaceMenuAction::Settings) => "settings",
-                Ok(WorkspaceMenuAction::None) => "none",
-                Err(_) => "rejected",
+                Some(_) if plan.fence_id.is_some() => "submenu",
+                None if command.id == RENAME_FENCE && plan.fence_id.is_some() => "rename-editor",
+                _ => match action_for_choice(&plan, command.id, &snapshot, &monitor, 100.0, 100.0)
+                {
+                    Ok(WorkspaceMenuAction::Layout(_)) => "layout",
+                    Ok(WorkspaceMenuAction::Refresh) => "refresh",
+                    Ok(WorkspaceMenuAction::Weather) => "weather",
+                    Ok(WorkspaceMenuAction::FolderPortal) => "folder-portal",
+                    Ok(WorkspaceMenuAction::Settings) => "settings",
+                    Ok(WorkspaceMenuAction::None) => "none",
+                    Err(_) => "rejected",
+                },
             };
             entries.push(serde_json::json!({ "label": command.label, "action": action }));
         }

@@ -1529,6 +1529,9 @@ impl WorkspaceSnapshot
         self.unclassified_items.retain(|item| active_ids.contains(item.stable_reference.as_str()) && !member_ids.contains(&item.stable_reference));
 
         let mut occupied = self.monitor_grids.iter().map(|entry| (entry.monitor_id.clone(), self.unclassified_items.iter().filter(|item| item.monitor_id == entry.monitor_id).map(|item| item.position).collect::<Vec<_>>())).collect::<std::collections::HashMap<_, _>>(); // 每台显示器已占用的持久网格位置。
+        // 每台显示器被围栏/组件/门户占住的区域：Shell 新增项目的真实分配入口与
+        // `nearest_unclassified_position` 共用同一份排除规则，不能只修后者。
+        let monitor_tiles = self.monitor_grids.iter().map(|entry| (entry.monitor_id.clone(), tile_occupied_rects(self, &entry.monitor_id))).collect::<std::collections::HashMap<_, _>>();
         for item_id in item_ids
         {
             validate_id(item_id, "桌面项目标识无效")?;
@@ -1541,8 +1544,9 @@ impl WorkspaceSnapshot
             let grid = self.monitor_grids.iter().find(|entry| entry.monitor_id == monitor_id).ok_or_else(|| WorkspaceError::invalid_command("项目显示器网格不存在"))?.grid; // 当前新项目所属显示器的网格。
             let capacity = grid_capacity(grid)?; // 当前显示器网格的安全容量。
             let monitor_occupied = occupied.get_mut(monitor_id).expect("活动显示器已创建占用集合"); // 当前显示器已经占用的位置。
-            // 没有确定 Shell 坐标时，从上到下、从左到右填补当前空格。
-            let position = (0..capacity).map(|index| grid_position(grid, index)).find(|position| !monitor_occupied.contains(position)).ok_or_else(|| WorkspaceError::invalid_command("未归类网格空间不足"))?;
+            let tiles = monitor_tiles.get(monitor_id).cloned().unwrap_or_default(); // 本屏格子占位（与手动落位同一份规则）。
+            // 没有确定 Shell 坐标时，从上到下、从左到右填补当前空格；格子下面不能放新图标。
+            let position = (0..capacity).map(|index| grid_position(grid, index)).find(|position| !slot_blocked(grid, *position, monitor_occupied.as_slice(), &tiles)).ok_or_else(|| WorkspaceError::invalid_command("未归类网格空间不足"))?;
             // 当前新项目获得的最高显示层级。
             let z_index = self.next_z_index();
             self.unclassified_items.push(UnclassifiedItemSnapshot { stable_reference: item_id.clone(), monitor_id: monitor_id.to_string(), projection_monitor_id: None, projection_position: None, position, z_index });
@@ -2290,17 +2294,37 @@ impl WorkspaceSnapshot
     }
 
     /// 只按当前可见桌面位置寻找最近空格，距离相同采用列优先顺序。
+    ///
+    /// 已占用的不止其他桌面项目：围栏、组件与门户也占住网格，新项目不能落到它们下面
+    /// （旧界面同一条占用规则）。项目外框取网格步长，比实际图标盒略大，按保守值避让。
     fn nearest_unclassified_position(&self, monitor_id: &str, desired: WorkspacePoint) -> Result<WorkspacePoint, WorkspaceError>
     {
         validate_point(desired)?;
         let grid = self.monitor_grids.iter().find(|entry| entry.monitor_id == monitor_id).map(|entry| entry.grid).ok_or_else(|| WorkspaceError::invalid_command("项目显示器网格不存在"))?; // 目标显示器网格。
         let occupied = self.unclassified_items.iter().filter(|item| item.projection_monitor_id.as_deref().unwrap_or(&item.monitor_id) == monitor_id).map(|item| item.projection_position.unwrap_or(item.position)).collect::<Vec<_>>(); // 仅当前桌面上的项目占位。
-        (0..grid_capacity(grid)?).map(|index| grid_position(grid, index)).filter(|point| !occupied.contains(point)).min_by(|a, b| ((a.left - desired.left).powi(2) + (a.top - desired.top).powi(2)).total_cmp(&((b.left - desired.left).powi(2) + (b.top - desired.top).powi(2)))).ok_or_else(|| WorkspaceError::invalid_command("未归类网格空间不足"))
+        let tiles = tile_occupied_rects(self, monitor_id); // 本屏格子占位。
+        (0..grid_capacity(grid)?)
+            .map(|index| grid_position(grid, index))
+            .filter(|point| !slot_blocked(grid, *point, &occupied, &tiles))
+            .min_by(|a, b| ((a.left - desired.left).powi(2) + (a.top - desired.top).powi(2)).total_cmp(&((b.left - desired.left).powi(2) + (b.top - desired.top).powi(2))))
+            .ok_or_else(|| WorkspaceError::invalid_command("未归类网格空间不足"))
     }
 
     /// 分配新的围栏最高层级。
     fn next_z_index(&self) -> u32 { self.fences.iter().map(|fence| fence.z_index).chain(self.unclassified_items.iter().map(|item| item.z_index)).max().unwrap_or(0).saturating_add(1) }
 }
+
+/// 两个工作区矩形是否相交；边界相接不算重叠。
+fn rects_intersect(a: WorkspaceRect, b: WorkspaceRect) -> bool { a.left < b.left + b.width && a.left + a.width > b.left && a.top < b.top + b.height && a.top + a.height > b.top }
+
+/// 本屏被围栏、组件与门户占住的区域：新项目落位与 Shell 同步分配共用同一条排除规则。
+fn tile_occupied_rects(s: &WorkspaceSnapshot, monitor_id: &str) -> Vec<WorkspaceRect>
+{
+    s.fences.iter().filter(|fence| fence.projection_monitor_id.as_deref().unwrap_or(&fence.monitor_id) == monitor_id).map(|fence| fence.bounds).chain(s.components.iter().filter(|component| component.projection_monitor_id.as_deref().unwrap_or(&component.monitor_id) == monitor_id).map(|component| component.bounds)).chain(s.folder_portals.iter().filter(|portal| portal.monitor_id == monitor_id).map(|portal| portal.bounds)).collect()
+}
+
+/// 网格槽位是否不可用：已被其他项目占用，或项目外框（按网格步长，比实际图标盒略大）压在格子上。
+fn slot_blocked(grid: WorkspaceGrid, point: WorkspacePoint, occupied: &[WorkspacePoint], tiles: &[WorkspaceRect]) -> bool { occupied.contains(&point) || tiles.iter().any(|tile| rects_intersect(WorkspaceRect { left: point.left, top: point.top, width: grid.column_width, height: grid.row_height }, *tile)) }
 
 /// 判断快照中是否有投射到指定显示器的该身份组件实例。
 fn snapshot_has_component(snapshot: &WorkspaceSnapshot, monitor_id: &str, component_id: &str) -> bool { snapshot.components.iter().any(|component| component.component_id == component_id && component.projection_monitor_id.as_deref().unwrap_or(&component.monitor_id) == monitor_id) }

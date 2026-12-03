@@ -106,6 +106,7 @@ pub(super) struct Sort
 impl Sort
 {
     pub fn new(id: String, x: f32, y: f32, at: u64) -> Self { Self { id, x, y, at } }
+    pub fn origin(&self) -> (f32,f32) { (self.x,self.y) }
     pub fn active(&self, now: u64) -> bool { now.saturating_sub(self.at) >= SORT_HOLD }
     pub fn cancelled(&self, x: f32, y: f32, now: u64) -> bool { !self.active(now) && (x - self.x).hypot(y - self.y) > SLOP }
 }

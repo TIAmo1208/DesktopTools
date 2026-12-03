@@ -308,7 +308,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
     let owned = DemoWindows { hwnds: vec![hwnd] };
     let mut host = SurfaceHost::attach(hwnd, geometry, &devices.composition)?;
     let button = Rect::new(10., 10., (crop.width - 20.).max(0.), 38.);
-    let mut paint = |f: Option<&str>, waiting: bool| -> Result<()> {
+    let mut paint = |painter: &mut Painter, f: Option<&str>, waiting: bool| -> Result<()> {
         let mut frame = scene.frame(f);
         if waiting
         {
@@ -316,9 +316,9 @@ pub fn run_live(fixture: bool) -> Result<Value>
             frame.push(DrawCommand::FillRoundRect { rect, radius: 3., color: Color(0x14252eff) });
             frame.push(DrawCommand::Caption { rect: Rect::new(rect.x + 8., rect.y + 6., (rect.width - 16.).max(0.), 26.), text: "点击此处开始（或按 F8）· 点击窗口获得焦点 · 300 秒超时".into(), size: 16., weight: 600, color: Color(0xffffffff), align: super::draw::TextAlign::Start });
         }
-        host.submit(geometry, &mut painter, &devices, &frame, None).map(|_| ()).map_err(Error::from)
+        host.submit(geometry, painter, &devices, &frame, None).map(|_| ()).map_err(Error::from)
     };
-    paint(None, probe)?;
+    paint(&mut painter, None, probe)?;
     let _ = unsafe { SetTimer(Some(hwnd), TIMER_LEAVE, 200, None) }; // 离开检测轮询。
     unsafe {
         let _ = ShowWindow(hwnd, if probe { SW_SHOWNOACTIVATE } else { SW_SHOW });
@@ -411,7 +411,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
                 }
                 scroll_drag = None;
                 let _ = unsafe { ReleaseCapture() };
-                paint(None, probe && activated_at.is_none())?;
+                paint(&mut painter, None, probe && activated_at.is_none())?;
             }
             let name = match msg.message
             {
@@ -470,10 +470,10 @@ pub fn run_live(fixture: bool) -> Result<Value>
                         {
                             let area = super::content::collect_bands(area).0; // 只滚列表区。
                             let step = (msg.wParam.0 >> 16) as i16 as f32 / 120.0 * 48.0; // 每格 48 DIP。
-                            let max = content.collect_scroll_max(area);
+                            let max = content.collect_scroll_max(area, &component.instance_id);
                             let next = (content.collect_scroll(&component.instance_id) - step).clamp(0., max);
                             content.set_collect_scroll(&component.instance_id, next);
-                            paint(focus.focused_id(), probe && activated_at.is_none())?;
+                            paint(&mut painter, focus.focused_id(), probe && activated_at.is_none())?;
                             break;
                         }
                         if component.component_id == "official.weather"
@@ -484,7 +484,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
                                 let delta = (msg.wParam.0 >> 16) as i16;
                                 let step = if delta < 0 { 1 } else { -1 };
                                 content.step_weather_page(&component.instance_id, area, step);
-                                paint(focus.focused_id(), probe && activated_at.is_none())?;
+                                paint(&mut painter, focus.focused_id(), probe && activated_at.is_none())?;
                             }
                             break;
                         }
@@ -523,7 +523,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
             activated_at = Some(start.elapsed().as_millis() as u64);
             deadline = Instant::now() + LIMIT;
             events.push(json!({"seq":events.len()+dropped+1,"message":if click{"WM_LBUTTONDOWN"}else{"WM_KEYDOWN"},"source":"window","vk":f8.then_some(119),"action":if click{"activate_button"}else{"activate_f8"},"client_px":click.then_some([px,py]),"screen_px":click.then_some([px+origin.x,py+origin.y]),"workspace_dip":click.then_some([crop.x+dpi.px_to_dip(px),crop.y+dpi.px_to_dip(py)]),"hit":click.then_some("standby-start"),"before":focus.focused_id(),"after":focus.focused_id(),"foreground":hwnd.0 as usize,"focus":hwnd.0 as usize,"pid":pid,"standby_posts":0}));
-            paint(focus.focused_id(), false)?;
+            paint(&mut painter, focus.focused_id(), false)?;
             (posted, audit) = post_probe(hwnd, &hits, crop, dpi)?;
             continue;
         }
@@ -577,7 +577,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
                         content.set_hover(instance, Some(control));
                     }
                     hovered_control = next;
-                    paint(focus.focused_id(), probe && activated_at.is_none())?;
+                    paint(&mut painter, focus.focused_id(), probe && activated_at.is_none())?;
                 }
             }
         }
@@ -596,7 +596,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
                         {
                             content.step_weather_page(&component.instance_id, area, step);
                             hits = scene.hits(focus.focused_id());
-                            paint(focus.focused_id(), probe && activated_at.is_none())?;
+                            paint(&mut painter, focus.focused_id(), probe && activated_at.is_none())?;
                         }
                     }
                 }
@@ -605,7 +605,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
             if let (Some((instance, _)), Some(content)) = (pressed_control.take(), scene.content.as_ref())
             {
                 content.set_pressed(&instance, None);
-                paint(focus.focused_id(), probe && activated_at.is_none())?;
+                paint(&mut painter, focus.focused_id(), probe && activated_at.is_none())?;
             }
             let _ = unsafe { ReleaseCapture() };
         }
@@ -624,9 +624,9 @@ pub fn run_live(fixture: bool) -> Result<Value>
                             continue;
                         };
                         let area = super::content::collect_bands(area).0;
-                        let max = content.collect_scroll_max(area);
+                        let max = content.collect_scroll_max(area, instance);
                         content.set_collect_scroll(instance, super::content::collect_scroll_from_pointer(area, max, point[1], *grab));
-                        paint(focus.focused_id(), probe && activated_at.is_none())?;
+                        paint(&mut painter, focus.focused_id(), probe && activated_at.is_none())?;
                     }
                 }
             }
@@ -639,7 +639,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
             {
                 if content.update_clock(&scene.p)
                 {
-                    paint(focus.focused_id(), probe && activated_at.is_none())?;
+                    paint(&mut painter, focus.focused_id(), probe && activated_at.is_none())?;
                 }
             }
             // 这个 windows 绑定没有 TrackMouseEvent：用 200ms 定时器轮询指针是否还在窗口内。
@@ -649,7 +649,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
                 {
                     // 空闲 60 秒销毁预览窗（不改变悬停内容：再停留会重新计时显示）。
                     state.hide();
-                    paint(focus.focused_id(), probe && activated_at.is_none())?;
+                    paint(&mut painter, focus.focused_id(), probe && activated_at.is_none())?;
                 }
             }
             if scroll_drag.is_none() && (hovered_control.is_some() || preview.is_some())
@@ -669,7 +669,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
                     if let (Some((instance, _)), Some(content)) = (hovered_control.take(), scene.content.as_ref())
                     {
                         content.set_hover(&instance, None);
-                        paint(focus.focused_id(), probe && activated_at.is_none())?;
+                        paint(&mut painter, focus.focused_id(), probe && activated_at.is_none())?;
                     }
                 }
             }
@@ -695,6 +695,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
                 hover_target = hover_row.map(|index| format!("collect:{index}"));
             }
         }
+        if let Some(state) = preview.as_mut() { state.finish_decode(&devices,&mut painter); }
         if content.is_some()
         {
             let target = hover_target.as_deref();
@@ -706,7 +707,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
                     {
                         if preview.is_none()
                         {
-                            preview = PreviewState::new(&scene.p).ok();
+                            preview = Some(PreviewState::new(&scene.p));
                         }
                         if let Some(state) = preview.as_mut()
                         {
@@ -718,7 +719,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
                             };
                             if let Some(card) = card
                             {
-                                if let Err(error) = state.show(&card, work_dip, (point[0], point[1]), dpi, (work.left, work.top))
+                                if let Err(error) = state.show(&card, work_dip, (point[0], point[1]), dpi, (work.left, work.top), &devices, &mut painter)
                                 {
                                     events.push(json!({ "seq": events.len() + dropped + 1, "source": "preview", "action": "error", "message": error.message() }));
                                 }
@@ -777,7 +778,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
             if focus.apply(a, &hits, hit.as_ref()).is_some()
             {
                 hits = scene.hits(focus.focused_id());
-                paint(focus.focused_id(), probe && activated_at.is_none())?;
+                paint(&mut painter, focus.focused_id(), probe && activated_at.is_none())?;
             }
         }
         if msg.message == WM_LBUTTONDOWN
@@ -822,11 +823,11 @@ pub fn run_live(fixture: bool) -> Result<Value>
                         else if track.contains(point[0], point[1])
                         {
                             let grab = thumb.height / 2.;
-                            let max = content.collect_scroll_max(area);
+                            let max = content.collect_scroll_max(area, &component.instance_id);
                             content.set_collect_scroll(&component.instance_id, super::content::collect_scroll_from_pointer(area, max, point[1], grab));
                             scroll_drag = Some((component.instance_id.clone(), grab));
                             let _ = unsafe { SetCapture(hwnd) };
-                            paint(focus.focused_id(), probe && activated_at.is_none())?;
+                            paint(&mut painter, focus.focused_id(), probe && activated_at.is_none())?;
                         }
                     }
                     break;
@@ -845,7 +846,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
                     {
                         plugin_action = Some(declared.clone());
                         hits = scene.hits(focus.focused_id());
-                        paint(focus.focused_id(), probe && activated_at.is_none())?;
+                        paint(&mut painter, focus.focused_id(), probe && activated_at.is_none())?;
                     }
                 }
             }

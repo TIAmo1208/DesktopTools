@@ -36,8 +36,12 @@ pub(crate) fn region_at(regions: &[crate::contracts::HitRegion], x: f64, y: f64)
     regions.iter().filter(|region| x >= region.left && x < region.left + region.width && y >= region.top && y < region.top + region.height).max_by_key(|region| region.priority)
 }
 
-/// 只有围栏与组件（含门户）接受外部投放；背景与未归类项目不接。
-fn accepts(region: &crate::contracts::HitRegion) -> bool { matches!(region.kind.as_str(), "fence" | "component") }
+/// 外部投放的落点：围栏与组件（含门户）落到内容，空白桌面与既有项目落到网格插入。
+///
+/// 背景与既有项目本来就在工作区层被 `target_at` 接住（`workspace-background` / 既有
+/// `desktop-item` 会给网格插入位置），OLE 层不能先把它们拒掉，否则资源管理器拖到空白桌面
+/// 会被判为不可放置。
+fn accepts(region: &crate::contracts::HitRegion) -> bool { matches!(region.kind.as_str(), "fence" | "component" | "workspace-background" | "desktop-item") }
 
 /// 屏幕物理像素 → 该屏工作区 DIP。
 fn to_dip(scene: &DropScene, point: &POINTL) -> (f64, f64)
@@ -81,7 +85,7 @@ pub(crate) fn install(hwnd: HWND, app: tauri::AppHandle, scene: DropSceneHandle)
     Ok(target)
 }
 
-/// 悬停效果：指针落在围栏/组件上才显示可投放（复制）。
+/// 悬停效果：指针落在围栏、组件、空白桌面或既有项目上才显示可投放。
 fn hover(scene: &DropSceneHandle, point: &POINTL, allowed: DROPEFFECT, keys: MODIFIERKEYS_FLAGS) -> windows::core::Result<DROPEFFECT>
 {
     let guard = scene.lock().map_err(|_| windows::core::Error::new(E_FAIL, "投放几何不可用"))?;
@@ -199,22 +203,22 @@ mod tests
     {
         let regions = vec![region("background", "workspace-background", 0.0, 0.0, 1), region("fence", "fence", 10.0, 10.0, 50), region("item", "desktop-item", 20.0, 20.0, 70)];
         assert_eq!(region_at(&regions, 25.0, 25.0).map(|found| found.id.as_str()), Some("item"), "优先级最高者胜出");
-        assert!(region_at(&regions, 25.0, 25.0).is_some_and(|found| !accepts(found)), "未归类项目不接受投放");
+        assert!(region_at(&regions, 25.0, 25.0).is_some_and(accepts), "既有项目接受投放（工作区层再校验插入位置）");
         assert_eq!(region_at(&regions, 15.0, 15.0).map(|found| found.id.as_str()), Some("fence"));
         assert!(region_at(&regions, 15.0, 15.0).is_some_and(accepts), "围栏接受投放");
         assert_eq!(region_at(&regions, 500.0, 500.0).map(|found| found.id.as_str()), None, "区域外没有目标");
     }
 
-    /// 悬停效果：落在围栏/组件上是复制，落在背景或未归类项目上不可投放。
+    /// 悬停效果：围栏、既有项目与空白桌面都可投放；只有区域外不可投放。
     #[test]
     fn hover_effect_follows_regions()
     {
         let scene: DropSceneHandle = Arc::new(Mutex::new(DropScene { monitor_id: "m".into(), work_x: 0, work_y: 0, scale: 1.0, regions: vec![region("background", "workspace-background", 0.0, 0.0, 1), region("fence", "fence", 100.0, 100.0, 50), region("item", "desktop-item", 300.0, 100.0, 70)] }));
         // 围栏内：可投放。
         assert_eq!(hover(&scene, &POINTL { x: 150, y: 150 }, DROPEFFECT(3), MODIFIERKEYS_FLAGS(0)).unwrap(), DROPEFFECT_MOVE, "同盘来源允许移动时协商出移动");
-        // 未归类项目与背景：不可投放。
-        assert_eq!(hover(&scene, &POINTL { x: 350, y: 150 }, DROPEFFECT(3), MODIFIERKEYS_FLAGS(0)).unwrap(), DROPEFFECT_NONE);
-        assert_eq!(hover(&scene, &POINTL { x: 20, y: 20 }, DROPEFFECT(3), MODIFIERKEYS_FLAGS(0)).unwrap(), DROPEFFECT_NONE);
+        // 既有项目与空白桌面：同样可投放（工作区层按网格插入处理）。
+        assert_eq!(hover(&scene, &POINTL { x: 350, y: 150 }, DROPEFFECT(3), MODIFIERKEYS_FLAGS(0)).unwrap(), DROPEFFECT_MOVE);
+        assert_eq!(hover(&scene, &POINTL { x: 20, y: 20 }, DROPEFFECT(3), MODIFIERKEYS_FLAGS(0)).unwrap(), DROPEFFECT_MOVE);
         // 区域外：不可投放。
         assert_eq!(hover(&scene, &POINTL { x: 5000, y: 5000 }, DROPEFFECT(3), MODIFIERKEYS_FLAGS(0)).unwrap(), DROPEFFECT_NONE);
     }

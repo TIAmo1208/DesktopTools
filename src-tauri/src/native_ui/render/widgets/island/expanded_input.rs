@@ -16,6 +16,10 @@ pub(super) struct Interaction
     drag: Option<ScrollDrag>,
     // 卡头排序保留手势：本批只负责 pending/active 时阻止退回，不提交顺序。
     sort: Option<gestures::Sort>,
+    /// 拖排真正生效后才绘制标题预览。
+    preview: Option<(String, (f32,f32))>,
+    frozen: Option<super::super::host::StableLayer>,
+    pointer: (f32, f32),
     pub(super) focus: Option<accessibility::Focus>,
     blank_press: Option<(f32, f32)>,
     card_press: Option<(usize, cards::Action, f32, f32)>,
@@ -26,6 +30,15 @@ pub(super) struct Interaction
 }
 impl Interaction
 {
+    pub(super) fn update_preview(&mut self, cards: &[IslandCard], now: u64)
+    {
+        let next = self.sort.as_ref().filter(|sort| sort.active(now) && cards.iter().any(|c| c.id == sort.id)).map(|sort| (&sort.id, self.pointer));
+        if self.preview.as_ref().map(|(id,p)| (id,*p)) != next {
+            if self.preview.as_ref().map(|(id,_)| id) != next.map(|(id,_)| id) { self.frozen = None; }
+            self.preview = next.map(|(id,p)| (id.clone(),p));
+            self.dirty = true;
+        }
+    }
     pub fn blocked(&self) -> bool { self.drag.is_some() || self.sort.is_some() || self.blank_press.is_some() || self.card_press.is_some() }
     pub fn thumb(&self, theme: &crate::native_ui::render::theme::NativeTheme) -> Option<(Rect, Color)>
     {
@@ -54,6 +67,89 @@ impl IslandRuntime
         Ok(())
     }
 }
+#[cfg(test)]
+#[test]
+fn preview_only_after_hold_and_until_release()
+{
+    let cards = fixture_cards();
+    let mut e = Interaction::default();
+    e.sort = Some(gestures::Sort::new(cards[0].id.clone(), 10., 20., 100));
+    e.update_preview(&cards, 499);
+    assert!(e.preview.is_none());
+    e.pointer = (50., 60.);
+    e.update_preview(&cards, 500);
+    assert_eq!(e.preview.as_ref().unwrap().1, (50.,60.));
+    e.sort = None;
+    e.update_preview(&cards, 501);
+    assert!(e.preview.is_none());
+}
+/// 目标行既决定插入标记，也决定松手提交；不能让视觉预告和实际重排各算一次不同规则。
+fn drop_index(layout: &Expanded, cards: &[IslandCard], y: f32) -> Option<usize> {
+    layout.visible_cards().filter(|(i,_)| cards.get(*i).is_some_and(|c| c.id != "scroll-fixture")).min_by(|(_,a),(_,b)| ((a.y+a.height/2.)-y).abs().total_cmp(&((b.y+b.height/2.)-y).abs())).map(|(i,_)| i)
+}
+
+/// 抓取最后成功发布的源卡一帧，后续指针移动仅改变合成图层的位置。原槽隐藏而不改其它卡的命中坐标。
+pub(super) fn drag_layers(rt: &mut IslandRuntime) -> Option<Vec<super::super::host::StableLayer>> {
+    use super::super::host::StableLayer;
+    let (id, pointer) = rt.expanded.preview.as_ref()?;
+    let layout = rt.expanded.layout.as_ref()?;
+    let from = rt.config.cards.iter().position(|card| &card.id == id)?;
+    let (_, visible) = layout.visible_cards().find(|(i,_)| *i == from)?;
+    let to = drop_index(layout, &rt.config.cards, pointer.1)?;
+    let source = rt.geometry.cards[from];
+    let origin = rt.expanded.sort.as_ref()?.origin();
+    let accent = rt.theme.palette.resolve_name("--color-focus").unwrap_or(Color(0x589fffff));
+    if rt.expanded.frozen.is_none() {
+        let local = Rect::new(0.,0.,visible.width,visible.height);
+        let mut list = if let Some(flat) = rt.frames.last() { flat.patch(visible).translated(-visible.x,-visible.y) }
+            else { rt.host.last_layer(&format!("card:{id}"))?.list.translated(0.,source.y-visible.y) };
+        list.push(DrawCommand::StrokeRoundRect { rect: Rect::new(1.,1.,(local.width-2.).max(0.),(local.height-2.).max(0.)), radius: rt.geometry.radius, width: 2., color: accent });
+        rt.expanded.frozen = Some(StableLayer { id: format!("drag:{id}"), rect: visible, list, opacity: 0.84 });
+    }
+    let ghost = rt.expanded.frozen.as_ref()?;
+    let mut layers = Vec::new();
+    let text = rt.theme.palette.resolve_name("--fence-text").unwrap_or(Color(0xffffffff));
+    let border = rt.theme.palette.resolve_name("--fence-border").unwrap_or(text);
+    let surface = rt.theme.palette.resolve_name("--fence-surface").unwrap_or(Color(0x1c2224ff)).with_alpha(IslandState::Expanded.surface_alpha());
+    for (i, visible) in layout.visible_cards().filter(|(i,_)| *i != from) {
+        let rect = rt.geometry.cards[i]; let mut list = DrawList::new();
+        let local = Rect::new(0.,rect.y-visible.y,rect.width,rect.height);
+        list.push(DrawCommand::FillRoundRect {rect:local,radius:rt.geometry.radius,color:surface});
+        paint_card_body(&mut list,&rt.config.cards[i],local,text,border,rt.dpi,None);
+        layers.push(StableLayer {id:format!("card:{}",rt.config.cards[i].id),rect:visible,list,opacity:1.});
+    }
+    if let Some((rect,color)) = rt.expanded.thumb(&rt.theme) {
+        let mut list=DrawList::new(); list.push(DrawCommand::FillRoundRect {rect:Rect::new(0.,0.,rect.width,rect.height),radius:3.,color});
+        layers.push(StableLayer{id:"scrollbar".into(),rect,list,opacity:1.});
+    }
+    let target = rt.geometry.cards[to]; let h=3.; let y=if from<to {target.bottom()+2.} else {target.y-4.};
+    let mut line=DrawList::new(); line.push(DrawCommand::FillRoundRect {rect:Rect::new(0.,0.,target.width,h),radius:1.5,color:accent});
+    layers.push(StableLayer {id:"drag-insert".into(),rect:Rect::new(target.x,y.clamp(0.,(layout.column.height-h).max(0.)),target.width,h),list:line,opacity:1.});
+    let mut ghost=ghost.clone(); ghost.rect.x += pointer.0-origin.0; ghost.rect.y += pointer.1-origin.1;
+    layers.push(ghost); Some(layers)
+}
+#[cfg(test)]
+#[test]
+fn drag_uses_last_card_pixels_and_marks_committed_slot() {
+    let _com = ComApartment::enter().unwrap();
+    let mut devices = Devices::new().unwrap(); let mut painter = Painter::new().unwrap();
+    let (capsule,hover_content)=test_content();
+    let cfg=IslandConfig {edge:IslandEdge::Top,offset:0.,radius:12.,notch:false,cards:fixture_cards(),capsule,hover_content};
+    let dpi=DpiScale::new(96); let px=PixelRect::from_xywh(-12000,-12000,800,600);
+    let w=IslandWindow::open(cfg, IslandState::Expanded, crate::native_ui::render::theme::builtin(&Default::default()), &mut painter,&mut devices,px,rect_from_pixels(px,dpi),dpi).unwrap();
+    let rt=unsafe { &mut *w.runtime }; let r=rt.geometry.cards[0]; let second=rt.geometry.cards[1];
+    let grip=(r.x+r.width/2.,r.y+30.); let pointer=(grip.0+10.,second.y+second.height/2.);
+    rt.expanded.sort=Some(gestures::Sort::new(rt.config.cards[0].id.clone(),grip.0,grip.1,100)); rt.expanded.pointer=pointer;
+    rt.expanded.update_preview(&rt.config.cards,500); w.publish_frame().unwrap();
+    let rt=unsafe { &mut *w.runtime }; let layers=drag_layers(rt).unwrap();
+    assert!(!layers.iter().any(|l| l.id=="card:music")); let ghost=layers.last().unwrap();
+    assert_eq!(ghost.rect.x, r.x+10.); assert!(ghost.opacity<1. && ghost.list.commands().iter().any(|cmd| matches!(cmd,DrawCommand::Caption{text,..} if text=="播放状态")));
+    assert!(layers.iter().any(|l| l.id=="drag-insert" && l.rect.y>=second.bottom()));
+    let frozen=ghost.list.clone(); rt.config.cards[0].title="更新后的标题".into(); rt.expanded.pointer.0+=12.; rt.expanded.update_preview(&rt.config.cards,515);
+    assert_eq!(drag_layers(rt).unwrap().last().unwrap().list, frozen);
+    w.publish_frame().unwrap(); assert_eq!(unsafe { (*w.runtime).last_paint_area },0,"下一位置仅平移缓存，不再光栅");
+    let rt=unsafe { &mut *w.runtime }; rt.expanded.sort=None; rt.expanded.update_preview(&rt.config.cards,516); assert!(drag_layers(rt).is_none());
+}
 fn release(hwnd: HWND)
 {
     unsafe {
@@ -74,6 +170,7 @@ pub(super) fn handle(rt: &mut IslandRuntime, hwnd: HWND, msg: u32, wp: WPARAM, l
     };
     let x = rt.dpi.px_to_dip(lp.0 as i16 as i32);
     let y = rt.dpi.px_to_dip((lp.0 >> 16) as i16 as i32);
+    if matches!(msg, WM_MOUSEMOVE | WM_LBUTTONDOWN) { e.pointer = (x, y); }
     let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
     match msg
     {
@@ -188,7 +285,7 @@ pub(super) fn handle(rt: &mut IslandRuntime, hwnd: HWND, msg: u32, wp: WPARAM, l
                 if sort.active(now) && layout.column.contains(x, y)
                 {
                     let from = rt.config.cards.iter().position(|c| c.id == sort.id);
-                    let to = layout.visible_cards().filter(|(i, _)| rt.config.cards[*i].id != "scroll-fixture").min_by(|(_, a), (_, b)| ((a.y + a.height / 2.) - y).abs().total_cmp(&((b.y + b.height / 2.) - y).abs())).map(|(i, _)| i);
+                    let to = drop_index(layout, &rt.config.cards, y);
                     if let (Some(from), Some(to)) = (from, to)
                     {
                         if gestures::reorder(&mut rt.config.cards, from, to)

@@ -8,7 +8,7 @@ use super::{
 use crate::native_ui::render_tree::tile::PluginTiles;
 use crate::{
     contracts::{
-        FenceLayoutMode, TileAppearance, TileTitleMode, WorkspaceRect, WorkspaceSnapshot,
+        FenceLayoutMode, FenceSortMode, TileAppearance, TileTitleMode, WorkspaceRect, WorkspaceSnapshot,
         settings::{ApplicationPreferences, ApplicationTheme},
     },
     backend::infrastructure::persistence::load_json,
@@ -320,6 +320,12 @@ impl PluginStage
     /// 全部显示器的插件帧（绘制与命中共用这一份）。
     pub(super) fn frames(&self) -> std::collections::HashMap<String, crate::native_ui::render_tree::PluginTiles> { self.frames.clone() }
 
+    /// 只采样该屏已编译好的轨道，不重新执行插件入口或布局。
+    pub(super) fn advance_animations(&mut self, monitor_id: &str, delta_ms: f64) -> bool
+    {
+        self.frames.get_mut(monitor_id).is_some_and(|tiles| tiles.advance_animations(delta_ms))
+    }
+
     /// 某屏的插件帧。
     pub(super) fn frames_for(&self, monitor_id: &str) -> Option<&crate::native_ui::render_tree::PluginTiles> { self.frames.get(monitor_id) }
 
@@ -513,9 +519,9 @@ mod shell;
 mod assembly;
 #[path = "workspace_scene/hit.rs"]
 mod hit;
-use shell::{local_rect, component_bounds, portal_style, collapse_button, header_buttons, component_view, shell_rects, shell_with_commands, draw_component_header};
-pub(super) use shell::{content_area, component_content_box, portal_content_box, component_area, shell_tile};
-pub(super) use assembly::{draw_snapshot, draw_snapshot_with_plugins, draw_snapshot_with, Block, scene_blocks, MusicPainter, draw_with_content, draw_with_content_with_plugins, draw_with_focus_and_plugins, draw_with_focus_content_and_plugins, draw_with_focus_content_thumbs_and_plugins, draw_with_focus, draw_with_focus_content_thumbs_plugins_selected, focus_border_hex};
+use shell::{local_rect, component_bounds, portal_style, collapse_button, header_buttons, component_view, shell_rects, shell_with_commands, draw_component_header, draw_fence_header, FenceHeaderStyle};
+pub(super) use shell::{content_area, component_content_box, portal_content_box, portal_collapse_button, component_area, fence_commands_rect, fence_header_buttons, fence_header_button_at, fence_title_rect, collect_header_layout, collect_sort_button, component_closed_height};
+pub(super) use assembly::{draw_snapshot, draw_snapshot_with_plugins, draw_snapshot_with, Block, scene_blocks, MusicPainter, draw_with_content, draw_with_content_with_plugins, draw_with_focus_and_plugins, draw_with_focus_content_and_plugins, draw_with_focus_content_thumbs_and_plugins, draw_with_focus, draw_with_focus_content_thumbs_plugins_selected, draw_with_focus_content_thumbs_plugins_selected_cached, focus_border_hex, BlockKeys, SceneCache, fence_grid};
 pub(super) use hit::{control_at, component_control_at, music_control_at, release_step, scene_hits, intersect};
 
 #[cfg(test)]

@@ -27,11 +27,16 @@ const MAX_PIXELS: u64 = 4096 * 4096;
 /// 解码一张图片的首帧；格式不支持、尺寸超限、文件损坏或不是图片都返回可读原因。
 pub(crate) fn decode_first_frame(path: &Path) -> Result<PreviewFrame, String>
 {
-    decode_reader(image::ImageReader::open(path).map_err(|error| format!("打开图片失败：{error}"))?)
+    decode_reader_sized(image::ImageReader::open(path).map_err(|error| format!("打开图片失败：{error}"))?, Some((1040, 840)))
 }
 
 /// 文件预览与系统媒体封面共用格式白名单、分配限制和预乘像素转换。
 pub(super) fn decode_reader<R: std::io::BufRead + std::io::Seek>(reader: image::ImageReader<R>) -> Result<PreviewFrame, String>
+{
+    decode_reader_sized(reader, None)
+}
+
+fn decode_reader_sized<R: std::io::BufRead + std::io::Seek>(reader: image::ImageReader<R>, size: Option<(u32,u32)>) -> Result<PreviewFrame, String>
 {
     let mut reader = reader.with_guessed_format().map_err(|error| format!("识别图片格式失败：{error}"))?;
     let format = reader.format().ok_or_else(|| "无法识别的图片格式".to_string())?;
@@ -50,7 +55,10 @@ pub(super) fn decode_reader<R: std::io::BufRead + std::io::Seek>(reader: image::
     {
         return Err("图片尺寸超限".to_string());
     }
-    let rgba = decoded.to_rgba8();
+    // 预览最多显示 520×420 DIP；后台按 2× 栅格缩小后再交 UI，避免上传整幅大图卡住输入。
+    let decoded = match size { Some((w,h)) if width > w || height > h => decoded.thumbnail(w,h), _ => decoded };
+    let (width,height) = (decoded.width(), decoded.height());
+    let rgba = decoded.into_rgba8();
     let mut bgra = Vec::with_capacity(rgba.len());
     for pixel in rgba.pixels()
     {
@@ -80,6 +88,19 @@ mod tests
         assert_eq!(frame.bgra.len(), 2 * 1 * 4);
         assert_eq!(&frame.bgra[..4], &[(50u16 * 128 / 255) as u8, (100u16 * 128 / 255) as u8, (200u16 * 128 / 255) as u8, 128]);
         std::fs::remove_file(&path).expect("清理样例");
+    }
+
+    /// 验证真实大图只将等比缩小的像素交给 UI，而不是上传整幅原图。
+    #[test]
+    fn large_preview_preserves_aspect_and_caps_upload_size()
+    {
+        let path = std::env::temp_dir().join(format!("desktop-tools-preview-wide-{}.png", std::process::id()));
+        image::RgbaImage::from_pixel(2080, 1040, image::Rgba([10, 20, 30, 255])).save(&path).unwrap();
+        let result = decode_first_frame(&path);
+        std::fs::remove_file(path).unwrap();
+        let frame = result.unwrap();
+        assert_eq!((frame.width, frame.height, frame.bgra.len()), (1040, 520, 1040 * 520 * 4));
+        assert_eq!(&frame.bgra[..4], &[30, 20, 10, 255]);
     }
 
     /// 最小 GIF（1×1）也能解码：格式白名单走 image 的纯 Rust 解码器。

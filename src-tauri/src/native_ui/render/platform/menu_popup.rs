@@ -43,6 +43,8 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, message: u32, wparam: WPARAM, l
 {
     match message
     {
+        // Windows 在投递首击前询问是否激活；激活会让桌面宿主先失焦并关掉整个菜单组。
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONUP =>
         {
             super::resident::enqueue_input(hwnd, message, wparam.0, lparam.0);
@@ -118,7 +120,7 @@ impl MenuPopup
     pub(super) fn submit(&mut self, painter: &mut Painter, devices: &Devices, list: DrawList) -> Result<()>
     {
         let (w, h) = self.geometry.dip_size();
-        self.frames.flush(self.geometry, list, Rect::new(0., 0., w, h), |list, region| self.host.submit(self.geometry, painter, devices, list, region)).map(|_| ()).map_err(|failure| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, format!("菜单弹层提交失败：{failure:?}")))
+        self.frames.flush_regions(self.geometry, list, Rect::new(0., 0., w, h), |list, region| self.host.submit_regions(self.geometry, painter, devices, list, region)).map(|_| ()).map_err(|failure| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, format!("菜单弹层提交失败：{failure:?}")))
     }
 
     /// 客户区物理像素 → 菜单局部 DIP（窗口尺寸已经等于菜单尺寸，原点即菜单左上角）。
@@ -183,7 +185,7 @@ mod tests
         let mut painter = Painter::new().expect("画笔");
         let style = super::super::menu::MenuStyle::default();
         let work = Rect::new(0.0, 0.0, 1920.0, 1080.0);
-        let state = super::super::menu::MenuState::open(vec![super::super::menu::MenuEntry::item("open", "打开")], Rect::new(400.0, 300.0, 0., 0.), &style, work).expect("应能打开");
+        let state = super::super::menu::MenuState::open(vec![super::super::menu::MenuEntry::item("open", "打开")], (400.0, 300.0), &style, work).expect("应能打开");
         let colors = super::super::theme::MenuColors::builtin(true, super::super::input::focus_border_color("#2563EB"));
         let list = state.draw(&style, &colors);
         let rect = state.rect();
@@ -195,9 +197,12 @@ mod tests
         assert!(unsafe { IsWindowVisible(popup.hwnd) }.as_bool(), "显示后必须可见");
         let mut screen = windows::Win32::Foundation::RECT::default();
         unsafe { GetWindowRect(popup.hwnd, &mut screen) }.expect("读窗口矩形");
-        assert_eq!((screen.left, screen.top), (rect.x.round() as i32, rect.y.round() as i32), "窗口左上角就是右键的那一点");
-        assert_eq!((screen.right - screen.left, screen.bottom - screen.top), (rect.width.round() as i32, rect.height.round() as i32), "窗口尺寸等于菜单尺寸");
+        assert_eq!((screen.left, screen.top), (400, 300), "窗口左上角就是右键的那一点");
+        assert_eq!((screen.right - screen.left, screen.bottom - screen.top), (232, 36), "窗口尺寸等于菜单尺寸（1 行 28 + 内距 4×2）");
         assert!(popup.local_dip((10) | (20 << 16)) == (10.0, 20.0), "客户区像素按窗口 DPI 换 DIP");
+        // 鼠标按下前 Windows 先问是否激活：若返回 MA_ACTIVATE，宿主失焦会先销毁菜单。
+        let activation = unsafe { SendMessageW(popup.hwnd, WM_MOUSEACTIVATE, Some(WPARAM(popup.hwnd.0 as usize)), Some(LPARAM(((WM_LBUTTONDOWN << 16) | HTCLIENT) as isize))) };
+        assert_eq!(activation.0, MA_NOACTIVATE as isize, "必须保留宿主焦点且不吞首击");
         let hwnd = popup.hwnd;
         popup.close();
         assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool(), "关闭后窗口必须销毁，不能留残影");

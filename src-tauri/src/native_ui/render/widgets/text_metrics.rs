@@ -18,8 +18,8 @@ use windows::{
     core::{HSTRING, w},
 };
 
-/// 页面字体栈里能直接命中的前两个族：前者是 Win11 的界面字体，后者是旧系统的回退。
-const FAMILIES: [&str; 2] = ["Segoe UI Variable", "Segoe UI"];
+/// 页面字体栈里能直接命中的族：与绘制器共用同一份回退顺序（见 `painter::UI_FAMILIES`）。
+const FAMILIES: [&str; 4] = crate::native_ui::render::painter::UI_FAMILIES;
 /// 文本格式缓存上限（字号档位很少）。
 const MAX_FORMATS: usize = 16;
 /// 宽度缓存上限：超出整体清空，不做 LRU。
@@ -186,7 +186,9 @@ fn resolve_family(write: &IDWriteFactory) -> Option<String>
     let mut collection = None;
     unsafe { write.GetSystemFontCollection(&mut collection, false) }.ok()?;
     let collection = collection?;
-    for candidate in FAMILIES
+    // 与绘制器同一解析顺序：先偏好字体，再中文优先回退链；否则量宽与绘制会用不同字体宽出裁字。
+    let preferred = crate::native_ui::render::painter::preferred_family();
+    for candidate in preferred.iter().map(String::as_str).chain(crate::native_ui::render::painter::UI_FAMILIES)
     {
         let mut index = 0u32;
         let mut exists = windows::core::BOOL(0);

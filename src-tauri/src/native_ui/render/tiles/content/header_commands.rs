@@ -58,6 +58,14 @@ impl HeaderCommands
         }
     }
 
+    /// 诊断夹具：把某个标题直接推进到悬停稳定态，复用同一条指针轨道与终态采样。
+    /// 不创建计时器、不伪造指针坐标，只声明「这个标题的工具列可见」。
+    pub(in crate::native_ui::render) fn pin_hover(&mut self, screen: usize, id: &str)
+    {
+        self.pointer(screen, Some(id), false, 0);
+        self.sample(0, false, |_| {});
+    }
+
     /// 只为变化帧与退出末帧标脏；终态不再请求重绘，关闭动画时直接落到目标。
     pub(in crate::native_ui::render) fn sample(&mut self, now_ms: u64, animate: bool, mut dirty: impl FnMut(usize)) -> bool
     {
@@ -93,13 +101,12 @@ mod tests
     use super::*;
 
     #[test]
-    fn settled_toolbar_stays_presented_without_new_deadline()
+    fn fixture_hover_pins_the_settled_toolbar_and_stays_presented()
     {
         let mut state = HeaderCommands::default();
-        state.pointer(0, Some("music"), false, 0);
-        state.sample(200, true, |_| {});
-        assert_eq!(state.opacity("music"), 1.);
-        assert!(state.presented("music"));
+        state.pin_hover(0, "fence");
+        assert_eq!(state.opacity("fence"), 1.);
+        assert!(state.presented("fence"));
         // 稳定态不应再请求重绘。
         assert!(!state.sample(500, true, |_| panic!("悬停稳定态不应标脏")), "稳定态没有下次采样期限");
     }

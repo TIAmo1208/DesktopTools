@@ -3,11 +3,17 @@ use super::*;
 use crate::backend::platform::windows::shell_image::ShellImage;
 use std::{cell::RefCell, sync::Arc};
 
-const ICONS: [&str; 7] = [include_str!("../../../../../../resources/music-skip-back.svg"), include_str!("../../../../../../resources/music-play.svg"), include_str!("../../../../../../resources/music-skip-forward.svg"), include_str!("../../../../../../resources/music-pause.svg"), include_str!("../../../../../../resources/fence-toggle-collapse.svg"), include_str!("../../../../../../resources/fence-toggle-expand.svg"), include_str!("../../../../../../resources/editor-link.svg")];
+const ICONS: [&str; 11] = [include_str!("../../../../../../resources/music-skip-back.svg"), include_str!("../../../../../../resources/music-play.svg"), include_str!("../../../../../../resources/music-skip-forward.svg"), include_str!("../../../../../../resources/music-pause.svg"), include_str!("../../../../../../resources/fence-toggle-collapse.svg"), include_str!("../../../../../../resources/fence-toggle-expand.svg"), include_str!("../../../../../../resources/editor-link.svg"), include_str!("../../../../../../resources/fence-sort.svg"), include_str!("../../../../../../resources/fence-layout-tile.svg"), include_str!("../../../../../../resources/fence-layout-list.svg"), include_str!("../../../../../../resources/collect-new.svg")];
 /// 天气标题详情入口使用原版链接图标，与折叠按钮共用 DPI 缓存。
 pub fn detail_icon(color: Color, scale: f32) -> ImageRef { icon(6, color, scale) }
 /// 音乐标题栏折叠按钮复用同一份 16 DIP 的 SVG 像素缓存。
 pub fn collapse_icon(collapsed: bool, color: Color, scale: f32) -> ImageRef { icon(if collapsed { 5 } else { 4 }, color, scale) }
+/// 围栏标题工具列的排序按钮；只换图标，不新引字体或依赖。
+pub fn fence_sort_icon(color: Color, scale: f32) -> ImageRef { icon(7, color, scale) }
+/// 围栏标题工具列的布局按钮：当前布局为平铺时画平铺图标，列表时画列表图标。
+pub fn fence_layout_icon(list_layout: bool, color: Color, scale: f32) -> ImageRef { icon(if list_layout { 9 } else { 8 }, color, scale) }
+/// 收集箱标题工具列的「新建收集项」按钮：与围栏同一份 16 DIP 的 SVG 像素缓存。
+pub fn collect_new_icon(color: Color, scale: f32) -> ImageRef { icon(10, color, scale) }
 // 同一窗口线程通常只有一种主题和 DPI；缓存有上限，且共享相同的像素身份给 painter。
 thread_local! { static ICON_CACHE: RefCell<Vec<((usize,Color,u32),ImageRef)>> = const { RefCell::new(Vec::new()) }; }
 fn icon(index: usize, color: Color, scale: f32) -> ImageRef

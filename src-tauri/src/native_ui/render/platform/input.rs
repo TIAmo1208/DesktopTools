@@ -380,7 +380,7 @@ impl FocusState
         if before == self.focused { None } else { Some((before, self.focused.clone())) }
     }
 
-    /// 直接设置（诊断脚本里用于还原初始状态）。
+    /// 直接设置焦点（诊断脚本还原初始状态；折叠、展开与悬停自动展开后把焦点交给该格子）。
     pub fn set(&mut self, id: Option<String>)
     {
         self.focused = id;

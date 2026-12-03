@@ -33,31 +33,24 @@ impl HoverPreview
     /// 指针当前在哪个可预览对象上（`None` = 不在任何可预览对象上），返回该做的动作。
     pub(super) fn update(&mut self, target: Option<&str>, now_ms: u64) -> HoverAction
     {
-        let Some(id) = target
-        else
-        {
-            return self.leave();
-        };
-        if self.visible
-        {
-            // 已显示：同一对象维持，切到别的对象先把旧预览关掉，下一次移动再为新目标计时。
-            return if self.target.as_deref() == Some(id) { HoverAction::Keep } else { self.leave() };
-        }
-        if self.target.as_deref() != Some(id)
-        {
-            self.target = Some(id.to_string());
-            self.since_ms = now_ms;
-        }
-        if now_ms.saturating_sub(self.since_ms) >= HOVER_DELAY_MS
-        {
-            self.visible = true;
-            HoverAction::Show
-        }
-        else
-        {
-            HoverAction::Keep
-        }
+        let action = self.observe(target, now_ms);
+        if action == HoverAction::Keep && self.take_due(now_ms) { HoverAction::Show } else { action }
     }
+
+    pub(super) fn observe(&mut self, target: Option<&str>, now: u64) -> HoverAction {
+        if self.target.as_deref() == target { return HoverAction::Keep; }
+        let action = self.leave();
+        self.target = target.map(str::to_owned);
+        self.since_ms = now;
+        action
+    }
+    pub(super) fn take_due(&mut self, now: u64) -> bool {
+        if !self.visible && self.target.is_some() && now.saturating_sub(self.since_ms) >= HOVER_DELAY_MS { self.visible = true; true } else { false }
+    }
+    pub(super) fn remaining_ms(&self, now: u64) -> Option<u64> {
+        (!self.visible && self.target.is_some()).then(|| HOVER_DELAY_MS.saturating_sub(now.saturating_sub(self.since_ms)))
+    }
+    pub(super) fn target(&self) -> Option<&str> { self.target.as_deref() }
 
     /// 显式关闭（失焦、Esc、滚动、拖动开始等）。
     pub(super) fn hide(&mut self) -> HoverAction { self.leave() }
@@ -81,6 +74,18 @@ impl HoverPreview
 mod tests
 {
     use super::*;
+
+    #[test]
+    fn idle_pointer_shows_without_a_second_mousemove() {
+        let mut hover = HoverPreview::new();
+        hover.observe(Some("box:a.md"), 100);
+        assert!(!hover.take_due(599));
+        assert!(hover.take_due(600));
+        assert!(!hover.take_due(601));
+        assert_eq!(hover.observe(Some("box:b.md"), 700), HoverAction::Hide);
+        hover.hide();
+        assert!(!hover.take_due(1200));
+    }
 
     /// 停留满 500ms 才显示；同一目标继续停留不重复显示。
     #[test]

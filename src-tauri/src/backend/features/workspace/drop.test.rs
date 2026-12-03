@@ -103,3 +103,27 @@ fn native_insertion_matches_frontend_group_propagation()
     assert_eq!(snapshot.grid_drop_placements_at(&ids, "screen", desired, true, Some(&insertion), None).unwrap().len(), 2);
     assert!(snapshot.grid_drop_placements_at(&ids, "screen", desired, false, Some(&("target".into(), "diagonal".into())), None).is_err());
 }
+
+/// 资源管理器拖到空白桌面：文件成功后要真的把新项目放进未归类网格（按指针位置），
+/// 不能只返回“可投放”效果而布局不落地。
+#[test]
+fn external_drop_on_blank_desktop_places_new_item_at_pointer()
+{
+    use crate::contracts::{DesktopHostMonitor, DesktopItem, DesktopItemAvailability, DesktopItemSnapshot};
+    let root = std::env::temp_dir().join(format!("desktop-tools-blank-drop-{}", crate::backend::infrastructure::tools::time::next_timeline_timestamp())); // 本例独占临时目录。
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("workspace.json");
+    let monitors = [DesktopHostMonitor { id: "screen".into(), name: "screen".into(), primary: true, x: 0, y: 0, width: 1200, height: 800, work_x: 0, work_y: 0, work_width: 1200, work_height: 800, scale_factor: 1.0, dpi: 96 }];
+    let mut state = super::super::WorkspaceState::load_with_components(path.clone(), &[], &[]).unwrap();
+    state.reconcile_host_monitors(&monitors, &[], &[], &[]).unwrap();
+    let snapshot = state.snapshot().unwrap();
+    // 空白桌面目标：没有围栏、没有门户，位置就是释放时的指针。
+    let target = DropTarget { monitor_id: "screen".into(), revision: snapshot.revision, fence_id: None, portal_id: None, portal_path: None, before_item_id: None, position: WorkspacePoint { left: 320.0, top: 240.0 }, free: false, insertion: None, scrolls: Vec::new() };
+    state.preflight_drop(&target, &[], 2).unwrap();
+    let observed = DesktopItemSnapshot { revision: 1, items: ["dropped-a", "dropped-b"].into_iter().map(|id| DesktopItem { stable_reference: id.into(), display_name: id.into(), system_image: None, availability: DesktopItemAvailability::Available }).collect() };
+    let (committed, _) = state.commit_external_drop(&target, &["dropped-a".into(), "dropped-b".into()], &[], &observed).unwrap();
+    let placed = committed.unclassified_items.iter().filter(|item| item.stable_reference.starts_with("dropped-")).map(|item| (item.position.left, item.position.top)).collect::<Vec<_>>();
+    assert_eq!(placed.len(), 2, "两个拖入文件都要进入工作区布局");
+    assert!(placed.contains(&(312.0, 196.0)), "至少一个落在指针所在的网格槽：{placed:?}");
+    std::fs::remove_dir_all(root).unwrap();
+}

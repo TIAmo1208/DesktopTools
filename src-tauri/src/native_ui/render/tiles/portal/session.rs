@@ -29,9 +29,12 @@ mod tests;
 pub(super) struct PortalSessions
 {
     sessions: BTreeMap<String, Session>,
+    /// 会话内部代数：导航/滚动/选中/悬停/视图任何变化都自增，块缓存据此判断门户块是否重建。
+    generation: u64,
 }
 
 /// 一个门户实例的会话。
+#[derive(Clone)]
 struct Session
 {
     root: String,
@@ -42,6 +45,7 @@ struct Session
     scroll: f32,
     selected: Option<usize>,
     hover: Option<usize>,
+    view: super::portal_tile::PortalViewMode,
 }
 
 impl Session
@@ -49,7 +53,7 @@ impl Session
     /// 从绑定根目录起步读取一次；失败时保留绑定路径并进入错误态。
     fn read(root: &str) -> Self
     {
-        let mut session = Self { root: root.to_string(), current: root.to_string(), items: Vec::new(), state: PortalState::Loading, error: None, scroll: 0.0, selected: None, hover: None };
+        let mut session = Self { root: root.to_string(), current: root.to_string(), items: Vec::new(), state: PortalState::Loading, error: None, scroll: 0.0, selected: None, hover: None, view: Default::default() };
         session.reload();
         session
     }
@@ -102,7 +106,7 @@ impl Session
     }
 
     /// 只读视图：面包屑 + 条目 + 状态与交互。
-    fn view(&self) -> PortalView { PortalView { root: self.root.clone(), current: self.current.clone(), breadcrumb: breadcrumb(&self.root, &self.current), items: self.items.clone(), state: self.state, error: self.error.clone(), selected: self.selected, hover: self.hover } }
+    fn view(&self) -> PortalView { PortalView { root: self.root.clone(), current: self.current.clone(), breadcrumb: breadcrumb(&self.root, &self.current), items: self.items.clone(), state: self.state, error: self.error.clone(), selected: self.selected, hover: self.hover, view: self.view } }
 }
 
 impl PortalSessions
@@ -149,7 +153,7 @@ impl PortalSessions
     pub(super) fn fixture(id: &str, root: &str, items: Vec<PortalItem>, state: PortalState, error: Option<String>) -> Self
     {
         let mut sessions = Self::default();
-        sessions.sessions.insert(id.to_string(), Session { root: root.to_string(), current: root.to_string(), items, state, error, scroll: 0.0, selected: None, hover: None });
+        sessions.sessions.insert(id.to_string(), Session { root: root.to_string(), current: root.to_string(), items, state, error, scroll: 0.0, selected: None, hover: None, view: Default::default() });
         sessions
     }
 
@@ -162,6 +166,7 @@ impl PortalSessions
     /// 写入滚动偏移（上界由布局钳位，不在状态里猜可视高度）。
     pub(super) fn set_scroll(&mut self, id: &str, value: f32)
     {
+        self.touch();
         if let Some(session) = self.sessions.get_mut(id)
         {
             session.scroll = value.max(0.0);
@@ -169,8 +174,111 @@ impl PortalSessions
     }
 
     /// 记录选中行（`None` 清空）。
+    /// 门户块的内容指纹：目录、滚动、选中、悬停与视图变化才会重建该块。
+    pub(super) fn fingerprint(&self, id: &str) -> u64
+    {
+        use std::hash::{Hash, Hasher};
+        let Some(session) = self.sessions.get(id)
+        else
+        {
+            return 0;
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        session.root.hash(&mut hasher);
+        session.current.hash(&mut hasher);
+        for item in &session.items { (item.name.as_str(), item.is_dir).hash(&mut hasher); }
+        session.scroll.to_bits().hash(&mut hasher);
+        session.selected.hash(&mut hasher);
+        session.hover.hash(&mut hasher);
+        session.view.hash(&mut hasher);
+        format!("{:?}", session.state).hash(&mut hasher);
+        session.error.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// 导航快照：后台读目录时按“目标门户当前目录”读取，而不是一律回根。
+    pub(super) fn navigation_targets(&self) -> Vec<(String, String, String)> { self.sessions.iter().map(|(id, session)| (id.clone(), session.root.clone(), session.current.clone())).collect() }
+
+    /// 按给定导航目标读取：根与当前目录都属于该实例时读当前目录，否则回到绑定根。
+    pub(super) fn read_targets(portals: &[FolderPortalInstance], enabled: bool, targets: &[(String, String, String)]) -> Self
+    {
+        let mut sessions = Self::read(portals, enabled);
+        for (id, root, current) in targets
+        {
+            let Some(session) = sessions.sessions.get_mut(id)
+            else
+            {
+                continue;
+            };
+            if session.root != *root
+            {
+                continue; // 换绑了：用新根重新读。
+            }
+            session.navigate(std::path::PathBuf::from(current));
+        }
+        sessions
+    }
+
+    /// 采纳后台重读结果：读取期间实例根或当前目录变了（换绑/用户导航），保留较新的本地会话；
+    /// 否则用新读到的目录内容替换，并保留滚动、选中、悬停与列表/平铺视图。
+    pub(super) fn adopt_refreshed(&mut self, mut fresh: Self)
+    {
+        let mut old = std::mem::take(&mut self.sessions);
+        for (id, mut session) in std::mem::take(&mut fresh.sessions)
+        {
+            match old.remove(&id)
+            {
+                Some(current) if current.root != session.root || current.current != session.current =>
+                {
+                    // 本地导航/换绑更新：丢弃这次读到旧目录的结果。
+                    self.sessions.insert(id, current);
+                }
+                Some(current) =>
+                {
+                    session.scroll = current.scroll;
+                    session.selected = current.selected;
+                    session.hover = current.hover;
+                    session.view = current.view;
+                    self.sessions.insert(id, session);
+                }
+                None => { self.sessions.insert(id, session); }
+            }
+        }
+        // 剩余旧会话对应已被移除的门户，不再回到界面。
+    }
+
+    /// 会话内部代数（导航/滚动/选中/悬停/视图变化都会推进）。
+    pub(super) fn generation(&self) -> u64 { self.generation }
+
+    /// 推进会话代数：内容块的缓存键据此变化。
+    fn touch(&mut self) { self.generation = self.generation.wrapping_add(1); }
+
+    /// 目录事件重读后保留会话内的呈现状态：滚动、选中、悬停与列表/平铺视图。
+    pub(super) fn take_session_state_from(&mut self, old: &Self)
+    {
+        for (id, session) in &mut self.sessions
+        {
+            if let Some(old) = old.sessions.get(id)
+            {
+                session.scroll = old.scroll;
+                session.selected = old.selected;
+                session.hover = old.hover;
+                session.view = old.view;
+                // 绑定根没变：保留当前深目录与它的行集合，工作区事件不会把门户打回根列表。
+                if old.root == session.root
+                {
+                    session.current = old.current.clone();
+                    session.items = old.items.clone();
+                    session.state = old.state;
+                    session.error = old.error.clone();
+                }
+            }
+        }
+    }
+
     pub(super) fn select(&mut self, id: &str, index: Option<usize>)
     {
+        self.touch();
         if let Some(session) = self.sessions.get_mut(id)
         {
             session.selected = index;
@@ -191,6 +299,21 @@ impl PortalSessions
         }
         session.hover = index;
         true
+    }
+
+    /// 列表 / 平铺互切：只改会话呈现，不动目录与选中；滚动回到顶部（两种布局行高不同）。
+    pub(super) fn toggle_view(&mut self, id: &str)
+    {
+        self.touch();
+        if let Some(session) = self.sessions.get_mut(id)
+        {
+            session.view = match session.view
+            {
+                super::portal_tile::PortalViewMode::List => super::portal_tile::PortalViewMode::Tile,
+                super::portal_tile::PortalViewMode::Tile => super::portal_tile::PortalViewMode::List,
+            };
+            session.scroll = 0.0;
+        }
     }
 
     /// 返回绑定根目录。
@@ -310,4 +433,73 @@ fn root_label(root: &str) -> String
         let trimmed = root.trim_end_matches(['\\', '/']);
         if trimmed.is_empty() { root.to_string() } else { trimmed.to_string() }
     })
+}
+
+/// 工作区事件重读门户时：绑定根不变就保留当前深目录与行集合；换绑根则用新根重读。
+#[cfg(test)]
+mod scoped_portal_tests
+{
+    use super::*;
+
+    #[test]
+fn scoped_portal_refresh_keeps_deep_directory_until_root_changes()
+{
+    let root = std::env::temp_dir().join(format!("desktop-portal-scoped-{}", crate::backend::infrastructure::tools::time::next_timeline_timestamp()));
+    let deep = root.join("a").join("b");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("inside.md"), "x").unwrap();
+    let portals = [serde_json::from_value(serde_json::json!({ "id": "p1", "rootPath": root.to_string_lossy(), "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 260, "height": 300 }, "zIndex": 0, "appearance": { "title": null, "titleMode": "fixed", "buttonMode": "hover", "collapsed": false, "autoExpand": true } })).unwrap()];
+    let mut old = PortalSessions::read(&portals, true);
+    old.to_path("p1", &deep.canonicalize().unwrap().to_string_lossy());
+    assert!(old.view("p1").unwrap().current.ends_with("b"));
+    // 同一个根重读：保留深目录。
+    let mut fresh = PortalSessions::read(&portals, true);
+    fresh.take_session_state_from(&old);
+    let view = fresh.view("p1").unwrap();
+    assert!(view.current.ends_with("b"), "根没变时保留当前深目录：{}", view.current);
+    assert!(view.items.iter().any(|item| item.name == "inside.md"), "深目录行集合不被根列表替代");
+    // 换绑根：用新根重读，不沿用旧深目录。
+    let other = std::env::temp_dir().join(format!("desktop-portal-scoped-other-{}", crate::backend::infrastructure::tools::time::next_timeline_timestamp()));
+    std::fs::create_dir_all(&other).unwrap();
+    let remapped = [serde_json::from_value(serde_json::json!({ "id": "p1", "rootPath": other.to_string_lossy(), "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 260, "height": 300 }, "zIndex": 0, "appearance": { "title": null, "titleMode": "fixed", "buttonMode": "hover", "collapsed": false, "autoExpand": true } })).unwrap()];
+    let mut fresh = PortalSessions::read(&remapped, true);
+    fresh.take_session_state_from(&old);
+    assert_eq!(fresh.view("p1").unwrap().current, other.canonicalize().unwrap().to_string_lossy(), "换绑后回到新根");
+    std::fs::remove_dir_all(root).ok();
+    std::fs::remove_dir_all(other).ok();
+}
+
+    /// 目录内容事件：后台按目标门户“当前深目录”读取，合并后新文件出现在当前目录；
+    /// 读取期间用户又导航过时保留较新的本地导航，不被旧结果覆盖。
+    #[test]
+    fn directory_event_refreshes_the_deep_directory_it_is_showing()
+    {
+        use crate::native_ui::render::content::{Content, RELOAD_PORTAL};
+        let root = std::env::temp_dir().join(format!("desktop-portal-content-{}", crate::backend::infrastructure::tools::time::next_timeline_timestamp()));
+        let deep = root.join("a").join("b");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("inside.md"), "x").unwrap();
+        let portal = serde_json::json!({ "id": "p1", "rootPath": root.to_string_lossy(), "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 260, "height": 300 }, "zIndex": 0, "appearance": { "title": null, "titleMode": "fixed", "buttonMode": "hover", "collapsed": false, "autoExpand": true } });
+        let scene: crate::contracts::WorkspaceSnapshot = serde_json::from_value(serde_json::json!({ "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [], "components": [], "folderPortals": [portal] })).expect("门户场景");
+        let preferences = crate::contracts::settings::ApplicationPreferences { folder_portal_enabled: true, ..Default::default() };
+        let mut content = Content::read(&root, &scene, &preferences);
+        content.portals_mut().to_path("p1", &deep.canonicalize().unwrap().to_string_lossy());
+        // 目录内容事件：深目录里新出现一个文件。
+        std::fs::write(deep.join("new.md"), "y").unwrap();
+        let targets = content.portal_navigation_targets();
+        let mut partial = Content::read_kinds_with_portals(&root, &scene, &preferences, RELOAD_PORTAL, &targets);
+        content.merge_kinds(&mut partial, RELOAD_PORTAL);
+        let view = content.portal_view("p1").expect("门户会话");
+        assert!(view.current.ends_with("b"), "仍停在深目录：{}", view.current);
+        assert!(view.items.iter().any(|item| item.name == "new.md"), "深目录里的新文件要出现，而不是返回根列表：{:?}", view.items.iter().map(|item| item.name.clone()).collect::<Vec<_>>());
+        assert!(!view.items.iter().any(|item| item.name == "a"), "不能被打回根列表");
+        // 读取期间用户导航回根：采纳时保留较新的本地导航。
+        let targets = content.portal_navigation_targets();
+        let mut partial = Content::read_kinds_with_portals(&root, &scene, &preferences, RELOAD_PORTAL, &targets);
+        content.portals_mut().to_root("p1");
+        content.merge_kinds(&mut partial, RELOAD_PORTAL);
+        let view = content.portal_view("p1").expect("门户会话");
+        assert_eq!(std::path::Path::new(&view.current).canonicalize().unwrap(), root.canonicalize().unwrap(), "读取期间的新导航不被旧结果覆盖");
+        std::fs::remove_dir_all(root).ok();
+    }
 }

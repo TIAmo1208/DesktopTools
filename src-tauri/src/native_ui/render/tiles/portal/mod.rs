@@ -4,7 +4,8 @@
 //! 逐项数值以 [`docs/design/原生还原契约.md`] 的 `portal.*` 键为准（宽 480×360 内容盒 476×328）：
 //! - 内容盒 = 格子内容视口（`.desktop-tile-viewport`：四周内缩 2、标题轨道下 2）；
 //! - 门户内边距 1，导航轨道 28；上一级 / 根目录按钮 30×25、图标 16；
-//! - 面包屑基准字号 12、节点间距 4、分隔符左右各 4；
+//! - 面包屑基准字号 12、节点间距 4、分隔符左右各 4；超过三段的省略号与祖先段同为导航按钮，
+//!   点开的层级菜单只列被折叠段，选择后按该实例的导航动作切换；
 //! - 滚动内容区内边距 8；列表行高 = 名称行高 + 上下内边距 4×2 + 边框 1×2（13px 时 29），
 //!   图标槽 16、名称 13、图标与名称间距 8；
 //! - 状态行字号 13、左右外边距 8、上下外边距 28；错误态附「重试」行内动作。
@@ -120,6 +121,15 @@ pub struct Breadcrumb
     pub path: String,
 }
 
+/// 门户呈现方式：列表（默认）与平铺；只属于会话，不持久化（旧页面同样是本地状态）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PortalViewMode
+{
+    #[default]
+    List,
+    Tile,
+}
+
 /// 只读的门户视图（会话状态在 [`super::portal_session`]，这里只给绘制与命中共用的一份快照）。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PortalView
@@ -139,6 +149,8 @@ pub struct PortalView
     pub selected: Option<usize>,
     /// 当前悬停行；不持久化。
     pub hover: Option<usize>,
+    /// 列表 / 平铺；只属于会话，不持久化。
+    pub view: PortalViewMode,
 }
 
 /// 绘制颜色；调用方从主题与接口主题解析后传入。

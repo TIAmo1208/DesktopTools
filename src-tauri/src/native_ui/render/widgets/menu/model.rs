@@ -1,6 +1,7 @@
 use super::*;
 
-/// 菜单样式：数值全部取自 `docs/design/视觉规范.md`（菜单宽 232、圆角 6、行高 28、内距 4、图标 16、正文 13）。
+/// 菜单样式：数值取自 `docs/design/视觉规范.md` 与旧基线 `DesktopTileMenu.css`
+/// （菜单宽 232、圆角 6、行高 28、内距 4、勾选/图标列 16、列后间距 8、正文 13）。
 #[derive(Clone, Copy, Debug)]
 pub struct MenuStyle
 {
@@ -10,15 +11,22 @@ pub struct MenuStyle
     pub item_height: f32,
     pub font_size: f32,
     pub icon_size: f32,
+    /// 行左内距（旧基线 `padding-left` 的 9 DIP）。
+    pub icon_inset: f32,
+    /// 勾选/图标列右边界到行左边的距离 = 左内距 + 图标宽（旧基线 9 + 16 = 25）。
     pub icon_column: f32,
+    /// 图标列与文字之间的间距（旧基线 8 DIP）。
+    pub icon_gap: f32,
     pub separator_height: f32,
+    /// 分组标题行高：旧基线 `.desktop-tile-menu__heading` 的 18 行高 + 4×2 内距。
+    pub heading_height: f32,
 }
 
 impl Default for MenuStyle
 {
     fn default() -> Self
     {
-        Self { width: 232.0, radius: 6.0, padding: 4.0, item_height: 28.0, font_size: 13.0, icon_size: 16.0, icon_column: 24.0, separator_height: 9.0 }
+        Self { width: 232.0, radius: 6.0, padding: 4.0, item_height: 28.0, font_size: 13.0, icon_size: 16.0, icon_inset: 9.0, icon_column: 25.0, icon_gap: 8.0, separator_height: 9.0, heading_height: 26.0 }
     }
 }
 
@@ -26,7 +34,21 @@ impl Default for MenuStyle
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuEntry
 {
-    Item { id: String, label: String, enabled: bool, danger: bool },
+    Item
+    {
+        id: String,
+        label: String,
+        enabled: bool,
+        danger: bool,
+        /// 勾选状态：旧基线的勾选列（`None` 不画标记，`Some` 画 ● 或 ✓）。
+        checked: Option<bool>,
+        /// 单选标记：旧基线单选画 ●、复选画 ✓。
+        radio: bool,
+        /// 二级菜单条目：`Some` 时父项右侧画箭头，悬停/点击/右方向键展开（旧基线 `children`）。
+        children: Option<Vec<MenuEntry>>,
+    },
+    /// 分组标题：只作说明，不可点、不进键盘导航（旧基线 `heading: true`）。
+    Heading(String),
     Separator,
 }
 
@@ -35,13 +57,44 @@ impl MenuEntry
     /// 便捷构造：可点击项。
     pub fn item(id: &str, label: &str) -> Self
     {
-        Self::Item { id: id.to_string(), label: label.to_string(), enabled: true, danger: false }
+        Self::Item { id: id.to_string(), label: label.to_string(), enabled: true, danger: false, checked: None, radio: false, children: None }
     }
 
     /// 便捷构造：危险项（使用 `--color-error`）。
     pub fn danger(id: &str, label: &str) -> Self
     {
-        Self::Item { id: id.to_string(), label: label.to_string(), enabled: true, danger: true }
+        Self::Item { id: id.to_string(), label: label.to_string(), enabled: true, danger: true, checked: None, radio: false, children: None }
+    }
+
+    /// 便捷构造：带勾选状态的复选项（旧基线用同一列画 ✓）。
+    pub fn checked(id: &str, label: &str, checked: bool) -> Self
+    {
+        Self::Item { id: id.to_string(), label: label.to_string(), enabled: true, danger: false, checked: Some(checked), radio: false, children: None }
+    }
+
+    /// 便捷构造：带勾选状态的单选项（旧基线画 ●）。
+    pub fn radio(id: &str, label: &str, checked: bool) -> Self
+    {
+        Self::Item { id: id.to_string(), label: label.to_string(), enabled: true, danger: false, checked: Some(checked), radio: true, children: None }
+    }
+
+    /// 便捷构造：不可交互的分组标题。
+    pub fn heading(label: &str) -> Self { Self::Heading(label.to_string()) }
+
+    /// 便捷构造：展开二级菜单的父项（旧基线 `children`）。
+    pub fn submenu(id: &str, label: &str, children: Vec<MenuEntry>) -> Self
+    {
+        Self::Item { id: id.to_string(), label: label.to_string(), enabled: true, danger: false, checked: None, radio: false, children: Some(children) }
+    }
+
+    /// 该条目的二级菜单内容；普通项与分隔线给 `None`。
+    pub fn children(&self) -> Option<&[MenuEntry]>
+    {
+        match self
+        {
+            MenuEntry::Item { children: Some(children), .. } => Some(children.as_slice()),
+            _ => None,
+        }
     }
 }
 
@@ -79,19 +132,23 @@ fn row_height(entry: &MenuEntry, style: &MenuStyle) -> f32
     match entry
     {
         MenuEntry::Item { .. } => style.item_height,
+        MenuEntry::Heading(_) => style.heading_height,
         MenuEntry::Separator => style.separator_height,
     }
 }
 
-/// 计算菜单尺寸与位置：贴触发格子的右侧向下展开，放不下就反向，最后整体推回工作区。
+/// 计算菜单尺寸与位置。
 ///
-/// 工作区容不下「内距 ×2 + 至少一行」或宽度小于「图标列 + 内距 ×2 + 最小文字区」时**拒绝**，
-/// 不做负数起点的硬算（`work` 太小时 `.max(28)` 这类兜底会把起点推到工作区外）。
-/// 高度被工作区截断时，超出的行不绘制、也不进入命中与键盘候选。
-pub fn layout(anchor: Rect, entries: &[MenuEntry], style: &MenuStyle, work: Rect) -> std::result::Result<MenuLayout, String>
+/// 锚点就是打开菜单的那一点（旧基线的 `{left: clientX, top: clientY}`）：菜单左上角贴锚点向右下展开，
+/// 放不下时整体推回工作区——右侧不够就向左推到右边缘对齐工作区，底部不够就向上推。
+/// （不再从锚点矩形的右边 + 2 DIP 展开：那会把菜单画到指针右边 122 DIP，用户看到的就是「不跟鼠标」。）
+///
+/// 工作区容不下「内距 ×2 + 至少一行」或宽度小于「勾选列 + 文字区 + 内距 ×2」时**拒绝**，
+/// 不做负数起点的硬算。高度被工作区截断时，超出的行不绘制、也不进入命中与键盘候选。
+pub fn layout(anchor: (f32, f32), entries: &[MenuEntry], style: &MenuStyle, work: Rect) -> std::result::Result<MenuLayout, String>
 {
-    // 最小可用宽度：图标列 + 内距×2 + 至少 80 DIP 文字区；最小高度：内距×2 + 一行。
-    let minimum_width = style.icon_column + style.padding * 2.0 + 80.0;
+    // 最小可用宽度：勾选列 + 列后间距 + 内距×2 + 至少 80 DIP 文字区；最小高度：内距×2 + 一行。
+    let minimum_width = style.icon_column + style.icon_gap + style.padding * 2.0 + 80.0;
     let minimum_height = style.padding * 2.0 + style.item_height;
     if work.width < minimum_width || work.height < minimum_height
     {
@@ -100,26 +157,24 @@ pub fn layout(anchor: Rect, entries: &[MenuEntry], style: &MenuStyle, work: Rect
     let width = style.width.min(work.width);
     let full_height: f32 = entries.iter().map(|entry| row_height(entry, style)).sum::<f32>() + style.padding * 2.0;
     let height = full_height.min(work.height);
-    // 右侧放不下 → 向左展开（贴格子左边），仍放不下再推回工作区。
-    let mut flipped_x = false;
-    let mut x = anchor.x + anchor.width + 2.0;
+    // 贴锚点向右下展开，再整体推回工作区（旧基线：右侧/底部不足只做整窗收敛，不改窗口内部布局）。
+    let mut x = anchor.0;
+    let mut y = anchor.1;
     if x + width > work.right()
     {
-        x = anchor.x - width - 2.0;
-        flipped_x = true;
+        x = work.right() - width;
     }
-    // 底部放不下 → 向上展开（贴格子底边）。
-    let mut flipped_y = false;
-    let mut y = anchor.y;
     if y + height > work.bottom()
     {
-        y = anchor.bottom() - height;
-        flipped_y = true;
+        y = work.bottom() - height;
     }
     let unclamped = (x, y);
     x = x.max(work.x).min(work.right() - width);
     y = y.max(work.y).min(work.bottom() - height);
     let pushed = (x, y) != unclamped;
+    // 被推回工作区后菜单已经跑到锚点左边/上边：仍记录成「向左/向上展开」，供诊断与主题装饰判断方向。
+    let flipped_x = x < anchor.0;
+    let flipped_y = y < anchor.1;
     let rect = Rect::new(x, y, width, height);
     // 只排能完整放进菜单高度的行；被截断的行记在 hidden_rows，永不参与命中与键盘候选。
     let available = (height - style.padding * 2.0).max(0.0);
@@ -140,6 +195,26 @@ pub fn layout(anchor: Rect, entries: &[MenuEntry], style: &MenuStyle, work: Rect
     Ok(MenuLayout { rect, rows, flipped_x, flipped_y, pushed, hidden_rows })
 }
 
+/// 二级菜单布局：贴在父项右侧（与一级菜单重叠 1 DIP），右侧放不下翻到左侧；
+/// 顶部对齐父项并被工作区夹住（旧基线 `DesktopTileMenu` 的 childPosition 规则）。
+pub fn child_layout(parent: Rect, row: &MenuRow, entries: &[MenuEntry], style: &MenuStyle, work: Rect) -> std::result::Result<MenuLayout, String>
+{
+    let minimum_width = style.icon_column + style.icon_gap + style.padding * 2.0 + 80.0;
+    let minimum_height = style.padding * 2.0 + style.item_height;
+    if work.width < minimum_width || work.height < minimum_height
+    {
+        return Err(format!("工作区 {}x{} DIP 太小，放不下二级菜单（至少需要 {minimum_width:.0}x{minimum_height:.0}）", work.width, work.height));
+    }
+    let width = style.width.min(work.width);
+    let height = (entries.iter().map(|entry| row_height(entry, style)).sum::<f32>() + style.padding * 2.0).min(work.height);
+    // 右侧贴一级菜单外沿（重叠 1 DIP 避免两窗之间留缝）；放不下就翻到一级菜单左侧。
+    let right = parent.right() - 1.0;
+    let x = if right + width <= work.right() { right } else { parent.x - width + 1.0 };
+    // 顶部对齐父项行，再夹在工作区内（旧基线 Math.min(parent.top, innerHeight - height)）。
+    let y = (parent.y + row.rect.y).clamp(work.y, (work.bottom() - height).max(work.y));
+    layout((x, y), entries, style, work)
+}
+
 /// 菜单交互事件。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuEvent
@@ -148,6 +223,8 @@ pub enum MenuEvent
     Highlight(Option<usize>, usize),
     /// 触发某一项。
     Activated(String),
+    /// 展开某一父项的二级菜单（旧基线方向键右键）。
+    OpenChild(usize),
     /// 关闭（原因）。
     Closed(&'static str),
 }
@@ -159,18 +236,36 @@ pub struct MenuState
     pub entries: Vec<MenuEntry>,
     pub layout: MenuLayout,
     highlight: Option<usize>,
+    /// 当前展开二级菜单的父项下标；`None` 表示没有级联。
+    expanded: Option<usize>,
 }
 
 impl MenuState
 {
-    /// 打开菜单。
-    pub fn open(entries: Vec<MenuEntry>, anchor: Rect, style: &MenuStyle, work: Rect) -> std::result::Result<Self, String>
+    /// 打开菜单：`anchor` 是触发菜单的指针位置（工作区 DIP）。
+    ///
+    /// 指针打开的菜单**不高亮任何行**（旧基线：指针打开不画选中框，只有悬停/键盘移动才出现高亮），
+    /// 因此刚弹出时第一行不会再呈现成被选中。
+    pub fn open(entries: Vec<MenuEntry>, anchor: (f32, f32), style: &MenuStyle, work: Rect) -> std::result::Result<Self, String>
     {
         let layout = layout(anchor, &entries, style, work)?;
-        let state = Self { entries, layout, highlight: None };
-        let first = state.focusable().first().copied();
-        Ok(Self { highlight: first, ..state })
+        Ok(Self { entries, layout, highlight: None, expanded: None })
     }
+
+    /// 用已算好的布局打开菜单：二级菜单位置由 `child_layout` 决定，不重新贴锚点。
+    pub fn from_layout(entries: Vec<MenuEntry>, layout: MenuLayout) -> Self { Self { entries, layout, highlight: None, expanded: None } }
+
+    /// 当前展开二级菜单的父项下标。
+    pub fn expanded(&self) -> Option<usize> { self.expanded }
+
+    /// 设置/清除展开的父项（父项底色与箭头状态随之重画）。
+    pub fn set_expanded(&mut self, index: Option<usize>) { self.expanded = index; }
+
+    /// 展开父项对应的二级条目。
+    pub fn child_entries(&self) -> Option<&[MenuEntry]> { self.entries.get(self.expanded?)?.children() }
+
+    /// 某条目的行矩形（二级菜单贴父项定位用）。
+    pub fn row_of(&self, index: usize) -> Option<MenuRow> { self.layout.rows.iter().find(|row| row.index == index).cloned() }
 
     /// 当前高亮项。
     pub fn highlight(&self) -> Option<usize>
@@ -227,10 +322,22 @@ impl MenuState
             }
             0x0D =>
             {
+                // Enter：父项先展开二级（旧基线选中父项等同点击展开），普通项才触发命令。
                 let index = self.highlight?;
                 match &self.entries[index]
                 {
+                    MenuEntry::Item { enabled: true, children: Some(_), .. } => Some(MenuEvent::OpenChild(index)),
                     MenuEntry::Item { id, enabled: true, .. } => Some(MenuEvent::Activated(id.clone())),
+                    _ => None,
+                }
+            }
+            0x27 =>
+            {
+                // VK_RIGHT：高亮项是父项时展开二级（旧基线方向键右开子菜单，二级不再嵌套）。
+                let index = self.highlight?;
+                match &self.entries[index]
+                {
+                    MenuEntry::Item { enabled: true, children: Some(_), .. } => Some(MenuEvent::OpenChild(index)),
                     _ => None,
                 }
             }
@@ -304,29 +411,58 @@ impl MenuState
                 MenuEntry::Separator =>
                 {
                     let y = row.rect.y + row.rect.height / 2.0;
-                    list.push(DrawCommand::FillRoundRect { rect: Rect::new(row.rect.x + 4.0, y, (row.rect.width - 8.0).max(0.0), 1.0), radius: 0.0, color: border });
+                    // 旧基线分隔线：撑满内容宽、1 DIP、上下各 4 DIP 间距（行高 9 已含间距）。
+                    list.push(DrawCommand::FillRoundRect { rect: Rect::new(row.rect.x, y, row.rect.width, 1.0), radius: 0.0, color: border });
                 }
-                MenuEntry::Item { label, enabled, danger: is_danger, .. } =>
+                MenuEntry::Heading(label) =>
                 {
-                    let highlighted = self.highlight == Some(row.index);
+                    // 分组标题：旧基线 `padding: 4px 9px; opacity: .7`，只作说明。
+                    list.push(DrawCommand::Text {
+                        rect: Rect::new(row.rect.x + style.icon_inset, row.rect.y + (row.rect.height - style.font_size * 1.5).max(0.0) / 2.0, (row.rect.width - style.icon_inset * 2.0).max(0.0), style.font_size * 1.5),
+                        text: label.clone(),
+                        size: style.font_size,
+                        weight: 400,
+                        color: text.with_alpha(0.7),
+                        align: TextAlign::Start,
+                        max_lines: 1,
+                    });
+                }
+                MenuEntry::Item { label, enabled, danger: is_danger, checked, radio, children, .. } =>
+                {
+                    // 展开中的父项与悬停项同样上底色（旧基线 `data-expanded="true"` 用菜单悬停色）。
+                    let highlighted = self.highlight == Some(row.index) || self.expanded == Some(row.index);
                     if highlighted && *enabled
                     {
-                        // 选中/悬停：主题声明的 `--menu-hover` 优先，缺省用强调色 18% 底（视觉规范）。
+                        // 悬停/选中：主题声明的 `--menu-hover` 优先，缺省用强调色 18% 底（主题变量契约）。
                         let wash = hover.unwrap_or(accent.with_alpha(0.18));
-                        list.push(DrawCommand::FillRoundRect { rect: row.rect, radius: 4.0, color: wash });
+                        // 行底色圆角 2 DIP：旧基线 `DesktopTileMenu.css` 的按钮圆角。
+                        list.push(DrawCommand::FillRoundRect { rect: row.rect, radius: 2.0, color: wash });
                     }
-                    // 左侧固定图标列：16 DIP 图标 + 24 DIP 列宽（规范取值），图标本体先用占位方块。
-                    let icon = Rect::new(row.rect.x + (style.icon_column - style.icon_size) / 2.0, row.rect.y + (style.item_height - style.icon_size) / 2.0, style.icon_size, style.icon_size);
-                    list.push(DrawCommand::StrokeRoundRect { rect: icon, radius: 3.0, width: 1.0, color: if *enabled { muted } else { muted.with_alpha(0.38) } });
                     let color = match (*enabled, *is_danger)
                     {
-                        (false, _) => muted.with_alpha(0.38),
+                        (false, _) => muted,
                         (true, true) => danger,
                         (true, false) => text,
                     };
-                    let label_x = row.rect.x + style.icon_column + 4.0;
+                    // 勾选/图标列：旧基线只在这里画 ●/✓（单选 ●、复选 ✓），没有勾选就不画图标（不画占位方框）。
+                    if *checked == Some(true)
+                    {
+                        list.push(DrawCommand::Text {
+                            rect: Rect::new(row.rect.x + style.icon_inset, row.rect.y + (style.item_height - style.icon_size) / 2.0, style.icon_size, style.icon_size),
+                            text: if *radio { "●".to_string() } else { "✓".to_string() },
+                            size: style.font_size,
+                            weight: 400,
+                            color,
+                            align: TextAlign::Center,
+                            max_lines: 1,
+                        });
+                    }
+                    // 文字起点 = 行左 + 勾选列 + 列后间距（旧基线 padding-left 33 = 9 + 16 + 8）；
+                    // 有二级菜单时右侧留出箭头位（旧基线 padding-right 28）。
+                    let label_x = row.rect.x + style.icon_column + style.icon_gap;
+                    let right_pad = if children.is_some() { 28.0 } else { 8.0 };
                     list.push(DrawCommand::Text {
-                        rect: Rect::new(label_x, row.rect.y + (style.item_height - style.font_size * 1.5).max(0.0) / 2.0, (row.rect.width - style.icon_column - 8.0).max(0.0), style.item_height),
+                        rect: Rect::new(label_x, row.rect.y + (style.item_height - style.font_size * 1.5).max(0.0) / 2.0, (row.rect.width - style.icon_column - style.icon_gap - right_pad).max(0.0), style.item_height),
                         text: label.clone(),
                         size: style.font_size,
                         weight: 400,
@@ -334,6 +470,19 @@ impl MenuState
                         align: TextAlign::Start,
                         max_lines: 1,
                     });
+                    if children.is_some()
+                    {
+                        // 二级菜单箭头：旧基线是 16 DIP chevron-right；这里用同一字形（天气/面包屑同款）近似。
+                        list.push(DrawCommand::Text {
+                            rect: Rect::new(row.rect.right() - style.icon_inset - style.icon_size, row.rect.y + (style.item_height - style.icon_size) / 2.0, style.icon_size, style.icon_size),
+                            text: "›".to_string(),
+                            size: style.font_size,
+                            weight: 400,
+                            color,
+                            align: TextAlign::Center,
+                            max_lines: 1,
+                        });
+                    }
                 }
             }
         }

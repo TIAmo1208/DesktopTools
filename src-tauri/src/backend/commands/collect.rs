@@ -140,7 +140,7 @@ pub(crate) fn execute_open_collect_editor(app: AppHandle, name: String) -> Resul
         window.unminimize().and_then(|_| window.show()).and_then(|_| window.set_focus()).map_err(|e| e.to_string())?;
         return Ok(());
     }
-    let result = tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App(format!("index.html?collect-editor=1&name={}", percent_encode_query(&name)).into())).title(format!("编辑收集项 — {name}")).inner_size(720.0, 520.0).min_inner_size(420.0, 320.0).build(); // 按需创建，不限制其他文件的窗口。
+    let result = tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::CustomProtocol(editor_page_url(&name))).title(format!("编辑收集项 — {name}")).inner_size(720.0, 520.0).min_inner_size(420.0, 320.0).build(); // 按需创建，不限制其他文件的窗口。
     if result.is_ok()
     {
         let baseline = collect::cleanup::baseline(&config(&settings)?, &name).map_err(|error| crate::log_warn!("收集箱：无法记录编辑附件基线，路径={}，原因={error}", path.display())).ok();
@@ -193,22 +193,14 @@ pub async fn cleanup_collect_resources(app: AppHandle, window: tauri::WebviewWin
     .map_err(|error| format!("附件清理任务失败：{error}"))
 }
 
-/// 将文件名安全编码为编辑窗查询参数，避免 `&` 等字符改变条目身份。
-fn percent_encode_query(value: &str) -> String
+pub(crate) const EDITOR_PROTOCOL: &str = "desktop-tools-editor";
+
+/// 与 Vite 是否在线无关；保留原窗口能力与文件身份，查询值由 URL 库编码。
+fn editor_page_url(name: &str) -> tauri::Url
 {
-    value
-        .bytes()
-        .flat_map(|byte| {
-            if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte)
-            {
-                vec![byte as char]
-            }
-            else
-            {
-                format!("%{byte:02X}").chars().collect()
-            }
-        })
-        .collect()
+    let mut url = tauri::Url::parse(&format!("http://{EDITOR_PROTOCOL}.localhost/index.html")).expect("静态编辑器来源");
+    url.query_pairs_mut().append_pair("collect-editor", "1").append_pair("name", name);
+    url
 }
 #[tauri::command]
 pub fn get_collect_items(settings: State<'_, SettingsState>) -> Result<Vec<CollectItem>, String> { collect::list(Path::new(&config(&settings)?)).map_err(|e| format!("读取收集箱失败：{e}")) }
@@ -227,6 +219,15 @@ pub fn create_collect_item(app: AppHandle, settings: State<'_, SettingsState>, c
 {
     let item = collect::create(Path::new(&config(&settings)?), &content).map_err(|e| format!("创建收集项失败：{e}"))?;
     changed(&app);
+    Ok(item)
+}
+/// 原生常驻的「新建收集项」：与命令同一份创建与事件，不需要前端状态；
+/// 创建后由调用方再打开编辑窗（旧界面 createCollectItem → openCollectEditor）。
+pub(crate) fn execute_create_collect_item(app: &AppHandle, content: &str) -> Result<CollectItem, String>
+{
+    let settings = app.state::<SettingsState>();
+    let item = collect::create(Path::new(&config(&settings)?), content).map_err(|e| format!("创建收集项失败：{e}"))?;
+    changed(app);
     Ok(item)
 }
 #[tauri::command]
@@ -298,6 +299,52 @@ mod tests
         {
             assert!(open_collect_link(url.to_string()).is_err());
         }
+    }
+
+    /// 真 WebView2 载入离线构建，检查编辑器正文而不是只看窗口句柄。仅在定向验收时运行。
+    #[test]
+    #[ignore = "需要本机构建的前端和 WebView2"]
+    fn editor_offline_opens_fixture_in_webview()
+    {
+        let root = std::env::temp_dir().join(format!("desktop-tools-editor-offline-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let config = root.join("settings.json");
+        let prefs = crate::contracts::settings::ApplicationPreferences { config_directory: root.to_string_lossy().into_owned(), ..Default::default() };
+        std::fs::write(&config, serde_json::to_vec(&prefs).unwrap()).unwrap();
+        let item = collect::create(&root, "OFFLINE-EDITOR-FIXTURE").unwrap();
+        let mut context = tauri::generate_context!();
+        context.config_mut().identifier = "io.desktoptools.validation.editor".into();
+        let mut app = tauri::Builder::default().any_thread().manage(SettingsState::load(config).unwrap())
+            .register_uri_scheme_protocol(EDITOR_PROTOCOL, |ctx, req| crate::backend::platform::windows::frontend_asset_response(req.uri().path(), ctx.app_handle()))
+            .invoke_handler(tauri::generate_handler![get_collect_items, save_collect_item, crate::backend::commands::get_foreground_snapshot]).build(context).unwrap();
+        app.run_iteration(|_, _| {});
+        execute_open_collect_item(app.handle(), item.name).unwrap();
+        let window = app.webview_windows().into_iter().find(|(label, _)| label.starts_with("collect-editor-")).unwrap().1;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut result = String::new();
+        while std::time::Instant::now() < deadline {
+            let tx = tx.clone();
+            window.eval_with_callback("[location.origin, !!document.querySelector('.collect-editor__error-slot'), document.querySelector('.vditor-wysiwyg')?.textContent?.includes('OFFLINE-EDITOR-FIXTURE') ?? false, document.body?.innerText.slice(0, 200)]", move |state| { let _ = tx.send(state); }).unwrap();
+            app.run_iteration(|_, _| {});
+            if let Some(value) = rx.try_iter().last() { result = value; }
+            if result.contains("true,true") { break; }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        // 同一扇 WebView 走真实保存命令；应用订阅到的必须是落盘后的正文，不只看按钮返回。
+        use tauri::Listener;
+        let (saved_tx,saved_rx)=std::sync::mpsc::channel();
+        let directory=root.clone();
+        app.listen("collect-items-changed", move |_| { let _=saved_tx.send(collect::list(&directory).unwrap_or_default().into_iter().any(|item| item.content=="SAVED-EDITOR-FIXTURE")); });
+        window.eval("window.__TAURI_INTERNALS__.invoke('save_collect_item',{name:new URLSearchParams(location.search).get('name'),content:'SAVED-EDITOR-FIXTURE'})").unwrap();
+        let until=std::time::Instant::now()+std::time::Duration::from_secs(5);
+        let mut saved=false;
+        while std::time::Instant::now()<until { app.run_iteration(|_,_|{}); if let Ok(value)=saved_rx.try_recv(){saved=value; break;} std::thread::sleep(std::time::Duration::from_millis(10)); }
+        window.destroy().unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(saved,"编辑窗保存后必须广播可读的新正文");
+        let dom: serde_json::Value = serde_json::from_str(&result).unwrap_or_default();
+        assert!(dom[0] == "http://desktop-tools-editor.localhost" && dom[1] == true && dom[2] == true, "WebView2 实际页面：{result}");
     }
 
     /// 同文件去重、不同文件并行以及改名后旧名称复用均保持窗口隔离。

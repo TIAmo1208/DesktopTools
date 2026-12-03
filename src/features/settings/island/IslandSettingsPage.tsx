@@ -339,6 +339,10 @@ export const IslandSettings = ({
                     <label className="settings__row-title" htmlFor="island-hide-fullscreen">全屏时隐藏</label>
                     <SettingsSwitch id="island-hide-fullscreen" label="全屏时隐藏" checked={preferences?.islandHideOnFullscreen ?? true} disabled={unavailable} onChange={(checked) => onPreferences({ islandHideOnFullscreen: checked })} />
                 </div>
+                <div className="settings__row">
+                    <label className="settings__row-title" htmlFor="island-hide-screenshot">截图时隐藏（仅发布版）</label>
+                    <SettingsSwitch id="island-hide-screenshot" label="截图时隐藏" checked={preferences?.islandHideOnScreenshot ?? true} disabled={unavailable} onChange={(checked) => onPreferences({ islandHideOnScreenshot: checked })} />
+                </div>
                 <button id="island-anchor-entry" className="settings__row settings__row--link" type="button" onClick={() => { recordReturnFocus('#island-anchor-entry'); setAnchorPage(true); }} data-button="row-hit">
                     <span className="settings__row-title">锚点显示</span>
                     <span className="settings__icon settings__icon--svg" aria-hidden="true" dangerouslySetInnerHTML={{ __html: chevronIcon }} />

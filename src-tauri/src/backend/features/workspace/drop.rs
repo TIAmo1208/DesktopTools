@@ -218,7 +218,10 @@ impl super::WorkspaceState
         let next_names = files.items.iter().map(|item| (item.stable_reference.clone(), item.display_name.to_lowercase())).collect(); // 本次完整 Shell 名称观察。
         let before = current.clone(); // 实际提交前状态，用于部分补偿。
         let mut candidate = before.clone(); // 保存前不改变内存。
-        if target.fence_id.is_some()
+        // 围栏投放与空白桌面投放都要先落临时记录：`apply_drop` 要按目标位置算放置，
+        // 只有门户在 `complete_external` 里提前返回、不会走到这里。缺了这段，
+        // 资源管理器拖到空白桌面会在算位置时被当成“拖动项目不存在”而放弃布局。
+        if target.portal_id.is_none()
         {
             for id in item_ids
             {

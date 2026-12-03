@@ -16,6 +16,16 @@ use super::draw::{Color, DrawCommand, DrawList, Rect};
 use super::geometry::{DpiScale, HostGeometry, PixelRect};
 #[path = "geometry_capture.rs"]
 mod geometry_capture;
+#[path = "fixture_hits.rs"]
+mod fixture_hits;
+#[path = "ui_fixture.rs"]
+pub(crate) mod ui_fixture;
+pub use ui_fixture::run_ui_fixture;
+#[cfg(feature = "ui-workbench")]
+#[path = "workbench_frame.rs"]
+mod workbench;
+#[cfg(feature = "ui-workbench")]
+pub use workbench::workbench_frame;
 use super::music_tile::MusicView;
 use crate::contracts::settings::{ApplicationPreferences, ApplicationTheme, DesktopAppearance};
 use crate::contracts::{
@@ -45,6 +55,16 @@ pub(super) mod keys
     pub const FRAME_HEADER_TITLE: &str = "frame.header.title";
     /// 内容视口。
     pub const FRAME_VIEWPORT: &str = "frame.viewport";
+    /// 标题工具列（悬停显形的命令组）。
+    pub const FRAME_HEADER_COMMANDS: &str = "frame.header.commands";
+    /// 标题折叠按钮。
+    pub const FRAME_HEADER_COLLAPSE: &str = "frame.header.collapse";
+    /// 围栏标题排序按钮（旧 UI 契约未单列，仅用于命中与绘制标注）。
+    pub const FRAME_HEADER_SORT: &str = "frame.header.sort";
+    /// 围栏标题平铺/列表切换按钮（旧 UI 契约未单列，仅用于命中与绘制标注）。
+    pub const FRAME_HEADER_LAYOUT: &str = "frame.header.layout";
+    /// 收集箱标题「新建收集项」按钮（旧 UI 契约未单列，仅用于命中与绘制标注）。
+    pub const FRAME_HEADER_NEW: &str = "frame.header.new";
 
     /// 音乐内容盒。
     pub const MUSIC_CONTENT: &str = "music.content";
@@ -126,6 +146,8 @@ pub(super) mod keys
     pub const FENCE_ITEMS: &str = "fence.items";
     /// 围栏成员。
     pub const FENCE_ITEM: &str = "fence.item";
+    /// 成员的选中描边（仅诊断，不改变几何导出清单）。
+    pub const FENCE_ITEM_SELECTION: &str = "fence.item.selection";
     /// 成员图标。
     pub const FENCE_ITEM_IMAGE: &str = "fence.item.image";
     /// 成员名称。
@@ -500,15 +522,30 @@ fn draw_screen(screen: &str, state: &str, width: u32, height: u32, preferences: 
     }
 }
 
+/// 单帧夹具额外注入正式选择集合；几何导出的历史矩阵仍走原有 draw_screen。
+fn draw_fixture_screen(screen: &str, state: &str, width: u32, height: u32, preferences: &ApplicationPreferences, geometry: HostGeometry) -> Result<(DrawList, Vec<fixture_hits::HitTarget>), String>
+{
+    let bounds = WorkspaceRect { left: 0., top: 0., width: width.into(), height: height.into() };
+    let snapshot = fixture_snapshot(screen, state, bounds);
+    let content = fixture_content(screen, state)?;
+    let block = super::workspace_scene::scene_blocks(&snapshot, preferences, MONITOR, geometry, content.as_ref(), None, None, None).pop().ok_or("正式夹具没有产生绘制块")?;
+    let hits = fixture_hits::targets(screen, &block, content.as_ref(), preferences, &snapshot, geometry);
+    let list = if (screen, state) == ("fence", "选中") { draw_selected_fixture(&snapshot, preferences, geometry) } else { block.list };
+    Ok((list, hits))
+}
+
+/// 快照有且仅有夹具围栏；正式选中路径同时服务 JSON 和可调预览。
+fn draw_selected_fixture(snapshot: &WorkspaceSnapshot, preferences: &ApplicationPreferences, geometry: HostGeometry) -> DrawList
+{
+    let selected = &snapshot.fences[0].members[..2]; // 契约指定前两个成员。
+    super::workspace_scene::draw_with_focus_content_thumbs_plugins_selected(snapshot, preferences, MONITOR, geometry, None, None, None, None, selected, None)
+}
+
 /// 天气格 / 收集箱 / 围栏 / 门户：真实工作区场景（自包含快照 + 内容夹具）。
 fn draw_scene(screen: &str, state: &str, bounds: WorkspaceRect, preferences: &ApplicationPreferences, geometry: HostGeometry) -> Result<(DrawList, Rect), String>
 {
     let snapshot = fixture_snapshot(screen, state, bounds);
-    let mut content = if screen == "fence" { None } else { Some(super::content::geometry_content(screen, state, instance_id(screen))?) };
-    if screen == "music" && let Some(content) = content.as_mut()
-    {
-        content.music = music_view(state);
-    }
+    let content = fixture_content(screen, state)?;
     let blocks = super::workspace_scene::scene_blocks(&snapshot, preferences, MONITOR, geometry, content.as_ref(), None, None, None);
     let mut list = DrawList::new();
     let mut tile = Rect::new(0.0, 0.0, bounds.width as f32, bounds.height as f32);
@@ -518,6 +555,25 @@ fn draw_scene(screen: &str, state: &str, bounds: WorkspaceRect, preferences: &Ap
         tile = block.rect;
     }
     Ok((list, tile))
+}
+
+/// 单一合成内容来源；预览和几何导出不各造一套媒体会话。
+fn fixture_content(screen: &str, state: &str) -> Result<Option<super::content::Content>, String>
+{
+    if screen == "fence"
+    {
+        // 悬停态的语义是「工具列可见」：把同一份 HeaderCommands 推进到稳定悬停，
+        // 不伪造指针坐标，也不改变选中集合。
+        let mut content = super::content::Content::default();
+        if state == "悬停"
+        {
+            content.header_commands.pin_hover(0, instance_id("fence"));
+        }
+        return Ok(Some(content));
+    }
+    let mut content = super::content::geometry_content(screen, state, instance_id(screen))?;
+    if screen == "music" { content.music = music_view(state); }
+    Ok(Some(content))
 }
 
 /// 组件实例标识（夹具内部固定值）。

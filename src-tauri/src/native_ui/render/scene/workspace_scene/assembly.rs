@@ -7,6 +7,7 @@ pub(in crate::native_ui::render) fn draw_snapshot_with_plugins(s: &WorkspaceSnap
 /// 带取图来源的绘制：真实项目图标/缩略图由 [`Thumbs`] 只读缓存提供，未就绪先画占位。
 pub(in crate::native_ui::render) fn draw_snapshot_with(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, thumbs: &Thumbs) -> DrawList { draw_with_content(s, p, id, g, None, Some(thumbs)) }
 /// 绘制与命中共用的块：`order` 只在 [`scene_blocks`] 里算一次，绘制顺序与命中优先级都来自它。
+#[derive(Clone)]
 pub(in crate::native_ui::render) struct Block
 {
     pub id: String,
@@ -21,8 +22,110 @@ pub(in crate::native_ui::render) struct Block
     pub list: DrawList,               // 该块的绘制指令。
 }
 
+/// 逐块复用的场景缓存：全局输入不变时，未变的内容块直接复用上一帧的绘制列表。
+#[derive(Default)]
+pub(in crate::native_ui::render) struct SceneCache
+{
+    /// 全局输入：场景修订、显示器几何、焦点与悬停临时展开；任一变化整屏重装。
+    revision: u64,
+    focus: Option<String>,
+    geometry: Option<HostGeometry>,
+    expanded: Option<String>,
+    /// 块身份 → (内容指纹, 块)。
+    blocks: std::collections::HashMap<String, (u64, Block)>,
+    /// 诊断计数：本帧真正重建/复用的内容块数。
+    pub rebuilt: u64,
+    pub reused: u64,
+}
+
+impl SceneCache
+{
+    /// 开始一帧：全局输入直接比较（不做序列化）；不一致就整屏重装。返回缓存是否仍可用。
+    fn begin(&mut self, s: &WorkspaceSnapshot, g: HostGeometry, focus: Option<&str>, expanded: Option<&str>) -> bool
+    {
+        let reusable = self.revision == s.revision && self.geometry == Some(g) && self.focus.as_deref() == focus && self.expanded.as_deref() == expanded;
+        self.revision = s.revision;
+        self.focus = focus.map(str::to_string);
+        self.geometry = Some(g);
+        self.expanded = expanded.map(str::to_string);
+        if !reusable
+        {
+            self.blocks.clear();
+        }
+        self.rebuilt = 0;
+        self.reused = 0;
+        reusable
+    }
+
+    /// 清空缓存：偏好/主题变化后由宿主调用，不靠每帧序列化比对。
+    pub(in crate::native_ui::render) fn clear(&mut self)
+    {
+        self.revision = u64::MAX;
+        self.blocks.clear();
+    }
+}
+
+/// 内容块各自的脏来源指纹：只有它变化时才重建对应块。
+#[derive(Clone, Default)]
+pub(in crate::native_ui::render) struct BlockKeys
+{
+    pub scene: u64,
+    pub music: u64,
+    pub clock: u64,
+    pub plugins: u64,
+    pub weather: std::collections::HashMap<String, u64>,
+    pub collect: std::collections::HashMap<String, u64>,
+    pub portal: std::collections::HashMap<String, u64>,
+}
+
+impl BlockKeys
+{
+    /// 组件块的内容指纹：只给已知脏来源的块缓存键；插件与未识别组件一律 `None`（不缓存，保守重建）。
+    fn component(&self, component_id: &str, instance: &str) -> Option<u64>
+    {
+        match component_id
+        {
+            "official.music-control" => Some(self.music),
+            "official.local-clock" => Some(self.clock),
+            "official.weather" => self.weather.get(instance).copied(),
+            "official.collect-box" => self.collect.get(instance).copied(),
+            _ => None,
+        }
+    }
+}
+
 /// 与 `.desktop-tile` 的 `FENCE_Z_INDEX_BASE` 一致的层级基数（围栏与门户都用它）。
 const TILE_Z_BASE: i32 = 1000;
+
+/// 围栏成员网格的列数与尺寸：绘制与滚轮共用同一份换算，避免两处各算一套导致滚动上限对不上。
+pub(in crate::native_ui::render) struct FenceGrid
+{
+    /// 每行列数（至少 1）。
+    pub columns: usize,
+    /// 单格宽高。
+    pub width: f32,
+    pub height: f32,
+    /// 列/行间距。
+    pub column_gap: f32,
+    pub row_gap: f32,
+    /// 内容总高（含上下各 8 DIP 内边距）；滚动上限 = 它减内容框高。
+    pub content_height: f32,
+}
+
+/// 按布局方式与成员数算围栏网格；与旧页面 `.fence__items` 的 auto-fill 规则同口径。
+pub(in crate::native_ui::render) fn fence_grid(p: &ApplicationPreferences, clip_width: f32, mode: FenceLayoutMode, count: usize) -> FenceGrid
+{
+    let grid = p.fence_grid;
+    let (width, height, column_gap, row_gap) = match mode
+    {
+        FenceLayoutMode::Tile => (grid.width as f32, grid.height as f32, grid.column_gap as f32, grid.row_gap as f32),
+        FenceLayoutMode::List => ((clip_width - 16.).max(0.), 46., 0., 4.),
+    };
+    let columns = (((clip_width - 16. + column_gap) / (width + column_gap).max(1.)).floor() as usize).max(1);
+    let rows = count.div_ceil(columns);
+    let content_height = if rows == 0 { 0. } else { 16. + rows as f32 * height + (rows - 1) as f32 * row_gap };
+    FenceGrid { columns, width, height, column_gap, row_gap, content_height }
+}
 
 /// 生成该显示器上的全部块，并**按绘制顺序**返回（层级低 → 高）。
 ///
@@ -33,16 +136,33 @@ pub(in crate::native_ui::render) fn scene_blocks(s: &WorkspaceSnapshot, p: &Appl
 
 /// 只有正在呈现的常驻帧提供采样器；诊断与命中重建不能推进动效状态。
 pub(in crate::native_ui::render) type MusicPainter<'a> = dyn FnMut(&str, &crate::native_ui::render::music_tile::MusicLayout, Color, Color) -> (DrawList, [Rect; 3]) + 'a;
-fn scene_blocks_with_music(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, mut sample: Option<&mut MusicPainter<'_>>) -> Vec<Block>
+fn scene_blocks_with_music(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, sample: Option<&mut MusicPainter<'_>>) -> Vec<Block>
 {
+    scene_blocks_impl(s, p, id, g, content, thumbs, plugins, focus, sample, None, None)
+}
+
+/// 逐块复用入口：全局输入不变时，内容块按各自脏来源指纹决定重建还是复用。
+pub(in crate::native_ui::render) fn scene_blocks_cached(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, expanded: Option<&str>, sample: Option<&mut MusicPainter<'_>>, cache: &mut SceneCache, keys: &BlockKeys) -> Vec<Block>
+{
+    cache.begin(s, g, focus, expanded);
+    scene_blocks_impl(s, p, id, g, content, thumbs, plugins, focus, sample, Some(cache), Some(keys))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, mut sample: Option<&mut MusicPainter<'_>>, mut cache: Option<&mut SceneCache>, keys: Option<&BlockKeys>) -> Vec<Block>
+{
+    if let Some(state) = cache.as_mut()
+    {
+        state.rebuilt = 0;
+        state.reused = 0;
+    }
     use crate::native_ui::render::input::TargetKind;
-    // 原生主题：项目名称文字色与阴影取自主题数据（外壳三色、圆角与装饰由 `shell_tile` 自己解析）。
+    // 原生主题：项目名称文字色与阴影取自主题数据（外壳三色、圆角与装饰由 `shell_with_commands` 自己解析）。
     let theme = crate::native_ui::render::theme::resolve(p);
     let text = theme.palette.resolve_name("--fence-text").unwrap_or(Color(0xe8eff0ff));
     let item_shadow = theme.item_text_shadow;
     let mut blocks: Vec<Block> = Vec::new();
-    // 外壳与绘制同源：几何、颜色与标题文字都取自 `shell_tile`。
-    let shell = |bounds: WorkspaceRect, title: &str, appearance: Option<&TileAppearance>, collapsed: bool, closed_h: f32, subtitle: Option<&str>, commands_width: f32| -> (DrawList, Rect, f32) { shell_tile(p, g, bounds, title, appearance, collapsed, closed_h, subtitle, commands_width) };
+    // 外壳与绘制同源：几何、颜色与标题文字都取自 `shell_with_commands`。
     for item in &s.unclassified_items
     {
         if item.projection_monitor_id.as_deref().unwrap_or(&item.monitor_id) != id
@@ -65,7 +185,24 @@ fn scene_blocks_with_music(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
         }
         let a = s.tile_appearances.get(&format!("fence:{}", f.id));
         let collapsed = a.map_or(f.collapsed, |a| a.collapsed);
-        let (mut l, r, header) = shell(f.projection_monitor_id.as_ref().and(f.projection_bounds).unwrap_or(f.bounds), &f.title, a, collapsed, HEADER + 4., None, 76.0);
+        // 固定按钮偏好时工具列常显；其余跟随标题悬停轨道，展开态保持透明。
+        let commands_opacity = Some(if a.is_some_and(|a| a.button_mode != Default::default()) { 1. } else { content.map_or(0., |data| data.header_commands.opacity(&f.id)) });
+        let (mut l, r, header) = shell_with_commands(
+            p,
+            g,
+            f.projection_monitor_id.as_ref().and(f.projection_bounds).unwrap_or(f.bounds),
+            &f.title,
+            a,
+            collapsed,
+            HEADER + 4.,
+            None,
+            commands_opacity,
+            None,
+            76.0,
+            Some(FenceHeaderStyle { collapsed, sort: f.sort_mode, list_layout: f.layout_mode == FenceLayoutMode::List }),
+            false,
+            focus == Some(f.id.as_str()),
+        );
         let mut members: Vec<(String, Rect)> = Vec::new();
         let mut content_clip = None;
         if !collapsed && r.height > header + 4.
@@ -75,13 +212,8 @@ fn scene_blocks_with_music(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
             // 围栏内容框就是清单里的「成员网格」。
             l.note_box(crate::native_ui::render::geometry_dump::keys::FENCE_ITEMS, clip);
             l.push(DrawCommand::PushClip { rect: clip });
-            let grid = p.fence_grid;
-            let (w, h, dx, dy) = match f.layout_mode
-            {
-                FenceLayoutMode::Tile => (grid.width as f32, grid.height as f32, grid.column_gap as f32, grid.row_gap as f32),
-                FenceLayoutMode::List => ((clip.width - 16.).max(0.), 46., 0., 4.),
-            };
-            let columns = (((clip.width - 16. + dx) / (w + dx).max(1.)).floor() as usize).max(1);
+            let grid = fence_grid(p, clip.width, f.layout_mode, f.members.len());
+            let (w, h, dx, dy, columns) = (grid.width, grid.height, grid.column_gap, grid.row_gap, grid.columns);
             for (i, member) in f.members.iter().enumerate()
             {
                 let rect = Rect::new(clip.x + 8. + (i % columns) as f32 * (w + dx), clip.y + 8. + (i / columns) as f32 * (h + dy) - f.scroll_top as f32, w, h);
@@ -98,6 +230,15 @@ fn scene_blocks_with_music(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
                 }
             }
             l.push(DrawCommand::PopClip);
+        }
+        // 悬浮标题围栏没有标题轨道：工具列悬停时临时覆盖在内容顶部 28 DIP，内容不动。
+        if header == 0. && content.is_some_and(|data| data.header_commands.presented(&f.id))
+        {
+            l.push(DrawCommand::FillRoundRect { rect: Rect::new(r.x + 2., r.y + 2., (r.width - 4.).max(0.), HEADER), radius: 0., color: theme.palette.resolve_name("--fence-surface").unwrap_or(Color(0x20262894)) });
+            let label = a.and_then(|a| a.title.as_deref()).unwrap_or(&f.title).to_string();
+            // 悬浮标题只取原始轨道：固定按钮偏好只让命令组常显 1，标题仍按 200ms 轨道淡入淡出。
+            let title_opacity = content.map_or(0., |data| data.header_commands.opacity(&f.id));
+            draw_fence_header(&mut l, r, HEADER, label, p.font_size as f32, theme.decor.title_weight.unwrap_or(650), text, commands_opacity.unwrap_or(0.), title_opacity, FenceHeaderStyle { collapsed, sort: f.sort_mode, list_layout: f.layout_mode == FenceLayoutMode::List }, g.dpi.scale());
         }
         // 围栏本体：`1000 + 持久 z`、优先级 50。
         blocks.push(Block { id: f.id.clone(), kind: TargetKind::Fence, rect: r, header, members, actions: Vec::new(), content_clip, priority: 50, z: TILE_Z_BASE + f.z_index as i32, list: l });
@@ -117,6 +258,18 @@ fn scene_blocks_with_music(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
         {
             continue;
         }
+        // 内容块逐块复用：块指纹没变就直接用上一帧的绘制列表，不重跑该功能区的构造。
+        let block_key = keys.and_then(|keys| keys.component(&c.component_id, &c.instance_id));
+        if let (Some(state), Some(key)) = (cache.as_deref_mut(), block_key)
+        {
+            if let Some((cached_key, block)) = state.blocks.get(&c.instance_id).filter(|(cached, _)| *cached == key)
+            {
+                let block = block.clone();
+                state.reused += 1;
+                blocks.push(block);
+                continue;
+            }
+        }
         let a = s.tile_appearances.get(&format!("component:{}", c.instance_id));
         // 收集箱收起时标题换成最新条目、下面补摘要首行（页面 collapsedTitle/subtitle 同源）。
         let collapsed = a.is_some_and(|a| a.collapsed);
@@ -132,11 +285,14 @@ fn scene_blocks_with_music(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
         let city_title = if weather { content.and_then(|data| data.weather_title(&c.instance_id)) } else { None };
         let title_text: &str = city_title.or_else(|| peek.map(|(title, _)| title)).unwrap_or(&label);
         let detail_enabled = weather.then(|| content.and_then(|data| data.weather_detail_url(&c.instance_id)).is_some());
-        let subtitle: Option<&str> = peek.map(|(_, summary)| summary);
+        // 摘要为空时没有第二行（页面 `{subtitle && <p>}`）：标题仍按两行块的居中规则落位。
+        let subtitle: Option<&str> = peek.map(|(_, summary)| summary).filter(|summary| !summary.is_empty());
         let music = c.component_id == "official.music-control";
+        let collect = c.component_id == "official.collect-box";
         let hot_header = content.is_some_and(|data| data.header_commands.presented(&c.instance_id));
-        let opacity = if a.is_some_and(|a| a.button_mode != Default::default()) { 1. } else { content.map_or(0., |data| data.header_commands.opacity(&c.instance_id)) };
-        let commands_visible = (music || weather).then_some(opacity);
+        let commands_opacity = (music || weather || collect).then(|| {
+            if a.is_some_and(|a| a.button_mode != Default::default()) { 1. } else { content.map_or(0., |data| data.header_commands.opacity(&c.instance_id)) }
+        });
         let (mut l, r, header) = shell_with_commands(
             p,
             g,
@@ -144,15 +300,15 @@ fn scene_blocks_with_music(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
             title_text,
             a,
             collapsed,
-            if c.component_id == "official.collect-box" { 56. } else { HEADER },
+            component_closed_height(&c.component_id),
             subtitle,
-            commands_visible,
+            commands_opacity,
             detail_enabled,
             if music
             {
                 24.0
             }
-            else if c.component_id == "official.collect-box"
+            else if collect
             {
                 76.0
             }
@@ -160,6 +316,9 @@ fn scene_blocks_with_music(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
             {
                 50.0
             },
+            None,
+            collect,
+            focus == Some(c.instance_id.as_str()),
         );
         // 插件格子优先：已经渲染好的帧按内容盒平移进格子；没有帧才回落到内置内容。
         let mut actions: Vec<(String, Rect)> = Vec::new(); // 本次绘制的动作区，与帧同一次布局产出。
@@ -213,17 +372,51 @@ fn scene_blocks_with_music(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
         if (music || weather) && header == 0. && hot_header
         {
             l.push(DrawCommand::FillRoundRect { rect: Rect::new(r.x + 2., r.y + 2., (r.width - 4.).max(0.), HEADER), radius: 0., color: theme.palette.resolve_name("--fence-surface").unwrap_or(Color(0x20262894)) });
-            draw_component_header(&mut l, r, HEADER, a.and_then(|a| a.title.as_deref()).unwrap_or(title_text).to_string(), p.font_size as f32, theme.decor.title_weight.unwrap_or(650), text, opacity, false, g.dpi.scale(), detail_enabled);
+            // 悬浮标题只取原始轨道：固定按钮偏好只让命令组常显 1，标题仍按 200ms 轨道淡入淡出。
+            let title_opacity = content.map_or(0., |data| data.header_commands.opacity(&c.instance_id));
+            draw_component_header(&mut l, r, HEADER, a.and_then(|a| a.title.as_deref()).unwrap_or(title_text).to_string(), p.font_size as f32, theme.decor.title_weight.unwrap_or(650), text, commands_opacity.unwrap_or(0.), title_opacity, false, g.dpi.scale(), detail_enabled);
         }
         // 组件本体是 `data-hit-kind="component"`、优先级 60；顶层组件没有自己的 z-index，按 0 计。
-        blocks.push(Block { id: c.instance_id.clone(), kind: TargetKind::Component, rect: r, header, members: Vec::new(), actions, content_clip, priority: 60, z: 0, list: l });
+        let block = Block { id: c.instance_id.clone(), kind: TargetKind::Component, rect: r, header, members: Vec::new(), actions, content_clip, priority: 60, z: 0, list: l };
+        if let (Some(state), Some(key)) = (cache.as_deref_mut(), block_key)
+        {
+            state.blocks.insert(block.id.clone(), (key, block.clone()));
+            state.rebuilt += 1;
+        }
+        blocks.push(block);
     }
     for portal in &s.folder_portals
     {
+        let portal_key = keys.and_then(|keys| keys.portal.get(&portal.id).copied());
+        if let (Some(state), Some(key)) = (cache.as_deref_mut(), portal_key)
+            && let Some((cached_key, block)) = state.blocks.get(&portal.id).filter(|(cached, _)| *cached == key)
+        {
+            let block = block.clone();
+            state.reused += 1;
+            blocks.push(block);
+            continue;
+        }
         if p.folder_portal_enabled && portal.monitor_id == id
         {
             let label = Path::new(&portal.root_path).file_name().and_then(|v| v.to_str()).unwrap_or("文件夹门户");
-            let (mut l, r, header) = shell(portal.bounds, label, Some(&portal.appearance), portal.appearance.collapsed, HEADER, None, 0.0);
+            // 标题栏右侧功能区：旧的共享格子标题只有公共折叠按钮，门户同样给出这一枚；
+            // 专属动作（刷新目录、返回根目录、切换列表/平铺、移除门户）在右键菜单里，不占标题栏。
+            let (mut l, r, header) = shell_with_commands(
+                p,
+                g,
+                portal.bounds,
+                label,
+                Some(&portal.appearance),
+                portal.appearance.collapsed,
+                HEADER,
+                None,
+                Some(1.0),
+                None,
+                24.0,
+                None,
+                false,
+                focus == Some(portal.id.as_str()),
+            );
             // 门户内容自己画导航、列表与三态；折叠时只保留外壳。
             let mut content_clip = None;
             if !portal.appearance.collapsed
@@ -241,7 +434,13 @@ fn scene_blocks_with_music(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id
                 }
             }
             // 门户同样是 `1000 + 持久 z`、优先级 60（与组件同优先级，靠插入顺序决定先后：门户在后）。
-            blocks.push(Block { id: portal.id.clone(), kind: TargetKind::Portal, rect: r, header, members: Vec::new(), actions: Vec::new(), content_clip, priority: 60, z: TILE_Z_BASE + portal.z_index as i32, list: l });
+            let block = Block { id: portal.id.clone(), kind: TargetKind::Portal, rect: r, header, members: Vec::new(), actions: Vec::new(), content_clip, priority: 60, z: TILE_Z_BASE + portal.z_index as i32, list: l };
+            if let (Some(state), Some(key)) = (cache.as_deref_mut(), portal_key)
+            {
+                state.blocks.insert(block.id.clone(), (key, block.clone()));
+                state.rebuilt += 1;
+            }
+            blocks.push(block);
         }
     }
 
@@ -303,10 +502,9 @@ fn join(blocks: Vec<Block>) -> DrawList
     let mut list = DrawList::new();
     for block in blocks
     {
-        for command in block.list.commands()
-        {
-            list.push(command.clone());
-        }
+        // 指令顺序不变，保留块内的诊断键与布局盒供单场景检查。
+        list.append(&block.list);
+        list.finish_block(&block.id);
     }
     list
 }
@@ -330,7 +528,21 @@ fn draw_with_focus_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: 
 /// 常驻与静态验证只在是否传入音乐动画采样器上不同，共用其余完整场景组装。
 pub(in crate::native_ui::render) fn draw_with_focus_content_thumbs_plugins_selected(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, selected: &[String], sample: Option<&mut MusicPainter<'_>>) -> DrawList
 {
-    let mut blocks = scene_blocks_with_music(s, p, id, g, content, thumbs, plugins, focus, sample);
+    let blocks = scene_blocks_with_music(s, p, id, g, content, thumbs, plugins, focus, sample);
+    finish_blocks(blocks, p, g, focus, selected)
+}
+
+/// 逐块复用入口：块由缓存决定，焦点/选择/叠加仍走同一个收尾，避免描边重复追加。
+#[allow(clippy::too_many_arguments)]
+pub(in crate::native_ui::render) fn draw_with_focus_content_thumbs_plugins_selected_cached(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, expanded: Option<&str>, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, selected: &[String], sample: Option<&mut MusicPainter<'_>>, cache: &mut SceneCache, keys: &BlockKeys) -> DrawList
+{
+    let blocks = scene_blocks_cached(s, p, id, g, content, thumbs, plugins, focus, expanded, sample, cache, keys);
+    finish_blocks(blocks, p, g, focus, selected)
+}
+
+/// 块列表的收尾：焦点描边（冷光 + 强调色）、选择描边与页面级叠加。
+fn finish_blocks(mut blocks: Vec<Block>, p: &ApplicationPreferences, g: HostGeometry, focus: Option<&str>, selected: &[String]) -> DrawList
+{
     let accent = crate::native_ui::render::input::focus_border_color(&p.desktop_appearance.accent_color);
     let radius = p.corner_radius.min(8) as f32;
     if let Some(focus) = focus
@@ -356,29 +568,30 @@ pub(in crate::native_ui::render) fn draw_with_focus_content_thumbs_plugins_selec
     }
     // 选择描边：按身份找成员/项目的可见矩形，join 之后叠在内容之上。
     let accent = crate::native_ui::render::input::focus_border_color(&p.desktop_appearance.accent_color);
-    let mut outlines: Vec<Rect> = Vec::new();
+    let mut outlines = Vec::new();
     if !selected.is_empty()
     {
         for block in blocks.iter()
         {
             if block.kind == crate::native_ui::render::input::TargetKind::Item && selected.iter().any(|id| id == &block.id)
             {
-                outlines.push(block.rect);
+                outlines.push((block.rect, false));
             }
             for (member, rect) in block.members.iter()
             {
                 if selected.iter().any(|id| id == member)
                 {
-                    outlines.push(*rect);
+                    outlines.push((*rect, true));
                 }
             }
         }
     }
     let mut list = join(blocks);
-    for rect in outlines
+    for (rect, fence_member) in outlines
     {
         let inset = 1.0;
-        list.push(DrawCommand::StrokeRoundRect { rect: Rect::new(rect.x + inset, rect.y + inset, (rect.width - inset * 2.).max(0.), (rect.height - inset * 2.).max(0.)), radius: 4., width: 2., color: accent });
+        let stroke = DrawCommand::StrokeRoundRect { rect: Rect::new(rect.x + inset, rect.y + inset, (rect.width - inset * 2.).max(0.), (rect.height - inset * 2.).max(0.)), radius: 4., width: 2., color: accent };
+        if fence_member { list.push_tagged(crate::native_ui::render::geometry_dump::keys::FENCE_ITEM_SELECTION, stroke); } else { list.push(stroke); }
     }
     append_overlay(&mut list, p, g);
     list
@@ -386,3 +599,45 @@ pub(in crate::native_ui::render) fn draw_with_focus_content_thumbs_plugins_selec
 
 /// 实际用于焦点边框的颜色（报告与绘制共用同一个值）。
 pub(in crate::native_ui::render) fn focus_border_hex(p: &ApplicationPreferences) -> String { crate::native_ui::render::input::focus_border_color(&p.desktop_appearance.accent_color).to_hex_rgb() }
+
+#[cfg(test)]
+mod block_cache_tests
+{
+    use super::*;
+    use crate::native_ui::render::geometry::{DpiScale, HostGeometry, PixelRect};
+
+    /// 只改时钟指纹：只有时钟块重建，天气/收集/门户块直接复用上一帧的绘制列表；块顺序不变。
+    #[test]
+    fn only_the_changed_content_block_is_rebuilt()
+    {
+        let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "revision": 7,
+            "fences": [], "unclassifiedItems": [],
+            "components": [
+                { "instanceId": "clock", "componentId": "official.local-clock", "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 200, "height": 80 }, "stateVersion": 1, "state": {} },
+                { "instanceId": "weather", "componentId": "official.weather", "monitorId": "A", "bounds": { "left": 220, "top": 0, "width": 360, "height": 280 }, "stateVersion": 1, "state": {} },
+                { "instanceId": "collect", "componentId": "official.collect-box", "monitorId": "A", "bounds": { "left": 0, "top": 300, "width": 360, "height": 280 }, "stateVersion": 1, "state": {} }
+            ],
+            "folderPortals": [
+                { "id": "p1", "rootPath": "C:\\资料", "monitorId": "A", "bounds": { "left": 400, "top": 300, "width": 260, "height": 300 }, "zIndex": 0, "appearance": { "title": null, "titleMode": "fixed", "buttonMode": "hover", "collapsed": false, "autoExpand": true } }
+            ]
+        }))
+        .expect("缓存场景");
+        // 默认偏好里天气格子是隐藏的；缓存测试要让四类内容块都参与。
+        let p = crate::contracts::settings::ApplicationPreferences { weather_enabled: true, ..Default::default() };
+        let g = HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, 1920, 1080), DpiScale::new(96));
+        let mut cache = SceneCache::default();
+        let mut keys = BlockKeys { scene: 7, clock: 1, music: 1, ..Default::default() };
+        keys.weather.insert("weather".into(), 10);
+        keys.collect.insert("collect".into(), 20);
+        keys.portal.insert("p1".into(), 30);
+        let first = scene_blocks_cached(&scene, &p, "A", g, None, None, None, None, None, None, &mut cache, &keys);
+        assert_eq!((cache.rebuilt, cache.reused), (4, 0), "首帧四块都建");
+        keys.clock = 2; // 只有时钟显示变了
+        let second = scene_blocks_cached(&scene, &p, "A", g, None, None, None, None, None, None, &mut cache, &keys);
+        assert_eq!(cache.rebuilt, 1, "只有时钟块重建");
+        assert_eq!(cache.reused, 3, "天气/收集/门户直接复用");
+        let ids = |blocks: &Vec<Block>| blocks.iter().map(|block| block.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&first), ids(&second), "块顺序不变");
+    }
+}

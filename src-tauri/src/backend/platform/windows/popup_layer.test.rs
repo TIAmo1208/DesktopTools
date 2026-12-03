@@ -1,7 +1,7 @@
 use super::*;
 
 /// 构造一个只用于等待判定的弹层状态；窗口与焦点字段不参与判定。
-fn state_of(request_id: Option<u64>, shown: bool, generation: u64) -> PopupLayerState { PopupLayerState { window: None, request: request_id.map(|request_id| PendingRequest { view: PopupLayerView { request_id, kind: PopupLayerKind::Menu, available: PopupLayerSpace { left: 0.0, right: 0.0, top: 0.0, bottom: 0.0 }, payload: Value::Null }, monitor: 0, anchor_x: 0.0, anchor_y: 0.0, foreground_before: 0 }), shown, foreground_before: 0, generation, needs_repaint: false } }
+fn state_of(request_id: Option<u64>, shown: bool, generation: u64) -> PopupLayerState { PopupLayerState { window: None, request: request_id.map(|request_id| PendingRequest { view: PopupLayerView { request_id, kind: PopupLayerKind::Menu, available: PopupLayerSpace { left: 0.0, right: 0.0, top: 0.0, bottom: 0.0 }, payload: Value::Null }, monitor: 0, anchor_x: 0.0, anchor_y: 0.0, foreground_before: 0, native_weather: None }), shown, foreground_before: 0, generation, needs_repaint: false } }
 
 /// 同一个请求还没显示时继续等。
 #[test]

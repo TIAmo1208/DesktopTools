@@ -3,7 +3,7 @@ use super::*;
 /// 固定测量：全角 1em、ASCII 0.55em，避免单测依赖系统字体。
 fn measure(text: &str, size: f32, _weight: u16) -> f32 { text.chars().map(|character| if (character as u32) > 0x2E80 { size } else { size * 0.55 }).sum() }
 
-fn view(state: PortalState, items: usize) -> PortalView { PortalView { root: "C:\\资料".into(), current: "C:\\资料".into(), breadcrumb: vec![Breadcrumb { label: "资料".into(), path: "C:\\资料".into() }], items: (0..items).map(|index| PortalItem { name: format!("素材文件 {index}.pdf"), is_dir: index % 4 == 0 }).collect(), state, error: None, selected: None, hover: None } }
+fn view(state: PortalState, items: usize) -> PortalView { PortalView { root: "C:\\资料".into(), current: "C:\\资料".into(), breadcrumb: vec![Breadcrumb { label: "资料".into(), path: "C:\\资料".into() }], items: (0..items).map(|index| PortalItem { name: format!("素材文件 {index}.pdf"), is_dir: index % 4 == 0 }).collect(), state, error: None, selected: None, hover: None, view: PortalViewMode::List } }
 
 /// 内容盒与导航按旧视口几何：480×360 的格子 → 内容 476×328、导航 3,31·474×28。
 #[test]
@@ -70,7 +70,7 @@ fn loading_and_error_are_distinguishable()
     assert!(retry.width >= 38.0, "重试按钮至少容纳两字：{}", retry.width);
 }
 
-/// 折叠面包屑：超过三段时显示 首 + … + 末两段；当前段不可导航，祖先段可导航。
+/// 折叠面包屑：超过三段时显示 首 + … + 末两段；省略号与祖先段都是导航按钮，当前段不可导航。
 #[test]
 fn breadcrumb_folds_middle_segments()
 {
@@ -80,11 +80,67 @@ fn breadcrumb_folds_middle_segments()
     let layout = layout_with(&deep, content, 0.0, 13.0, measure);
     let labels: Vec<&str> = layout.crumbs.iter().map(|node| node.label.as_str()).collect();
     assert_eq!(labels, ["资料", "…", "设计稿", "界面"]);
-    assert_eq!(layout.crumbs[1].button, None, "省略号不导航");
+    // 省略号与祖先段同一套导航按钮几何：文字两侧各 2、按钮 20 高；当前段没有按钮。
+    let folded = layout.crumbs[1].button.expect("省略号是可点按钮");
+    assert_eq!(folded, layout.folded.expect("布局记录同一按钮盒"));
+    assert_eq!(layout.crumbs[1].text.x, folded.x + CRUMB_BUTTON_PADDING);
+    // 文字盒带 0.1 的抗裁字余量，右边界按容差比。
+    assert!((layout.crumbs[1].text.right() + CRUMB_BUTTON_PADDING - folded.right()).abs() < 0.2);
+    assert_eq!(layout.crumbs[1].index, None, "省略号不对应某一段");
+    assert_eq!(layout.crumbs[3].button, None, "当前段不可导航");
     assert_eq!(layout.crumbs[2].button.is_some(), true, "祖先段可导航");
     assert_eq!(layout.crumbs[3].index, Some(3));
-    let hit = hit(&layout, &deep, (layout.crumbs[2].button.expect("祖先按钮").x + 1.0, layout.crumbs[2].button.expect("祖先按钮").y + 1.0));
-    assert_eq!(hit, Some(PortalHit::Crumb(2)));
+    // 省略号菜单只列被折叠的祖先层级（由浅到深），路径与该段一致。
+    assert_eq!(layout.hidden, vec![1], "资料/项目/设计稿/界面 只折叠「项目」");
+    let targets = layout.folded_targets(&deep.breadcrumb).expect("有折叠就有菜单目标");
+    assert_eq!(targets, vec![("项目".to_string(), "C:\\资料\\项目".to_string())]);
+    let folded_hit = hit(&layout, &deep, (folded.x + 1.0, folded.y + 1.0));
+    assert_eq!(folded_hit, Some(PortalHit::Folded), "点省略号打开中间层级菜单");
+    let ancestor = layout.crumbs[2].button.expect("祖先按钮");
+    let ancestor_hit = hit(&layout, &deep, (ancestor.x + 1.0, ancestor.y + 1.0));
+    assert_eq!(ancestor_hit, Some(PortalHit::Crumb(2)));
+    // 绘制 → 命中 → 选择：省略号画在按钮内的文字盒里，点它命中 `Folded`，菜单项用该实例的导航动作。
+    let style = PortalStyle { text: Color::rgba(0xE8, 0xEF, 0xF0, 0xFF), accent: Color::rgba(0x25, 0x63, 0xEB, 0xFF), dark: true };
+    let mut list = DrawList::new();
+    draw(&mut list, &deep, &layout, &style);
+    let painted = list
+        .commands()
+        .iter()
+        .find_map(|command| match command
+        {
+            DrawCommand::Caption { rect, text, .. } if text == "…" => Some(*rect),
+            _ => None,
+        })
+        .expect("省略号应绘制出来");
+    assert_eq!(painted, layout.crumbs[1].text, "绘制盒与命中盒同源");
+    assert!(folded.contains(painted.x, painted.y) && folded.contains(painted.right(), painted.bottom()), "省略号墨迹落在按钮内");
+}
+
+/// 根目录与不超过三段的路径不出现省略号：没有按钮、没有隐藏层级、命中不会返回 `Folded`。
+#[test]
+fn short_breadcrumbs_never_offer_hidden_levels()
+{
+    let content = content_box(Rect::new(0.0, 0.0, 480.0, 360.0), 28.0);
+    let root = view(PortalState::Ready, 1);
+    let layout = layout_with(&root, content, 0.0, 13.0, measure);
+    assert_eq!(layout.folded, None, "根目录没有折叠");
+    assert!(layout.hidden.is_empty());
+    assert_eq!(layout.folded_targets(&root.breadcrumb), None);
+    let mut short = root.clone();
+    short.breadcrumb = ["资料", "项目"].into_iter().map(|label| Breadcrumb { label: label.into(), path: format!("C:\\资料\\{label}") }).collect();
+    let layout = layout_with(&short, content, 0.0, 13.0, measure);
+    assert_eq!(layout.folded, None, "两段路径不折叠");
+    assert!(layout.hidden.is_empty());
+    assert_eq!(layout.folded_targets(&short.breadcrumb), None);
+    // 三段同样不折叠（折叠阈值是「超过三段」）。
+    let mut three = root.clone();
+    three.breadcrumb = ["资料", "项目", "设计稿"].into_iter().map(|label| Breadcrumb { label: label.into(), path: format!("C:\\资料\\{label}") }).collect();
+    let layout = layout_with(&three, content, 0.0, 13.0, measure);
+    assert_eq!(layout.folded, None);
+    assert_eq!(layout.folded_targets(&three.breadcrumb), None);
+    // 面包屑区域右侧的空白不产生命中（不会凭空多出一个隐藏层级动作）。
+    let last = layout.crumbs.last().expect("三段都有节点");
+    assert_eq!(hit(&layout, &three, (last.text.right() + 2.0, last.text.y + 1.0)), None);
 }
 
 /// 滚动：18 行、可视 282 DIP → 可滚动范围 240；偏移钳位到上界；行随偏移上移。
@@ -148,4 +204,28 @@ fn draw_tags_contract_elements()
         })
         .collect();
     assert!(!texts.iter().any(|text| text.contains("还有")), "旧 UI 没有溢出提示：{texts:?}");
+/// 平铺视图：按旧 `.folder-portal--tile` 的 auto-fill 网格（minmax 68、gap 8×6、格高 90）排布，
+/// 命中与滚动仍走同一份 `rows`/`scroll_max`。
+#[test]
+fn tile_view_lays_items_in_autofill_grid()
+{
+    let mut wide = view(PortalState::Ready, 18);
+    wide.view = PortalViewMode::Tile;
+    let content = content_box(Rect::new(0.0, 0.0, 480.0, 360.0), 28.0);
+    let layout = layout_with(&wide, content, 0.0, 13.0, measure);
+    // 列表宽 444：6 列（(444+6)/74 向下取整），格宽 (444-5×6)/6 = 69，3 行共 286 高。
+    let first = &layout.rows[0];
+    assert_eq!(first.rect, Rect::new(18.0, 74.0, 69.0, 90.0), "首格位置与尺寸");
+    assert_eq!(layout.rows[1].rect.x, 18.0 + 69.0 + 6.0, "第二个换到第二列");
+    assert_eq!(layout.rows[0].icon.width, 48.0, "平铺图标 48");
+    assert_eq!(layout.rows[0].icon.x, 18.0 + (69.0 - 48.0) / 2.0, "图标在格内水平居中");
+    assert_eq!(layout.row_height, 90.0, "平铺命中/滚动按格高");
+    assert_eq!(layout.scroll_max, 286.0 - 268.0, "滚动范围按网格总高");
+    // 收窄到 260：列数变 3，命中行仍按格盒。
+    let content = content_box(Rect::new(0.0, 0.0, 260.0, 300.0), 28.0);
+    let narrow = layout_with(&wide, content, 0.0, 13.0, measure);
+    assert!((narrow.rows[0].rect.width - ((224.0 - 2.0 * 6.0) / 3.0)).abs() < 0.01, "窄门户三列");
+    assert_eq!(hit(&narrow, &wide, (narrow.rows[1].rect.x + 1.0, narrow.rows[1].rect.y + 1.0)), Some(PortalHit::Row(1)), "平铺格内命中同一行下标");
+}
+
 }

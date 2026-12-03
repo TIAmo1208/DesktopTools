@@ -1,4 +1,6 @@
-# 前端目录结构
+# React/WebView 前端目录结构
+
+本页只描述 WebView 界面。桌面和浮岛的 Rust 原生界面同样属于前端呈现，其归档位置见[原生界面与后端归档规则](../src-tauri/src/README.md)。
 
 `src/` 负责 React 页面、交互状态、展示模型和类型化 bridge。领域规则、文件事实和 Windows API 由 Rust/Tauri 后端持有。
 

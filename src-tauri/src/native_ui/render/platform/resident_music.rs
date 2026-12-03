@@ -32,7 +32,6 @@ enum Work
     Devices,
     Configure(Config),
     Action(String, String),
-    Collapse(String, bool),
     Exit,
 }
 
@@ -172,7 +171,8 @@ impl MusicRuntime
             if let Ok(frame) = serde_json::from_str::<Frame>(event.payload())
                 && frame.bins.len() <= 64
             {
-                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame.bins);
+                let first = slot.lock().unwrap_or_else(|e| e.into_inner()).replace(frame.bins).is_none();
+                if first { super::wake_pump(); }
             }
         }));
         let device_tx = tx.clone();
@@ -211,16 +211,6 @@ impl MusicRuntime
                             *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
                         }
                         config = next;
-                    }
-                    Work::Collapse(id, collapsed) =>
-                    {
-                        let command = crate::contracts::WorkspaceCommand::SetTileAppearance { target: crate::contracts::WorkspaceFocusTarget::Component { component_id: id }, change: crate::contracts::TileAppearanceChange::Collapsed(collapsed) };
-                        let result = handle.state::<crate::backend::features::workspace::WorkspaceState>().apply_on_monitor(None, command).and_then(|next| crate::backend::commands::workspace::publish_workspace_snapshot(&handle, &next));
-                        if let Err(error) = result
-                        {
-                            crate::log_warn!("音乐格折叠失败：{}", error.message);
-                        }
-                        continue;
                     }
                     Work::Devices =>
                     {
@@ -295,9 +285,6 @@ impl MusicRuntime
             let _ = self.tx.send(Work::Configure(next));
         }
     }
-
-    /// 按下与释放匹配后禁用三个按钮，命令只发一次，实际调用及错误通知均不在输入线程。
-    pub(super) fn collapse(&self, instance: &str, collapsed: bool) { let _ = self.tx.send(Work::Collapse(instance.to_string(), collapsed)); }
 
     pub(super) fn execute(&mut self, control: &str, content: &mut Content) -> bool
     {

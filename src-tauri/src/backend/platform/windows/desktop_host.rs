@@ -1448,11 +1448,16 @@ fn handle_protocol_request(request: Request<Vec<u8>>, app: &AppHandle, command_h
         return protocol_response(StatusCode::OK, "application/json; charset=utf-8", None, Cow::Owned(serde_json::to_vec(&payload).expect("FATAL 正式宿主命令响应序列化失败")));
     }
 
-    // Tauri 构建时嵌入的 React 资产路径。
-    let asset_path = path.trim_start_matches('/');
-    // 空路径映射到 React 入口页面。
-    let asset_path = if asset_path.is_empty() { "index.html" } else { asset_path };
-    if let Some(asset) = app.asset_resolver().get(asset_path.to_string())
+    frontend_asset_response(path, app)
+}
+
+/// 编辑窗只注册静态前端资产，不注册设置窗的命令或插件路由。
+pub(crate) fn frontend_asset_response(path: &str, app: &AppHandle) -> Response<Cow<'static, [u8]>>
+{
+    let Some(asset_path) = decode_plugin_relative(if path == "/" { "index.html" } else { path.trim_start_matches('/') }) else {
+        return protocol_response(StatusCode::NOT_FOUND, "text/plain; charset=utf-8", None, Cow::Borrowed(b"not found"));
+    };
+    if let Some(asset) = app.asset_resolver().get(asset_path)
     {
         // 资产元数据在移动字节缓冲区前转为独立值。
         let content_type = asset.mime_type().to_string();

@@ -27,6 +27,15 @@ pub struct Capsule
     text_extent: f32,
     count_extent: f32,
     pub length: f32,
+    /// 逐句交接不参与窗口测量；频谱重复投影时沿用已走过的帧。
+    outgoing: Option<(String, u64)>,
+    phase: f32,
+    natural: f32,
+    offset: f32,
+    pub(crate) advancing: bool,
+    pub(crate) sampled_at: u64,
+    pub(crate) timeline: Option<(u64, Option<(u64, u64)>)>,
+
 }
 impl Capsule
 {
@@ -74,7 +83,30 @@ impl Capsule
             measure(&label, size)?.ceil().min(260.0)
         };
         let length = (2.0 * PAD + slots * DOT + (slots - 1.0) * GAP + if text_extent > 0.0 { PAD + text_extent } else { 0.0 } + if count_extent > 0.0 { 4.0 + count_extent } else { 0.0 }).max(if vertical { 52.0 } else { 44.0 });
-        Ok(Self { content, owner, label, count, size, text_extent, count_extent, length })
+        let natural = if content.main.source != MainLineSource::Music { text_extent } else if vertical { label.chars().count() as f32 * size } else { measure(&label, size)?.ceil() };
+        Ok(Self { content, owner, label, count, size, text_extent, count_extent, length, natural, offset: 0., sampled_at: 0, advancing: false, timeline: None, outgoing: None, phase: 1. })
+    }
+    pub(super) fn resume(&mut self, old: &Self, now: u64, enabled: bool)
+    {
+        if self.timeline == old.timeline && self.advancing == old.advancing { self.sampled_at = old.sampled_at; }
+        if !enabled || self.content.main.source != MainLineSource::Music || old.content.main.source != MainLineSource::Music { return; }
+        if self.label != old.label { self.outgoing = Some((old.label.clone(), now)); self.phase = 0.; }
+        else { self.outgoing.clone_from(&old.outgoing); self.phase = old.phase; self.offset = old.offset; }
+    }
+    /// 同步词按时间轴样本定位；没有同步词时用媒体位置慢速往返，暂停不依赖墙钟。
+    pub(super) fn sample(&mut self, now: u64, enabled: bool) -> bool
+    {
+        let previous = (self.phase, self.offset);
+        self.phase = self.outgoing.as_ref().filter(|_| enabled).map_or(1., |(_, start)| (now.saturating_sub(*start) as f32 / 300.).min(1.));
+        if self.phase == 1. { self.outgoing = None; }
+        let excess = (self.natural - self.text_extent).max(0.);
+        self.offset = match self.timeline.filter(|_| enabled && excess > 0.).map(|(pos, span)| (pos.saturating_add(if self.advancing { now.saturating_sub(self.sampled_at) } else { 0 }), span)) {
+            Some((pos, Some((start, end)))) if end > start => excess * (pos.saturating_sub(start) as f32 / (end - start) as f32).min(1.),
+            Some((_, Some(_))) => excess,
+            Some((pos, None)) => { let t = (pos as f32 * 0.02) % (excess * 2.); t.min(2. * excess - t) },
+            _ => 0.,
+        };
+        previous != (self.phase, self.offset)
     }
     /// 沿贴边轴布置锚点；正文紧接它自己的锚点，其余锚点不挤进正文盒。
     pub fn paint(&self, list: &mut DrawList, card: Rect, vertical: bool, text: Color, border: Color, scale: f32)
@@ -110,20 +142,34 @@ impl Capsule
             {
                 start += PAD;
                 let r = cell(start, self.text_extent);
-                if vertical
+                if self.content.main.source == MainLineSource::Music
                 {
-                    // 静态竖排：按字符从上往下，省略号仍在固定内容盒内。
-                    let limit = (r.height / self.size).floor() as usize;
+                    list.push(DrawCommand::PushClip { rect: r });
+                    let mut line = |label: &str, dy: f32, opacity: f32, offset: f32| {
+                        if opacity <= 0. { return; }
+                        list.push(DrawCommand::PushOpacity { opacity });
+                        if vertical {
+                            for (i, ch) in label.chars().enumerate() {
+                                let y = r.y + i as f32 * self.size - offset + dy;
+                                if y + self.size > r.y && y < r.bottom() { caption(list, Rect::new(r.x, y, r.width, self.size.min(r.bottom() - y)), ch.to_string(), self.size, text, TextAlign::Center); }
+                            }
+                        } else {
+                            let h = self.size * 1.5;
+                            caption(list, Rect::new(r.x - offset, r.y + (r.height - h) / 2. + dy, r.width + offset, h), label.into(), self.size, text, TextAlign::Start);
+                        }
+                        list.push(DrawCommand::PopOpacity);
+                    };
+                    if let Some((old, _)) = &self.outgoing { line(old, -self.phase * self.size, 1. - self.phase, 0.); }
+                    line(&self.label, (1. - self.phase) * self.size, self.phase, self.offset);
+                    list.push(DrawCommand::PopClip);
+                }
+                else if vertical
+                {
+                    let limit = (r.height / self.size) as usize;
                     let clipped = self.label.chars().count() > limit;
-                    for (j, ch) in self.label.chars().take(limit).enumerate()
-                    {
-                        caption(list, Rect::new(r.x, r.y + j as f32 * self.size, r.width, self.size), if clipped && j + 1 == limit { '…' } else { ch }.to_string(), self.size, text, TextAlign::Center);
-                    }
+                    for (j, ch) in self.label.chars().take(limit).enumerate() { caption(list, Rect::new(r.x, r.y + j as f32 * self.size, r.width, self.size), if clipped && j + 1 == limit { '…' } else { ch }.to_string(), self.size, text, TextAlign::Center); }
                 }
-                else
-                {
-                    caption(list, r, self.label.clone(), self.size, text, TextAlign::Start);
-                }
+                else { caption(list, r, self.label.clone(), self.size, text, TextAlign::Start); }
                 start += self.text_extent;
                 if let Some(s) = &self.count
                 {
@@ -227,6 +273,31 @@ mod tests
                 }
             }
         }
+    }
+    #[test]
+    fn lyric_relay_survives_spectrum_refresh_and_reduced_motion()
+    {
+        let music = |line: &str| prepare(CapsuleInput { music: MusicInput { playing: true, session: true, lyric: Some(line.into()), ..Default::default() }, ..Default::default() }, false);
+        let mut current = music("下一句");
+        current.resume(&music("上一句"), 100, true);
+        assert!(current.sample(250, true));
+        assert_eq!(current.phase, 0.5);
+        let mut refreshed = music("下一句");
+        refreshed.resume(&current, 250, true);
+        assert_eq!(refreshed.phase, 0.5);
+        let list = frame(&refreshed, false);
+        assert_eq!(list.commands().iter().filter(|cmd| matches!(cmd, DrawCommand::Caption { .. })).count(), 2);
+        assert!(refreshed.sample(251, false));
+        assert!(refreshed.outgoing.is_none());
+    }
+    #[test]
+    fn long_lyric_moves_between_timeline_samples_and_freezes_on_pause() {
+        let mut c = prepare(CapsuleInput { music: MusicInput {session:true,playing:true,lyric:Some("同一行长句".repeat(24)),..Default::default()}, ..Default::default()},false);
+        c.timeline=Some((1000,Some((1000,3000)))); c.sampled_at=500; c.advancing=true;
+        c.sample(500,true); let start=c.offset; c.sample(550,true); let mid=c.offset;
+        c.sample(600,true); assert!(start < mid && mid < c.offset);
+        c.advancing=false; c.timeline=Some((1100,Some((1000,3000)))); c.sample(700,true); let frozen=c.offset;
+        assert!(!c.sample(1700,true)); assert_eq!(c.offset,frozen); c.sample(1800,false); assert_eq!(c.offset,0.);
     }
     #[test]
     fn empty_and_retained_anchor_have_distinct_clock_behavior()

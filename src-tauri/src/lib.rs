@@ -17,7 +17,6 @@ use backend::commands::{apply_workspace_command, apply_workspace_interaction, be
 use backend::commands::{cancel_desktop_item_drag_preparation, prepare_desktop_item_drag};
 use backend::commands::{dismiss_island_message, get_island_messages};
 use backend::features::component_runtime::ComponentRuntimeState;
-use backend::features::notifications;
 use backend::features::notifications::ToastManager;
 use backend::features::workspace::WorkspaceState;
 use backend::infrastructure::tools;
@@ -215,6 +214,7 @@ pub fn run()
             publish_island_message,
             open_uri,
         ])
+        .register_uri_scheme_protocol(commands::collect::EDITOR_PROTOCOL, |context, request| crate::backend::platform::windows::frontend_asset_response(request.uri().path(), context.app_handle()))
         .register_asynchronous_uri_scheme_protocol(crate::backend::platform::windows::SETTINGS_PROTOCOL, |context, request, responder| {
             let app = context.app_handle().clone(); // 设置窗口页面来源。
             let handler = settings_command_handler(app.clone()); // 设置来源只保留只读与设置命令。

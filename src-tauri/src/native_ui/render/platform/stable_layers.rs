@@ -48,6 +48,8 @@ fn pose(layer: &StableLayer) -> (f32, f32, f32) { (layer.rect.x, layer.rect.y, l
 
 impl SurfaceHost
 {
+    pub(in crate::native_ui::render) fn last_layer(&self, id: &str) -> Option<&StableLayer> { self.layers.as_ref()?.cards.iter().find(|(layer,_,_)| layer.id == id).map(|(layer,_,_)| layer) }
+
     /// 候选树在挂上 HWND 前完成绘制；Commit 失败须撤回 SetRoot，避免被同设备下一次提交带上。
     pub(super) fn publish_root(&mut self, devices: &Devices, visual: IDCompositionVisual) -> FrameResult<()>
     {

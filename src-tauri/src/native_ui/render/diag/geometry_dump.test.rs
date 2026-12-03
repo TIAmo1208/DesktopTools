@@ -221,8 +221,7 @@ fn screens_paint_the_expected_element_keys()
 
 /// `--screen` / `--state` 只做过滤，不影响单条 capture 的内容。
 #[test]
-fn filters_only_select_captures()
-{
+fn filters_only_select_captures(){
     let all = full_dump();
     let only_music = build_dump(&GeometryDumpOptions { screen: Some("music".to_string()), ..Default::default() }).expect("按屏导出应成功");
     assert!(only_music.captures.iter().all(|capture| capture.screen == "music"), "--screen 应只留下该屏");
@@ -288,4 +287,69 @@ fn elements_follow_contract_shape()
             }
         }
     }
+}
+
+/// 收集箱折叠态：标题按契约矩形落位（最新条目没有摘要时的单行居中），工具列三枚 24×24 按钮按旧界面顺序
+/// （排序、新建、折叠）排列，折叠在最后一枚且有同源命中矩形；静止帧工具列透明（页面悬停才淡入），展开态按同一列落位。
+#[test]
+fn collect_box_collapsed_header_matches_contract()
+{
+    use crate::native_ui::render::draw::{DrawCommand, Rect};
+    let prefs = fixture_preferences("dark");
+    let (list, hits) = draw_fixture_screen("collect-box", "折叠", 420, 360, &prefs, host_geometry(1.)).unwrap();
+    let title = Rect::new(6., 18.5, 330., 19.);
+    let rect = list
+        .commands()
+        .iter()
+        .enumerate()
+        .find_map(|(index, command)| match command
+        {
+            DrawCommand::Text { rect, .. } | DrawCommand::Caption { rect, .. } if list.tag_at(index) == Some(crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_TITLE) => Some(*rect),
+            _ => None,
+        })
+        .expect("折叠态应画标题文字");
+    assert_eq!(rect, title, "折叠态标题盒应与契约表一致");
+    let collapse = Rect::new(390., 16., 24., 24.);
+    assert!(list.boxes().iter().any(|(key, box_rect, radius)| key == crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_COLLAPSE && *box_rect == collapse && *radius == 3.), "折叠按钮应在工具列最后一枚（契约 390,16）");
+    assert!(hits.iter().any(|hit| hit.key == crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_COLLAPSE && hit.rect == collapse && hit.role == fixture_hits::Role::Button), "折叠按钮应有与绘制同源的命中矩形");
+    let sort = Rect::new(338., 16., 24., 24.);
+    assert!(list.boxes().iter().any(|(key, box_rect, _)| key == crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_SORT && *box_rect == sort), "排序按钮应在工具列第一枚");
+    let create = Rect::new(364., 16., 24., 24.);
+    assert!(list.boxes().iter().any(|(key, box_rect, _)| key == crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_NEW && *box_rect == create), "新建按钮应在工具列第二枚");
+    assert!(hits.iter().any(|hit| hit.key == crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_NEW && hit.rect == create && hit.role == fixture_hits::Role::Button), "首次读取成功后新建按钮应有同源命中矩形");
+    let commands = Rect::new(338., 16., 76., 24.);
+    let index = list.commands().iter().position(|command| matches!(command, DrawCommand::PushClip { rect } if *rect == commands)).expect("折叠态应保留工具列布局盒");
+    assert!(matches!(list.commands()[index - 1], DrawCommand::PushOpacity { opacity } if opacity == 0.), "静止帧工具列应透明，悬停才淡入");
+    // 窄尺寸同一套规则：标题宽 = 外框 - 90，工具列仍贴右。
+    let (narrow, _) = draw_fixture_screen("collect-box", "折叠", 260, 300, &prefs, host_geometry(1.)).unwrap();
+    assert!(narrow.boxes().iter().any(|(key, box_rect, _)| key == crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_COLLAPSE && *box_rect == Rect::new(230., 16., 24., 24.)), "窄尺寸折叠按钮应贴右 6 DIP");
+    // 展开态：契约表的工具列在 4 DIP 高处，折叠按钮同一列。
+    let (expanded, hits) = draw_fixture_screen("collect-box", "展开", 420, 360, &prefs, host_geometry(1.)).unwrap();
+    let collapse = Rect::new(390., 4., 24., 24.);
+    assert!(expanded.boxes().iter().any(|(key, box_rect, _)| key == crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_COLLAPSE && *box_rect == collapse), "展开态折叠按钮应在标题轨道内居中且仍为最后一枚");
+    assert!(hits.iter().any(|hit| hit.key == crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_COLLAPSE && hit.rect == collapse), "展开态折叠按钮也应有同源命中矩形");
+}
+
+/// 围栏悬停态：工具列可见（不透明度 1），三枚 24×24 按钮落在契约矩形上；展开态保持透明。
+#[test]
+fn fence_hover_fixture_shows_the_three_button_toolbar()
+{
+    use crate::native_ui::render::draw::{DrawCommand, Rect};
+    let prefs = fixture_preferences("dark");
+    let commands = Rect::new(398., 4., 76., 24.);
+    let (hover, hits) = draw_fixture_screen("fence", "悬停", 480, 360, &prefs, host_geometry(1.)).unwrap();
+    let index = hover.commands().iter().position(|command| matches!(command, DrawCommand::PushClip { rect } if *rect == commands)).expect("悬停态应画命令组裁剪");
+    assert!(matches!(hover.commands()[index - 1], DrawCommand::PushOpacity { opacity } if (opacity - 1.).abs() < 1e-6), "悬停态命令组不透明度应为 1");
+    for (key, rect) in [
+        (crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_SORT, Rect::new(398., 4., 24., 24.)),
+        (crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_LAYOUT, Rect::new(424., 4., 24., 24.)),
+        (crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_COLLAPSE, Rect::new(450., 4., 24., 24.)),
+    ]
+    {
+        assert!(hover.boxes().iter().any(|(box_key, box_rect, radius)| box_key == key && *box_rect == rect && *radius == 3.), "{key} 应按契约矩形绘制");
+        assert!(hits.iter().any(|hit| hit.key == key && hit.rect == rect), "{key} 应有与绘制同源的命中矩形");
+    }
+    let (resting, _) = draw_fixture_screen("fence", "展开", 480, 360, &prefs, host_geometry(1.)).unwrap();
+    let index = resting.commands().iter().position(|command| matches!(command, DrawCommand::PushClip { rect } if *rect == commands)).expect("展开态仍保留命令组布局盒");
+    assert!(matches!(resting.commands()[index - 1], DrawCommand::PushOpacity { opacity } if opacity == 0.), "展开态命令组应透明");
 }

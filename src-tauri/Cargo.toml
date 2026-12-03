@@ -19,10 +19,23 @@ path = "src/main.rs"
 name = "desktop-tools-guardian"
 path = "src/bin/guardian.rs"
 
+# 仅由本机开发工作台启动，不随正式构建与默认 CI 目标编译。
+[[bin]]
+name = "ui-workbench"
+path = "src/bin/ui-workbench.rs"
+required-features = ["ui-workbench"]
+
+[[bin]]
+name = "ui-golden-diff"
+path = "src/bin/ui-golden-diff.rs"
+required-features = ["ui-golden"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [features]
+ui-workbench = []
+ui-golden = []
 # Tauri 发布构建启用内嵌资源协议；开发构建继续使用 devUrl。
 custom-protocol = ["tauri/custom-protocol"]
 

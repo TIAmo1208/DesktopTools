@@ -606,3 +606,15 @@ fn current_display_expires_at_24_hours_without_discarding_disk_or_other_modules(
     cached["moduleFetchedAt"]["current"] = serde_json::json!(now + 1);
     assert!(display_forecast(cached, now).get("current").is_none());
 }
+
+#[test]
+fn forecast_time_accepts_optional_seconds_from_supplier_examples()
+{
+    // 供应商示例的小时预报允许省略秒：校验、缓存窗口与呈现必须解析出同一时刻。
+    let full = forecast_time("2026-12-03T10:00:00+08:00").map(|time| time.timestamp());
+    assert_eq!(forecast_time("2026-12-03T10:00+08:00").map(|time| time.timestamp()), full);
+    assert_eq!(forecast_time("2026-12-03T10:00+0800").map(|time| time.timestamp()), full);
+    assert!(full.is_some(), "完整 RFC 3339 必须可解析");
+    // 没有偏移的本地时间不能当成带时区的时间戳。
+    assert!(forecast_time("2026-12-03 10:00").is_none());
+}

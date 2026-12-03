@@ -914,7 +914,8 @@ fn membership_positions_exist_only_in_undo_history()
     // 项目移出围栏后的权威快照。
     let snapshot = state.apply(WorkspaceCommand::RemoveItemFromFence { item_id: "::{project}".to_string() }).expect("桌面项目应可移出围栏");
     assert!(snapshot.fences[0].members.is_empty());
-    assert_eq!(snapshot.unclassified_items.iter().find(|item| item.stable_reference == "::{project}").expect("移出项目应靠近当前围栏").position, WorkspacePoint { left: 78.0, top: 98.0 });
+    // 新规则：释放位置要避开围栏占用格，(78,98) 在围栏内，落到最近的空格 (0,98)。
+    assert_eq!(snapshot.unclassified_items.iter().find(|item| item.stable_reference == "::{project}").expect("移出项目应靠近当前围栏").position, WorkspacePoint { left: 0.0, top: 98.0 });
 
     state.apply(WorkspaceCommand::MoveItemToFence { item_id: "::{project}".to_string(), fence_id: fence_id.clone(), before_item_id: None }).expect("桌面项目应可再次加入围栏");
     state.apply(WorkspaceCommand::MoveItemToFence { item_id: "::{document}".to_string(), fence_id: fence_id.clone(), before_item_id: None }).expect("第二个桌面项目应可加入围栏");
@@ -1387,4 +1388,79 @@ fn reused_sequence_with_new_identity_is_not_rebound()
     {
         std::fs::remove_dir_all(snapshot_directory).expect("测试自动快照目录应可清理");
     }
+}
+
+/// 「折叠时自动展开」只改外观里的这一个开关：保存的折叠位不变，重启后也只多这一项。
+///
+/// 常驻层的悬停临时展开只写内存快照、不经过命令层；这条用例守住“开关落到既有外观事务时
+/// 不会顺手把临时折叠状态写回外观/磁盘”。
+#[test]
+fn auto_expand_switch_only_changes_the_flag()
+{
+    let path = snapshot_path("auto-expand-switch"); // 独立持久工作区。
+    let clock = component_instance("official.local-clock.default", "official.local-clock"); // 无最小尺寸修正的组件。
+    let state = WorkspaceState::load_with_components(path.clone(), std::slice::from_ref(&clock), &[]).unwrap();
+    state.reconcile_host_monitors(&[monitor("DISPLAY1", true, 0, 1.0)], &[], &[], &[]).unwrap();
+    let key = "component:official.local-clock.default"; // 组件外观键。
+    state.apply(WorkspaceCommand::SetTileAppearance { target: WorkspaceFocusTarget::Component { component_id: clock.instance_id.clone() }, change: crate::contracts::TileAppearanceChange::Collapsed(true) }).unwrap();
+    let switched = state.apply(WorkspaceCommand::SetTileAppearance { target: WorkspaceFocusTarget::Component { component_id: clock.instance_id.clone() }, change: crate::contracts::TileAppearanceChange::AutoExpand(true) }).unwrap();
+    let appearance = &switched.tile_appearances[key];
+    assert!(appearance.auto_expand, "开关已打开");
+    assert!(appearance.collapsed, "只改开关，保存的折叠位不变");
+    // 门户走实例外观的同一事务。
+    let root = std::env::temp_dir(); // 已存在的绝对目录，仅作为绑定路径。
+    let created = state.apply(WorkspaceCommand::CreateFolderPortal { root_path: root.to_string_lossy().into_owned(), bounds: WorkspaceRect { left: 24.0, top: 320.0, width: 260.0, height: 300.0 } }).unwrap();
+    let portal_id = created.folder_portals.last().expect("新建门户").id.clone();
+    state.apply(WorkspaceCommand::SetFolderPortalAppearance { portal_id: portal_id.clone(), change: crate::contracts::TileAppearanceChange::Collapsed(true) }).unwrap();
+    let portal_switched = state.apply(WorkspaceCommand::SetFolderPortalAppearance { portal_id: portal_id.clone(), change: crate::contracts::TileAppearanceChange::AutoExpand(true) }).unwrap();
+    let portal = portal_switched.folder_portals.iter().find(|portal| portal.id == portal_id).expect("门户");
+    assert!(portal.appearance.auto_expand && portal.appearance.collapsed, "门户同样只改开关");
+    drop(state);
+    let restored = WorkspaceState::load_with_components(path.clone(), std::slice::from_ref(&clock), &[]).unwrap(); // 重启恢复权威工作区。
+    let snapshot = restored.snapshot().unwrap();
+    let appearance = &snapshot.tile_appearances[key];
+    assert!(appearance.auto_expand && appearance.collapsed, "重启后仍只改了开关");
+    let portal = snapshot.folder_portals.iter().find(|portal| portal.id == portal_id).expect("重启后的门户");
+    assert!(portal.appearance.auto_expand && portal.appearance.collapsed);
+    drop(restored);
+    std::fs::remove_file(&path).expect("自动展开测试快照应可清理");
+    let snapshot_directory = path.with_extension("snapshots");
+    if snapshot_directory.exists()
+    {
+        std::fs::remove_dir_all(snapshot_directory).expect("测试自动快照目录应可清理");
+    }
+}
+
+/// 新项目落位要避开已有围栏：围栏覆盖的网格即使空着也不能放图标。
+#[test]
+fn new_item_position_avoids_fences()
+{
+    let snapshot: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 1, "revision": 1,
+        "grid": { "left": 0.0, "top": 0.0, "columnWidth": 78.0, "rowHeight": 98.0, "rows": 5, "columns": 5 },
+        "monitorGrids": [{ "monitorId": "A", "grid": { "left": 0.0, "top": 0.0, "columnWidth": 78.0, "rowHeight": 98.0, "rows": 5, "columns": 5 } }],
+        "fences": [{ "id": "f", "title": "资料", "monitorId": "A", "bounds": { "left": 0.0, "top": 0.0, "width": 200.0, "height": 200.0 }, "members": [], "layoutMode": "tile", "scrollTop": 0.0, "collapsed": false, "lastExpandedHeight": 200.0, "zIndex": 1 }],
+        "unclassifiedItems": [], "components": [], "folderPortals": [],
+    })).expect("工作区场景应可反序列化");
+    // 距原点最近的空格：列 0/1/2 的行 0 与列 0..1 的行 1 都被围栏盖住，最近可放的是 (234, 0)。
+    let point = snapshot.nearest_unclassified_position("A", WorkspacePoint { left: 0.0, top: 0.0 }).expect("应有空格");
+    assert_eq!(point, WorkspacePoint { left: 234.0, top: 0.0 }, "新项目不能落到围栏下面");
+}
+
+/// 真实新增入口（Shell 同步协调）也要避开格子：围栏盖住左上角时，新项目从围栏外的第一个空格开始。
+#[test]
+fn shell_sync_places_new_item_outside_tiles()
+{
+    let path = snapshot_path("sync-placement-tiles"); // 测试独占持久文件。
+    let state = workspace_state(path.clone());
+    let monitors = [monitor("A", true, 0, 1.0)];
+    state.reconcile_host_monitors(&monitors, &["existing".into()], &[], &[]).unwrap();
+    // 围栏盖住左上角 0..300 × 0..300 的全部网格。
+    let fence = state.apply(WorkspaceCommand::CreateFence { title: "资料".into(), bounds: WorkspaceRect { left: 0.0, top: 0.0, width: 300.0, height: 300.0 } }).unwrap().fences[0].clone();
+    let next = state.reconcile_environment_state(&monitors, &["existing".into(), "new".into()], &[], &[], None, false, &[], &std::collections::HashMap::new()).unwrap();
+    let item = next.unclassified_items.iter().find(|item| item.stable_reference == "new").expect("新项目要进入布局"); // 真实新增动作的结果。
+    let grid = next.monitor_grids.iter().find(|entry| entry.monitor_id == "A").unwrap().grid;
+    let cell = WorkspaceRect { left: item.position.left, top: item.position.top, width: grid.column_width, height: grid.row_height };
+    assert!(!super::rects_intersect(cell, fence.bounds), "新项目不能落在围栏下面：{:?}", item.position);
+    std::fs::remove_file(path).unwrap();
 }

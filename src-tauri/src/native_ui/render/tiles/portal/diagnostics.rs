@@ -55,7 +55,8 @@ fn selftest(root: &Path) -> PortalReport
         check("准备临时目录", false, format!("{error}"));
         return PortalReport { pid: std::process::id(), cases, exit_code: 1 };
     }
-    let instances = [instance("portal-root", root), instance("portal-missing", &missing)];
+    // 同一路径的两个实例：动作必须只落到被点的那个实例（旧界面：相同路径仍是不同身份）。
+    let instances = [instance("portal-root", root), instance("portal-twin", root), instance("portal-missing", &missing)];
     let mut sessions = PortalSessions::read(&instances, true);
     let content = content_box(crate::native_ui::render::draw::Rect::new(0.0, 0.0, 480.0, 360.0), 28.0);
     // 初始：根目录、可读、条目按目录优先排序且超过一屏。
@@ -64,6 +65,8 @@ fn selftest(root: &Path) -> PortalReport
     check("目录优先排序", initial.items.first().is_some_and(|item| item.is_dir), format!("首条={:?}", initial.items.first().map(|item| &item.name)));
     let first_layout = layout(&initial, content, 0.0, 13.0);
     check("条目超过一屏", first_layout.scroll_max > 0.0, format!("可滚动范围={}", first_layout.scroll_max));
+    // 根目录没有折叠：不画省略号，也不给「隐藏层级」目标（短路径不能凭空多出动作）。
+    check("根目录没有隐藏层级", first_layout.folded.is_none() && first_layout.folded_targets(&initial.breadcrumb).is_none(), format!("折叠={:?}", first_layout.folded));
     // 滚动：向下 87、越界钳位、向上回零。
     sessions.set_scroll("portal-root", 87.0);
     let scrolled = layout(&view_of(&sessions, "portal-root"), content, sessions.scroll("portal-root"), 13.0);
@@ -80,6 +83,7 @@ fn selftest(root: &Path) -> PortalReport
     check("双击进入子目录", inside.current.ends_with("子目录") && inside.breadcrumb.len() == 2, format!("当前={}，面包屑={}", inside.current, inside.breadcrumb.len()));
     check("导航重置滚动", sessions.scroll("portal-root") == 0.0, format!("偏移={}", sessions.scroll("portal-root")));
     let inside_layout = layout(&inside, content, 0.0, 13.0);
+    check("两段路径没有隐藏层级", inside_layout.folded.is_none() && inside_layout.folded_targets(&inside.breadcrumb).is_none(), format!("折叠={:?}", inside_layout.folded));
     let back_hit = crate::native_ui::render::portal_tile::hit(&inside_layout, &inside, (inside_layout.back.x + 1.0, inside_layout.back.y + 1.0));
     check("上一级命中", back_hit == Some(crate::native_ui::render::portal_tile::PortalHit::Back), format!("命中={back_hit:?}"));
     sessions.to_parent("portal-root");
@@ -107,6 +111,29 @@ fn selftest(root: &Path) -> PortalReport
         sessions.to_path("portal-root", &folded.breadcrumb[2].path);
         check("面包屑跳转", view_of(&sessions, "portal-root").current.ends_with("一"), format!("当前={}", view_of(&sessions, "portal-root").current));
     }
+    // 省略号：画出来的按钮可命中，菜单目标只列被折叠的祖先层级；选择按该实例自己的导航动作切换。
+    let folded_node = folded_layout.crumbs.iter().find(|node| node.index.is_none()).and_then(|node| node.button);
+    check("折叠省略号是按钮", folded_node.is_some(), format!("按钮={folded_node:?}"));
+    let targets = folded_layout.folded_targets(&folded.breadcrumb).unwrap_or_default();
+    let labels: Vec<&str> = targets.iter().map(|(label, _)| label.as_str()).collect();
+    check("省略号只列隐藏层级", labels == ["深"], format!("目标={targets:?}"));
+    if let Some(button) = folded_node
+    {
+        let hit = crate::native_ui::render::portal_tile::hit(&folded_layout, &folded, (button.x + 1.0, button.y + 1.0));
+        check("省略号命中", hit == Some(crate::native_ui::render::portal_tile::PortalHit::Folded), format!("命中={hit:?}"));
+    }
+    // 另一实例（同一绑定路径）在导航前后保持原目录，动作不会广播到同路径的另一个实例。
+    let twin_before = view_of(&sessions, "portal-twin").current.clone();
+    if let Some((_, path)) = targets.first()
+    {
+        sessions.to_path("portal-root", path);
+    }
+    let chosen = view_of(&sessions, "portal-root");
+    check("省略号选择按本实例导航", chosen.current.ends_with("深") && chosen.breadcrumb.len() == 2, format!("当前={}", chosen.current));
+    let twin_after = view_of(&sessions, "portal-twin");
+    check("另一实例不受影响", twin_after.current == twin_before && twin_after.breadcrumb.len() == 1, format!("另一实例当前={}", twin_after.current));
+    let chosen_layout = layout(&chosen, content, 0.0, 13.0);
+    check("跳转后短路径无隐藏层级", chosen_layout.folded.is_none() && chosen_layout.folded_targets(&chosen.breadcrumb).is_none(), format!("折叠={:?}", chosen_layout.folded));
     // 空目录：空态与加载 / 错误三态可区分。
     sessions.to_root("portal-root");
     let empty_index = view_of(&sessions, "portal-root").items.iter().position(|item| item.name == "空目录").expect("空目录在条目里");

@@ -51,7 +51,7 @@ pub(in crate::native_ui::render) fn component_content_box(s: &WorkspaceSnapshot,
 {
     let c = s.components.iter().find(|c| c.instance_id == instance_id && c.projection_monitor_id.as_deref().unwrap_or(&c.monitor_id) == id)?;
     let a = s.tile_appearances.get(&format!("component:{}", c.instance_id));
-    let (r, header) = shell_rects(component_bounds(c, a, p), g, a, a.is_some_and(|a| a.collapsed), if c.component_id == "official.collect-box" { 56. } else { HEADER });
+    let (r, header) = shell_rects(component_bounds(c, a, p), g, a, a.is_some_and(|a| a.collapsed), component_closed_height(&c.component_id));
     Some(component_area(&c.component_id, r, header))
 }
 
@@ -65,6 +65,15 @@ pub(in crate::native_ui::render) fn portal_content_box(s: &WorkspaceSnapshot, _p
     }
     let (r, header) = shell_rects(portal.bounds, g, Some(&portal.appearance), false, HEADER);
     Some(crate::native_ui::render::portal_tile::content_box(r, header))
+}
+
+/// 门窗标题右侧的公共折叠按钮：与组件标题同一枚按钮几何，折叠态也保留（用来重新展开）。
+/// 悬浮标题没有标题轨道，按钮不呈现也不可点，命中与绘制同一条判断。
+pub(in crate::native_ui::render) fn portal_collapse_button(s: &WorkspaceSnapshot, g: HostGeometry, portal_id: &str) -> Option<Rect>
+{
+    let portal = s.folder_portals.iter().find(|portal| portal.id == portal_id)?;
+    let (r, header) = shell_rects(portal.bounds, g, Some(&portal.appearance), portal.appearance.collapsed, HEADER);
+    (header > 0.).then(|| collapse_button(r))
 }
 
 /// 门户绘制颜色：表面文字与强调色都取主题令牌，深浅由桌面主题决定。
@@ -104,6 +113,99 @@ pub(super) fn header_buttons(r: Rect, has_details: bool) -> (Rect, Option<Rect>)
     }
 }
 
+/// 围栏标题工具列绘制需要的布局与排序状态；`None` 表示音乐/天气的组件标题。
+pub(super) struct FenceHeaderStyle
+{
+    pub collapsed: bool,
+    pub sort: FenceSortMode,
+    pub list_layout: bool,
+}
+
+/// 标题工具列盒：贴右内缩 4 DIP（边框内缩 2 + 标题内边距 4），纵向在标题轨道里居中。
+/// 围栏、收集箱与音乐/天气共用这一条规则，差别只在按钮数（宽度）与是否常显。
+fn header_commands_rect(r: Rect, track: f32, width: f32) -> Rect { Rect::new(r.right() - 6. - width, r.y + 2. + (track - 24.).max(0.) / 2., width, 24.) }
+
+/// 围栏标题工具列盒：三枚 24 DIP 按钮 + 两个 2 DIP 间距（合计 76）。
+pub(in crate::native_ui::render) fn fence_commands_rect(r: Rect) -> Rect { header_commands_rect(r, HEADER, 76.) }
+
+/// 组件收起时的高度：收集箱保留 56 DIP 的标题带（页面 `collapsedSize`），其余组件只留 28 DIP 标题轨道。
+pub(in crate::native_ui::render) fn component_closed_height(component_id: &str) -> f32 { if component_id == "official.collect-box" { 56. } else { HEADER } }
+
+/// 收集箱标题布局：两行文本块（标题 + 折叠摘要）与右侧 76 DIP 工具列。
+/// 绘制、输入命中与夹具都从这里取盒子，不各算一套。
+#[derive(Clone, Copy, Debug)]
+pub(in crate::native_ui::render) struct CollectHeaderLayout
+{
+    /// 标题文本盒：单行 19 DIP 高（13px × 1.4615）。
+    pub title: Rect,
+    /// 折叠摘要盒（12px × 1.2），没有摘要时为 `None`。
+    pub subtitle: Option<Rect>,
+    /// 工具列（三枚 24 DIP 按钮 + 两个 2 DIP 间距）。
+    pub commands: Rect,
+    /// 折叠按钮（工具列最后一枚）。
+    pub collapse: Rect,
+    /// 排序按钮（工具列第一枚）。
+    pub sort: Rect,
+    /// 新建收集项按钮（工具列第二枚）。
+    pub create: Rect,
+}
+
+/// 收集箱标题工具列按钮：视觉顺序为排序、新建、折叠（旧界面命令组在前、公共折叠按钮在后），
+/// 返回顺序按命令索引（折叠、排序、新建），与 [`fence_header_buttons`] 同一约定。
+pub(in crate::native_ui::render) fn collect_header_buttons(commands: Rect) -> [Rect; 3] { [52., 0., 26.].map(|offset| Rect::new(commands.x + offset, commands.y, 24., 24.)) }
+
+/// 围栏标题文本盒（重命名编辑窗定位用）：与 `draw_fence_header` 同一份外框、轨道与列宽。
+pub(in crate::native_ui::render) fn fence_title_rect(s: &WorkspaceSnapshot, p: &ApplicationPreferences, g: HostGeometry, fence_id: &str) -> Option<Rect>
+{
+    let fence = s.fences.iter().find(|fence| fence.id == fence_id)?;
+    let appearance = s.tile_appearances.get(&format!("fence:{fence_id}"));
+    let collapsed = appearance.map_or(fence.collapsed, |appearance| appearance.collapsed);
+    let bounds = fence.projection_monitor_id.as_ref().and(fence.projection_bounds).unwrap_or(fence.bounds);
+    let (r, track) = shell_rects(bounds, g, appearance, collapsed, HEADER + 4.);
+    // 悬浮标题模式没有标题轨道：覆盖式标题仍占顶部 28 DIP。
+    let track = if track == 0. { HEADER } else { track };
+    let commands = fence_commands_rect(r);
+    let size = p.font_size as f32;
+    let height = (size * 1.45).round();
+    Some(Rect::new(r.x + 6., r.y + 2. + (track - height).max(0.) / 2., (commands.x - r.x - 8.).max(0.), height))
+}
+
+/// 收集箱标题工具列的排序按钮（菜单锚点用）：与绘制、命中同一份布局；实例不是收集箱时给 `None`。
+pub(in crate::native_ui::render) fn collect_sort_button(s: &WorkspaceSnapshot, p: &ApplicationPreferences, g: HostGeometry, instance_id: &str) -> Option<Rect>
+{
+    let component = s.components.iter().find(|component| component.instance_id == instance_id && component.component_id == "official.collect-box")?;
+    let appearance = s.tile_appearances.get(&format!("component:{instance_id}"));
+    let collapsed = appearance.is_some_and(|a| a.collapsed);
+    let (r, header) = shell_rects(component_bounds(component, appearance, p), g, appearance, collapsed, component_closed_height(&component.component_id));
+    Some(collect_header_layout(r, header, p.font_size as f32, false).sort)
+}
+
+/// 收集箱标题：文本块整体在标题轨道里居中，有摘要时是「标题 19 + 间距 6 + 摘要 14.4」的两行块；
+/// 横向按页面网格留左内边距 4、与工具列间距 2、右内边距 4。
+pub(in crate::native_ui::render) fn collect_header_layout(r: Rect, track: f32, size: f32, subtitle: bool) -> CollectHeaderLayout
+{
+    let line = (size * 1.4615).round();
+    let sub_line = 12. * 1.2; // 页面 `.desktop-tile-header__subtitle` 的 line-height: 1.2。
+    let block = if subtitle { line + 6. + sub_line } else { line };
+    let top = r.y + 2. + ((track - block) / 2.).max(0.);
+    let commands = header_commands_rect(r, track, 76.);
+    let x = r.x + 6.;
+    let title = Rect::new(x, top, (commands.x - 2. - x).max(0.), line);
+    let subtitle_rect = subtitle.then(|| Rect::new(x, top + line + 6., title.width, sub_line));
+    let [collapse, sort, create] = collect_header_buttons(commands);
+    CollectHeaderLayout { title, subtitle: subtitle_rect, commands, collapse, sort, create }
+}
+
+/// 返回顺序按命令索引（折叠、排序、布局）；视觉顺序按旧界面（排序、布局、折叠）。
+pub(in crate::native_ui::render) fn fence_header_buttons(r: Rect) -> [Rect; 3]
+{
+    let commands = fence_commands_rect(r);
+    [52., 0., 26.].map(|offset| Rect::new(commands.x + offset, commands.y, 24., 24.))
+}
+
+/// 围栏标题按钮命中：与绘制共用同一份按钮几何，返回索引（0 折叠、1 排序、2 平铺）。
+pub(in crate::native_ui::render) fn fence_header_button_at(r: Rect, point: (f32, f32)) -> Option<usize> { fence_header_buttons(r).iter().position(|button| button.contains(point.0, point.1)) }
+
 /// 组件标题与可见性：绘制与命中共用一份规则，避免两处漂移。
 pub(super) fn component_view(p: &ApplicationPreferences, component_id: &str) -> Option<(String, bool)>
 {
@@ -138,18 +240,13 @@ pub(super) fn shell_rects(bounds: WorkspaceRect, g: HostGeometry, appearance: Op
     (r, header)
 }
 
-/// 格子外壳绘制（投影、表面、边框、标题轨道与标题文字）：围栏、组件与门户共用一份几何，
-/// 绘制与命中都从这里取同一个格子矩形与标题轨道高度。
-///
-/// 返回值 =（该块的绘制列表，格子矩形，标题轨道高度）。外壳是每屏都一样的那一半，
-/// 所以外框、标题轨道、内容视口与标题文本的清单键也在这里打，导出侧不再复制外壳几何。
-pub(in crate::native_ui::render) fn shell_tile(p: &ApplicationPreferences, g: HostGeometry, bounds: WorkspaceRect, title: &str, appearance: Option<&TileAppearance>, collapsed: bool, closed_h: f32, subtitle: Option<&str>, commands_width: f32) -> (DrawList, Rect, f32) { shell_with_commands(p, g, bounds, title, appearance, collapsed, closed_h, subtitle, None, None, commands_width) }
-
-/// 只有已接入标题命令的组件预留按钮位；默认透明与悬停显形共享同一绘制对象。
+/// 只有已接入标题命令的格子预留按钮位（围栏 / 音乐 / 天气 / 收集箱）；默认透明与悬停显形共享同一绘制对象。
 ///
 /// `commands_width` 是标题工具列占用的宽度（0 表示没有工具列）：标题文本盒按页面同一网格
 /// 扣掉「右内边距 4 + 间距 2 + 工具列宽」，门户外壳因此拿到 6,6.5·466×19 的文本盒。
-pub(super) fn shell_with_commands(p: &ApplicationPreferences, g: HostGeometry, bounds: WorkspaceRect, title: &str, appearance: Option<&TileAppearance>, collapsed: bool, closed_h: f32, subtitle: Option<&str>, commands_visible: Option<f32>, detail_enabled: Option<bool>, commands_width: f32) -> (DrawList, Rect, f32)
+/// `fence_header` 为 `Some` 时画围栏的三枚按钮，否则画音乐/天气的一枚折叠（天气另有详情）；
+/// `collect_header` 为真时改用收集箱的两行标题与 76 DIP 工具列（只有折叠按钮）。
+pub(super) fn shell_with_commands(p: &ApplicationPreferences, g: HostGeometry, bounds: WorkspaceRect, title: &str, appearance: Option<&TileAppearance>, collapsed: bool, closed_h: f32, subtitle: Option<&str>, commands_opacity: Option<f32>, detail_enabled: Option<bool>, commands_width: f32, fence_header: Option<FenceHeaderStyle>, collect_header: bool, focused: bool) -> (DrawList, Rect, f32)
 {
     // 原生主题：外壳三色与装饰都取自主题数据（令牌覆盖内置值）。
     let theme = crate::native_ui::render::theme::resolve(p);
@@ -158,6 +255,11 @@ pub(super) fn shell_with_commands(p: &ApplicationPreferences, g: HostGeometry, b
     let text = theme.palette.resolve_name("--fence-text").unwrap_or(Color(0xe8eff0ff));
     let radius = p.corner_radius.min(8) as f32;
     let decor = theme.decor.clone(); // 主题装饰：只影响绘制，不参与几何与命中。
+    // 焦点格子的表面提高不透明度：内容在壁纸与图标上要可读；只作用于该块的底色，不改主题令牌、
+    // 不改圆角/边框/命中。旧界面只换描边，实机反馈需要更实的底。
+    // 纯色与渐变两端走同一个下限：半透明渐变不会因为只抬纯色而仍是半透。
+    let lift = |color: Color| if focused { color.with_alpha((color.to_unit()[3] + 0.06).min(1.)) } else { color };
+    let surface = lift(decor.fill.unwrap_or(fill));
     let (r, header) = shell_rects(bounds, g, appearance, collapsed, closed_h);
     let mut l = DrawList::new();
     // 投影：D2D 没有模糊指令，按模糊半径把颜色折成两层偏心垫层（第一版近似）。
@@ -177,20 +279,20 @@ pub(super) fn shell_with_commands(p: &ApplicationPreferences, g: HostGeometry, b
         let outline = surface_outline(r, radius, bevel);
         if let Some((from, to, angle)) = &decor.gradient
         {
-            l.push_tagged(crate::native_ui::render::geometry_dump::keys::FRAME, DrawCommand::FillPolygonGradient { points: outline, from: *from, to: *to, angle: *angle });
+            l.push_tagged(crate::native_ui::render::geometry_dump::keys::FRAME, DrawCommand::FillPolygonGradient { points: outline, from: lift(*from), to: lift(*to), angle: *angle });
         }
         else
         {
-            l.push_tagged(crate::native_ui::render::geometry_dump::keys::FRAME, DrawCommand::FillPolygon { points: outline, color: decor.fill.unwrap_or(fill) });
+            l.push_tagged(crate::native_ui::render::geometry_dump::keys::FRAME, DrawCommand::FillPolygon { points: outline, color: surface });
         }
     }
     else if let Some((from, to, angle)) = &decor.gradient
     {
-        l.push_tagged(crate::native_ui::render::geometry_dump::keys::FRAME, DrawCommand::FillLinearGradient { rect: r, radius, from: *from, to: *to, angle: *angle });
+        l.push_tagged(crate::native_ui::render::geometry_dump::keys::FRAME, DrawCommand::FillLinearGradient { rect: r, radius, from: lift(*from), to: lift(*to), angle: *angle });
     }
     else
     {
-        l.push_tagged(crate::native_ui::render::geometry_dump::keys::FRAME, DrawCommand::FillRoundRect { rect: r, radius, color: decor.fill.unwrap_or(fill) });
+        l.push_tagged(crate::native_ui::render::geometry_dump::keys::FRAME, DrawCommand::FillRoundRect { rect: r, radius, color: surface });
     }
     // 扫描线纹理：按行距画 1 DIP 细线，最多 64 条（只装饰表面）。
     if let Some((color, spacing)) = &decor.texture
@@ -234,20 +336,20 @@ pub(super) fn shell_with_commands(p: &ApplicationPreferences, g: HostGeometry, b
         let weight = decor.title_weight.unwrap_or(650);
         match subtitle
         {
-            _ if commands_visible.is_some() =>
+            // 收集箱收起态：标题与折叠摘要是居中的两行块，工具列只有折叠按钮。
+            _ if collect_header && collapsed =>
             {
-                draw_component_header(&mut l, r, track, label, size, weight, text, commands_visible.unwrap_or(0.), collapsed, g.dpi.scale(), detail_enabled);
+                draw_collect_header(&mut l, r, track, label, size, weight, text, commands_opacity.unwrap_or(0.), subtitle, g.dpi.scale());
             }
-            Some(subtitle) if collapsed =>
+            _ if commands_opacity.is_some() && !collect_header =>
             {
-                // 收起态两行：标题 + 折叠摘要，行距 6（页面 `__text[data-has-subtitle]` 的 gap）。
-                let line = size * 1.25;
-                let sub_line = 12. * 1.2;
-                let top = ((header - (line + 6. + sub_line)) / 2.).max(0.);
-                let style = LabelStyle { size, weight, color: text, line_height: line, max_lines: 1, ellipsis: false, align: TextAlign::Start };
-                draw_label(Rect::new(r.x + 4., r.y + top, (r.width - 8.).max(0.), line), &label, &style, Some(crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_TITLE), &caption_width).emit(&mut l);
-                let subtitle_style = LabelStyle { size: 12., weight: 400, color: text.with_alpha(0.78), line_height: sub_line, max_lines: 1, ellipsis: true, align: TextAlign::Start };
-                draw_label(Rect::new(r.x + 4., r.y + top + line + 6., (r.width - 8.).max(0.), sub_line), subtitle, &subtitle_style, None, &caption_width).emit(&mut l);
+                // 围栏与组件共用同一条悬停轨道；按钮组本身的几何各归各的标题策略。
+                // 固定标题路径的标题恒不透明（传 1.0），只有 hover 浮现覆盖层才传动画值。
+                match fence_header
+                {
+                    Some(style) => draw_fence_header(&mut l, r, track, label, size, weight, text, commands_opacity.unwrap_or(0.), 1.0, style, g.dpi.scale()),
+                    None => draw_component_header(&mut l, r, track, label, size, weight, text, commands_opacity.unwrap_or(0.), 1.0, collapsed, g.dpi.scale(), detail_enabled),
+                }
             }
             _ =>
             {
@@ -271,38 +373,139 @@ pub(super) fn shell_with_commands(p: &ApplicationPreferences, g: HostGeometry, b
                 };
                 let style = LabelStyle { size, weight, color: text, line_height: line, max_lines: 1, ellipsis: false, align: TextAlign::Start };
                 draw_label(title_rect, &label, &style, Some(crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_TITLE), &caption_width).emit(&mut l);
+                // 收集箱展开态：只补工具列的折叠按钮，标题仍用上面的布局求解器盒（与已提交的像素基准一致）。
+                if collect_header
+                {
+                    draw_collect_commands(&mut l, r, track, text, commands_opacity.unwrap_or(0.), collapsed, g.dpi.scale());
+                }
             }
         }
     }
     (l, r, header)
 }
 
-/// 标题文本盒的兜底公式：左内边距 4 起、右侧扣「内边距 4 + 间距 2 + 工具列」，垂直按行高居中。
+/// 标题文本盒的兜底公式：左内边距 4 起、右侧扣「内边距 4 + 标题栏 gap 2 + 工具列」，垂直按行高居中。
+///
+/// gap 恒占位：页面标题栏是 `grid-template-columns: minmax(0, 1fr) auto; gap: 2px`，两列轨道与间距
+/// 不因没有工具列而消失，门户外壳的标题文本因此是 466×19（契约 `frame.header.title`）而不是 468×19。
 fn default_title_rect(inset: Rect, track: f32, line: f32, commands_width: f32) -> Rect
 {
     let x = inset.x + 4.;
-    let right = inset.x + inset.width - 4. - if commands_width > 0. { 2. + commands_width } else { 0. };
+    let right = inset.x + inset.width - 4. - 2. - commands_width;
     let y = inset.y + (track - line).max(0.) / 2.;
     Rect::new(x, y, (right - x).max(0.), line)
 }
 
-/// 固定与悬浮标题使用相同文本盒与命令槽；只对命令组整体施加透明度。
-pub(super) fn draw_component_header(l: &mut DrawList, r: Rect, track: f32, label: String, size: f32, weight: u16, text: Color, opacity: f32, collapsed: bool, scale: f32, detail_enabled: Option<bool>)
+/// 固定与悬浮标题使用相同文本盒与命令槽。
+///
+/// 标题与命令组各走一条透明度轨道，不能共用一层：固定标题未悬停时命令组是 0，把标题塞进同一个层会让标题整条消失。
+/// `title_opacity` 固定标题恒传 1（不建层，绘制结果与旧实现逐像素一致），悬浮浮现路径传命令组同一条 200ms 轨道的当前值。
+pub(super) fn draw_component_header(l: &mut DrawList, r: Rect, track: f32, label: String, size: f32, weight: u16, text: Color, commands_opacity: f32, title_opacity: f32, collapsed: bool, scale: f32, detail_enabled: Option<bool>)
 {
     let (button, detail) = header_buttons(r, detail_enabled.is_some());
     let height = (size * 1.45).round();
     let style = LabelStyle { size, weight, color: text, line_height: height, max_lines: 1, ellipsis: false, align: TextAlign::Start };
+    // 只在淡入/淡出的中间帧给标题建层：终态 1 与不建层同像素，固定标题因此不会出现回归差异。
+    let fade_title = title_opacity < 1.;
+    if fade_title
+    {
+        l.push(DrawCommand::PushOpacity { opacity: title_opacity.clamp(0., 1.) });
+    }
     draw_label(Rect::new(r.x + 6., r.y + 2. + (track - height) / 2., (button.x - r.x - 8.).max(0.), height), &label, &style, Some(crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_TITLE), &caption_width).emit(l);
-    l.push(DrawCommand::PushOpacity { opacity });
+    if fade_title
+    {
+        l.push(DrawCommand::PopOpacity);
+    }
+    l.push(DrawCommand::PushOpacity { opacity: commands_opacity });
     let commands = Rect::new(button.x, button.y, if detail.is_some() { 50. } else { 24. }, button.height);
-    l.push_tagged("frame.header.commands", DrawCommand::PushClip { rect: commands });
+    l.push_tagged(crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_COMMANDS, DrawCommand::PushClip { rect: commands });
     if let Some(detail) = detail
     {
         let color = if detail_enabled == Some(true) { text } else { text.with_alpha(0.5) };
         l.push(DrawCommand::Image { rect: Rect::new(detail.x + 4., detail.y + 4., 16., 16.), image: crate::native_ui::render::music_tile::detail_icon(color, scale) });
     }
-    l.note_rounded_box("frame.header.collapse", button, 3.);
+    l.note_rounded_box(crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_COLLAPSE, button, 3.);
     l.push(DrawCommand::Image { rect: Rect::new(button.x + 4., button.y + 4., 16., 16.), image: crate::native_ui::render::music_tile::collapse_icon(collapsed, text, scale) });
+    l.push(DrawCommand::PopClip);
+    l.push(DrawCommand::PopOpacity);
+}
+
+/// 收集箱标题：收起态的两行块（标题 + 折叠摘要），盒子全部取自 [`collect_header_layout`]。
+///
+/// 摘要为空时不画第二行，标题仍按两行块的居中规则落位（契约表折叠态标题 6,18.5·330×19 就是这一种）。
+pub(super) fn draw_collect_header(l: &mut DrawList, r: Rect, track: f32, label: String, size: f32, weight: u16, text: Color, opacity: f32, subtitle: Option<&str>, scale: f32)
+{
+    let layout = collect_header_layout(r, track, size, subtitle.is_some());
+    let style = LabelStyle { size, weight, color: text, line_height: layout.title.height, max_lines: 1, ellipsis: false, align: TextAlign::Start };
+    draw_label(layout.title, &label, &style, Some(crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_TITLE), &caption_width).emit(l);
+    if let (Some(rect), Some(subtitle)) = (layout.subtitle, subtitle)
+    {
+        let subtitle_style = LabelStyle { size: 12., weight: 400, color: text.with_alpha(0.78), line_height: rect.height, max_lines: 1, ellipsis: true, align: TextAlign::Start };
+        draw_label(rect, subtitle, &subtitle_style, None, &caption_width).emit(l);
+    }
+    draw_collect_commands(l, r, track, text, opacity, true, scale);
+}
+
+/// 收集箱标题工具列：排序、新建、折叠三枚按钮，整体跟随标题悬停淡入（与音乐/天气同一条 200ms 轨道）。
+/// 按钮盒是点击表面，图标只画在按钮内 16 DIP 的居中方框里；排序/新建的盒子与命中同源。
+pub(super) fn draw_collect_commands(l: &mut DrawList, r: Rect, track: f32, text: Color, opacity: f32, collapsed: bool, scale: f32)
+{
+    let commands = header_commands_rect(r, track, 76.);
+    let [collapse, sort, create] = collect_header_buttons(commands);
+    l.push(DrawCommand::PushOpacity { opacity });
+    l.push_tagged(crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_COMMANDS, DrawCommand::PushClip { rect: commands });
+    let keys = [crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_SORT, crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_NEW, crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_COLLAPSE];
+    for (button, image, key) in [
+        (sort, crate::native_ui::render::music_tile::fence_sort_icon(text, scale), keys[0]),
+        (create, crate::native_ui::render::music_tile::collect_new_icon(text, scale), keys[1]),
+        (collapse, crate::native_ui::render::music_tile::collapse_icon(collapsed, text, scale), keys[2]),
+    ]
+    {
+        l.note_rounded_box(key, button, 3.);
+        l.push(DrawCommand::Image { rect: Rect::new(button.x + 4., button.y + 4., 16., 16.), image });
+    }
+    l.push(DrawCommand::PopClip);
+    l.push(DrawCommand::PopOpacity);
+}
+
+/// 围栏标题：文本右界止于工具列左界，三枚 24 DIP 按钮（折叠 / 排序 / 平铺）整体受悬停透明度控制。
+///
+/// 布局盒与输入命中都取自 [`fence_header_buttons`]，图标只画在按钮内 16 DIP 的居中方框里。
+/// 标题透明度与组件标题同口径（`title_opacity` 独立于命令组的 `commands_opacity`）：固定围栏恒传 1，悬浮浮现传动画值。
+pub(super) fn draw_fence_header(l: &mut DrawList, r: Rect, track: f32, label: String, size: f32, weight: u16, text: Color, commands_opacity: f32, title_opacity: f32, style: FenceHeaderStyle, scale: f32)
+{
+    let commands = fence_commands_rect(r);
+    let height = (size * 1.45).round();
+    let label_style = LabelStyle { size, weight, color: text, line_height: height, max_lines: 1, ellipsis: false, align: TextAlign::Start };
+    // 只在淡入/淡出的中间帧给标题建层：终态 1 与不建层同像素，固定围栏因此不会出现回归差异。
+    let fade_title = title_opacity < 1.;
+    if fade_title
+    {
+        l.push(DrawCommand::PushOpacity { opacity: title_opacity.clamp(0., 1.) });
+    }
+    // 标题文本右界与工具列相距 2 DIP（页面标题栏 gap 2），左界留 4（与组件标题同一内边距）。
+    draw_label(Rect::new(r.x + 6., r.y + 2. + (track - height) / 2., (commands.x - r.x - 8.).max(0.), height), &label, &label_style, Some(crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_TITLE), &caption_width).emit(l);
+    if fade_title
+    {
+        l.push(DrawCommand::PopOpacity);
+    }
+    l.push(DrawCommand::PushOpacity { opacity: commands_opacity });
+    l.push_tagged(crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_COMMANDS, DrawCommand::PushClip { rect: commands });
+    // 排序未启用时图标按页面 0.48 透明度显示；其余图标随主题文字色。
+    let sort_ink = if style.sort == FenceSortMode::None { text.with_alpha(0.48) } else { text };
+    let keys = [crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_COLLAPSE, crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_SORT, crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_LAYOUT];
+    for (index, button) in fence_header_buttons(r).into_iter().enumerate()
+    {
+        // 按钮盒是点击表面：不把 16 DIP 图标墨迹当作热区。
+        l.note_rounded_box(keys[index], button, 3.);
+        let image = match index
+        {
+            0 => crate::native_ui::render::music_tile::collapse_icon(style.collapsed, text, scale),
+            1 => crate::native_ui::render::music_tile::fence_sort_icon(sort_ink, scale),
+            _ => crate::native_ui::render::music_tile::fence_layout_icon(style.list_layout, text, scale),
+        };
+        l.push(DrawCommand::Image { rect: Rect::new(button.x + 4., button.y + 4., 16., 16.), image });
+    }
     l.push(DrawCommand::PopClip);
     l.push(DrawCommand::PopOpacity);
 }

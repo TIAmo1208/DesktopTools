@@ -239,10 +239,11 @@ pub fn capsule(input: &CapsuleInput, vertical: bool) -> CapsuleContent
     }
     else if input.music.session
     {
-        let raw = input.music.lyric.as_deref().or(input.music.title.as_deref()).map(truncate_line);
-        match raw.filter(|(text, _)| !text.is_empty())
+        // 音乐长句在固定内容盒内滚动，不能预先截掉后半句。
+        let raw = input.music.lyric.as_deref().filter(|text| !text.trim().is_empty()).or(input.music.title.as_deref()).map(str::trim);
+        match raw.filter(|text| !text.is_empty())
         {
-            Some((text, scrolling)) => MainLine { source: MainLineSource::Music, text, scrolling },
+            Some(text) => MainLine { source: MainLineSource::Music, text: text.to_owned(), scrolling: true },
             None => MainLine { source: MainLineSource::Music, text: if input.music.playing { "正在播放".to_string() } else { "已暂停".to_string() }, scrolling: false },
         }
     }

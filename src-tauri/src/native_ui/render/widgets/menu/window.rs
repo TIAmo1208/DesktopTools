@@ -424,6 +424,8 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, message: u32, wparam: WPARAM, lp
                     runtime.events.push(format!("key {key:#06x} -> closed {reason}"));
                     request_close(runtime, reason);
                 }
+                // 诊断菜单窗口只呈现单层菜单，不实现悬停级联：右方向键不产生动作。
+                Some(MenuEvent::OpenChild(index)) => runtime.events.push(format!("key {key:#06x} -> open-child {index}")),
                 Some(MenuEvent::Highlight(_, next)) =>
                 {
                     runtime.events.push(format!("key {key:#06x} -> highlight {}", runtime.state.highlighted_id().unwrap_or("-")));
