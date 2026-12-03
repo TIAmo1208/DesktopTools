@@ -1,0 +1,6 @@
+[
+    {"size":"480x360","state":"有内容","theme":"dark","dpi":1},
+    {"size":"260x300","state":"空目录","theme":"light","dpi":1.25},
+    {"size":"260x300","state":"加载中","theme":"dark","dpi":1},
+    {"size":"480x360","state":"错误","theme":"light","dpi":1}
+]
