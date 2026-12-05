@@ -192,12 +192,14 @@ fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str
         }
         let a = s.tile_appearances.get(&format!("fence:{}", f.id));
         let collapsed = a.map_or(f.collapsed, |a| a.collapsed);
+        // 手势期的围栏用临时边界排版：拖边过程中成员网格按新尺寸实时重排，释放才写回持久布局。
+        let live_bounds = live.filter(|(live_id, _)| *live_id == f.id).map(|(_, bounds)| bounds);
         // 固定按钮偏好时工具列常显；其余跟随标题悬停轨道，展开态保持透明。
         let commands_opacity = Some(if a.is_some_and(|a| a.button_mode != Default::default()) { 1. } else { content.map_or(0., |data| data.header_commands.opacity(&f.id)) });
         let (mut l, r, header) = shell_with_commands(
             p,
             g,
-            f.projection_monitor_id.as_ref().and(f.projection_bounds).unwrap_or(f.bounds),
+            live_bounds.unwrap_or_else(|| f.projection_monitor_id.as_ref().and(f.projection_bounds).unwrap_or(f.bounds)),
             &f.title,
             a,
             collapsed,
@@ -242,7 +244,7 @@ fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str
         // 悬浮标题围栏没有标题轨道：工具列悬停时临时覆盖在内容顶部 28 DIP，内容不动。
         if header == 0. && content.is_some_and(|data| data.header_commands.presented(&f.id))
         {
-            l.push(DrawCommand::FillRoundRect { rect: Rect::new(r.x + 2., r.y + 2., (r.width - 4.).max(0.), HEADER), radius: 0., color: theme.palette.resolve_name("--fence-surface").unwrap_or(Color(0x20262894)) });
+            l.append(&super::shell::header_band(r, HEADER, p.corner_radius.min(8) as f32, theme.decor.bevel, theme.palette.resolve_name("--fence-surface").unwrap_or(Color(0x20262894))));
             let label = a.and_then(|a| a.title.as_deref()).unwrap_or(&f.title).to_string();
             // 悬浮标题只取原始轨道：固定按钮偏好只让命令组常显 1，标题仍按 200ms 轨道淡入淡出。
             let title_opacity = content.map_or(0., |data| data.header_commands.opacity(&f.id));
@@ -397,7 +399,7 @@ fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str
         }
         if (music || weather) && header == 0. && hot_header
         {
-            l.push(DrawCommand::FillRoundRect { rect: Rect::new(r.x + 2., r.y + 2., (r.width - 4.).max(0.), HEADER), radius: 0., color: theme.palette.resolve_name("--fence-surface").unwrap_or(Color(0x20262894)) });
+            l.append(&super::shell::header_band(r, HEADER, p.corner_radius.min(8) as f32, theme.decor.bevel, theme.palette.resolve_name("--fence-surface").unwrap_or(Color(0x20262894))));
             // 悬浮标题只取原始轨道：固定按钮偏好只让命令组常显 1，标题仍按 200ms 轨道淡入淡出。
             let title_opacity = content.map_or(0., |data| data.header_commands.opacity(&c.instance_id));
             draw_component_header(&mut l, r, HEADER, a.and_then(|a| a.title.as_deref()).unwrap_or(title_text).to_string(), p.font_size as f32, theme.decor.title_weight.unwrap_or(650), text, commands_opacity.unwrap_or(0.), title_opacity, false, g.dpi.scale(), detail_enabled);
@@ -413,7 +415,9 @@ fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str
     }
     for portal in &s.folder_portals
     {
-        let portal_key = keys.and_then(|keys| keys.portal.get(&portal.id).copied());
+        // 手势期的门户用临时边界排版：拖边过程中列表/面包屑按新尺寸实时重排；临时帧不进缓存。
+        let live_bounds = live.filter(|(live_id, _)| *live_id == portal.id).map(|(_, bounds)| bounds);
+        let portal_key = keys.and_then(|keys| keys.portal.get(&portal.id).copied()).filter(|_| live_bounds.is_none());
         if let (Some(state), Some(key)) = (cache.as_deref_mut(), portal_key)
             && let Some((cached_key, block)) = state.blocks.get(&portal.id).filter(|(cached, _)| *cached == key)
         {
@@ -430,7 +434,7 @@ fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str
             let (mut l, r, header) = shell_with_commands(
                 p,
                 g,
-                portal.bounds,
+                live_bounds.unwrap_or(portal.bounds),
                 label,
                 Some(&portal.appearance),
                 portal.appearance.collapsed,
@@ -490,7 +494,7 @@ pub(in crate::native_ui::render) fn draw_with_content(s: &WorkspaceSnapshot, p: 
 /// 内容 + 图标 + 插件帧三者的公共出口。
 pub(in crate::native_ui::render) fn draw_with_content_with_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>) -> DrawList
 {
-    let mut list = join(scene_blocks(s, p, id, g, content, thumbs, plugins, None));
+    let mut list = join(scene_blocks(s, p, id, g, content, thumbs, plugins, None), p);
     append_overlay(&mut list, p, g);
     list
 }
@@ -523,9 +527,32 @@ fn append_overlay(list: &mut DrawList, p: &ApplicationPreferences, g: HostGeomet
 }
 
 /// 把块的指令按顺序拼起来。
-fn join(blocks: Vec<Block>) -> DrawList
+///
+/// 格子投影统一先铺一层，且只留在壁纸区域：表面是半透明的，若投影压进下方格子，
+/// 调整绘制顺序也挡不住（标题带会透出上层投影）；所以先算出所有外壳矩形，逐块从投影里扣掉。
+fn join(blocks: Vec<Block>, p: &ApplicationPreferences) -> DrawList
 {
     let mut list = DrawList::new();
+    let theme_shadow = crate::native_ui::render::theme::resolve(p).decor.shadow;
+    if let Some((color, blur, offset)) = theme_shadow
+    {
+        let base_radius = p.corner_radius.min(8) as f32; // 与外壳同源圆角。
+        let shells: Vec<Rect> = blocks
+            .iter()
+            .filter(|block| matches!(
+                block.kind,
+                crate::native_ui::render::input::TargetKind::Fence | crate::native_ui::render::input::TargetKind::Component | crate::native_ui::render::input::TargetKind::Portal
+            ))
+            .map(|block| block.rect)
+            .collect();
+        for block in blocks.iter().filter(|block| {
+            matches!(block.kind, crate::native_ui::render::input::TargetKind::Fence | crate::native_ui::render::input::TargetKind::Component | crate::native_ui::render::input::TargetKind::Portal)
+        })
+        {
+            // ponytail: 每块投影与所有外壳矩形求差，格子很多时是 O(n²)；真到几百块再换成只取相交邻居。
+            list.append(&super::shell::shadow_commands(block.rect, base_radius, color, blur, offset, &shells)); // 只要外壳类格子；桌面项目只带文字阴影。
+        }
+    }
     for block in blocks
     {
         // 指令顺序不变，保留块内的诊断键与布局盒供单场景检查。
@@ -612,7 +639,7 @@ fn finish_blocks(mut blocks: Vec<Block>, p: &ApplicationPreferences, g: HostGeom
             }
         }
     }
-    let mut list = join(blocks);
+    let mut list = join(blocks, p);
     for (rect, fence_member) in outlines
     {
         let inset = 1.0;
@@ -711,5 +738,106 @@ mod block_cache_tests
         // 取消/Esc 后：去掉临时边界，回到持久边界，且不是从缓存里读到旧尺寸以外的怪东西。
         let restored = scene_blocks_cached(&scene, &p, "A", g, None, None, None, None, None, None, &mut cache, &keys, None, None);
         assert_eq!(rect_of(&restored), base, "取消还原到持久边界");
+    }
+
+    /// 拖边中的天气格按**临时宽度**重排：小时列数随宽度变化，松手前持久 bounds 不变；
+    /// 临时帧不写缓存，去掉临时边界后小时列数回到持久布局。
+    #[test]
+    fn live_weather_hours_reflow_at_temporary_width_without_cache_pollution()
+    {
+        let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "monitorOrder": ["A"], "revision": 7, "fences": [], "unclassifiedItems": [], "folderPortals": [],
+            "components": [{
+                "instanceId": "weather", "componentId": "official.weather", "monitorId": "A",
+                "bounds": { "left": 100, "top": 100, "width": 449, "height": 372 }, "stateVersion": 1,
+                "state": { "weatherSource": "foreca", "weatherCityId": "A", "weatherModeFixed": true, "weatherMode": "full" }
+            }]
+        }))
+        .expect("天气场景");
+        let hours: Vec<_> = (0..24)
+            .map(|hour| {
+                serde_json::json!({
+                    "forecastTime": format!("2026-12-05T{hour:02}:00:00+08:00"),
+                    "temperature": { "value": 24.6 },
+                    "condition": { "text": "晴", "code": "100" }
+                })
+            })
+            .collect();
+        let forecast = serde_json::json!({
+            "source": "foreca",
+            "city": { "id": "A", "name": "城市A", "adm1": "", "adm2": "", "country": "", "lat": "0", "lon": "0", "tz": "Asia/Shanghai", "fxLink": "" },
+            "current": { "temperature": { "value": 23.4 }, "condition": { "text": "多云", "code": "100" } },
+            "hourly": { "hours": hours }
+        });
+        let mut content = crate::native_ui::render::content::Content::default();
+        assert!(content.apply_weather_event(&scene, 11, &forecast), "同一绑定应采纳预报");
+        let p = ApplicationPreferences { weather_enabled: true, font_size: 11, ..Default::default() };
+        let g = HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, 1920, 1080), DpiScale::new(96));
+        let mut cache = SceneCache::default();
+        let keys = BlockKeys { scene: 7, weather: std::iter::once(("weather".to_string(), 10)).collect(), ..Default::default() };
+        let mut draw = |live: Option<(&str, crate::contracts::WorkspaceRect)>| scene_blocks_cached(&scene, &p, "A", g, Some(&content), None, None, None, None, None, &mut cache, &keys, live, None);
+        let width = |blocks: &Vec<Block>| blocks.iter().find(|block| block.id == "weather").map(|block| block.rect.width).unwrap_or(0.);
+        // 可见小时列数 = 块里画出的 “HH:00” 条数（被裁剪的小时不发指令）。
+        let hour_columns = |blocks: &Vec<Block>| -> usize {
+            blocks
+                .iter()
+                .find(|block| block.id == "weather")
+                .map(|block| {
+                    block
+                        .list
+                        .commands()
+                        .iter()
+                        .filter(|command| matches!(command, crate::native_ui::render::draw::DrawCommand::Caption { text, .. } if text.len() == 5 && text.ends_with(":00")))
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+        let persisted = draw(None);
+        let temp = draw(Some(("weather", crate::contracts::WorkspaceRect { left: 100., top: 100., width: 399., height: 372. })));
+        let restored = draw(None);
+        assert_eq!((width(&persisted), width(&temp), width(&restored)), (449., 399., 449.), "只有拖边帧取临时宽度，松手前持久边界不变");
+        assert!(hour_columns(&persisted) > hour_columns(&temp), "变窄后可见小时列数减少：{} → {}", hour_columns(&persisted), hour_columns(&temp));
+        assert!(hour_columns(&temp) >= 1, "临时宽度仍画得下小时列");
+        assert_eq!(hour_columns(&restored), hour_columns(&persisted), "临时帧没有写进缓存，恢复后回到持久布局");
+        assert_eq!(scene.components[0].bounds.width, 449., "临时边界不写回持久布局");
+    }
+
+    /// 按住拖边：围栏与门户同样按临时边界实时重排；成员网格/门户列表跟着新尺寸变化，
+    /// 取消后回到持久边界，且临时帧不污染缓存。
+    #[test]
+    fn live_bounds_reflow_fences_and_portals()
+    {
+        let members: Vec<String> = (0..24).map(|index| format!("m{index}")).collect();
+        let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "monitorOrder": ["A"], "revision": 7,
+            "unclassifiedItems": [], "components": [],
+            "fences": [{ "id": "f", "title": "资料", "monitorId": "A", "bounds": { "left": 20, "top": 20, "width": 320, "height": 240 }, "members": members, "layoutMode": "tile", "scrollTop": 0, "collapsed": false, "lastExpandedHeight": 240, "zIndex": 1 }],
+            "folderPortals": [{ "id": "p", "rootPath": "C:\\\\资料", "monitorId": "A", "bounds": { "left": 400, "top": 20, "width": 300, "height": 280 }, "zIndex": 0, "appearance": { "title": null, "titleMode": "fixed", "buttonMode": "hover", "collapsed": false, "autoExpand": true } }]
+        }))
+        .expect("围栏与门户场景");
+        let p = ApplicationPreferences::default();
+        let g = HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, 1920, 1080), DpiScale::new(96));
+        let mut cache = SceneCache::default();
+        let keys = BlockKeys { scene: 7, portal: std::iter::once(("p".to_string(), 10)).collect(), ..Default::default() };
+        let rect_of = |blocks: &Vec<Block>, id: &str| blocks.iter().find(|block| block.id == id).map(|block| block.rect).expect("块应存在");
+        let members_of = |blocks: &Vec<Block>| blocks.iter().find(|block| block.id == "f").map(|block| block.members.len()).unwrap_or(0);
+
+        let persisted = scene_blocks_cached(&scene, &p, "A", g, None, None, None, None, None, None, &mut cache, &keys, None, None);
+        let base_members = members_of(&persisted);
+        assert_eq!((rect_of(&persisted, "f").width, rect_of(&persisted, "p").width), (320., 300.));
+
+        // 拖边放大：同一帧两块都按临时边界排版，围栏露出更多成员（列数变多）。
+        let live = crate::contracts::WorkspaceRect { left: 20., top: 20., width: 600., height: 240. };
+        let widened = scene_blocks_cached(&scene, &p, "A", g, None, None, None, None, None, None, &mut cache, &keys, Some(("f", live)), None);
+        assert_eq!(rect_of(&widened, "f").width, 600., "围栏按临时边界重排");
+        assert!(members_of(&widened) > base_members, "围栏成员网格随宽度重排");
+        let portal_live = crate::contracts::WorkspaceRect { left: 400., top: 20., width: 520., height: 400. };
+        let widened = scene_blocks_cached(&scene, &p, "A", g, None, None, None, None, None, None, &mut cache, &keys, Some(("p", portal_live)), None);
+        assert_eq!((rect_of(&widened, "p").width, rect_of(&widened, "p").height), (520., 400.), "门户按临时边界重排");
+        assert_eq!(scene.folder_portals[0].bounds.width, 300., "临时边界不写回持久布局");
+
+        // 取消：回到持久边界，临时帧没有污染缓存。
+        let restored = scene_blocks_cached(&scene, &p, "A", g, None, None, None, None, None, None, &mut cache, &keys, None, None);
+        assert_eq!((rect_of(&restored, "f").width, rect_of(&restored, "p").width), (320., 300.));
     }
 }

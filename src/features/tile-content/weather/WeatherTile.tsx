@@ -100,9 +100,9 @@ const CurrentModule = ({ forecast, state }: { forecast?: Forecast; state: Module
     );
 };
 
-/** 单个小时格的最小可读宽度与格间距；可见数量由实际宽度算出，不写死五列。 */
-const HOURLY_SLOT_MIN = 56;
-const HOURLY_SLOT_GAP = 8;
+/** 单个小时格的最小可读宽度与格间距；与原生的紧凑列距一致，可见数量由实际宽度算出，不写死五列。 */
+const HOURLY_SLOT_MIN = 37;
+const HOURLY_SLOT_GAP = 4;
 
 const HourlyModule = ({ forecast, state }: { forecast?: Forecast; state: ModuleState }) => {
     const city = forecast?.city;
@@ -110,7 +110,7 @@ const HourlyModule = ({ forecast, state }: { forecast?: Forecast; state: ModuleS
     const grid = useRef<HTMLDivElement>(null);
     const [columns, setColumns] = useState(5); // 可见小时数，按宽度自适应。
     const [page, setPage] = useState(0);
-    // 宽度决定一次显示几个小时：每格不少于 56，随格子宽度取整。
+    // 宽度决定一次显示几个小时：每格不少于 37，随格子宽度取整。
     useLayoutEffect(() => {
         const node = grid.current;
         if (!node) return;

@@ -28,16 +28,17 @@ use windows::{
         Graphics::Gdi::{ScreenToClient, ValidateRect},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
+            Accessibility::{NotificationKind_Other, NotificationProcessing_CurrentThenMostRecent, UiaClientsAreListening, UiaHostProviderFromHwnd, UiaRaiseNotificationEvent},
             Controls::WM_MOUSELEAVE,
-            Input::KeyboardAndMouse::{GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+            Input::KeyboardAndMouse::{GetCapture, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
             WindowsAndMessaging::*,
         },
     },
-    core::{Error, Result, w},
+    core::{BSTR, Error, HSTRING, Result, w},
 };
 
 use super::{
-    content::{CollectSort, CollectSource, CollectView, Content, collect_bands, collect_scroll_from_pointer},
+    content::{CollectSort, CollectSource, CollectView, Content, collect_bands, collect_scroll_from_pointer, weather_bar_fraction, weather_bar_grab},
     geometry::{DpiScale, HostGeometry, PixelRect},
     host::{Devices, SurfaceHost},
     input::{FocusAction, FocusState, Hit, HitRegion, HitScene, Selection, TargetKind},
@@ -198,12 +199,12 @@ struct Screen
     scene_cache: SceneCache,
     /// 框选进行中：(起点, 当前点, 起点容器)；起点容器为 `None` 表示桌面。
     marquee: Option<((f32, f32), (f32, f32), Option<String>)>,
-    /// 按住左键的起点、时刻与锚点项目：满足 250ms 与 4 DIP 才升级成拖动。
+    /// 按住左键的起点与锚点项目：越过系统拖动阈值才升级成拖动。
     press: Option<ItemPress>,
     /// 拖动中：项目集合、指针位置与目标围栏（`None` 表示未归类区域）。
     drag: Option<(Vec<String>, (f32, f32), Option<String>)>,
-    /// 格子按住待升级：起点几何 + 手势种类 + 时刻；满足 250ms 与 4 DIP 才变成拖拽/缩放。
-    tile_press: Option<(TileGesture, Instant)>,
+    /// 格子按住待跟手：起点几何 + 手势种类；下一次指针移动即变成拖拽/缩放。
+    tile_press: Option<TileGesture>,
     /// 格子拖拽/缩放进行中：实时预览边界，释放时提交一次。
     tile_drag: Option<TileGesture>,
     /// 指针当前落在这块格子的哪种手势区：按下、hover 与窗口光标共用这一条判定，不各算一套。
@@ -266,6 +267,7 @@ struct Shared
     music: Option<MusicRuntime>, // 多屏共用媒体事件与唯一频谱采集者。
     music_epoch: Instant,
     system_animated: bool, // 只在启动与系统设置事件时读 Windows 值。
+    system_dark: bool, // 当前系统应用深浅模式；跟随系统时主题解析与系统事件比较都用它。
     plugins: std::cell::RefCell<PluginStage>,
     hover: HoverPreview,
     preview: Option<PreviewState>,
@@ -399,8 +401,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             LRESULT(0)
         }
-        // 整块工作区都是我们的客户区：标题栏隐藏时那块区域也要吃掉鼠标，不能落回下层窗口。
-        // 命中与否由常驻循环的命中图决定，窗口级别不做逐点穿透。
+        // 整块工作区都是我们的客户区：空白由桌面层做框选与背景菜单，窗口级别不做逐点穿透。
+        // 格子之间的遮挡由命中图按绘制顺序裁决（见 `tile_target_at` / `control_under`）。
         WM_NCHITTEST => LRESULT(HTCLIENT as isize),
         WM_SETCURSOR =>
         {
@@ -1178,14 +1180,20 @@ fn fence_button_mode_menu_entries(mode: crate::contracts::TileButtonMode) -> Vec
     vec![MenuEntry::checked("button-mode-fixed", "固定显示", mode == TileButtonMode::Fixed), MenuEntry::checked("button-mode-hover", "悬停显示", mode == TileButtonMode::Hover)]
 }
 
-/// 按下后是否升级为原生拖动：**按住满 250ms 且单轴位移达到 4 DIP**（旧规范「250ms + 4 DIP」，两者是「与」）。
-///
-/// 只做判定、不取时钟：调用方传入已按住的时长，测试因此不需要计时框架。
-/// 点击（未移动）与先动但未满 250ms 都不升级；判定只用绝对位移，方向不影响。
-fn drag_upgrade_ready(start: (f32, f32), point: (f32, f32), held: std::time::Duration) -> bool
+/// 系统拖动阈值：与旧基线一致取 `SM_CXDRAG`/`SM_CYDRAG`（物理像素换算成本屏 DIP）。
+/// 桌面项目拖动与格子移动/缩放共用这一条阈值：越过它才升级，单击不会因为抖动写回布局。
+fn system_drag_threshold(dpi: DpiScale) -> (f32, f32)
 {
-    let moved = (point.0 - start.0).abs() >= 4.0 || (point.1 - start.1).abs() >= 4.0;
-    moved && held >= std::time::Duration::from_millis(250)
+    use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
+    let width = unsafe { GetSystemMetricsForDpi(SM_CXDRAG, dpi.dpi) }.max(1);
+    let height = unsafe { GetSystemMetricsForDpi(SM_CYDRAG, dpi.dpi) }.max(1);
+    (dpi.px_to_dip(width), dpi.px_to_dip(height))
+}
+
+/// 单轴位移是否越过拖动阈值（任一轴过线即升级，与系统拖动判定一致）。
+fn pointer_exceeds(start: (f32, f32), point: (f32, f32), threshold: (f32, f32)) -> bool
+{
+    (point.0 - start.0).abs() >= threshold.0 || (point.1 - start.1).abs() >= threshold.1
 }
 
 /// 格子拖拽/缩放的方向：移动，或按边缘组合缩放（旧页面八向手柄）。
@@ -1242,6 +1250,17 @@ fn frozen_bounds(gesture: Option<&TileGesture>, cross: Option<&crate::contracts:
         return gesture.target_monitor.is_none().then_some(gesture.current);
     }
     cross.copied()
+}
+
+/// 手势期源块的去留：移动由冻结帧（跨屏时由目标屏）接手，源块摘掉；
+/// 缩放保留源块——内容已按临时边界实时重排，摘掉会让拖边过程只剩空框。
+fn hide_source_for_frozen(list: &mut super::draw::DrawList, gesture: Option<&TileGesture>) -> bool
+{
+    match gesture.filter(|gesture| matches!(gesture.kind, TileGestureKind::Move))
+    {
+        Some(gesture) => list.without_block(&gesture.id),
+        None => false,
+    }
 }
 
 /// 一批后台重读返回后，要不要把「快保存」的正文贴回去。
@@ -1488,33 +1507,84 @@ struct TileTarget
 /// 指针下的最终格子手势目标，按下、hover 与窗口光标共用这一个判定。
 ///
 /// 优先级与旧页面对齐：**控件优先**（标题按钮、收集行、滚动条压过手柄带）；
-/// 其次按 z 序取第一个命中八块手柄或标题带的格子——手柄带向矩形外探出，所以不要求点在矩形内。
+/// 其次按绘制顺序从高到低，取**没有被更高层显示区盖住**的格子，再看八块手柄或标题带。
+/// 手柄带向矩形外探出（所以不要求点在矩形内），但被展开格子/门户/预览覆盖时一律让位。
 fn tile_target_at(shared: &Shared, screen: &Screen, point: (f32, f32), control: Option<&(String, String)>) -> Option<TileTarget>
 {
     if control.is_some()
     {
         return None;
     }
-    screen
-        .hits
-        .entries()
-        .into_iter()
-        .rev()
-        .filter(|entry| matches!(entry.kind, TargetKind::Component | TargetKind::Portal | TargetKind::Fence))
-        .find_map(|entry| {
-            let rect = entry.visible()?;
-            // 折叠态取自模型与外壳事实，不用高度猜：收集箱折叠 56 DIP 会被高度阈值漏判。
-            let collapsed = tile_collapsed(&shared.s, &entry.id).unwrap_or(false);
-            let header = if collapsed { rect.height } else { 28.0 };
-            let kind = tile_gesture_zone(rect, header, collapsed, point)?;
-            Some(TileTarget { id: entry.id.clone(), target: entry.kind, kind, rect, bounds: tile_bounds_of(&shared.s, &entry.id)? })
-        })
+    // 悬停预览是独立输入穿透浮层：显示期间其覆盖区域由预览接管，下层不登记标题拖拽/缩放。
+    if preview_covers(shared, screen, point)
+    {
+        return None;
+    }
+    let entries = screen.hits.entries();
+    let (index, kind) = gesture_at(&entries, point, |id| tile_collapsed(&shared.s, id))?;
+    let entry = entries[index];
+    Some(TileTarget { id: entry.id.clone(), target: entry.kind, kind, rect: entry.visible()?, bounds: tile_bounds_of(&shared.s, &entry.id)? })
+}
+
+/// 命中图里的手势候选（纯函数，按下、hover、光标与单测共用同一判定）：
+/// 控件优先且调用方已排除；按绘制顺序从高到低取八块手柄或标题带。
+fn gesture_at(entries: &[&crate::native_ui::render::input::HitEntry], point: (f32, f32), collapsed: impl Fn(&str) -> Option<bool>) -> Option<(usize, TileGestureKind)>
+{
+    // 指针下最上层拥有显示矩形的条目（含桌面项目与背景）：更低层的标题带不能再抢事件。
+    let owner = display_owner(entries, point);
+    for (index, entry) in entries.iter().enumerate().rev()
+    {
+        if !matches!(entry.kind, TargetKind::Component | TargetKind::Portal | TargetKind::Fence)
+        {
+            continue;
+        }
+        let Some(rect) = entry.visible() else { continue };
+        // 围栏标题右侧工具列是按钮区：悬停还原箭头，按下不登记移动/缩放命中。
+        // 条带几何与绘制、按钮命中共用 `fence_commands_rect`，不另算一套近似。
+        if fence_commands_contain(entry.kind, rect, point)
+        {
+            return None;
+        }
+        // 折叠态取自模型与外壳事实，不用高度猜：收集箱折叠 56 DIP 会被高度阈值漏判。
+        let folded = collapsed(&entry.id).unwrap_or(false);
+        let header = if folded { rect.height } else { 28.0 };
+        let Some(kind) = tile_gesture_zone(rect, header, folded, point) else { continue };
+        // 遮挡只挡标题移动（上层显示区真的压在标题上）；手柄带向矩形外探出，是被盖住后仍要能抓边的交互冗余。
+        if blocked_by_higher_display(owner, index) && kind == TileGestureKind::Move
+        {
+            continue;
+        }
+        return Some((index, kind));
+    }
+    None
+}
+
+/// 指针下最上层拥有显示矩形的条目下标（绘制顺序低→高）：更低层条目被它盖住后不能再接手势。
+fn display_owner(entries: &[&crate::native_ui::render::input::HitEntry], point: (f32, f32)) -> Option<usize>
+{
+    entries.iter().rposition(|entry| entry.visible().is_some_and(|rect| rect.contains(point.0, point.1)))
+}
+
+/// 候选条目被更高层的显示区盖住时不能再接手势：展开的格子压住下层标题带，下层不能拖。
+fn blocked_by_higher_display(owner: Option<usize>, index: usize) -> bool { owner.is_some_and(|owner| owner > index) }
+
+/// 指针是否落在悬停预览浮层的显示区域内。
+/// 预览窗是 `WS_EX_TRANSPARENT`，系统命中会落到下层；宿主按预览的实际窗口矩形把这块区域接管。
+fn preview_covers(shared: &Shared, screen: &Screen, point: (f32, f32)) -> bool
+{
+    let (x, y) = screen.dpi.dip_point_to_px(point.0, point.1);
+    shared.preview.as_ref().is_some_and(|preview| preview.contains_physical(screen.work_offset.0 + x, screen.work_offset.1 + y))
+}
+
+/// 围栏标题工具列（三枚按钮所在的条带）不属于移动/缩放手势区。
+fn fence_commands_contain(kind: TargetKind, rect: super::draw::Rect, point: (f32, f32)) -> bool
+{
+    kind == TargetKind::Fence && super::workspace_scene::fence_commands_rect(rect).contains(point.0, point.1)
 }
 
 /// 按下时冻结；源顺序和源屏工作区 DIP 原点同行，此后不再从重排/滚动后的场景补取。
 struct ItemPress {
     origin: (f32, f32),
-    since: Instant,
     items: Vec<String>,
     grab: crate::contracts::WorkspacePoint,
     positions: Option<Vec<crate::contracts::WorkspacePoint>>,
@@ -1539,7 +1609,7 @@ fn select_and_press(hits: &HitScene, selection: &mut Selection, hit: Option<&Hit
     let Some(rect) = frames.get(anchor) else { return (changed, None) };
     let grab = WorkspacePoint { left: f64::from(origin.0 - rect.x), top: f64::from(origin.1 - rect.y) };
     let positions = items.iter().map(|id| frames.get(id.as_str()).map(|r| WorkspacePoint { left: f64::from(r.x), top: f64::from(r.y) })).collect();
-    (changed, Some(ItemPress { origin, since: Instant::now(), items, grab, positions, collapse_on_release }))
+    (changed, Some(ItemPress { origin, items, grab, positions, collapse_on_release }))
 }
 
 /// 本帧画面要用的单项 hover 身份。
@@ -1757,25 +1827,64 @@ enum ControlRelease
 struct DragPause
 {
     lifetime: Arc<DragLifetime>,
+    /// 准备线程在后台完成 prepare 后交回的启动动作；只有拥有输入窗口与鼠标捕获的泵线程能执行。
+    pending: std::sync::mpsc::Receiver<DragStartAction>,
+    /// 泵线程执行完动作或槽被丢弃后关闭，`reap_drag` 据此回收。
     finished: std::sync::mpsc::Receiver<()>,
 }
 impl Drop for DragPause { fn drop(&mut self) { self.lifetime.cancel(); } }
 
-/// 准备和启动都可能同步等待其它 STA；编排线程只持有拥有所有权的数据，不持有 Screen、HWND 或裸 COM 接口。
-fn begin_system_drag<T>(slot: &mut Option<DragPause>, items: Vec<String>, prepare: impl FnOnce(Vec<String>) -> Option<T> + Send + 'static, start: impl FnOnce(T, Arc<DragLifetime>) + Send + 'static) -> std::io::Result<bool>
+/// 拖放启动动作：`DoDragDrop` 的模态循环必须与输入窗口、鼠标捕获同线程，只能回到泵线程执行。
+type DragStartAction = Box<dyn FnOnce() + Send>;
+
+/// 准备可以同步等待 Shell STA，但启动必须交给泵线程：交接线程只做 prepare 并把动作投回泵。
+fn begin_system_drag<T: Send + 'static>(slot: &mut Option<DragPause>, items: Vec<String>, prepare: impl FnOnce(Vec<String>) -> Option<T> + Send + 'static, start: impl FnOnce(T, Arc<DragLifetime>) + Send + 'static) -> std::io::Result<bool>
 {
     if slot.is_some() || items.is_empty() { return Ok(false); }
     let lifetime = Arc::new(DragLifetime::default());
     let worker_lifetime = lifetime.clone();
+    let (pending_tx, pending) = std::sync::mpsc::channel::<DragStartAction>();
     let (reply, finished) = std::sync::mpsc::channel();
     thread::Builder::new().name("desktop-tools-drag-handoff".into()).spawn(move || {
         if !worker_lifetime.cancelled() && let Some(prepared) = prepare(items) {
-            start(prepared, worker_lifetime); // 即使刚取消也要消费/清理已发布的令牌。
+            // 启动动作交回泵线程执行；本线程等它跑完再报告 finished，保持原有生命周期语义。
+            let (done_tx, done) = std::sync::mpsc::channel();
+            let start_lifetime = worker_lifetime.clone();
+            let action: DragStartAction = Box::new(move || {
+                start(prepared, start_lifetime);
+                let _ = done_tx.send(());
+            });
+            match pending_tx.send(action)
+            {
+                Ok(()) =>
+                {
+                    wake_pump();
+                    let _ = done.recv(); // 槽被丢弃时动作也随之丢弃，这里立即返回。
+                }
+                // 泵已关闭：只在交接线程做取消收尾（令牌仍要消费），不在这里启动真实拖放。
+                Err(std::sync::mpsc::SendError(action)) => action(),
+            }
         }
         if reply.send(()).is_ok() { wake_pump(); }
     })?;
-    *slot = Some(DragPause { lifetime, finished });
+    *slot = Some(DragPause { lifetime, pending, finished });
     Ok(true)
+}
+
+/// 在泵线程取走并执行准备线程交回的拖放启动动作；返回是否真的执行了一次。
+///
+/// 执行期间本线程被 OLE 模态循环占用，窗口消息由该循环派发，因此鼠标释放能正常送达；
+/// 取消仍由 `DragLifetime`（宿主关闭/显式取消）与 OLE 自己的 Escape 判定负责。
+fn run_pending_drag_start(slot: &mut Option<DragPause>) -> bool
+{
+    let (action, cancelled) = match slot.as_ref().map(|drag| (drag.pending.try_recv(), drag.lifetime.cancelled()))
+    {
+        Some((Ok(action), cancelled)) => (action, cancelled),
+        _ => return false,
+    };
+    crate::log_info!("拖放：输入线程启动系统拖放，已取消={}", u8::from(cancelled));
+    action();
+    true
 }
 
 /// 投递原 HWND 的 COM/窗口消息；自有输入满时背压，不丢松键或取消。返回 true 表示退出。
@@ -1869,6 +1978,7 @@ fn shared_state(s: WorkspaceSnapshot, p: ApplicationPreferences, content: Option
         music,
         music_epoch:Instant::now(),
         system_animated:system_animations_enabled(),
+        system_dark:crate::backend::platform::windows::system_theme::system_dark(),
         s,
         pending_adopt: None,
         focus_request: None,
@@ -1999,10 +2109,17 @@ impl Shared
     fn control_under(&self, screen: &Screen, point: (f32, f32)) -> Option<(String, String)>
     {
         let content = self.content.as_ref()?;
-        if let Some(top) = screen.hits.hit(point.0, point.1) && top.kind == TargetKind::Component && self.s.components.iter().any(|c| c.instance_id == top.id && c.component_id == "official.music-control") {
-            return super::workspace_scene::music_control_at(&self.s, &self.p, screen.desktop, &top.id, content, point, screen.music_motion.get(&top.id).and_then(|(_,buttons)| *buttons)).map(|control| (top.id,control));
+        // 只查最上层命中的组件：被展开格子/门户盖住的组件不能再接控件 hover 与按下。
+        let top = screen.hits.hit(point.0, point.1)?;
+        if top.kind != TargetKind::Component
+        {
+            return None;
         }
-        super::workspace_scene::control_at(&self.s, &self.p, &screen.monitor, screen.desktop, content, point)
+        if self.s.components.iter().any(|c| c.instance_id == top.id && c.component_id == "official.music-control") {
+            return super::workspace_scene::music_control_at(&self.s, &self.p, screen.desktop, &top.id, content, point, screen.music_motion.get(&top.id).and_then(|(_,buttons)| *buttons)).map(|control| (top.id.clone(),control));
+        }
+        let component = self.s.components.iter().find(|component| component.instance_id == top.id)?;
+        super::workspace_scene::component_control_at(&self.s, &self.p, screen.desktop, component, content, point).map(|control| (top.id, control))
     }
 
     /// 菜单项执行：把选择落到 Shell 打开。
@@ -3585,18 +3702,12 @@ fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, dev
         };
         let keys = block_keys(shared, content);
         let expanded = shared.hover_expand.as_ref().map(|(id, _)| id.as_str());
-        // 按住拖边时把临时边界交给装配：内容按新尺寸重排，跨布局断点就立刻换排；
-        // 冻结帧只服务移动，缩放要看到真实重排。
-        let live = screen.tile_drag.as_ref().filter(|gesture| matches!(gesture.kind, TileGestureKind::Resize { .. })).map(|gesture| (gesture.id.as_str(), gesture.current));
+        // 手势期（缩放与移动）都把临时边界交给装配：内容按当前矩形重排/跟随位置；
+        // 缩放直接呈现这帧实时重排的内容，移动的源块随后由冻结帧接手（跨屏时交给目标屏）。
+        let live = screen.tile_drag.as_ref().map(|gesture| (gesture.id.as_str(), gesture.current));
         draw_with_focus_content_thumbs_plugins_selected_cached(&shared.s,&shared.p,&screen.monitor,screen.desktop,screen.focus.focused_id(),expanded,content,thumbs,plugins.frames_for(&screen.monitor),screen.selection.ids(),Some(&mut sample),&mut screen.scene_cache,&keys,live,screen.hover_member.as_deref())
     };
     screen.music_motion.retain(|_,(_,buttons)|buttons.is_some());
-    // 拖动冻结帧：源块从场景里摘掉，改画抓取瞬间那一份（下面的叠画），
-    // 所以拖动过程中的歌词/时钟/目录更新都不会换帧；跨屏时源块同样摘掉，内容跟到目标屏。
-    if let Some(gesture) = screen.tile_drag.as_ref().filter(|gesture| matches!(gesture.kind, TileGestureKind::Move) && shared.frozen.is_some())
-    {
-        list.without_block(&gesture.id);
-    }
     // 频谱帧间隔取设置里的「刷新帧率」：这里是原生侧唯一的节奏来源，不能写死 16ms，
     // 否则界面上的帧率设置无效，而且比设置的帧率多烧数倍 CPU。
     let spectrum_frame = Duration::from_millis(u64::from(1000 / u32::from(shared.p.music_spectrum_fps.clamp(15, 60))));
@@ -3631,11 +3742,8 @@ fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, dev
     // 冻结内容与源块摘除都读共享槽位：跨屏时目标屏没有 `tile_drag`，也必须画同一份内容。
     let cross = shared.cross_preview.as_ref().filter(|(monitor, _)| *monitor == screen.monitor).map(|(_, bounds)| *bounds);
     let preview_bounds = frozen_bounds(screen.tile_drag.as_ref(), cross.as_ref());
-    if let Some(gesture) = screen.tile_drag.as_ref()
-    {
-        // 源屏在跨屏期同样要摘掉源块：内容已经跟到目标屏了，不能两处各一份。
-        list.without_block(&gesture.id);
-    }
+    // 移动交给冻结帧：同屏/跨屏源块都摘掉，只留一份内容（缩放不摘，保留实时重排的块）。
+    hide_source_for_frozen(&mut list, screen.tile_drag.as_ref());
     if let Some((frozen, bounds)) = shared.frozen.as_ref().zip(preview_bounds)
     {
         // 冻结帧：把抓取瞬间那一份按位移平移后叠上去。这是「已呈现的指令重放」，
@@ -3667,13 +3775,47 @@ fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, dev
     Ok(submitted.is_some())
 }
 
+/// 鼠标捕获被系统/其它窗口改派时的处置。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureAction
+{
+    /// 手势仍在进行且捕获仍属于本窗口：直接继续，不重复 `SetCapture`。
+    Keep,
+    /// 手势仍在进行但捕获已被抢走：尝试抢回后再继续。
+    Recapture,
+    /// 左键已松开或没有未结束的手势：按取消收尾并清空按压态。
+    Clean,
+}
+
+/// 捕获改派策略：拖动、缩放、框选与滚动条靠鼠标捕获连续收到移动。
+///
+/// Explorer 桌面与预览窗会在拖动中反复 `SetCapture`，系统因此重复投递 `WM_CAPTURECHANGED`；
+/// 左键仍按下且手势未结束时不能当取消，只有松键或已无手势才落位清理。
+fn capture_change_action(left_down: bool, tracked: bool, still_ours: bool) -> CaptureAction
+{
+    if !left_down || !tracked
+    {
+        return CaptureAction::Clean;
+    }
+    if still_ours { CaptureAction::Keep } else { CaptureAction::Recapture }
+}
+
 /// 某屏收到失活：清焦点、悬停/按下底色、拖动捕获；菜单与预览是全局的，只在该屏持有菜单时收起。
 fn deactivate(shared: &mut Shared, screen: &mut Screen)
 {
+    // 左键仍按下：拖动/缩放/框选/滚动条归鼠标捕获（按下时 `SetCapture`），焦点被系统收回时要继续，
+    // 只在松键（`WM_LBUTTONUP`）收尾；否则按住移动的整条链路会在第一帧静默失效。
+    let held = unsafe { GetKeyState(0x01) } < 0;
     screen.focus.set(None);
     if let (Some((instance, _)), Some(content)) = (screen.hovered_control.take(), shared.content.as_ref())
     {
         content.set_hover(&instance, None);
+    }
+    if held
+    {
+        shared.refresh_hits(screen);
+        screen.dirty = true;
+        return;
     }
     if let (Some((instance, _)), Some(content)) = (screen.pressed_control.take(), shared.content.as_ref())
     {
@@ -3686,6 +3828,8 @@ fn deactivate(shared: &mut Shared, screen: &mut Screen)
         let _ = unsafe { ReleaseCapture() };
     }
     screen.press = None;
+    screen.tile_press = None;
+    screen.tile_drag = None;
     screen.marquee = None;
     shared.dismiss_transients();
     let _ = unsafe { ReleaseCapture() };
@@ -3693,12 +3837,69 @@ fn deactivate(shared: &mut Shared, screen: &mut Screen)
     screen.dirty = true;
 }
 
+/// 把最小可用信息交给读屏：窗口名称更新，UIA 客户端在听时再播报一条通知。
+/// 本轮只补「窗口名 + 选择/焦点摘要」，逐格子逐项目的完整 UIA 树不在范围内。
+fn announce_desktop(hwnd: HWND, text: &str)
+{
+    unsafe {
+        let _ = SetWindowTextW(hwnd, &HSTRING::from(text));
+        if UiaClientsAreListening().as_bool()
+            && let Ok(provider) = UiaHostProviderFromHwnd(hwnd)
+        {
+            let _ = UiaRaiseNotificationEvent(&provider, NotificationKind_Other, NotificationProcessing_CurrentThenMostRecent, &BSTR::from(text), &BSTR::from("desktop-tools.desktop"));
+        }
+    }
+}
+
+/// 选择集合的读屏摘要：报数量与前几个名称，长列表不刷屏。
+fn selection_summary(selection: &[String]) -> String
+{
+    if selection.is_empty()
+    {
+        return "桌面工作区，未选择".into();
+    }
+    let names: Vec<String> = selection.iter().take(5).map(|reference| reference_label(reference)).collect();
+    let more = if selection.len() > 5 { format!(" 等 {} 项", selection.len()) } else { String::new() };
+    format!("已选中 {} 项：{}{}", selection.len(), names.join("、"), more)
+}
+
+/// 项目引用 → 读屏用的显示名：路径取文件名，其它引用（PIDL 等）原样。
+fn reference_label(reference: &str) -> String
+{
+    std::path::Path::new(reference).file_name().and_then(|name| name.to_str()).filter(|name| !name.is_empty()).map(str::to_string).unwrap_or_else(|| reference.to_string())
+}
+
+/// Delete 键的删除请求：只删当前选择集合；没有选择时不猜焦点格子。
+fn delete_request(key: u16, selection: &[String]) -> Option<Vec<String>>
+{
+    (key == 0x2E && !selection.is_empty()).then(|| selection.to_vec())
+}
+
+/// 焦点身份的读屏名称：围栏用标题、门户用根目录名、组件用组件编号，桌面项目用文件名。
+fn focus_label(s: &WorkspaceSnapshot, id: &str) -> String
+{
+    if let Some(fence) = s.fences.iter().find(|fence| fence.id == id)
+    {
+        return fence.title.clone();
+    }
+    if let Some(portal) = s.folder_portals.iter().find(|portal| portal.id == id)
+    {
+        return reference_label(&portal.root_path);
+    }
+    if let Some(component) = s.components.iter().find(|component| component.instance_id == id)
+    {
+        return component.component_id.clone();
+    }
+    reference_label(id)
+}
+
 /// Tauri 托管入口：在独立线程运行常驻桌面并接管真实桌面，注入应用句柄供编辑窗与命令层使用。
 /// guardian 在退出、失败与崩溃时恢复 Explorer。
 pub fn spawn_native_desktop(app: tauri::AppHandle)
 {
     std::thread::spawn(move || {
-        // Shell PIDL 解析与打开动词需要当前线程的 COM apartment。
+        // 常驻线程只在这里初始化一次 Shell OLE 公寓：Shell PIDL 解析、打开动词与拖放源都需要它；
+        // 线程退出前配对释放，拓扑重建仍在同一线程内复用这一份公寓。
         if let Err(error) = crate::backend::platform::windows::initialize_shell_apartment()
         {
             crate::log_warn!("原生桌面：Shell apartment 初始化失败：{error}");
@@ -3750,29 +3951,63 @@ pub fn spawn_native_desktop(app: tauri::AppHandle)
             let _ = app.listen(crate::contracts::APPLICATION_SNAPSHOT_CHANGED_EVENT, |_| request_repaint());
             let _ = app.listen("desktop-refresh-policy-changed", |_| request_repaint());
         }
-        match run_resident_managed(Some(app.clone()))
+        match run_with_retries(3, Duration::from_millis(400), || run_resident_managed(Some(app.clone())))
         {
             Ok(report) => crate::log_info!("原生桌面：运行结束 {}", report),
-            Err(error) => crate::log_warn!("原生桌面：运行失败：{error}"),
+            Err(error) => crate::log_warn!("原生桌面：运行失败（已重试到上限）：{error}"),
         }
         crate::backend::platform::windows::uninitialize_shell_apartment();
     });
 }
 
 /// 诊断入口：不带 Tauri 上下文运行常驻桌面。
-pub fn run_resident() -> Result<serde_json::Value> { run_resident_managed(None) }
-
-/// 外层入口：显示器拓扑/DPI 变化时整组重建（上限 8 次，防止驱动反复抖动时无限重建）。
-fn run_resident_managed(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
+pub fn run_resident() -> Result<serde_json::Value>
 {
-    // OLE 公寓只在这里初始化一次：Shell 枚举（取图标/缩略图）与打开动词都需要它；
-    // 拓扑重建复用同一线程，重复初始化会放大引用计数而与退出时的单次反初始化不配对。
+    // 诊断入口自己创建一个线程：与 `spawn_native_desktop` 一样，本线程开一次 Shell OLE 公寓，
+    // 运行结束配对释放；拓扑重建复用这同一线程，不在重建循环里重复初始化。
     let _ = crate::backend::platform::windows::initialize_shell_apartment();
-    PUMP_THREAD.store(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Release);
-    let _pump = PumpGuard;
-    let result = run_resident_restarts(app);
+    let result = run_resident_managed(None);
     crate::backend::platform::windows::uninitialize_shell_apartment();
     result
+}
+
+/// 启动重试：最多 `attempts` 次、每次失败隔 `interval` 再试；任一成功立即返回，全失败给最后一次错误。
+///
+/// 只用于整组常驻的**启动**（guardian 握手未就绪、附着 Explorer 失败、首帧失败等一次性失败）；
+/// 每次失败已由 `run_resident_once` 的 Drop 链回滚窗口/接管/guardian。显示环境变化的重建仍由
+/// `run_resident_restarts` 自己的计数收敛，两次循环不叠加，不会变成无限重试。
+fn run_with_retries<T>(attempts: u32, interval: Duration, mut run: impl FnMut() -> Result<T>) -> Result<T>
+{
+    let attempts = attempts.max(1);
+    let mut last = None;
+    for attempt in 1..=attempts
+    {
+        match run()
+        {
+            Ok(value) => return Ok(value),
+            Err(error) =>
+            {
+                crate::log_warn!("原生桌面：启动失败，第 {attempt}/{attempts} 次：{error}");
+                last = Some(error);
+            }
+        }
+        if attempt < attempts
+        {
+            thread::sleep(interval);
+        }
+    }
+    Err(last.expect("至少尝试一次"))
+}
+
+/// 外层入口：显示器拓扑/DPI 变化时整组重建（上限 8 次，防止驱动反复抖动时无限重建）。
+///
+/// Shell OLE 公寓由线程入口（[`spawn_native_desktop`] / [`run_resident`]）初始化并配对释放，
+/// 本层及以下只复用同一线程的公寓，避免每次拓扑重建重复 `OleInitialize` 放大引用计数。
+fn run_resident_managed(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
+{
+    PUMP_THREAD.store(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Release);
+    let _pump = PumpGuard;
+    run_resident_restarts(app)
 }
 
 /// 拓扑重建循环：显示器拓扑/DPI 变化时整组重建（上限 8 次，防止驱动反复抖动时无限重建）。
@@ -4038,6 +4273,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 shared.commit_fence_scroll(&fence_id, scroll_top, &monitor_id);
             }
         }
+        // 后台准备完成后的拖放启动要回到本线程：OLE 模态循环只处理拥有输入窗口与捕获的线程的消息。
+        let _ = run_pending_drag_start(&mut shared.drag_pause);
         let delta_ms = now.duration_since(plugin_sample).as_secs_f64() * 1000.;
         plugin_sample = now;
         for screen in &mut screens {
@@ -4252,6 +4489,22 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         shared.system_animated = enabled;
                         for screen in &mut screens { screen.dirty = true; }
                     }
+                    // 系统深浅色切换（WM_SETTINGCHANGE / ImmersiveColorSet）：重读注册表后按本屏记录值比较，
+                    // 避免与浮岛线程抢「是否变化」；只有「跟随系统」需要重建，显式深浅不受影响。
+                    let previous_dark = shared.system_dark;
+                    crate::backend::platform::windows::system_theme::refresh();
+                    shared.system_dark = crate::backend::platform::windows::system_theme::system_dark();
+                    if shared.system_dark != previous_dark && shared.p.desktop_appearance.theme == crate::contracts::settings::ApplicationTheme::System
+                    {
+                        // 主题数据变了：插件舞台重解析，逐块场景缓存整体失效，预览窗同步换色。
+                        shared.plugins = std::cell::RefCell::new(PluginStage::load(&shared.s, &shared.p, None));
+                        if let Some(preview) = &mut shared.preview { preview.set_theme(&shared.p); }
+                        for screen in &mut screens {
+                            screen.scene_cache.clear();
+                            screen.dirty = true;
+                        }
+                        crate::log_info!("原生常驻：桌面按系统深浅色重建，深色={}", shared.system_dark);
+                    }
                 }
                 WM_MOUSELEAVE => {
                     if let Some(content) = &mut shared.content { content.header_commands.pointer(index, None, true, header_now_ms); }
@@ -4298,7 +4551,12 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 WM_MOUSEMOVE =>
                 {
                     let screen = &mut screens[index];
+                    // 悬停预览显示期间，其覆盖区域归预览：只保留预览所属格子的 hover，
+                    // 被盖住的其它格子/桌面项目收不到 hover 与标题拖拽。
+                    let covered = preview_covers(&shared, screen, (x, y));
                     let hit = screen.hits.hit(x, y);
+                    let suppress = covered && !hit.as_ref().is_some_and(|hit| shared.preview.as_ref().is_some_and(|preview| preview.owner() == Some(hit.id.as_str())));
+                    let hit = if suppress { None } else { hit };
                     screen.hover_member = hit.as_ref().and_then(hover_identity);
                     let hovered = hit.map(|hit| hit.id);
                     if let Some(content) = &mut shared.content {
@@ -4322,11 +4580,15 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         shared.refresh_hits(screen);
                         screen.dirty = true;
                     }
-                    // 门户列表悬停：只在行变化时改内容态并重绘。
-                    let next_portal = shared.portal_under(screen, (x, y)).and_then(|(id, _, _, hit)| match hit {
-                        super::portal_tile::PortalHit::Row(index) => Some((id, index)),
-                        _ => None,
-                    });
+                    // 门户列表悬停：只在行变化时改内容态并重绘；预览盖住时不参与。
+                    let next_portal = if suppress {
+                        None
+                    } else {
+                        shared.portal_under(screen, (x, y)).and_then(|(id, _, _, hit)| match hit {
+                            super::portal_tile::PortalHit::Row(index) => Some((id, index)),
+                            _ => None,
+                        })
+                    };
                     if next_portal != screen.portal_hover
                     {
                         if let Some(content) = shared.content.as_mut()
@@ -4343,10 +4605,10 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         screen.portal_hover = next_portal;
                         screen.dirty = true;
                     }
-                    // 收集箱行预览：指针停在同一行满 500ms 后显示，移开收起。
-                    let row = shared.collect_row_under(screen, (x, y));
+                    // 收集箱行预览：指针停在同一行满 500ms 后显示，移开收起；预览盖住时不参与。
+                    let row = if suppress { None } else { shared.collect_row_under(screen, (x, y)) };
                     // 条目强调表面跟随悬停行（旧界面 `li:hover`）：与预览共用同一条命中，变化才重绘。
-                    let hover_row = shared.collect_row_hit(screen, (x, y));
+                    let hover_row = if suppress { None } else { shared.collect_row_hit(screen, (x, y)) };
                     if hover_row != screen.collect_hover
                     {
                         if let (Some((instance, _)), Some(content)) = (screen.collect_hover.as_ref(), shared.content.as_ref())
@@ -4363,9 +4625,9 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     let target = screen.collect_hover.as_ref().filter(|_| wp & 1 == 0 && shared.menu.is_none() && screen.drag.is_none() && screen.tile_drag.is_none()).and_then(|(id, row)| shared.content.as_ref()?.collect_name(*row).map(|name| format!("{id}:{name}")));
                     if shared.hover.observe(target.as_deref(), header_now_ms) == HoverAction::Hide && let Some(preview) = &mut shared.preview { preview.hide(); }
                     preview_anchor = row.map(|row| (index, row, (x,y)));
-                    // 格子拖拽/缩放：升级后按指针实时算预览边界，释放才提交一次。
-                    if let Some((gesture, pressed_at)) = screen.tile_press.clone()
-                        && (screen.tile_drag.is_some() || drag_upgrade_ready(gesture.origin, (x, y), pressed_at.elapsed()))
+                    // 格子拖拽/缩放：越过系统拖动阈值即按当前坐标实时预览，释放才提交一次。
+                    if let Some(gesture) = screen.tile_press.clone()
+                        && (screen.tile_drag.is_some() || pointer_exceeds(gesture.origin, (x, y), system_drag_threshold(screen.dpi)))
                     {
                         if screen.tile_drag.is_none()
                         {
@@ -4428,14 +4690,15 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         screen.dirty = true;
                         continue;
                     }
-                    // 拖动：按住超过 250ms 且移动超过 4 DIP 才升级，拖动中实时更新目标围栏。
+                    // 拖动：越过系统拖动阈值（`SM_CXDRAG`/`SM_CYDRAG`）即升级，拖动中实时更新目标围栏。
                     if let Some(press) = screen.press.as_ref()
                     {
-                        if screen.drag.is_some() || drag_upgrade_ready(press.origin, (x, y), press.since.elapsed())
+                        if screen.drag.is_some() || pointer_exceeds(press.origin, (x, y), system_drag_threshold(screen.dpi))
                         {
                             if screen.drag.is_none()
                             {
                                 let ItemPress { items, positions, grab, .. } = screen.press.take().expect("已检查按下快照");
+                                let owner = screen.hwnd.0 as isize; // 源窗口：启动动作回到泵线程时把鼠标捕获交给它。
                                 screen.marquee = None;
                                 shared.set_cross_preview(None);
                                 let _ = unsafe { ReleaseCapture() };
@@ -4450,7 +4713,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                                         }
                                     }, move |prepared, lifetime| {
                                         let state = app.state::<DesktopItemState>();
-                                        if let Err(error) = crate::backend::commands::desktop_item::start_cancellable_drag(&app, &state, prepared.token, grab, positions, lifetime) {
+                                        // 交接线程只做 prepare；真正的 DoDragDrop 由 `run_pending_drag_start` 回到泵线程执行。
+                                        if let Err(error) = crate::backend::commands::desktop_item::start_cancellable_drag_on_caller(&state, prepared.token, grab, positions, lifetime, Some(owner)) {
                                             crate::log_warn!("系统拖放启动失败：{}", error.message);
                                         }
                                     }) { crate::log_warn!("启动拖放交接线程失败：{error}"); }
@@ -4479,10 +4743,10 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                             screen.dirty = true;
                         }
                     }
-                    // 控件悬停（滚动条、天气翻页）：只改内容态，不动几何。
+                    // 控件悬停（滚动条、天气翻页）：只改内容态，不动几何；预览盖住时不参与。
                     if screen.scroll_drag.is_none()
                     {
-                        let next = shared.control_under(screen, (x, y));
+                        let next = if suppress { None } else { shared.control_under(screen, (x, y)) };
                         if next != screen.hovered_control
                         {
                             if let (Some((instance, _)), Some(content)) = (screen.hovered_control.take(), shared.content.as_ref())
@@ -4513,8 +4777,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                             // 天气小时条是横向滚动：跨出轨道或滑块时夹紧在两端。
                             if let Some((track, thumb)) = content.weather_scrollbar(&instance, area)
                             {
-                                let travel = (track.width - thumb.width).max(1.);
-                                content.set_weather_scroll_fraction(&instance, area, ((x - track.x - grab).clamp(0., travel)) / travel);
+                                content.set_weather_scroll_fraction(&instance, area, weather_bar_fraction(track, thumb, x, grab));
                                 screen.dirty = true;
                             }
                         }
@@ -4546,6 +4809,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     }
                     let screen = &mut screens[index];
                     shared.dismiss_transients();
+                    // 按下即捕获指针：命中图外是穿透洞，指针移出格子后仍要收到移动/松开消息（拖动、框选、滚动）。
+                    let _ = unsafe { SetCapture(screen.hwnd) };
                     // 门户标题右侧折叠按钮：与组件共用同一枚公共按钮，折叠态仍可点开。
                     // 只改格子层级折叠与焦点，不激活 OS 窗口。
                     if let Some(portal_id) = shared.portal_collapse_at(screen, (x, y))
@@ -4629,6 +4894,11 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     let (changed, press) = select_and_press(&screen.hits, &mut screen.selection, hit.as_ref(), (x, y), additive, range);
                     screen.dirty |= changed;
                     screen.press = press;
+                    // 读屏：选择集合变化时播报数量与名称（旧 WebView 由页面文本提供同一信息）。
+                    if changed
+                    {
+                        announce_desktop(screen.hwnd, &selection_summary(screen.selection.ids()));
+                    }
                     // 空白处按下：准备框选；真正生效要等拖动超过阈值。
                     screen.marquee = match hit.as_ref()
                     {
@@ -4675,9 +4945,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                             && let Some(area) = component_content_box(&shared.s, &shared.p, &screen.monitor, screen.desktop, &instance)
                             && let (Some(content), Some((track, thumb))) = (shared.content.as_ref(), shared.content.as_ref().and_then(|content| content.weather_scrollbar(&instance, area)))
                         {
-                            let travel = (track.width - thumb.width).max(1.);
-                            let grab = if thumb.contains(x, y) { x - thumb.x } else { thumb.width / 2. };
-                            content.set_weather_scroll_fraction(&instance, area, ((x - track.x - grab).clamp(0., travel)) / travel);
+                            let grab = weather_bar_grab(track, thumb, (x, y));
+                            content.set_weather_scroll_fraction(&instance, area, weather_bar_fraction(track, thumb, x, grab));
                             screen.scroll_drag = Some((instance.clone(), grab));
                             let _ = unsafe { SetCapture(screen.hwnd) };
                         }
@@ -4693,7 +4962,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     }
                     // 格子手势：控件优先（有按下的控件时不登记）；折叠态整块只有标题带，不缩放。
                     // 八块手柄含向矩形外探出的部分（边外 4 / 角外 5），所以按 z 序逐块试，不要求点在矩形内；
-                    // 标题带按住 250ms + 4 DIP 升级为移动（旧页面同一手势）。
+                    // 标题带按下后指针一移动即跟手移动（旧页面同一手势），按下时就捕获指针保证跨命中洞继续收到移动。
                     screen.tile_press = None;
                     // 锁定只认会话锁屏（旧 `desktop-refresh-policy-changed.locked` 的真正来源）：
                     // `is_paused` 还含 pauseOnFocus 与全屏应用的「暂停不必要刷新」，那不是布局锁。
@@ -4706,10 +4975,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         let start = crate::contracts::WorkspaceRect { left: f64::from(rect.x), top: f64::from(rect.y), width: f64::from(rect.width), height: f64::from(rect.height) };
                         let minimum = gesture_minimum(&shared, &target.id, target.target);
                         // 握持点 = 指针相对左上角；显示器事实按下时取一次，拖动期间不再枚举。
-                        screen.tile_press = Some((
-                            TileGesture { id: target.id, kind: target.kind, start, persist: (target.bounds.width, target.bounds.height), minimum, origin: (x, y), current: start, grab: (x - rect.x, y - rect.y), monitors: crate::backend::platform::windows::enumerate_desktop_monitors().unwrap_or_default(), target_monitor: None },
-                            Instant::now(),
-                        ));
+                        screen.tile_press = Some(TileGesture { id: target.id, kind: target.kind, start, persist: (target.bounds.width, target.bounds.height), minimum, origin: (x, y), current: start, grab: (x - rect.x, y - rect.y), monitors: crate::backend::platform::windows::enumerate_desktop_monitors().unwrap_or_default(), target_monitor: None });
                     }
                 }
                 WM_LBUTTONUP =>
@@ -4861,10 +5127,16 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         continue;
                     }
                     let screen = &mut screens[index];
+                    // 滚轮只作用于最上层命中的组件：被展开格子/门户盖住的组件不再接滚轮。
+                    let top = screen.hits.hit(x, y);
                     if let Some(content) = shared.content.as_ref()
                     {
                         for component in shared.s.components.iter()
                         {
+                            if top.as_ref().is_none_or(|hit| hit.kind != TargetKind::Component || hit.id != component.instance_id)
+                            {
+                                continue;
+                            }
                             let Some(area) = component_content_box(&shared.s, &shared.p, &screen.monitor, screen.desktop, &component.instance_id)
                             else
                             {
@@ -4911,8 +5183,31 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 }
                 WM_CAPTURECHANGED | WM_CANCELMODE =>
                 {
-                    // 鼠标捕获被系统或别的窗口夺走：拖动就地落位、其余按压态清空，
-                    // 否则后续移动会一直走拖动分支，桌面层看似「不响应」。
+                    // 捕获改派不一定是用户取消：左键仍按下且有未结束的手势时保留手势；
+                    // 捕获已不在本窗口才抢回一次，抢不到才按取消收尾。
+                    if msg == WM_CAPTURECHANGED
+                    {
+                        let tracked = screens[index].tile_press.is_some()
+                            || screens[index].tile_drag.is_some()
+                            || screens[index].press.is_some()
+                            || screens[index].drag.is_some()
+                            || screens[index].marquee.is_some()
+                            || screens[index].scroll_drag.is_some();
+                        match capture_change_action(unsafe { GetKeyState(0x01) } < 0, tracked, unsafe { GetCapture() } == screens[index].hwnd)
+                        {
+                            CaptureAction::Keep => continue,
+                            CaptureAction::Recapture =>
+                            {
+                                let _ = unsafe { SetCapture(screens[index].hwnd) };
+                                if unsafe { GetCapture() } == screens[index].hwnd
+                                {
+                                    continue;
+                                }
+                                crate::log_warn!("原生常驻：鼠标捕获被系统改派且抢回失败，按取消收尾（msg={msg:#x}）");
+                            }
+                            CaptureAction::Clean => {}
+                        }
+                    }
                     let screen = &mut screens[index];
                     if let Some((items, pointer, target)) = screen.drag.take()
                     {
@@ -5173,6 +5468,31 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         continue;
                     }
                     let screen = &mut screens[index];
+                    // Delete：把当前选择集合移入回收站（旧 WebView 的 Del 语义）。删除走 Shell
+                    // IFileOperation，放后台线程，桌面消息循环不等文件操作；结果由 Shell 变化协调回传。
+                    if let Some(ids) = delete_request(wp as u16, screen.selection.ids())
+                    {
+                        if let Some(app) = shared.app.clone()
+                        {
+                            screen.selection.clear();
+                            screen.dirty = true;
+                            announce_desktop(screen.hwnd, &selection_summary(&[]));
+                            std::thread::spawn(move || {
+                                use tauri::Manager;
+                                let state = app.state::<crate::backend::platform::shell::DesktopItemState>();
+                                let workspace = app.state::<crate::backend::features::workspace::WorkspaceState>();
+                                match crate::backend::commands::desktop_item::execute_delete_desktop_items(&state, &workspace, ids, false)
+                                {
+                                    Ok(result) => {
+                                        crate::log_info!("原生常驻：已移入回收站，{}", result.message);
+                                        request_repaint();
+                                    }
+                                    Err(error) => crate::log_warn!("原生常驻：删除失败：{}", error.message),
+                                }
+                            });
+                        }
+                        continue;
+                    }
                     // F2：焦点在围栏上时打开重命名编辑窗（旧界面标题 F2 入口）；其它焦点保持原行为。
                     if wp as u16 == 0x71
                         && let Some(id) = screen.focus.focused_id().map(str::to_string)
@@ -5227,6 +5547,9 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         shared.focus_changes += 1;
                         shared.refresh_hits(screen);
                         screen.dirty = true;
+                        // 读屏：键盘焦点移动时报出格子名称（焦点与选择分离，这里只报焦点）。
+                        let text = screen.focus.focused_id().map(|id| format!("焦点：{}", focus_label(&shared.s, id))).unwrap_or_else(|| "焦点：工作区".into());
+                        announce_desktop(screen.hwnd, &text);
                     }
                 }
                 _ => {}
@@ -5539,10 +5862,16 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         }
         if shared.hover.take_due(start.elapsed().as_millis() as u64) && let Some((index, row, pointer)) = preview_anchor {
             let screen = &screens[index];
-            let same = shared.collect_row_hit(screen, pointer).and_then(|(id, current)| shared.content.as_ref()?.collect_name(current).map(|name| (current, format!("{id}:{name}"))));
+            let row_hit = shared.collect_row_hit(screen, pointer);
+            let same = row_hit.as_ref().and_then(|(id, current)| shared.content.as_ref()?.collect_name(*current).map(|name| (*current, format!("{id}:{name}"))));
             if same.as_ref().is_some_and(|(n, key)| *n == row && Some(key.as_str()) == shared.hover.target()) && let Some(card) = shared.content_preview(row) {
+                let owner = row_hit.map(|(id, _)| id);
                 if shared.preview.is_none() { shared.preview = Some(PreviewState::new(&shared.p)); }
-                if let Some(state) = &mut shared.preview && let Err(e) = state.show(&card, screen.work_dip, pointer, screen.dpi, screen.work_offset, &devices, &mut painter) { crate::log_warn!("预览：{e}"); }
+                if let Some(state) = &mut shared.preview {
+                    // 预览覆盖区内只保留它所属格子的 hover；被盖住的其它格子不接输入。
+                    state.set_owner(owner);
+                    if let Err(e) = state.show(&card, screen.work_dip, pointer, screen.dpi, screen.work_offset, &devices, &mut painter) { crate::log_warn!("预览：{e}"); }
+                }
             }
         }
         if let Some(state) = &mut shared.preview { state.finish_decode(&devices,&mut painter); }
@@ -6073,25 +6402,83 @@ mod tests
         assert!(collect_menu_choice("tile-toggle").is_none(), "非收集箱编号不当作命令");
     }
 
-    /// 拖动阈值（旧规范「按住 250ms 且移动超过 4 DIP」）的实际比较关系：时间 ≥250ms、单轴 ≥4 DIP、两者为「与」；
-    /// 点击/长按不动、先动但未满 250ms 都不升级。只验证生产判定函数，不代表端到端拖动延迟。
+    /// 捕获改派策略：拖动中的重复 `WM_CAPTURECHANGED` 不能把手势清掉。
+    /// - 左键按下且手势未结束：保留（捕获仍在本窗口时不重复 `SetCapture`，被抢走才抢回）；
+    /// - 左键松开或没有手势：按取消收尾，避免松手事件丢失后卡在拖动态。
     #[test]
-    fn drag_upgrade_requires_250ms_and_4dip_and_a_click_never_drags()
+    fn capture_change_keeps_active_gestures_and_cleans_otherwise()
     {
-        use std::time::Duration;
+        assert_eq!(capture_change_action(true, true, true), CaptureAction::Keep, "仍由本窗口捕获：保留手势且不重复 SetCapture");
+        assert_eq!(capture_change_action(true, true, false), CaptureAction::Recapture, "捕获被抢走：手势还在时抢回");
+        assert_eq!(capture_change_action(false, true, false), CaptureAction::Clean, "左键已松开：取消收尾");
+        assert_eq!(capture_change_action(true, false, true), CaptureAction::Clean, "没有未结束手势：取消收尾");
+        assert_eq!(capture_change_action(false, false, false), CaptureAction::Clean);
+    }
+
+    /// 手势升级与拖动阈值：
+    /// - 格子移动/缩放与桌面项目拖动共用系统拖动阈值，越过才升级；不再有 250ms 长按门槛，
+    ///   因此拖动一开始就按临时几何实时重排；
+    /// - 阈值按单轴判定，任一轴过线即升级。
+    #[test]
+    fn drag_starts_at_system_threshold_without_hold_time()
+    {
         let start = (100., 100.);
-        // 距离边界：单轴恰好 4 DIP 按现有原生口径算移动（>=4），差一点不算。
-        assert!(drag_upgrade_ready(start, (104., 100.), Duration::from_millis(250)), "恰好 4 DIP 应升级");
-        assert!(!drag_upgrade_ready(start, (103.9, 100.), Duration::from_millis(250)), "不到 4 DIP 不升级");
-        // 时间边界：恰好 250ms 算，差 1ms 不算。
-        assert!(drag_upgrade_ready(start, (100., 105.), Duration::from_millis(250)), "恰好 250ms 应升级");
-        assert!(!drag_upgrade_ready(start, (100., 105.), Duration::from_millis(249)), "差 1ms 不升级");
-        // 两者是「与」：只满足一个都不升级。
-        assert!(!drag_upgrade_ready(start, (140., 100.), Duration::from_millis(100)), "先动但未满 250ms 不升级");
-        assert!(!drag_upgrade_ready(start, (100., 100.), Duration::from_millis(5000)), "按住不动是长按/点击，不升级拖动");
-        // 单轴即可触发、负方向同样按距离算。
-        assert!(drag_upgrade_ready(start, (100., 96.), Duration::from_millis(250)), "负方向 4 DIP 应升级");
-        assert!(drag_upgrade_ready(start, (95.9, 100.9), Duration::from_millis(300)), "一轴过线即可");
+        let threshold = (4., 4.);
+        assert!(!pointer_exceeds(start, (103.9, 103.9), threshold), "未到系统阈值不升级");
+        assert!(pointer_exceeds(start, (104.1, 100.), threshold), "横向过线即升级");
+        assert!(pointer_exceeds(start, (100., 95.9), threshold), "纵向负向过线同样算");
+    }
+
+    /// 围栏标题工具列条带按 `fence_commands_rect` 划出：条带内不登记移动/缩放手势，条带外仍是标题带。
+    #[test]
+    fn fence_command_strip_is_not_a_gesture_zone()
+    {
+        use super::super::draw::Rect;
+        let rect = Rect::new(100., 100., 400., 300.);
+        let commands = super::super::workspace_scene::fence_commands_rect(rect);
+        assert_eq!((commands.x, commands.y, commands.width, commands.height), (418., 104., 76., 24.), "工具列几何");
+        assert!(fence_commands_contain(TargetKind::Fence, rect, (450., 110.)), "按钮条带不触发移动");
+        assert!(!fence_commands_contain(TargetKind::Fence, rect, (300., 110.)), "标题文本区仍是标题带");
+        assert!(!fence_commands_contain(TargetKind::Fence, rect, (450., 140.)), "条带以下仍是内容区");
+        assert!(!fence_commands_contain(TargetKind::Component, rect, (450., 110.)), "组件不走围栏工具列");
+    }
+
+    /// 显示区遮挡：上层展开格子的显示矩形盖住下层标题拖拽带时，下层不能再接手势；
+    /// 没被盖住的点仍归下层，矩形外的手柄带（无条目显示）也不受遮挡规则影响。
+    #[test]
+    fn higher_tile_display_blocks_lower_title_gesture()
+    {
+        use super::super::draw::Rect;
+        use crate::native_ui::render::input::HitEntry;
+        // 绘制顺序低 → 高：下层围栏的标题带（宽标题区）与上层展开格子的显示区重叠。
+        let lower = HitEntry::new("lower", TargetKind::Fence, Rect::new(100., 100., 200., 200.), 28., Vec::new(), 50, 1000, None);
+        let upper = HitEntry::new("upper", TargetKind::Component, Rect::new(120., 120., 200., 200.), 28., Vec::new(), 60, 1001, None);
+        let entries = vec![&lower, &upper];
+        // 指针在上层显示区内、同时落在下层标题带：命中归上层，下层标题拖拽被拦。
+        let covered = (150., 130.);
+        assert_eq!(HitScene::new(vec![lower.clone(), upper.clone()], None).hit(covered.0, covered.1).map(|hit| hit.id), Some("upper".into()), "命中图按绘制顺序取上层");
+        let owner = display_owner(&entries, covered);
+        assert_eq!(owner, Some(1), "显示区所有者是上层条目");
+        assert!(blocked_by_higher_display(owner, 0), "下层围栏被上层显示区盖住");
+        assert!(!blocked_by_higher_display(owner, 1), "上层自己可接手势");
+        // 上层没盖住的点：下层仍能接标题带。
+        let exposed = (110., 110.);
+        let owner = display_owner(&entries, exposed);
+        assert_eq!(owner, Some(0), "露出的区域归下层围栏");
+        assert!(!blocked_by_higher_display(owner, 0), "没被盖住时下层可拖");
+        // 矩形外（手柄带）没有任何显示区：遮挡规则不生效，仍按原手柄判定处理。
+        let band = (95., 110.);
+        let owner = display_owner(&entries, band);
+        assert_eq!(owner, None, "手柄带不在显示矩形内");
+        assert!(!blocked_by_higher_display(owner, 0), "手柄带不受显示区遮挡");
+        // 空白仍归背景（框选/背景菜单照旧）：背景在最低层，不遮挡任何格子。
+        let background = HitEntry::new("workspace-background", TargetKind::Background, Rect::new(0., 0., 800., 600.), 0., Vec::new(), 1, i32::MIN, None);
+        let blank = (600., 500.);
+        let entries = vec![&background, &lower, &upper];
+        assert_eq!(HitScene::new(vec![background.clone(), lower.clone(), upper.clone()], None).hit(blank.0, blank.1).map(|hit| hit.kind), Some(TargetKind::Background), "空白仍命中背景");
+        let owner = display_owner(&entries, blank);
+        assert_eq!(owner, Some(0), "空白显示区归背景");
+        assert!(!blocked_by_higher_display(owner, 1) && !blocked_by_higher_display(owner, 2), "背景不遮挡格子");
     }
 
     /// 围栏右键菜单的级联（生产路径）：计划里的三个选择入口挂成带二级的父项（子项勾选反映当前状态），
@@ -6925,6 +7312,25 @@ mod tile_gesture_tests
         assert_eq!(frozen_bounds(None, None), None, "没有手势也没有落点：不画");
     }
 
+    /// 拖边时源块必须留在绘制列表里（内容按临时边界重排）；只有移动才摘掉交给冻结帧。
+    /// 这条防回归：曾把任意手势的源块都摘掉，缩放过程只剩空框，看不到当前尺寸的布局。
+    #[test]
+    fn resize_keeps_the_source_block_for_live_reflow_and_move_hands_it_to_the_frozen_frame()
+    {
+        use crate::native_ui::render::draw::{Color, DrawCommand, DrawList, Rect};
+        let start = crate::contracts::WorkspaceRect { left: 100.0, top: 100.0, width: 400.0, height: 300.0 };
+        let gesture = |kind| TileGesture { id: "weather".into(), kind, start, persist: (start.width, start.height), minimum: MIN, origin: (0.0, 0.0), current: start, grab: (10.0, 10.0), monitors: Vec::new(), target_monitor: None };
+        let mut list = DrawList::new();
+        list.push(DrawCommand::FillRoundRect { rect: Rect::new(0., 0., 10., 10.), radius: 0., color: Color::TRANSPARENT });
+        list.finish_block("weather");
+        let resize = TileGestureKind::Resize { north: false, east: true, south: false, west: false };
+        assert!(!hide_source_for_frozen(&mut list, Some(&gesture(resize))), "缩放不摘源块");
+        assert!(list.has_block("weather") && list.len() == 1, "缩放保留实时重排的内容");
+        assert!(hide_source_for_frozen(&mut list, Some(&gesture(TileGestureKind::Move))), "移动交给冻结帧");
+        assert!(!list.has_block("weather") && list.is_empty(), "移动时源块摘掉，避免与冻结帧双份");
+        assert!(!hide_source_for_frozen(&mut list, None), "没有手势不动源块");
+    }
+
     /// 指针形状与手势区一一对应：八向按旧页面 CSS 分派，没有手势时回普通箭头（离开/取消自动恢复）。
     #[test]
     fn cursor_follows_the_same_zone_as_the_hit_band()
@@ -7055,9 +7461,11 @@ mod drag_pause_tests
         unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
     }
 
+    /// 回归：准备在交接线程跑（泵仍服务自有窗口消息），启动动作必须回到拥有窗口与捕获的泵线程执行。
     #[test]
-    fn host_pumps_target_before_source_returns()
+    fn prepare_stays_off_pump_and_start_runs_on_the_pump()
     {
+        let _serial = crate::backend::platform::windows::drag_test_lock();
         use crate::backend::platform::windows::drop_target::{create_drop_target, DropPhase};
         use windows::Win32::{System::{Com::IDataObject, Ole::*, SystemServices::MODIFIERKEYS_FLAGS}, UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName}};
         unsafe { OleInitialize(None) }.unwrap();
@@ -7080,26 +7488,52 @@ mod drag_pause_tests
         let item: IShellItem = unsafe { SHCreateItemFromParsingName(&windows::core::HSTRING::from(folder.as_os_str()), None) }.unwrap();
         let data: IDataObject = unsafe { item.BindToHandler(None, &BHID_DataObject) }.unwrap();
         unsafe { target.DragEnter(&data, MODIFIERKEYS_FLAGS(0), Default::default(), &mut DROPEFFECT_COPY.clone()) }.unwrap();
+        // 交接线程准备阶段阻塞并投递一条自有消息，证明泵线程没被准备等待占住。
+        let (prepare_entered, prepare_observed) = std::sync::mpsc::channel();
+        let (release_prepare, release_gate) = std::sync::mpsc::channel::<()>();
         let address = hwnd.0 as usize;
-        let (done, completed) = std::sync::mpsc::channel();
+        let (started, start_result) = std::sync::mpsc::channel();
         let mut slot = None;
-        let barrier = move |phase: &str| {
-            unsafe { PostMessageW(Some(HWND(address as *mut _)), WM_APP + 1, WPARAM(0), LPARAM(0)) }.unwrap();
-            assert_eq!(received.recv_timeout(Duration::from_secs(2)), Ok(owner), "{phase} 阶段宿主未服务目标");
-            println!("{phase} blocked: original HWND serviced IDropTarget::DragOver");
-        };
         assert!(begin_system_drag(&mut slot, vec!["item".into()], move |items| {
-            assert_eq!(items, ["item"]); barrier("prepare"); Some(barrier)
-        }, move |barrier, lifetime| {
-            assert!(lifetime.begin()); barrier("source"); done.send(()).unwrap();
-        }).unwrap());
+            assert_eq!(items, ["item"]);
+            prepare_entered.send(thread::current().id()).unwrap();
+            unsafe { PostMessageW(Some(HWND(address as *mut _)), WM_APP + 1, WPARAM(0), LPARAM(0)) }.unwrap();
+            release_gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            Some("prepared")
+        }, move |prepared, lifetime| { started.send((thread::current().id(), lifetime.begin(), prepared)).unwrap(); }).unwrap());
         assert!(!begin_system_drag(&mut slot, vec!["other".into()], |_| panic!("不应二次准备"), |_: (), _| unreachable!()).unwrap());
+        let prepare_thread = prepare_observed.recv_timeout(Duration::from_secs(2)).unwrap();
         let until = Instant::now() + Duration::from_secs(5);
-        while completed.try_recv().is_err() {
-            assert!(Instant::now() < until, "源返回前原 HWND 未服务目标回调");
+        let mut served = None;
+        while served.is_none()
+        {
+            assert!(Instant::now() < until, "准备等待期间泵线程未服务自有窗口消息");
+            assert!(!pump_resident_messages());
+            served = received.recv_timeout(Duration::from_millis(5)).ok();
+        }
+        assert_ne!(prepare_thread, owner, "准备必须留在交接线程，不能占用泵线程");
+        assert_eq!(served, Some(owner), "准备等待期间泵线程仍能服务目标回调");
+        release_prepare.send(()).unwrap();
+        // 启动动作只能在泵线程（本线程）取走执行；交接线程等它结束后才收尾。
+        let until = Instant::now() + Duration::from_secs(5);
+        while !run_pending_drag_start(&mut slot)
+        {
+            assert!(Instant::now() < until, "准备完成后启动动作未交回泵线程");
             assert!(!pump_resident_messages());
             unsafe { MsgWaitForMultipleObjectsEx(None, 10, QS_ALLINPUT, MWMO_INPUTAVAILABLE); }
         }
+        let (start_thread, began, prepared) = start_result.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(start_thread, owner, "DoDragDrop 必须回到拥有窗口与捕获的泵线程");
+        assert!(began, "未取消的启动应能占用拖放闸门");
+        assert_eq!(prepared, "prepared");
+        let until = Instant::now() + Duration::from_secs(2);
+        while slot.as_ref().is_some_and(|drag| matches!(drag.finished.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)))
+        {
+            assert!(Instant::now() < until, "交接线程未在启动动作结束后收尾");
+            thread::sleep(Duration::from_millis(5));
+        }
+        reap_drag(&mut slot);
+        assert!(slot.is_none(), "完成的一笔必须回收，不能占住下一次拖放");
         unsafe {
             target.DragLeave().unwrap(); RevokeDragDrop(hwnd).unwrap(); DestroyWindow(hwnd).unwrap(); UnregisterClassW(name, Some(instance)).unwrap();
         }
@@ -7110,6 +7544,7 @@ mod drag_pause_tests
     /// 原宿主销毁后，迟到准备结果仍要回收；不能派发旧源，也不能占用新宿主的守卫。
     #[test]
     fn closed_host_cannot_start_late_preparation() {
+        let _serial = crate::backend::platform::windows::drag_test_lock();
         let (release, held) = std::sync::mpsc::channel();
         let (entered, ready) = std::sync::mpsc::channel();
         let (result, done) = std::sync::mpsc::channel();
@@ -7152,6 +7587,112 @@ mod debug_release_tests
         // 非调试控件不进入这条判定（照旧走 control_release）。
         let other = ("fence".to_string(), "collect-collapse".to_string());
         assert_eq!(debug_release_control(Some(&other), Some(&other)), None);
+    }
+
+    /// 回归：真实命中图上围栏与门户的标题带、四边、两角都必须取得到手势。
+    /// 遮挡判定只能用「上层的显示矩形」，不能让背景或格子自己把标题/手柄判成被盖住。
+    #[test]
+    fn fence_and_portal_titles_and_handles_are_grabbable()
+    {
+        use crate::native_ui::render::input::HitEntry;
+        use crate::native_ui::render::workspace_scene::scene_hits;
+        let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "revision": 1, "unclassifiedItems": [], "components": [],
+            "fences": [{ "id": "f", "title": "资料", "monitorId": "A", "bounds": { "left": 40, "top": 40, "width": 320, "height": 240 }, "members": [], "layoutMode": "tile", "scrollTop": 0, "collapsed": false, "lastExpandedHeight": 240, "zIndex": 1 }],
+            "folderPortals": [{ "id": "p", "rootPath": "C:\\资料", "monitorId": "A", "bounds": { "left": 500, "top": 40, "width": 300, "height": 280 }, "zIndex": 0, "appearance": { "title": null, "titleMode": "fixed", "buttonMode": "hover", "collapsed": false, "autoExpand": true } }]
+        }))
+        .expect("围栏与门户场景");
+        let p = ApplicationPreferences::default();
+        let g = HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, 1920, 1080), DpiScale::new(96));
+        let hits = scene_hits(&scene, &p, "A", g, None, None);
+        let entries: Vec<&HitEntry> = hits.iter().collect();
+        let gesture = |point: (f32, f32)| gesture_at(&entries, point, |_| Some(false)).map(|(_, kind)| kind);
+        for id in ["f", "p"]
+        {
+            let rect = hits.iter().find(|entry| entry.id == id).map(|entry| entry.rect).expect("格子应有命中条目");
+            // 标题带中段（避开右侧 76 DIP 工具列）：按下即移动。
+            assert_eq!(gesture((rect.x + 40., rect.y + 14.)), Some(TileGestureKind::Move), "{id} 标题带可拖动");
+            let mid_y = rect.y + rect.height / 2.;
+            let mid_x = rect.x + rect.width / 2.;
+            // 四边：手柄带在矩形内外各半，抓边即单向缩放。
+            assert_eq!(gesture((rect.x + 2., mid_y)), Some(TileGestureKind::Resize { north: false, east: false, south: false, west: true }), "{id} 左边");
+            assert_eq!(gesture((rect.right() - 2., mid_y)), Some(TileGestureKind::Resize { north: false, east: true, south: false, west: false }), "{id} 右边");
+            assert_eq!(gesture((mid_x, rect.y + 2.)), Some(TileGestureKind::Resize { north: true, east: false, south: false, west: false }), "{id} 上边");
+            assert_eq!(gesture((mid_x, rect.bottom() - 2.)), Some(TileGestureKind::Resize { north: false, east: false, south: true, west: false }), "{id} 下边");
+            // 两角双向缩放。
+            assert_eq!(gesture((rect.x + 2., rect.y + 2.)), Some(TileGestureKind::Resize { north: true, east: false, south: false, west: true }), "{id} 左上角");
+            assert_eq!(gesture((rect.right() - 2., rect.bottom() - 2.)), Some(TileGestureKind::Resize { north: false, east: true, south: true, west: false }), "{id} 右下角");
+            // 内容区不进入手势（成员拖动/选择归桌面项目链路）。
+            assert_eq!(gesture((mid_x, mid_y + 40.)), None, "{id} 内容区不登记格子手势");
+        }
+    }
+
+    /// 回归：上层显示区仍然拦下层标题拖拽，但下层手柄带不因被盖住而失效
+    /// （手柄是矩形外的交互冗余，旧页面的八向手柄同样可越过边框抓取）。
+    #[test]
+    fn higher_display_blocks_title_but_not_resize_handles()
+    {
+        use crate::native_ui::render::input::HitEntry;
+        let lower = HitEntry::new("lower", TargetKind::Fence, super::super::draw::Rect::new(100., 100., 200., 200.), 28., Vec::new(), 50, 1000, None);
+        // 上层显示区从标题上方开始，压住下层标题带；它自己的标题带在上半部分，不在被压的点上。
+        let upper = HitEntry::new("upper", TargetKind::Component, super::super::draw::Rect::new(120., 60., 200., 200.), 28., Vec::new(), 60, 1001, None);
+        let entries = vec![&lower, &upper];
+        // 下层标题带同时落在上层显示区内：标题拖拽让位（上一轮的遮挡规则保持）。
+        assert_eq!(gesture_at(&entries, (200., 110.), |_| Some(false)), None, "被盖住的下层标题不能拖");
+        // 下层右边手柄（矩形内 2 DIP）虽在上层显示区内，仍可抓边缩放。
+        assert_eq!(gesture_at(&entries, (298., 200.), |_| Some(false)), Some((0, TileGestureKind::Resize { north: false, east: true, south: false, west: false })), "手柄带不被遮挡规则拦掉");
+        // 没被盖住的标题依然可拖。
+        assert_eq!(gesture_at(&entries, (110., 110.), |_| Some(false)), Some((0, TileGestureKind::Move)), "露出的标题仍可移动");
+    }
+
+    /// 启动失败重试：第 2 次成功只调用 2 次；全失败调用次数等于上限，不多试。
+    #[test]
+    fn startup_retries_stop_at_first_success_and_are_bounded()
+    {
+        let mut calls = 0;
+        let ok = run_with_retries(3, Duration::ZERO, || {
+            calls += 1;
+            if calls == 2 { Ok(calls) } else { Err(Error::new(E_FAIL, "接管未就绪")) }
+        });
+        assert_eq!((ok.expect("第二次应成功"), calls), (2, 2), "第 2 次成功即停止重试");
+        let mut calls = 0;
+        let failed = run_with_retries(3, Duration::ZERO, || {
+            calls += 1;
+            Err::<u32, _>(Error::new(E_FAIL, "接管未就绪"))
+        });
+        assert!(failed.is_err() && calls == 3, "全部失败只试到上限");
+        let mut calls = 0;
+        assert_eq!(run_with_retries(0, Duration::ZERO, || { calls += 1; Ok::<u32, Error>(7) }).expect("至少尝试一次"), 7);
+        assert_eq!(calls, 1, "上限 0 也至少试一次");
+    }
+
+    /// Delete 只删选择集合；没有选择时不猜焦点格子，其它键不删除。
+    #[test]
+    fn delete_key_deletes_only_the_selection()
+    {
+        let selection = vec!["C:\\Users\\TIAmo\\Desktop\\a.png".to_string()];
+        assert_eq!(delete_request(0x2E, &selection), Some(selection.clone()), "Del 删除选择集合");
+        assert_eq!(delete_request(0x2E, &[]), None, "没有选择不删");
+        assert_eq!(delete_request(0x2D, &selection), None, "其它键不删除");
+    }
+
+    /// 读屏摘要：数量与前 5 个文件名；空选择报工作区。
+    #[test]
+    fn accessibility_summary_reports_selection_and_focus_names()
+    {
+        assert_eq!(selection_summary(&[]), "桌面工作区，未选择");
+        let selection: Vec<String> = (0..7).map(|index| format!("C:\\Desktop\\项目{index}.lnk")).collect();
+        let summary = selection_summary(&selection);
+        assert!(summary.starts_with("已选中 7 项：") && summary.contains("项目0.lnk") && summary.ends_with(" 等 7 项"), "摘要={summary}");
+        let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "revision": 1, "unclassifiedItems": [],
+            "fences": [{ "id": "f", "title": "资料", "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 200, "height": 120 }, "members": [], "layoutMode": "tile", "scrollTop": 0, "collapsed": false, "lastExpandedHeight": 120, "zIndex": 1 }],
+            "folderPortals": [{ "id": "p", "rootPath": "C:\\资料\\文档", "monitorId": "A", "bounds": { "left": 300, "top": 0, "width": 200, "height": 120 }, "zIndex": 1, "appearance": { "title": null, "titleMode": "fixed", "buttonMode": "hover", "collapsed": false, "autoExpand": true } }]
+        }))
+        .expect("场景");
+        assert_eq!(focus_label(&scene, "f"), "资料", "围栏报标题");
+        assert_eq!(focus_label(&scene, "p"), "文档", "门户报根目录名");
+        assert_eq!(focus_label(&scene, "C:\\Desktop\\a.png"), "a.png", "桌面项目报文件名");
     }
 }
 

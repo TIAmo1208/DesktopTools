@@ -9,7 +9,7 @@ pub(super) struct Layout {
     pub(super) hourly: Option<Rect>,
     pub(super) daily: Option<Rect>,
     footer: Rect,
-    font: f32,
+    pub(super) font: f32,
     /// 摘要档的紧凑模块：没有标题与翻页按钮，命中也不提供小时翻页。
     pub(super) compact: bool,
 }
@@ -24,13 +24,14 @@ impl Layout {
         let temp=font*if mode==WeatherMode::Summary {2.}else{2.46};
         let main=temp.max(28.);
         let current_h=main+8.+line(font-1.,true);
-        let hour_h=if w.hours.is_empty(){47.+line(font-1.,true)}else{39.+line((font-2.).max(11.),false)+28.+line(font,false)+if w.hourly_error.is_some(){8.+line(font-1.,true)}else{0.}};
-        let bar_h=|width:f32| if hour_limit(width,w.hours.len())>0.01 {10.} else {0.};
+        let hour_h=if w.hours.is_empty(){47.+line(font-1.,true)}else{39.+line((font-2.).max(11.),false)+2.*HOUR_ROW_GAP+HOUR_GLYPH+line(font,false)+if w.hourly_error.is_some(){8.+line(font-1.,true)}else{0.}};
+        let bar_h=|width:f32| -> f32 { if hour_limit(width,w.hours.len(),w.font)>0.01 {10.} else {0.} };
         let natural_width=(44.+width(&w.temperature,temp)+width(&w.condition,font)).max(w.today_range.as_deref().map_or(0.,|s|width(s,font-1.)));
         let side=mode==WeatherMode::Hourly;
-        let current=Rect::new(r.x,r.y,if side {natural_width.min((r.width-8.-56.).max(0.))} else {r.width},if side {current_h.max(hour_h)} else {current_h});
+        let current=Rect::new(r.x,r.y,if side {natural_width.min((r.width-8.-hour_cell(font)).max(0.))} else {r.width},if side {current_h.max(hour_h)} else {current_h});
         let mut hourly=match mode {WeatherMode::Hourly=>Some(Rect::new(current.right()+8.,r.y,(r.right()-current.right()-8.).max(0.),hour_h)),WeatherMode::Full=>Some(Rect::new(r.x,current.bottom()+8.,r.width,hour_h)),_=>None};
-        if let Some(r)=hourly.as_mut(){r.height+=bar_h(r.width);}
+        // 滚动条细线画在行底：预留 10 DIP 让线不压温度；可用高度不够时只补到内容盒底部，行高不越界。
+        if let Some(h)=hourly.as_mut(){let add:f32=bar_h(h.width).min((r.bottom()-h.bottom()).max(0.));h.height+=add;}
         let count=w.days.len().min(7);
         let day_h=if count==0{8.+line(font-1.,true)}else if mode==WeatherMode::Full {let col=((r.width-48.)/7.).max(1.); line(font,true)+34.+w.days.iter().take(7).map(|d|wrapped_height(&d.description,font*0.8333,400,col).ceil().max(16.)).fold(0.,f32::max)+line((font-2.).max(11.),false)}else{22.*count as f32+5.*count.saturating_sub(1) as f32};
         let mut daily=matches!(mode,WeatherMode::Full|WeatherMode::Daily).then(||Rect::new(r.x,hourly.unwrap_or(current).bottom()+8.,r.width,7.+line(font,true)+8.+day_h+if count>0 && w.daily_error.is_some(){8.+line(font-1.,true)}else{0.}));
@@ -41,14 +42,15 @@ impl Layout {
         let mut compact=false;
         if mode==WeatherMode::Summary && w.fixed.is_none() {
             let bottom=r.bottom()-18.;
-            let mut y=current.bottom()+6.;
-            let hour_block=bar_h(r.width)+line((font-2.).max(11.),false)+4.+16.+4.+line(font,false);
+            let mut y=current.bottom()+3.;
+            let hour_block=if bar_h(r.width)>0.01 {COMPACT_BAR_RESERVE} else {0.}+line((font-2.).max(11.),false)+HOUR_ROW_GAP_COMPACT+HOUR_GLYPH+HOUR_ROW_GAP_COMPACT+line(font,false);
             if !w.hours.is_empty() && y+hour_block<=bottom {
                 hourly=Some(Rect::new(r.x,y,r.width,hour_block));
                 y+=hour_block+2.; // 紧凑档留出细线后仍容纳下方完整七天。
                 compact=true;
             }
-            let day_block=line(font,true)+6.+16.+6.+16.+4.+line((font-2.).max(11.),false);
+            // 紧凑 7 天：标题 19 + 4 + 图标 16 + 4 + 描述 16 + 2 + 范围 15；与 `paint_days_compact` 同一节奏。
+            let day_block=line(font,true)+4.+16.+4.+16.+2.+line((font-2.).max(11.),false);
             if !w.days.is_empty() && y+day_block<=bottom {
                 daily=Some(Rect::new(r.x,y,r.width,day_block));
                 compact=true;
@@ -85,9 +87,9 @@ impl Layout {
             let x=r.x+i as f32*(cw+8.);
             list.note_box(keys::WEATHER_DAY,Rect::new(x,r.y,cw,r.height));
             list.push(caption(Rect::new(x,r.y,cw,hh),label,font,color,TextAlign::Center));
-            weather_glyph(list,Rect::new(x+(cw-16.)/2.,r.y+hh+6.,16.,16.),w.source,day.code.as_deref(),color);
-            list.push(DrawCommand::Text{rect:Rect::new(x,r.y+hh+6.+16.+6.,cw,16.),text:day.description.clone(),size:small,weight:400,color,align:TextAlign::Center,max_lines:1});
-            list.push(caption(Rect::new(x,r.y+hh+6.+16.+6.+16.+4.,cw,line(size,false)),&day.range,size,color,TextAlign::Center));
+            weather_glyph(list,Rect::new(x+(cw-16.)/2.,r.y+hh+4.,16.,16.),w.source,day.code.as_deref(),color);
+            list.push(DrawCommand::Text{rect:Rect::new(x,r.y+hh+4.+16.+4.,cw,16.),text:day.description.clone(),size:small,weight:400,color,align:TextAlign::Center,max_lines:1});
+            list.push(caption(Rect::new(x,r.y+hh+4.+16.+4.+16.+2.,cw,line(size,false)),&day.range,size,color,TextAlign::Center));
         }
     }
 
@@ -95,13 +97,13 @@ impl Layout {
         let font=self.font; let size=(font-2.).max(11.); let time_h=line(size,false);
         list.note_box(keys::WEATHER_HOURLY,r);
         if !self.compact {rule(list,r,color); let h=line(font,true);list.push_tagged(keys::WEATHER_HOURLY_TITLE,caption(Rect::new(r.x,r.y+7.+(24.-h)/2.,r.width,h),"小时预报",font,color,TextAlign::Start));}
-        let stride=hour_stride(r.width,w.hours.len()); let cw=(stride-8.).max(0.);
-        let offset=offset.clamp(0.,hour_limit(r.width,w.hours.len()));
-        let (y,gap)=if self.compact {(r.y,4.)}else{(r.y+39.,6.)};
+        let stride=hour_stride(r.width,w.hours.len(),w.font); let cw=(stride-HOUR_CELL_GAP).max(0.);
+        let offset=offset.clamp(0.,hour_limit(r.width,w.hours.len(),w.font));
+        let (y,gap)=if self.compact {(r.y,HOUR_ROW_GAP_COMPACT)}else{(r.y+39.,HOUR_ROW_GAP)};
         list.push(DrawCommand::PushClip{rect:r});
         for (i,hour) in w.hours.iter().enumerate(){let x=r.x+i as f32*stride-offset;
             if x+cw<=r.x || x>=r.right(){continue;}
-            list.begin_group(keys::WEATHER_HOUR);list.push(caption(Rect::new(x,y,cw,time_h),&hour.time,size,color,TextAlign::Center));weather_glyph(list,Rect::new(x+(cw-16.)/2.,y+time_h+gap,16.,16.),w.source,hour.code.as_deref(),color);list.push(caption(Rect::new(x,y+time_h+16.+2.*gap,cw,line(font,false)),&hour.temperature,font,color,TextAlign::Center));list.end_group();}
+            list.begin_group(keys::WEATHER_HOUR);list.push(caption(Rect::new(x,y,cw,time_h),&hour.time,size,color,TextAlign::Center));weather_glyph(list,Rect::new(x+(cw-HOUR_GLYPH)/2.,y+time_h+gap,HOUR_GLYPH,HOUR_GLYPH),w.source,hour.code.as_deref(),color);list.push(caption(Rect::new(x,y+time_h+HOUR_GLYPH+2.*gap,cw,line(font,false)),&hour.temperature,font,color,TextAlign::Center));list.end_group();}
         list.push(DrawCommand::PopClip);
         let bar=self.bar(w.hours.len(),offset);
         if w.hours.is_empty()||w.hourly_error.is_some(){let h=line(font-1.,true);list.push(caption(Rect::new(r.x,r.bottom()-h-if bar.is_some(){10.}else{0.},r.width,h),w.hourly_error.as_deref().unwrap_or(if w.failure.is_some(){"暂不可用"}else if w.condition=="正在获取天气"{"正在获取"}else{"小时预报暂不可用"}),font-1.,color,TextAlign::Start));}

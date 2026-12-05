@@ -30,7 +30,7 @@ pub(super) fn probe(window: &IslandWindow, dpi: DpiScale, events: &mut Vec<Strin
     check(!unsafe { (*window.runtime).config.hover_content.input.music.playing }, "展开播放按钮没有更新同一份诊断快照")?;
     click(button)?;
     let (i, r) = scroll_to("official.island-messages")?;
-    let fold = Rect::new(r.right() - 44., r.y + 16., 28., 28.);
+    let fold = IslandCard::fold_box(r);
     click(fold)?;
     let grown = window.geometry().cards[i];
     check(grown.height > r.height, "消息卡没有从一条展开至五条")?;

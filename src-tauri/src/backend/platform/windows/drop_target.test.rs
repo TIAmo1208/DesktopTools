@@ -59,6 +59,7 @@ fn inactive_target_rejects_drop_and_ignores_leave()
 #[test]
 fn failed_drop_cleans_active_session_once()
 {
+    let _serial = crate::backend::platform::windows::drag_test_lock(); // 真实 OLE 拖放源会话用例串行。
     use windows::Win32::Foundation::E_FAIL;
     use windows::Win32::System::Ole::{DROPEFFECT_MOVE, OleInitialize, OleUninitialize};
     use windows::Win32::UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName};

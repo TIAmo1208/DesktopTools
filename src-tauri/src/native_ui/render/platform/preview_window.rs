@@ -259,12 +259,21 @@ unsafe extern "system" fn proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
+/// 物理像素矩形是否包含点（左闭右开，与 Win32 命中一致；虚拟桌面坐标可为负）。
+pub(super) fn physical_rect_contains(rect: (i32, i32, i32, i32), x: i32, y: i32) -> bool
+{
+    let (left, top, width, height) = rect;
+    x >= left && x < left.saturating_add(width) && y >= top && y < top.saturating_add(height)
+}
+
 /// 一张已显示的预览浮层。
 pub(super) struct PreviewWindow
 {
     hwnd: HWND,
     host: SurfaceHost,
     geometry: HostGeometry,
+    /// 窗口物理像素矩形（虚拟桌面坐标）：输入穿透窗的覆盖区由宿主按这块矩形接管。
+    physical: (i32, i32, i32, i32),
 }
 
 impl PreviewWindow
@@ -292,8 +301,11 @@ impl PreviewWindow
         let list = draw_card(card, palette);
         host.submit(geometry, painter, devices, &list, None)?;
         let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
-        Ok(Self { hwnd, host, geometry })
+        Ok(Self { hwnd, host, geometry, physical: (x_px, y_px, width_px, height_px) })
     }
+
+    /// 指针（虚拟桌面物理像素）是否落在预览的显示区域内。
+    pub(super) fn contains_physical(&self, x: i32, y: i32) -> bool { physical_rect_contains(self.physical, x, y) }
 
     /// 指针是否落在这张预览窗上（透明窗不参与命中测试，按屏幕矩形判断）。
     pub(super) fn is_over_cursor(&self) -> bool
@@ -426,12 +438,14 @@ pub(super) struct PreviewState
     next_image: Option<std::path::PathBuf>,
     anchor: Option<(Rect,(f32,f32),DpiScale,(i32,i32))>,
     shown_at: Instant, // 最近一次显示时刻，用于空闲销毁。
+    /// 预览所属的格子实例：覆盖区内只保留它的 hover，被它盖住的其它格子不接输入。
+    owner: Option<String>,
 }
 impl PreviewState
 {
     pub(super) fn new(preferences: &ApplicationPreferences) -> Self
     {
-        Self { palette: super::theme::resolve(preferences).palette, window: None, generation: 0, decoding: None, next_image: None, anchor: None, shown_at: Instant::now() }
+        Self { palette: super::theme::resolve(preferences).palette, window: None, generation: 0, decoding: None, next_image: None, anchor: None, shown_at: Instant::now(), owner: None }
     }
 
     pub(super) fn set_theme(&mut self, preferences: &ApplicationPreferences) { self.palette = super::theme::resolve(preferences).palette; }
@@ -481,13 +495,18 @@ impl PreviewState
     }
     /// 指针是否落在预览窗上（透明窗按屏幕矩形判断）。
     pub(super) fn is_over_cursor(&self) -> bool { self.window.as_ref().map(|window| window.is_over_cursor()).unwrap_or(false) }
+    /// 指针（虚拟桌面物理像素）是否落在预览的显示区域内：宿主据此把这块输入交给预览。
+    pub(super) fn contains_physical(&self, x: i32, y: i32) -> bool { self.window.as_ref().is_some_and(|window| window.contains_physical(x, y)) }
+    /// 预览所属的格子实例（覆盖区内只保留它的 hover）。
+    pub(super) fn set_owner(&mut self, owner: Option<String>) { self.owner = owner; }
+    pub(super) fn owner(&self) -> Option<&str> { self.owner.as_deref() }
 
     /// 空闲是否超过预览窗存活上限。
     pub(super) fn idle_expired(&self) -> bool { self.window.is_some() && preview_idle_expired(self.shown_at, Instant::now()) }
     /// 关闭并销毁预览窗。
     pub(super) fn hide(&mut self)
     {
-        self.generation = self.generation.wrapping_add(1); self.next_image = None; self.anchor = None;
+        self.generation = self.generation.wrapping_add(1); self.next_image = None; self.anchor = None; self.owner = None;
         if let Some(window) = self.window.take()
         {
             window.close();
@@ -556,6 +575,18 @@ mod tests
         let shown = Instant::now();
         assert!(!preview_idle_expired(shown, shown + std::time::Duration::from_secs(59)));
         assert!(preview_idle_expired(shown, shown + std::time::Duration::from_secs(60)));
+    }
+
+    /// 预览覆盖区按窗口物理矩形判定：左闭右开，兼容主屏左侧的负坐标显示器。
+    #[test]
+    fn preview_physical_rect_contains_handles_boundaries_and_negative_origin()
+    {
+        let rect = (-1920, 100, 520, 420);
+        assert!(physical_rect_contains(rect, -1920, 100), "左上闭区间");
+        assert!(physical_rect_contains(rect, -1401, 519), "右下前一像素");
+        assert!(!physical_rect_contains(rect, -1400, 200), "右边界开区间");
+        assert!(!physical_rect_contains(rect, -1800, 520), "下边界开区间");
+        assert!(!physical_rect_contains(rect, -1921, 100), "左边界外");
     }
 
     /// 浮层默认贴指针右下；右侧/下方越界翻到另一侧，再钳回工作区。

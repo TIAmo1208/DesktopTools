@@ -107,6 +107,10 @@ export const ISLAND_PLUGIN_ANCHOR_LIMIT = 64;
 /** 插件组件标识：`plugin.` 前缀 + 小写字母、数字、点与连字符，总长不超过 128。 */
 export const isPluginComponentId = (value: string): boolean => /^plugin\.[a-z0-9.-]+$/.test(value) && value.length <= 128;
 
+/** 插件是否被宿主停用；忽略大小写，与后端可见实例与能力过滤同一口径。 */
+export const pluginDisabledByHost = (pluginId: string, disabledPlugins: readonly string[] = []): boolean =>
+    disabledPlugins.some((disabled) => disabled.toLowerCase() === pluginId.toLowerCase());
+
 /** 单张插件卡的锚点是否显示：逐卡映射缺项按显示；旧全局 `plugin` 键不再参与判定。 */
 export const islandPluginAnchorVisible = (
     preferences: { islandPluginAnchorVisible?: Record<string, boolean> } | undefined,

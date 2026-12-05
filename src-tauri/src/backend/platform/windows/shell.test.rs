@@ -3,6 +3,7 @@
 fn collect_drag_exposes_files_and_full_text()
 {
     use super::*;
+    let _serial = crate::backend::platform::windows::drag_test_lock(); // 真实 OLE 拖放用例串行。
     initialize_shell_apartment().unwrap();
     let root = std::env::temp_dir().join(format!("collect-ole-{}", crate::backend::infrastructure::tools::time::next_timeline_timestamp())); // 独立测试目录。
     std::fs::create_dir_all(root.join("assets")).unwrap();
@@ -37,6 +38,7 @@ fn collect_drag_exposes_files_and_full_text()
 fn lost_source_release_exits_ole_without_cancelling_started_drop()
 {
     use super::*;
+    let _serial = crate::backend::platform::windows::drag_test_lock(); // 真实 OLE 拖放用例串行。
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
     /// 模拟始终丢失松键的源，绝不返回 Drop。
     #[implement(IDropSource)]
@@ -108,6 +110,7 @@ fn desktop_transfer_rejects_unsupported_effects()
 #[test]
 fn portal_drag_uses_filesystem_items_without_cross_apartment_data_object()
 {
+    let _serial = crate::backend::platform::windows::drag_test_lock(); // 真实 OLE 拖放用例串行。
     super::initialize_shell_apartment().unwrap();
     let root = std::env::temp_dir().join(format!("desktop-tools-portal-drag-{}", std::process::id()));
     let source = root.join("source");
@@ -621,6 +624,7 @@ fn generic_system_icons_exist_for_files_and_folders()
 fn drag_image_helper_accepts_temp_bitmap_for_collect_object()
 {
     use super::*;
+    let _serial = crate::backend::platform::windows::drag_test_lock(); // 真实 OLE 拖放用例串行。
     use windows::Win32::{
         Foundation::{SIZE, POINT},
         Graphics::Gdi::{BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CreateDIBSection, DIB_RGB_COLORS, DeleteObject},
@@ -680,6 +684,7 @@ fn drag_image_helper_accepts_temp_bitmap_for_collect_object()
 fn collect_data_object_image_uses_row_size_and_real_grab_point()
 {
     use super::*;
+    let _serial = crate::backend::platform::windows::drag_test_lock(); // 真实 OLE 拖放用例串行。
     use windows::Win32::Graphics::Gdi::GetObjectW;
     initialize_shell_apartment().unwrap();
     let root = std::env::temp_dir().join(format!("collect-image-{}", crate::backend::infrastructure::tools::time::next_timeline_timestamp()));
@@ -705,4 +710,61 @@ fn collect_data_object_image_uses_row_size_and_real_grab_point()
     std::fs::remove_file(&note).unwrap();
     std::fs::remove_dir_all(&root).unwrap();
     uninitialize_shell_apartment();
+}
+
+/// 拖放源线程的 OLE 公寓守卫：进入后本线程真的具备公寓；嵌套进入/离开不破坏外层；
+/// 守卫释放后回到进入前的线程状态（与 `OleInitialize` 引用计数配对）。
+#[test]
+fn drag_ole_apartment_initializes_and_pairs_on_the_posting_thread()
+{
+    use super::OleApartment;
+    let _serial = crate::backend::platform::windows::drag_test_lock(); // 真实 OLE 拖放用例串行。
+    use windows::Win32::System::Com::{APTTYPE, APTTYPEQUALIFIER, CoGetApartmentType};
+    // 本线程当前是否已有 COM 公寓：初始化成功的返回值为 S_OK/S_FALSE 都算有。
+    let present = || unsafe { CoGetApartmentType(&mut APTTYPE::default(), &mut APTTYPEQUALIFIER::default()) }.is_ok();
+    let before = present();
+    {
+        let apartment = OleApartment::enter();
+        assert!(apartment.active(), "进入守卫后应报告 OLE 公寓已可用");
+        assert!(present(), "DoDragDrop 所在线程必须真的初始化了 OLE 公寓");
+        let nested = OleApartment::enter();
+        assert!(nested.active(), "嵌套进入在已有公寓时也应报告可用");
+        drop(nested);
+        assert!(present(), "嵌套守卫离开不能把外层公寓清掉");
+    }
+    assert_eq!(present(), before, "守卫释放后应回到进入前的线程公寓状态");
+}
+
+/// 回归：拖放数据对象必须在调用 `DoDragDrop` 的线程创建并登记源会话。
+///
+/// 旧路径把 Shell STA 创建的数据对象经 `AgileReference` 解析后在 Tauri 主线程登记，
+/// 真机报 RPC_E_WRONG_THREAD (0x8001010E)。这里在测试线程直接走产品入口，
+/// 用已取消的 `DragLifetime` 保证不进真实 `DoDragDrop`，只验证准备/登记/收尾都在本线程完成。
+#[test]
+fn drag_session_creates_and_registers_its_data_object_on_the_dragging_thread()
+{
+    use super::*;
+    let _serial = crate::backend::platform::windows::drag_test_lock(); // 真实 OLE 拖放用例串行。
+    use crate::backend::platform::shell::{DragLifetime, PreparedShellDrag};
+    let root = std::env::temp_dir().join(format!("desktop-tools-drag-thread-{}", crate::backend::infrastructure::tools::time::next_timeline_timestamp()));
+    std::fs::create_dir_all(&root).unwrap();
+    let note = root.join("drag.txt");
+    std::fs::write(&note, "drag").unwrap();
+    let prepared = PreparedShellDrag { references: vec![note.to_string_lossy().into_owned()], portal_source: true, collect: None, image: None, grab: None }; // 门户来源走同一条数据对象与登记路径。
+    let lifetime = Arc::new(DragLifetime::default());
+    lifetime.release_before_start(); // 指针已松开：闸门拒绝启动，测试不会进入系统拖放。
+    let result = start_desktop_item_drag(prepared, crate::contracts::WorkspacePoint { left: 0., top: 0. }, None, lifetime, None).expect("数据对象创建与源会话登记必须在本线程成功");
+    assert_eq!(result.message, "系统拖放已取消", "未启动系统拖放时如实返回取消");
+    assert_eq!(std::fs::read(&note).unwrap(), b"drag", "没有投放不能动来源文件");
+    std::fs::remove_file(&note).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// 文件系统桌面变化必须带中断级来源：只挂 Shell 级时新建/删除/重命名一条通知都收不到。
+#[test]
+fn shell_change_registration_includes_interrupt_level()
+{
+    use super::*;
+    use windows::Win32::UI::Shell::SHCNRF_InterruptLevel;
+    assert_eq!(SHELL_CHANGE_SOURCES & SHCNRF_InterruptLevel, SHCNRF_InterruptLevel, "注册来源必须包含 SHCNRF_InterruptLevel，否则文件系统变化不投递");
 }

@@ -53,18 +53,11 @@ impl Hover
     pub(crate) fn refresh(&mut self, vertical: bool, mut measure: impl FnMut(&str, f32) -> Result<f32>) -> Result<Capsule>
     {
         let previous = self.selected.and_then(|i| self.anchors.get(i)).cloned();
-        self.anchors.clear();
-        if self.input.messages.count > 0
-        {
-            self.anchors.push(AnchorKind::Messages);
-        }
-        if self.input.music.session
-        {
-            self.anchors.push(AnchorKind::Music);
-        }
-        self.anchors.extend(self.input.plugins.iter().cloned().map(AnchorKind::Plugin));
-        self.selected = previous.and_then(|a| self.anchors.iter().position(|e| *e == a)).or_else(|| (!self.anchors.is_empty()).then_some(0));
+        // 锚点行列出全部锚点（胶囊只截前 3 枚），与胶囊共用同一份插入序。
         let content = island_content::capsule(&self.input, vertical);
+        let present = island_content::present_kinds(&self.input);
+        self.anchors = island_content::ordered_anchors(&present, &self.input.order);
+        self.selected = previous.and_then(|a| self.anchors.iter().position(|e| *e == a)).or_else(|| (!self.anchors.is_empty()).then_some(0));
         let capsule = Capsule::new(content, vertical, &mut measure)?;
         let mut natural = ((self.anchors.len() + usize::from(self.receiving.is_some())).max(1) as f32 * STEP - 4.).min(MAX - 2. * PAD);
         for a in &self.anchors

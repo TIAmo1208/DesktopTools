@@ -1,5 +1,5 @@
 //! 展开态终态布局。窗口用屏幕 DIP，其余矩形、指针及滚动量均为窗口局部 DIP。
-use super::{CAPSULE_GAP, EXPANDED_COLUMN_WIDTH, IslandConfig, IslandEdge, IslandGeometry, IslandState, Rect, SCROLLBAR_GUTTER, TransparentMargin, outline_contains};
+use super::{CAPSULE_GAP, EXPANDED_COLUMN_WIDTH, IslandConfig, IslandEdge, IslandGeometry, IslandState, Rect, SCROLLBAR_GUTTER, TransparentMargin};
 
 /// 绘制用未裁剪卡盒与配置逐项对应；投放/可见性检查用 `visible_cards`。
 #[derive(Clone, Debug)]
@@ -92,11 +92,32 @@ impl Expanded
         })
     }
 
-    /// 仅窗口内且列外是透明退回区；未出条的空槽、卡间隙与列端留白均受保护。
+    /// 透明退回区与视觉几何同源：列外整列，加上列内卡列上下端的空白。
+    ///
+    /// 滚动条槽、卡本体与 `8 DIP` 卡间隙仍受保护；卡列上下端各留半个间隙的量，
+    /// 指针从卡移出到列端空白即算离开，不再把整列高度当作可停留区。
     pub fn blank(&self, x: f32, y: f32) -> bool
     {
         let window = self.geometry.window;
-        Rect::new(0., 0., window.width, window.height).contains(x, y) && !self.column.contains(x, y)
+        if !Rect::new(0., 0., window.width, window.height).contains(x, y)
+        {
+            return false;
+        }
+        if !self.column.contains(x, y)
+        {
+            return true;
+        }
+        if self.gutter.contains(x, y)
+        {
+            return false;
+        }
+        let (mut top, mut bottom) = (f32::INFINITY, f32::NEG_INFINITY);
+        for (_, rect) in self.visible_cards()
+        {
+            top = top.min(rect.y);
+            bottom = bottom.max(rect.bottom());
+        }
+        !top.is_finite() || !bottom.is_finite() || y < top - 4. || y >= bottom + 4.
     }
 
     /// 点轨道先定位至指针中心；点滑块保持抓取点。调用者负责主键、指针 ID 和捕获生命周期。
@@ -135,38 +156,35 @@ impl ScrollDrag
     pub fn scroll_at(&self, y: f32) -> f32 { (self.top + (y - self.y) * self.ratio).clamp(0., self.max) }
 }
 
-/// 展开只从卡片进入透明列后计时；沿用岛已有的连续 120ms 计时器。
+/// 展开透明区退回到点判定：停在列外或卡列上下空白满 120ms 回落；受保护区与卡片取消计时。
 #[derive(Clone, Debug, Default)]
 pub(super) struct Dwell
 {
-    armed: bool,
     margin: TransparentMargin,
 }
 impl Dwell
 {
     /// 在移入、移出、定时到点及操作开始/结束时，用最新布局和位置复核。
     /// blocked 包括排序按下待长按、已拖卡、拖滚动条与其他在途操作，适用于所有指针。
+    ///
+    /// 不再要求「先经过卡片才计时」：窗口会在指针下改变尺寸，只靠首次空白样本判断会让回退概率性失效。
     pub fn observe(&mut self, layout: &Expanded, x: f32, y: f32, now: u64, blocked: bool) -> bool
     {
         if blocked
         {
             self.margin.observe(now, true);
-            // 排序起于卡片；第二指针只取消旧期限，不消费卡片来源。释放落在空白时从零计时。
         }
         else if layout.blank(x, y)
         {
-            if self.armed && self.margin.observe(now, false) == Some(true)
+            if self.margin.observe(now, false) == Some(true)
             {
-                self.armed = false;
                 return true;
             }
         }
         else
         {
-            let pending = self.margin.polling();
+            // 卡片、卡间隙与滚动条槽都受保护：取消计时，回到空白重新起算。
             self.margin.observe(now, true);
-            let on_card = layout.column.contains(x, y) && layout.geometry.cards.iter().any(|rect| outline_contains(&[(*rect, layout.geometry.radius.min(rect.width / 2.).min(rect.height / 2.))], x, y));
-            self.armed = on_card || (layout.column.contains(x, y) && self.armed && !pending);
         }
         false
     }
@@ -230,18 +248,33 @@ mod tests
     }
 
     #[test]
-    fn dwell_requires_card_then_blank_and_cancels_on_return_or_sort()
+    fn blank_covers_column_space_outside_the_card_stack()
+    {
+        let e = layout(&config(IslandEdge::Top), Rect::new(0., 0., 800., 300.), 0., true).unwrap();
+        // 卡列 0..70 与 78..168：卡本体与卡间隙受保护，卡列下方整片是透明退回区。
+        assert!(!e.blank(300., 35.) && !e.blank(300., 74.) && !e.blank(300., 120.));
+        assert!(e.blank(300., 200.) && e.blank(300., 299.));
+        // 列外透明列与滚动条槽维持原判定。
+        assert!(e.blank(10., 10.) && !e.blank(658., 200.));
+        // 贴底时卡列上方同样是透明退回区。
+        let bottom = layout(&config(IslandEdge::Bottom), Rect::new(0., 0., 800., 300.), 0., true).unwrap();
+        assert!(bottom.blank(300., 10.) && !bottom.blank(300., 200.));
+    }
+
+    #[test]
+    fn dwell_requires_blank_for_120ms_and_cancels_on_protected()
     {
         let e = layout(&config(IslandEdge::Top), Rect::new(0., 0., 800., 300.), 0., true).unwrap();
         let mut d = Dwell::default();
-        let mut sample = |x, t, sorting| d.observe(&e, x, 25., t, sorting);
-        assert!(!sample(10., 0, false) && !sample(10., 120, false));
-        assert!(!sample(300., 130, false) && !sample(10., 140, false));
-        assert!(!sample(651., 259, false) && !sample(10., 500, false)); // 未出条的槽取消计时，不当作卡片重新武装。
-        assert!(!sample(300., 510, false) && !sample(10., 520, false));
-        assert!(!sample(10., 640, true) && !sample(20., 1040, true)); // 第二指针与到点同时出现仍不退回。
-        assert!(!sample(10., 1050, false) && !sample(20., 1169, false)); // 排序释放在空白，旧期限作废。
-        assert!(!sample(300., 1170, false) && !sample(10., 1180, false)); // 卡片返回取消。
-        assert!(!sample(20., 1299, false) && sample(25., 1300, false));
+        let mut sample = |x, y, t, blocked| d.observe(&e, x, y, t, blocked);
+        // 首次空白即起算：119ms 不回落、120ms 回落（不再要求先经过卡片）。
+        assert!(!sample(10., 25., 0, false) && !sample(10., 25., 119, false) && sample(10., 25., 120, false));
+        // 卡片、卡间隙与滚动条槽都取消计时；回到空白从零重新起算。
+        assert!(!sample(300., 35., 200, false) && !sample(10., 25., 210, false) && !sample(10., 25., 329, false) && sample(10., 25., 330, false));
+        assert!(!sample(651., 25., 340, false) && !sample(10., 25., 350, false));
+        // 操作在途（排序、拖滚动条、第二指针）即使到点也不回落；释放后在空白重新计时。
+        assert!(!sample(10., 25., 400, true) && !sample(10., 25., 900, true) && !sample(10., 25., 910, false) && !sample(10., 25., 1029, false) && sample(10., 25., 1030, false));
+        // 列内卡列下方同样是透明退回区。
+        assert!(!sample(300., 200., 1100, false) && !sample(300., 200., 1219, false) && sample(300., 200., 1220, false));
     }
 }

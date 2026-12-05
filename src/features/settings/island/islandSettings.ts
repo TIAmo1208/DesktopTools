@@ -1,5 +1,5 @@
 import type { ComponentManifest } from "../../../contracts/component.ts";
-import { ISLAND_MESSAGE_CARD_ID } from "../../../contracts/settings.ts";
+import { ISLAND_MESSAGE_CARD_ID, pluginDisabledByHost } from "../../../contracts/settings.ts";
 
 const ISLAND_CARD_LIMIT = 32;
 const ISLAND_CARD_PREFIXES = ["official.", "plugin."];
@@ -42,9 +42,9 @@ export const sortIslandCardRows = <T extends { id: string; name: string }>(rows:
     });
 };
 
-/** 岛卡列表：清单卡与设置内的合成卡（消息通知）共用同一份排序。 */
-export const sortIslandCardManifests = (manifests: readonly ComponentManifest[], order: readonly string[]) =>
-    sortIslandCardRows(manifests.filter((manifest) => manifest.island === true), order);
+/** 岛卡列表：清单卡与设置内的合成卡（消息通知）共用同一份排序；停用插件的卡不列。 */
+export const sortIslandCardManifests = (manifests: readonly ComponentManifest[], order: readonly string[], disabledPlugins: readonly string[] = []) =>
+    sortIslandCardRows(manifests.filter((manifest) => manifest.island === true && !pluginDisabledByHost(manifest.id, disabledPlugins)), order);
 
 /** 锚点显示二级页的插件卡：清单声明 island 且已启用（在卡片顺序里）。 */
 export const islandAnchorPluginCards = <T extends { id: string }>(cards: readonly T[], order: readonly string[]): T[] =>

@@ -4,7 +4,7 @@ status: accepted
 
 # 在专用 STA 运行时执行 Shell 操作
 
-Desktop Tools 在进程内建立一个 Shell STA 运行时，负责桌面命名空间、文件操作、项目菜单和变化通知；桌面宿主 UI STA 负责对应 HWND 的 OLE drop target 与源端 `DoDragDrop`。源数据在 Shell STA 准备，消费单次凭据后通过 `AgileReference<IDataObject>` 封送，在 UI STA 重新解析；Shell STA 继续处理 Windows 与 COM 消息，不等待整个源拖放结束。Rust 与 React 通过异步命令、不可变快照和操作结果通信。专用原生 owner HWND 负责项目菜单和文件操作确认，OLE 输入生命周期归接收鼠标输入的宿主线程。
+Desktop Tools 在进程内建立一个 Shell STA 运行时，负责桌面命名空间、文件操作、项目菜单和变化通知；桌面宿主 UI STA 负责对应 HWND 的 OLE drop target 与源端 `DoDragDrop`。源数据在 Shell STA 准备与校验，只交出文件引用和单次凭据；Shell 数据对象不是敏捷对象，不能跨公寓解析后封送，由真正调用 `DoDragDrop` 的输入线程在自己的 OLE 公寓里创建并登记源会话，Shell STA 继续处理 Windows 与 COM 消息，不等待整个源拖放结束。Rust 与 React 通过异步命令、不可变快照和操作结果通信。专用原生 owner HWND 负责项目菜单和文件操作确认，OLE 输入生命周期归接收鼠标输入的宿主线程。
 
 源拖放期间的独立检查线程只观察物理按键和当前源线程捕获窗口，不调用 Shell COM。释放消息丢失且尚未进入 Drop 时，向 OLE 捕获窗口请求取消；已进入 Drop 后不据此中断文件操作。OLE 返回后停止并回收检查线程。虚拟桌面切换本身不触发取消。
 

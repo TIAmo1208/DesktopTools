@@ -147,6 +147,18 @@ pub enum DrawCommand
         #[serde(serialize_with = "serialize_image_size")]
         image: ImageRef,
     },
+    /// 位图的**一块**按目标矩形绘制：`source` 是位图像素里的取用区域（九宫格切片用）。
+    ///
+    /// 与 [`DrawCommand::Image`] 同一份像素与缓存，只是把源矩形交给 Direct2D 的
+    /// `DrawBitmap`，因此可以「角块原样、边块单轴拉伸、中心块双轴拉伸」。
+    #[serde(skip_deserializing)]
+    ImageSlice
+    {
+        rect: Rect,
+        #[serde(serialize_with = "serialize_image_size")]
+        image: ImageRef,
+        source: Rect,
+    },
 }
 
 /// 结构快照只描述位图尺寸，不输出像素、地址或源路径，也不能用于重建位图。
@@ -310,7 +322,8 @@ fn command_rect(command: &DrawCommand) -> Option<Rect>
         | DrawCommand::Text { rect, .. }
         | DrawCommand::Caption { rect, .. }
         | DrawCommand::TabularCaption { rect, .. }
-        | DrawCommand::Image { rect, .. } => Some(*rect),
+        | DrawCommand::Image { rect, .. }
+        | DrawCommand::ImageSlice { rect, .. } => Some(*rect),
         DrawCommand::FillPolygon { points, .. } | DrawCommand::FillPolygonGradient { points, .. } | DrawCommand::StrokePolygon { points, .. } => points_rect(points),
         _ => None,
     }
@@ -554,6 +567,8 @@ impl DrawList
                 DrawCommand::PushOpacity { opacity } => DrawCommand::PushOpacity { opacity: *opacity },
                 DrawCommand::PopOpacity => DrawCommand::PopOpacity,
                 DrawCommand::Image { rect, image } => DrawCommand::Image { rect: shift(rect), image: image.clone() },
+                // 源矩形是位图像素坐标，不随场景偏移。
+                DrawCommand::ImageSlice { rect, image, source } => DrawCommand::ImageSlice { rect: shift(rect), image: image.clone(), source: *source },
             })
             .collect();
         // 语义注解随整体偏移同步平移，导出方拿到的仍是同一套坐标口径。

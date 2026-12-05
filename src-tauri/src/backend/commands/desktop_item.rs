@@ -86,23 +86,40 @@ pub(crate) fn execute_paste_desktop_items(state: &DesktopItemState, workspace: &
 #[tauri::command]
 pub async fn start_desktop_item_drag(app: AppHandle, state: State<'_, DesktopItemState>, token: u64, pointer_offset: crate::contracts::WorkspacePoint) -> Result<ShellOperationResult, DesktopItemError> { execute_start_desktop_item_drag(&app, &state, token, pointer_offset) }
 
-/// 两个 transport 均在宿主 UI STA 运行 OLE，准备数据通过 COM 引用封送。
+/// 两个 transport 都只在接收输入的 UI 线程创建数据对象并启动 OLE 拖放。
 pub(crate) fn execute_start_desktop_item_drag(app: &AppHandle, state: &DesktopItemState, token: u64, pointer_offset: crate::contracts::WorkspacePoint) -> Result<ShellOperationResult, DesktopItemError>
 {
     start_cancellable_drag(app, state, token, pointer_offset, None, Arc::default())
 }
 
-/// 在等待 Shell 准备与 Tauri 主线程期间仍观察原宿主的取消。取走令牌后，迟到结果不能复活旧拖动。
+/// 在调用线程（拥有输入窗口与鼠标捕获的线程）直接启动系统拖放。
+///
+/// `DoDragDrop` 的模态循环只收调用线程的鼠标消息：原生桌面必须在常驻泵线程调用本入口，
+/// 先转到 Tauri 主线程会收不到松键，只能被释放检查取消。
+pub(crate) fn start_cancellable_drag_on_caller(state: &DesktopItemState, token: u64, pointer_offset: crate::contracts::WorkspacePoint, source_positions: Option<Vec<crate::contracts::WorkspacePoint>>, lifetime: Arc<crate::backend::platform::shell::DragLifetime>, owner_window: Option<isize>) -> Result<ShellOperationResult, DesktopItemError>
+{
+    let prepared = state.take_prepared_drag(token)?; // 准备凭据已消费，只移交数据；Shell STA 不等待 UI 拖放。
+    finish_started_drag(token, crate::backend::platform::windows::start_desktop_item_drag(prepared, pointer_offset, source_positions, lifetime, owner_window))
+}
+
+/// WebView transport：输入捕获在 Tauri 主线程，启动也必须回到主线程，等原生结果后再返回。
 pub(crate) fn start_cancellable_drag(app: &AppHandle, state: &DesktopItemState, token: u64, pointer_offset: crate::contracts::WorkspacePoint, source_positions: Option<Vec<crate::contracts::WorkspacePoint>>, lifetime: Arc<crate::backend::platform::shell::DragLifetime>) -> Result<ShellOperationResult, DesktopItemError>
 {
-    let prepared = state.take_prepared_drag(token)?; // 准备凭据已消费，Shell STA 不等待 UI 拖放。
+    let prepared = state.take_prepared_drag(token)?; // 准备凭据已消费，只移交数据；Shell STA 不等待 UI 拖放。
     let (reply, response) = std::sync::mpsc::channel(); // transport 工作线程等待原生结果，不阻塞 UI 消息循环。
     app.run_on_main_thread(move || {
-        let result = prepared.data.resolve().map_err(|error| format!("解析源拖放数据失败：{error}")).and_then(|data| crate::backend::platform::windows::start_desktop_item_drag(data, &prepared.references, pointer_offset, prepared.portal_source, prepared.collect_names, source_positions, lifetime)); // 仅在当前 UI apartment 使用代理。
-        let _ = reply.send(result);
+        // 数据对象、拖动源与 DoDragDrop 必须在同一 OLE 公寓内创建和使用，不能跨线程封送。
+        let _ = reply.send(crate::backend::platform::windows::start_desktop_item_drag(prepared, pointer_offset, source_positions, lifetime, None));
     })
     .map_err(|error| DesktopItemError::shell_operation_failed(&error))?;
-    let mut result = response.recv().map_err(|error| DesktopItemError::shell_operation_failed(&error))?.map_err(|error| DesktopItemError::shell_operation_failed(&error))?; // 不推测文件成功或取消结果。
+    let result = response.recv().map_err(|error| DesktopItemError::shell_operation_failed(&error))?; // 不推测文件成功或取消结果。
+    finish_started_drag(token, result)
+}
+
+/// 统一补时间线并记录交接结果；失败仍是明确错误。
+fn finish_started_drag(token: u64, result: Result<ShellOperationResult, String>) -> Result<ShellOperationResult, DesktopItemError>
+{
+    let mut result = result.map_err(|error| DesktopItemError::shell_operation_failed(&error))?;
     result.completed_at_unix_micros = crate::backend::infrastructure::tools::time::next_timeline_timestamp();
     crate::log_info!("拖放：宿主 OLE 交接结束，凭据={token}，效果={}，取消={}", result.effect.as_deref().unwrap_or("无"), u8::from(result.aborted));
     Ok(result)
@@ -226,18 +243,18 @@ pub fn start_desktop_item_change_monitor(app: AppHandle, changes: Receiver<Shell
         while let Ok(first_change) = changes.recv()
         {
             app.state::<DesktopItemState>().images.invalidate(); // 立即拒绝旧图像结果，不等待通知合并完成。
-            // 当前合并窗口内收集的精确重命名事实。
-            let mut renames = Vec::new();
-            collect_shell_change(first_change, &mut renames);
-            loop
+            // 当前合并窗口内收集的精确重命名事实；来源关闭时协调线程直接结束。
+            let merged = merge_change_window(first_change, || match changes.recv_timeout(SHELL_CHANGE_MERGE_WINDOW)
             {
-                match changes.recv_timeout(Duration::from_millis(250))
-                {
-                    Ok(change) => collect_shell_change(change, &mut renames),
-                    Err(RecvTimeoutError::Timeout) => break,
-                    Err(RecvTimeoutError::Disconnected) => return,
-                }
+                Ok(change) => ChangeWait::Received(change),
+                Err(RecvTimeoutError::Timeout) => ChangeWait::Quiet,
+                Err(RecvTimeoutError::Disconnected) => ChangeWait::Closed,
+            });
+            if merged.closed
+            {
+                return;
             }
+            let mut renames = merged.renames; // 继续收集拖动期间到达的精确重命名事实。
             // 原生桌面路径没有 WebView 桌面宿主：缺少宿主状态时跳过依赖宿主的协调，不 panic。
             let Some(host) = app.try_state::<Arc<DesktopHostRuntime>>()
             else
@@ -305,3 +322,47 @@ fn collect_shell_change(change: ShellChangeEvent, renames: &mut Vec<(String, Str
         renames.push((old_reference, new_reference));
     }
 }
+
+/// Shell 变化合并窗口：收到第一条后，继续吸收连续 250 ms 内到达的其余变化。
+const SHELL_CHANGE_MERGE_WINDOW: Duration = Duration::from_millis(250);
+
+/// 合并窗口内下一次等待的结果。
+enum ChangeWait
+{
+    /// 合并窗口内又收到一条变化。
+    Received(ShellChangeEvent),
+    /// 合并窗口安静结束。
+    Quiet,
+    /// Shell 变化来源已经关闭，协调线程应结束。
+    Closed,
+}
+
+/// 一次合并窗口收集到的事实。
+struct MergedChanges
+{
+    /// 窗口内全部精确重命名事实。
+    renames: Vec<(String, String)>,
+    /// Shell 变化来源是否已关闭。
+    closed: bool,
+}
+
+/// 收到第一条变化后，把合并窗口内的其余变化归并成一次协调所需的精确重命名事实。
+fn merge_change_window(first: ShellChangeEvent, mut wait: impl FnMut() -> ChangeWait) -> MergedChanges
+{
+    // 当前合并窗口内收集到的精确重命名事实。
+    let mut renames = Vec::new();
+    collect_shell_change(first, &mut renames);
+    loop
+    {
+        match wait()
+        {
+            ChangeWait::Received(change) => collect_shell_change(change, &mut renames),
+            ChangeWait::Quiet => return MergedChanges { renames, closed: false },
+            ChangeWait::Closed => return MergedChanges { renames, closed: true },
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "desktop_item.test.rs"]
+mod tests;

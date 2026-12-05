@@ -200,3 +200,18 @@ test("消息槽满额时不静默挤掉既有卡，设置页给出满额说明",
     assert.match(page, /卡片顺序已满 \{ISLAND_CARD_ORDER_LIMIT\} 项，消息通知暂未加入/); // 满额反馈。
     assert.match(page, /preferences\.islandCardOrder\.length >= ISLAND_CARD_ORDER_LIMIT/);
 });
+
+test("停用插件不出现在浮岛设置里，启用后恢复", () => {
+    const manifest = (id: string) => ({ id, name: id, island: true, script: "", requiredCapabilities: [] });
+    const manifests = [manifest("plugin.dsh-status"), manifest("plugin.other"), manifest("official.music-control")];
+    // 停用 DSH 后它的卡片、锚点开关与插件设置条目一并从设置页消失；其它插件不受影响。
+    assert.deepEqual(
+        sortIslandCardManifests(manifests as never, ["plugin.dsh-status", "plugin.other"], ["plugin.dsh-status"]).map((card) => card.id),
+        ["plugin.other", "official.music-control"],
+    );
+    assert.deepEqual(sortIslandCardManifests(manifests as never, [], []).map((card) => card.id), ["official.music-control", "plugin.dsh-status", "plugin.other"]); // 启用后恢复。
+    // 停用名单忽略大小写，与后端 visible_island_instances 同一判定。
+    assert.deepEqual(sortIslandCardManifests(manifests as never, [], ["PLUGIN.DSH-STATUS"]).map((card) => card.id), ["official.music-control", "plugin.other"]);
+    const page = readFileSync(new URL("./IslandSettingsPage.tsx", import.meta.url), "utf8");
+    assert.match(page, /sortIslandCardManifests\(manifests \?\? \[\], order, preferences\?\.disabledPlugins \?\? \[\]\)/); // 数据源带上停用名单。
+});

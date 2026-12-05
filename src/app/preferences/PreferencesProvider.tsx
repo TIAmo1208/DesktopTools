@@ -154,10 +154,10 @@ export const PreferencesProvider = ({ children }: { children: ReactNode }) => {
         };
     }, []);
 
-    // 主题自带字体按快照注册进当前文档，字体列表与正文排版共用这份注册结果。
+    // 主题自带字体按快照注册进当前文档，停用插件的字体随之撤销；字体列表与正文排版共用这份注册结果。
     useEffect(() => {
-        registerThemeFonts(runtimeSnapshot?.manifests);
-    }, [runtimeSnapshot]);
+        registerThemeFonts(runtimeSnapshot?.manifests, preferences?.disabledPlugins ?? []);
+    }, [runtimeSnapshot, preferences?.disabledPlugins]);
 
     // 样式装配必须位于偏好变量副作用之后，逐屏和设置窗使用相同路径。
     useEffect(() => {

@@ -36,6 +36,23 @@ pub(in crate::native_ui::render) fn component_control_at(s: &WorkspaceSnapshot, 
         if layout.create.contains(point.0, point.1) && content.collect_ready() { return Some("collect-create".into()); }
         if layout.sort.contains(point.0, point.1) { return Some("collect-sort".into()); }
     }
+    // 天气小时条要先于内容盒包含判定：细线在外壳底部内边距里，抓取带可能略出内容盒。
+    if component.component_id == "official.weather"
+    {
+        if collapsed { return None; }
+        // 小时条是横向滚动面：整条小时模块（不只是底部 4 DIP 细线）都可按住拖动。
+        // 细线离外壳底边还有内边距，命中带沿高度补到外壳底边；底部 4 DIP 留给缩放手柄。
+        // 画、命中共用 `weather_scrollbar` / `weather_hourly_contains` 的同一份布局。
+        if let Some((track, _)) = content.weather_scrollbar(&component.instance_id, area)
+        {
+            let reach = Rect::new(track.x, track.y, track.width, (r.bottom() - 4. - track.y).max(track.height));
+            if content.weather_hourly_contains(&component.instance_id, area, point) || reach.contains(point.0, point.1)
+            {
+                return Some("weather-scrollbar".to_string());
+            }
+        }
+        return None;
+    }
     if collapsed || !area.contains(point.0, point.1) { return None; }
     if component.component_id == "official.collect-box"
     {
@@ -50,16 +67,6 @@ pub(in crate::native_ui::render) fn component_control_at(s: &WorkspaceSnapshot, 
     {
         // 调试格的按钮命中走内容自己的布局，绘制、滚动上限与命中共用同一份矩形。
         return content.debug_control_at(&component.instance_id, area, p.debug_show_details, point);
-    }
-    if component.component_id == "official.weather"
-    {
-        // 小时天气改成同一条上的滑块：整条轨道都可按，轨道点击居中与抓取偏移由输入侧换算。
-        if let Some((track, _)) = content.weather_scrollbar(&component.instance_id, area)
-            && track.contains(point.0, point.1)
-        {
-            return Some("weather-scrollbar".to_string());
-        }
-        return None;
     }
     None
 }
@@ -114,7 +121,14 @@ pub(in crate::native_ui::render) fn scene_hits(s: &WorkspaceSnapshot, p: &Applic
         let actions = block.actions.into_iter().filter_map(|(action, rect)| intersect(rect, viewport).map(|visible| (action, visible))).collect();
         // 标题轨道隐藏（hover 模式 header=0）时仍要留出一条标题带：命中先归标题，
         // 否则点在即将浮现的标题上会落到下面的成员，看起来像「标题没接住点击」。
-        let header = if block.header > 0. { block.header } else { crate::native_ui::render::input::HEADER };
+        // 桌面项目没有标题轨道：补默认带会让图标上半截命中 Header，点击无法进入选择集合。
+        let header = if block.header > 0. {
+            block.header
+        } else if block.kind == crate::native_ui::render::input::TargetKind::Item {
+            0.
+        } else {
+            crate::native_ui::render::input::HEADER
+        };
         let mut entry=HitEntry::new(block.id, block.kind, block.rect, header, members, block.priority, block.z, Some(viewport)).with_actions(actions);
         entry.clipped_member_frames=clipped_member_frames;entries.push(entry);
     }

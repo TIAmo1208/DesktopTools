@@ -115,7 +115,7 @@ pub(in crate::native_ui::render) fn portal_collapse_button(s: &WorkspaceSnapshot
 pub(super) fn portal_style(p: &ApplicationPreferences) -> crate::native_ui::render::portal_tile::PortalStyle
 {
     let theme = crate::native_ui::render::theme::resolve(p);
-    crate::native_ui::render::portal_tile::PortalStyle { text: theme.palette.resolve_name("--fence-text").unwrap_or(Color(0xe8eff0ff)), accent: theme.palette.resolve_name("--fence-focus-border").unwrap_or(Color(0x2563ebff)), dark: p.desktop_appearance.theme != crate::contracts::settings::ApplicationTheme::Light }
+    crate::native_ui::render::portal_tile::PortalStyle { text: theme.palette.resolve_name("--fence-text").unwrap_or(Color(0xe8eff0ff)), accent: theme.palette.resolve_name("--fence-focus-border").unwrap_or(Color(0x2563ebff)), dark: theme.dark }
 }
 
 /// 音乐与天气视口在边框与外壳内边距之内再内缩 10；绘制、模式与命中共用此盒。
@@ -297,16 +297,7 @@ pub(super) fn shell_with_commands(p: &ApplicationPreferences, g: HostGeometry, b
     let surface = lift(decor.fill.unwrap_or(fill));
     let (r, header) = shell_rects(bounds, g, appearance, collapsed, closed_h);
     let mut l = DrawList::new();
-    // 投影：D2D 没有模糊指令，按模糊半径把颜色折成两层偏心垫层（第一版近似）。
-    if let Some((color, blur, offset)) = &decor.shadow
-    {
-        let alpha = (blur / 32.).clamp(0.08, 0.45) * color.to_unit()[3];
-        for (index, spread) in [0f32, 2f32].iter().enumerate()
-        {
-            let shadow = Rect::new(r.x - spread, r.y + offset - spread, r.width + spread * 2., r.height + spread * 2.);
-            l.push(DrawCommand::FillRoundRect { rect: shadow, radius: radius + spread, color: color.with_alpha(alpha * if index == 0 { 0.55 } else { 0.3 }) });
-        }
-    }
+    // 投影不在这里画：格子投影统一由场景收尾先铺一层，避免压到相邻格子的标题与内容（见 `shadow_commands`）。
     // 表面：声明切角时用多边形轮廓（圆角用折线近似），否则圆角矩形；渐变优先。
     // 这条指令就是清单里的 `frame`：矩形、底色与圆角都取它实际画的值。
     if let Some(bevel) = decor.bevel
@@ -329,15 +320,20 @@ pub(super) fn shell_with_commands(p: &ApplicationPreferences, g: HostGeometry, b
     {
         l.push_tagged(crate::native_ui::render::geometry_dump::keys::FRAME, DrawCommand::FillRoundRect { rect: r, radius, color: surface });
     }
-    // 扫描线纹理：按行距画 1 DIP 细线，最多 64 条（只装饰表面）。
+    // 扫描线纹理：按行距画 1 DIP 细线，最多 64 条（只装饰表面）；逐行裁进外壳形状，圆角/切角外不留直角底。
     if let Some((color, spacing)) = &decor.texture
     {
         let step = spacing.max(1.);
+        let shape = surface_shape(r, radius, decor.bevel);
         let mut y = r.y + step;
         let mut count = 0;
         while y < r.bottom() && count < 64
         {
-            l.push(DrawCommand::FillRoundRect { rect: Rect::new(r.x + 1., y, (r.width - 2.).max(0.), 1.), radius: 0., color: *color });
+            let points = clip_polygon(&shape, Rect::new(r.x, y, r.width, 1.));
+            if points.len() >= 3
+            {
+                l.push(DrawCommand::FillPolygon { points, color: *color });
+            }
             y += step;
             count += 1;
         }
@@ -570,4 +566,360 @@ fn push_arc(points: &mut Vec<(f32, f32)>, cx: f32, cy: f32, radius: f32, from: f
         let angle = from + (to - from) * step as f32 / STEPS as f32;
         points.push((cx + radius * angle.cos(), cy + radius * angle.sin()));
     }
+}
+
+/// 圆角矩形轮廓（无切角时与 `FillRoundRect` 同形），供纹理/标题带按外壳形状裁剪。
+fn rounded_outline(rect: Rect, radius: f32) -> Vec<(f32, f32)>
+{
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let (x0, y0, x1, y1) = (rect.x, rect.y, rect.right(), rect.bottom());
+    let r = radius.min(rect.width / 2.).min(rect.height / 2.).max(0.);
+    let mut points = Vec::with_capacity(32);
+    push_arc(&mut points, x0 + r, y0 + r, r, PI, PI + FRAC_PI_2);
+    push_arc(&mut points, x1 - r, y0 + r, r, PI + FRAC_PI_2, 2. * PI);
+    push_arc(&mut points, x1 - r, y1 - r, r, 0., FRAC_PI_2);
+    push_arc(&mut points, x0 + r, y1 - r, r, FRAC_PI_2, PI);
+    points
+}
+
+/// 外壳的实际轮廓：声明切角时用多边形折线，否则用圆角矩形折线。
+fn surface_shape(rect: Rect, radius: f32, bevel: Option<f32>) -> Vec<(f32, f32)> { bevel.map_or_else(|| rounded_outline(rect, radius), |bevel| surface_outline(rect, radius, bevel)) }
+
+/// 悬浮标题覆盖带：把外壳轮廓裁进顶部标题带，圆角/切角外不铺矩形底色。
+pub(super) fn header_band(rect: Rect, header: f32, radius: f32, bevel: Option<f32>, color: Color) -> DrawList
+{
+    let mut list = DrawList::new();
+    let band = Rect::new(rect.x + 2., rect.y + 2., (rect.width - 4.).max(0.), header.max(0.));
+    if band.width <= 0. || band.height <= 0.
+    {
+        return list;
+    }
+    let points = clip_polygon(&surface_shape(rect, radius, bevel), band);
+    if points.len() >= 3
+    {
+        list.push(DrawCommand::FillPolygon { points, color });
+    }
+    list
+}
+
+/// 把凸多边形裁到矩形内（Sutherland–Hodgman），让纹理线与标题带严格留在外壳形状里。
+fn clip_polygon(points: &[(f32, f32)], rect: Rect) -> Vec<(f32, f32)>
+{
+    let mut output = points.to_vec();
+    for edge in 0..4
+    {
+        if output.is_empty()
+        {
+            break;
+        }
+        let input = std::mem::take(&mut output);
+        let inside = |point: (f32, f32)| match edge
+        {
+            0 => point.0 >= rect.x,
+            1 => point.0 <= rect.right(),
+            2 => point.1 >= rect.y,
+            _ => point.1 <= rect.bottom(),
+        };
+        let crossing = |a: (f32, f32), b: (f32, f32)| -> (f32, f32) {
+            match edge
+            {
+                0 => (rect.x, a.1 + (b.1 - a.1) * (rect.x - a.0) / (b.0 - a.0)),
+                1 => (rect.right(), a.1 + (b.1 - a.1) * (rect.right() - a.0) / (b.0 - a.0)),
+                2 => (a.0 + (b.0 - a.0) * (rect.y - a.1) / (b.1 - a.1), rect.y),
+                _ => (a.0 + (b.0 - a.0) * (rect.bottom() - a.1) / (b.1 - a.1), rect.bottom()),
+            }
+        };
+        for (index, current) in input.iter().copied().enumerate()
+        {
+            let previous = input[(index + input.len() - 1) % input.len()];
+            match (inside(previous), inside(current))
+            {
+                (true, true) => output.push(current),
+                (true, false) => output.push(crossing(previous, current)),
+                (false, true) =>
+                {
+                    output.push(crossing(previous, current));
+                    output.push(current);
+                }
+                (false, false) =>
+                {}
+            }
+        }
+    }
+    output
+}
+
+/// 格子投影：预生成**真正做过高斯模糊的位图**，再用九宫格切片铺到格子四周。
+///
+/// 位图由（圆角、模糊半径、主题色）唯一确定，与格子尺寸无关：直边方向的模糊沿边恒定，
+/// 所以「角块原样、边块单轴拉伸、中心块双轴拉伸」不会改变衰减，每帧只画 9 块（被环带裁成 12 块）。
+/// 所有指令裁剪在格子边框盒外（上/下整条 + 左右两条），格子自身的半透明底不会透出一层投影底色；
+/// `avoid` 是**所有**外壳格子的矩形，投影再被它扣掉：只留在壁纸区域，不进入任何格子的标题带或圆角缺口。
+/// 调用方把所有格子的投影先铺完再画表面，相邻格子的标题与内容也保持在投影之上。
+///
+/// ponytail: 位图按 1 DIP = 1 像素生成，高 DPI 由 Direct2D 线性放大（模糊本来就软，放大不露台阶）；
+/// 真机上若高缩放档显得过软，键里加 DPI 档重生成，或退化为按尺寸档预生成整张位图（尺寸档变化才重建）。
+pub(super) fn shadow_commands(rect: Rect, radius: f32, color: Color, blur: f32, offset: f32, avoid: &[Rect]) -> DrawList
+{
+    let mut list = DrawList::new();
+    let alpha = color.to_unit()[3].clamp(0., 1.);
+    if alpha <= 0. || rect.width <= 0. || rect.height <= 0.
+    {
+        return list;
+    }
+    let spec = ShadowSpec::new(radius, blur); // 位图几何与切片线同源，绘制侧不另算一遍。
+    let image = shadow_bitmap(spec, color);
+    let shape = Rect::new(rect.x, rect.y + offset, rect.width, rect.height); // 投影形状按垂直偏移落位。
+    let outer = Rect::new(shape.x - spec.pad, shape.y - spec.pad, shape.width + spec.pad * 2., shape.height + spec.pad * 2.); // 整张位图覆盖的范围。
+    let reach = spec.pad + offset.abs(); // 四周裁剪带要盖住偏移后的模糊范围。
+    // 上、下整条 + 左右两条拼成边框盒外的环；四条互不重叠，不会叠出更浓的边。
+    let bands = [Rect::new(rect.x - reach, rect.y - reach, rect.width + reach * 2., reach), Rect::new(rect.x - reach, rect.bottom(), rect.width + reach * 2., reach), Rect::new(rect.x - reach, rect.y, reach, rect.height), Rect::new(rect.right(), rect.y, reach, rect.height)];
+    // 位图比目标短时九宫格的角块会互相重叠，整张拉伸（只在小格子配大模糊时出现）。
+    let slices = nine_slices(outer, spec.inset, spec.side as f32);
+    for band in bands
+    {
+        if band.width <= 0. || band.height <= 0.
+        {
+            continue;
+        }
+        // 扣掉其它格子的矩形：半透明表面下的投影会透成标题带阴影，圆角缺口也会透出邻居投影。
+        for piece in subtract_rects(band, avoid)
+        {
+            if piece.width <= 0. || piece.height <= 0.
+            {
+                continue;
+            }
+            list.push(DrawCommand::PushClip { rect: piece });
+            if outer.width < spec.inset * 2. || outer.height < spec.inset * 2.
+            {
+                list.push(DrawCommand::Image { rect: outer, image: image.clone() });
+            }
+            else
+            {
+                for slice in slices
+                {
+                    if let Some((rect, source)) = slice_piece(slice, piece)
+                    {
+                        list.push(DrawCommand::ImageSlice { rect, image: image.clone(), source });
+                    }
+                }
+            }
+            list.push(DrawCommand::PopClip);
+        }
+    }
+    list
+}
+
+/// 从 `rect` 里扣掉所有 `cuts`，返回互不重叠、正好覆盖「rect 减去 cuts」的矩形。
+fn subtract_rects(rect: Rect, cuts: &[Rect]) -> Vec<Rect>
+{
+    let mut pieces = vec![rect];
+    for cut in cuts
+    {
+        let mut next = Vec::with_capacity(pieces.len() + 3);
+        for piece in pieces
+        {
+            let (left, top) = (piece.x.max(cut.x), piece.y.max(cut.y));
+            let (right, bottom) = (piece.right().min(cut.right()), piece.bottom().min(cut.bottom()));
+            if right <= left || bottom <= top
+            {
+                next.push(piece);
+                continue;
+            }
+            if top > piece.y
+            {
+                next.push(Rect::new(piece.x, piece.y, piece.width, top - piece.y));
+            }
+            if bottom < piece.bottom()
+            {
+                next.push(Rect::new(piece.x, bottom, piece.width, piece.bottom() - bottom));
+            }
+            if left > piece.x
+            {
+                next.push(Rect::new(piece.x, top, left - piece.x, bottom - top));
+            }
+            if right < piece.right()
+            {
+                next.push(Rect::new(right, top, piece.right() - right, bottom - top));
+            }
+        }
+        pieces = next;
+    }
+    pieces
+}
+
+/// 投影位图规格：只由（圆角、模糊半径）确定，与格子尺寸无关。
+///
+/// 位图 = 中心实心圆角矩形做一次可分离高斯模糊（`σ = 主题模糊半径 × 40% / 2`，与 CSS `box-shadow` 同口径，
+/// 40% 是按用户反馈收窄后的比例），颜色与主题色 alpha 一起折进预乘像素，因此中心不透明度就是主题色 alpha。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ShadowSpec
+{
+    /// 位图边长（像素，同时覆盖同样多的 DIP）。
+    pub side: u32,
+    /// 形状（圆角矩形）到四个位图边的留白 = 2σ：位图边界不透明度约 1%，裁切处看不出直边。
+    pub pad: f32,
+    /// 九宫格切线与位图边的距离：离形状边 ≥ 3σ，拉伸方向上的横向变化已不足 1/255。
+    pub inset: f32,
+    /// 形状的圆角半径。
+    pub radius: f32,
+    /// 高斯标准差。
+    pub sigma: f32,
+}
+
+impl ShadowSpec
+{
+    /// 由外壳圆角与主题模糊半径求位图几何。
+    pub(super) fn new(radius: f32, blur: f32) -> Self
+    {
+        let sigma = (blur * SHADOW_RADIUS_SCALE * 0.5).clamp(0.5, 20.); // 上限 20 兜住位图尺寸与卷积成本，主题模糊半径正常远小于它。
+        let pad = 2. * sigma; // 位图外扩 2σ：与主题「模糊半径」的视觉外扩一致，边界不透明度约 1%，看不出直边。
+        let radius = radius.max(0.);
+        let inset = pad + radius.max(3. * sigma); // 同时盖住圆角圆弧与 3σ 的横向衰减。
+        Self { side: (inset * 2. + 4.).ceil() as u32, pad, inset, radius, sigma }
+    }
+}
+
+/// 用户反馈投影半径与模糊偏大：σ 与位图外扩缩到主题值的 40%，叠满 alpha 与垂直偏移保持不变。
+const SHADOW_RADIUS_SCALE: f32 = 0.4;
+
+/// 九宫格中的一格：目标矩形（DIP）与对应的源矩形（位图像素）。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ShadowSlice
+{
+    pub dst: Rect,
+    pub src: Rect,
+}
+
+/// 九宫格切片：四角 1:1、上下边横向拉伸、左右边纵向拉伸、中心双轴拉伸。
+pub(super) fn nine_slices(outer: Rect, inset: f32, side: f32) -> [ShadowSlice; 9]
+{
+    let inset = inset.min(outer.width / 2.).min(outer.height / 2.);
+    let columns = [outer.x, outer.x + inset, outer.right() - inset, outer.right()];
+    let rows = [outer.y, outer.y + inset, outer.bottom() - inset, outer.bottom()];
+    let source_columns = [0., inset, side - inset, side];
+    let source_rows = [0., inset, side - inset, side];
+    std::array::from_fn(|index| {
+        let (row, column) = (index / 3, index % 3);
+        ShadowSlice { dst: Rect::new(columns[column], rows[row], columns[column + 1] - columns[column], rows[row + 1] - rows[row]), src: Rect::new(source_columns[column], source_rows[row], source_columns[column + 1] - source_columns[column], source_rows[row + 1] - source_rows[row]) }
+    })
+}
+
+/// 把一格与裁剪带求交，交集按比例映射回源矩形（不重叠、不重采样，同一像素只画一次）。
+fn slice_piece(slice: ShadowSlice, band: Rect) -> Option<(Rect, Rect)>
+{
+    let left = slice.dst.x.max(band.x);
+    let top = slice.dst.y.max(band.y);
+    let right = slice.dst.right().min(band.right());
+    let bottom = slice.dst.bottom().min(band.bottom());
+    if right <= left || bottom <= top || slice.dst.width <= 0. || slice.dst.height <= 0.
+    {
+        return None;
+    }
+    let scale_x = slice.src.width / slice.dst.width;
+    let scale_y = slice.src.height / slice.dst.height;
+    let dst = Rect::new(left, top, right - left, bottom - top);
+    let src = Rect::new(slice.src.x + (left - slice.dst.x) * scale_x, slice.src.y + (top - slice.dst.y) * scale_y, dst.width * scale_x, dst.height * scale_y);
+    Some((dst, src))
+}
+
+/// 投影位图缓存：主题与尺寸档本来很少，超出整体清空（与 painter 位图缓存同一策略）。
+static SHADOW_CACHE: std::sync::Mutex<Vec<((u32, u32, u32), ImageRef)>> = std::sync::Mutex::new(Vec::new());
+const MAX_SHADOWS: usize = 8;
+
+/// 取（或生成）投影位图：同一份（圆角、模糊半径、颜色）只生成一次，主题切换才换键。
+pub(super) fn shadow_bitmap(spec: ShadowSpec, color: Color) -> ImageRef
+{
+    let key = (spec.inset.to_bits(), spec.side, color.0); // 规格 + 颜色即键：主题参数变了才重建。
+    let mut cache = SHADOW_CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((_, image)) = cache.iter().find(|(cached, _)| *cached == key)
+    {
+        return image.clone();
+    }
+    let image = ImageRef::new(std::sync::Arc::new(build_shadow(spec, color)));
+    if cache.len() >= MAX_SHADOWS
+    {
+        cache.clear();
+    }
+    cache.push((key, image.clone()));
+    image
+}
+
+/// 一次性生成投影位图：掩码 → 横/纵两遍高斯 → 预乘 BGRA。
+fn build_shadow(spec: ShadowSpec, color: Color) -> crate::backend::platform::windows::shell_image::ShellImage
+{
+    let side = spec.side as usize;
+    let shape = Rect::new(spec.pad, spec.pad, side as f32 - spec.pad * 2., side as f32 - spec.pad * 2.);
+    let radius = spec.radius.min(shape.width.min(shape.height) / 2.);
+    // 掩码：圆角矩形的有符号距离 ≤ 0 记为实心；模糊本来就会抹平一像素的台阶，不必超采样。
+    let mut mask = vec![0f32; side * side];
+    let (half_width, half_height) = (shape.width / 2. - radius, shape.height / 2. - radius);
+    for y in 0..side
+    {
+        for x in 0..side
+        {
+            let dx = (x as f32 + 0.5 - shape.x - shape.width / 2.).abs() - half_width;
+            let dy = (y as f32 + 0.5 - shape.y - shape.height / 2.).abs() - half_height;
+            if dx.max(0.).hypot(dy.max(0.)) + dx.max(dy).min(0.) - radius <= 0.
+            {
+                mask[y * side + x] = 1.;
+            }
+        }
+    }
+    let kernel = gaussian_kernel(spec.sigma);
+    let mut blurred = blur_axis(&mask, side, &kernel, true);
+    blurred = blur_axis(&blurred, side, &kernel, false);
+    let [red, green, blue, alpha] = color.to_unit();
+    let mut bgra = vec![0u8; side * side * 4];
+    for (pixel, coverage) in bgra.chunks_exact_mut(4).zip(blurred)
+    {
+        let level = coverage.clamp(0., 1.) * alpha; // 预乘后的 alpha = 主题色 alpha × 模糊覆盖。
+        pixel[0] = (blue * level * 255.).round().min(255.) as u8;
+        pixel[1] = (green * level * 255.).round().min(255.) as u8;
+        pixel[2] = (red * level * 255.).round().min(255.) as u8;
+        pixel[3] = (level * 255.).round().min(255.) as u8;
+    }
+    crate::backend::platform::windows::shell_image::ShellImage { width: side as i32, height: side as i32, bgra, data_url: String::new() }
+}
+
+/// 归一化一维高斯核，半径 3σ（更远的权重不足千分之一）。
+fn gaussian_kernel(sigma: f32) -> Vec<f32>
+{
+    let radius = (3. * sigma).ceil() as usize;
+    let mut kernel: Vec<f32> = (0..=radius * 2)
+        .map(|index| {
+            let offset = index as f32 - radius as f32;
+            (-(offset * offset) / (2. * sigma * sigma)).exp()
+        })
+        .collect();
+    let sum: f32 = kernel.iter().sum();
+    kernel.iter_mut().for_each(|weight| *weight /= sum);
+    kernel
+}
+
+/// 单轴卷积：越界按 0 取样——位图边界本来就在形状外 2σ，那里几乎没有覆盖。
+fn blur_axis(source: &[f32], side: usize, kernel: &[f32], horizontal: bool) -> Vec<f32>
+{
+    let radius = kernel.len() / 2;
+    let mut output = vec![0f32; source.len()];
+    for y in 0..side
+    {
+        for x in 0..side
+        {
+            let mut sum = 0.;
+            for (index, weight) in kernel.iter().enumerate()
+            {
+                let offset = index as isize - radius as isize;
+                let sample = if horizontal { x as isize + offset } else { y as isize + offset };
+                if sample < 0 || sample >= side as isize
+                {
+                    continue;
+                }
+                let source_index = if horizontal { y * side + sample as usize } else { sample as usize * side + x };
+                sum += weight * source[source_index];
+            }
+            output[y * side + x] = sum;
+        }
+    }
+    output
 }

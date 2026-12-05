@@ -1,5 +1,5 @@
 import type { ComponentManifest } from "../../../contracts/component.ts";
-import { APPLICATION_FONTS, parsePreferences, parseThemeBaseline, type ApplicationPreferences, type ThemeBaseline } from "../../../contracts/settings.ts";
+import { APPLICATION_FONTS, parsePreferences, parseThemeBaseline, pluginDisabledByHost, type ApplicationPreferences, type ThemeBaseline } from "../../../contracts/settings.ts";
 
 const DEFAULT_FONT = "Segoe UI Variable"; // 主题字体撤下后回到的界面字体。
 const SYSTEM_FONTS = new Set<string>(APPLICATION_FONTS); // 内置字体不可能由主题带进来。
@@ -56,7 +56,7 @@ export const clearTheme = (preferences: ApplicationPreferences): ApplicationPref
 
 /** 首次捕获基线，换主题先还原再覆盖，未声明项不继承上一主题。 */
 export const selectTheme = (preferences: ApplicationPreferences, manifest: ComponentManifest): ApplicationPreferences => {
-    if (manifest.role !== "theme" || !manifest.id || preferences.disabledPlugins.includes(manifest.id)) throw new Error("主题不可用");
+    if (manifest.role !== "theme" || !manifest.id || pluginDisabledByHost(manifest.id, preferences.disabledPlugins)) throw new Error("主题不可用");
     const base = clearTheme(preferences); // 基线原值，而非上一主题的有效外观。
     const baseline = preferences.themeBaseline
         ? restoreBaseline(preferences.themeBaseline, preferences.fontFamily)

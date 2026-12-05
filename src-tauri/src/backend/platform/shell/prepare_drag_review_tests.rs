@@ -4,6 +4,7 @@ use crate::backend::platform::windows::shell_image::ShellImage;
 
 #[test]
 fn failed_collect_drag_image_cannot_publish_or_resurrect_a_token(){
+    let _serial = crate::backend::platform::windows::drag_test_lock(); // 真实 Shell STA/拖动图用例串行。
     let runtime=ShellStaRuntime::start().expect("启动独占测试 STA");
     let root=std::env::temp_dir().join(format!("dt-token-test-{}",crate::backend::infrastructure::tools::time::next_timeline_timestamp()));
     std::fs::create_dir(&root).unwrap();let path=root.join("sample.txt");std::fs::write(&path,b"sample").unwrap();

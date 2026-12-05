@@ -515,6 +515,30 @@ fn content_contains(rt: &IslandRuntime, x: f32, y: f32) -> bool
     outline_contains(&visible_outline(rt), x, y)
 }
 
+/// 窗口在指针下改尺寸后复核紧凑态透明区：仍在可见轮廓内就清掉离开计时，否则从此刻起算 120ms。
+///
+/// 只认最近一次真实指针位置；没有移动记录时保持原状，不给从未进入的指针凭空计时。
+fn compact_margin(rt: &mut IslandRuntime, now: u64)
+{
+    if rt.geometry.state != IslandState::Compact || rt.press.is_some() || rt.moving.is_some() || rt.drop_kind != 0
+    {
+        return;
+    }
+    let Some((x, y)) = rt.last_pointer
+    else
+    {
+        return;
+    };
+    if content_contains(rt, x, y)
+    {
+        rt.hover_margin_since = None;
+    }
+    else
+    {
+        rt.hover_margin_since.get_or_insert(now);
+    }
+}
+
 /// 正常绘制与保留图层共享一份卡片内容；卡片坐标系由调用者指定。
 fn paint_card_body(list: &mut DrawList, card: &IslandCard, rect: Rect, text: Color, border: Color, dpi: DpiScale, draft: Option<u64>)
 {
@@ -697,6 +721,8 @@ pub struct IslandRuntime
     pending_control: Option<Hit>,
     repaint_hover: bool,
     hover_margin_since: Option<u64>,
+    /// 最近一次指针位置（窗口局部 DIP）：窗口在指针下改变尺寸后用它复核透明区。
+    last_pointer: Option<(f32, f32)>,
     pending_expand: bool,
     /// 定时器是否在跑。
     pub timer_on: bool,
@@ -784,7 +810,7 @@ impl IslandWindow
         let host = SurfaceHost::attach(hwnd, HostGeometry::for_work_area(PixelRect::new(x, y, x + width, y + height), dpi), &devices.composition)?;
         let mut hover = HoverState::new();
         hover.switch(state, "打开时指定");
-        let runtime = Box::into_raw(Box::new(IslandRuntime { config, hover, geometry: geometry.clone(), theme, host, painter: painter as *mut Painter, devices: devices as *mut Devices, work_px, dpi, events: Vec::new(), expanded: Default::default(), sampler, clock: ClockSource::Real, pending_poll: false, press: None, pressed_at: 0, pressed_command: None, moving: None, last_spoken: String::new(), known_anchors: None, new_anchor_count: 0, drop_kind: 0, drop_changed: None, pending_control: None, repaint_hover: false, hover_margin_since: None, pending_expand: false, timer_on: false, timer_stamps: Vec::new(), actions: Vec::new(), authoritative: false, live_press: None, key_seek: None, pending_seek: None, motion: Default::default(), next_frame: 0, motion_enabled: false, topology_changed: false, system_settings_changed: false, frames: Default::default(), last_paint_area: 0, last_paint_full: false, ink: Default::default() }));
+        let runtime = Box::into_raw(Box::new(IslandRuntime { config, hover, geometry: geometry.clone(), theme, host, painter: painter as *mut Painter, devices: devices as *mut Devices, work_px, dpi, events: Vec::new(), expanded: Default::default(), sampler, clock: ClockSource::Real, pending_poll: false, press: None, pressed_at: 0, pressed_command: None, moving: None, last_spoken: String::new(), known_anchors: None, new_anchor_count: 0, drop_kind: 0, drop_changed: None, pending_control: None, repaint_hover: false, hover_margin_since: None, last_pointer: None, pending_expand: false, timer_on: false, timer_stamps: Vec::new(), actions: Vec::new(), authoritative: false, live_press: None, key_seek: None, pending_seek: None, motion: Default::default(), next_frame: 0, motion_enabled: false, topology_changed: false, system_settings_changed: false, frames: Default::default(), last_paint_area: 0, last_paint_full: false, ink: Default::default() }));
         ISLAND_LIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         guard.runtime = runtime;
         unsafe {
@@ -1054,7 +1080,7 @@ impl IslandWindow
             self.advance_motion(now)?;
             let rt = unsafe { &mut *self.runtime };
             if unsafe { IsWindowVisible(self.hwnd).as_bool() } {
-                if rt.geometry.state == IslandState::Collapsed && rt.config.capsule.sample(now, rt.motion_enabled) { self.publish_frame()?; }
+                if rt.geometry.state == IslandState::Collapsed { self.advance_capsule(now)?; }
                 else if rt.geometry.state == IslandState::Expanded && rt.motion.is_none() && !rt.expanded.blocked() {
                     let c = &rt.config.capsule;
                     let elapsed = c.timeline.map_or(0, |(pos, span)| pos.saturating_sub(span.map_or(0, |s| s.0)).saturating_add(if c.advancing { now.saturating_sub(c.sampled_at) } else { 0 }));
@@ -1208,6 +1234,38 @@ impl IslandWindow
         settled.and(published)
     }
 
+    /// 收起态内容接力：胶囊长度逐帧变化时按中心重新落位，窗口跟内容一起收放（旧实现逐帧测宽）。
+    fn advance_capsule(&self, now: u64) -> Result<()>
+    {
+        let runtime = unsafe { &mut *self.runtime };
+        // 切态帧链在跑时窗口归帧链所有，等它收口后再接内容动画。
+        if runtime.geometry.state != IslandState::Collapsed || runtime.motion.is_some()
+        {
+            return Ok(());
+        }
+        let before = runtime.config.capsule.length;
+        if !runtime.config.capsule.sample(now, runtime.motion_enabled)
+        {
+            return Ok(());
+        }
+        if (runtime.config.capsule.length - before).abs() > 0.01
+        {
+            let work = rect_from_pixels(runtime.work_px, runtime.dpi);
+            let next = geometry(&runtime.config, IslandState::Collapsed, work).map_err(|reason| Error::new(E_FAIL, reason))?;
+            let target = window_pixels(&next, runtime.work_px, runtime.dpi);
+            if target != window_pixels(&runtime.geometry, runtime.work_px, runtime.dpi)
+            {
+                let (x, y, width, height) = target;
+                ISLAND_REPOSITIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                unsafe {
+                    SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, width, height, SWP_NOACTIVATE).map_err(|error| Error::new(E_FAIL, format!("SetWindowPos(capsule) 失败：{error}")))?;
+                }
+            }
+            runtime.geometry = next;
+        }
+        self.publish_frame()
+    }
+
     fn apply_geometry_and_paint(&self) -> Result<()>
     {
         let runtime = unsafe { &mut *self.runtime };
@@ -1229,6 +1287,7 @@ impl IslandWindow
         runtime.geometry = geometry;
         runtime.ink = Default::default();
         runtime.refresh_expanded()?;
+        compact_margin(runtime, unsafe { windows::Win32::System::SystemInformation::GetTickCount64() });
         self.publish_frame()
     }
 
@@ -1333,6 +1392,7 @@ impl IslandWindow
         runtime.geometry = target;
         runtime.ink = Default::default();
         runtime.refresh_expanded()?;
+        compact_margin(runtime, unsafe { windows::Win32::System::SystemInformation::GetTickCount64() });
         self.publish_frame()
     }
 
@@ -1839,6 +1899,8 @@ unsafe extern "system" fn island_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             }
             WM_SETTINGCHANGE =>
             {
+                // 系统深浅色（ImmersiveColorSet）在这里广播：重读缓存后重建窗口，绘制解析到新主题。
+                crate::backend::platform::windows::system_theme::refresh();
                 rt.system_settings_changed = true;
                 rt.topology_changed = true;
             }
@@ -1936,6 +1998,10 @@ unsafe extern "system" fn island_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             let rt = unsafe { &mut *runtime };
             let x = rt.dpi.px_to_dip(lparam.0 as i16 as i32);
             let y = rt.dpi.px_to_dip((lparam.0 >> 16) as i16 as i32);
+            if message == WM_MOUSEMOVE
+            {
+                rt.last_pointer = Some((x, y));
+            }
             let inside = content_contains(rt, x, y);
             let hit = if rt.geometry.state == IslandState::Compact
             {
@@ -2193,6 +2259,14 @@ mod tests
             unsafe { GetWindowRect(window.hwnd, &mut out) }.expect("窗口矩形");
             (out.left, out.top, out.right - out.left, out.bottom - out.top)
         };
+        // 本用例只验证窗口盒：展开窗覆盖整个工作区，真实光标停在工作区空白处时 120ms 回退会真的生效，
+        // 那属于指针语义（`deterministic_120ms_sequence_with_injected_samples`），不能让窗口盒断言依赖桌面光标。
+        let inside = {
+            let expanded = geometry(&config(), IslandState::Expanded, work).expect("展开几何");
+            let card = expanded.cards[0];
+            (card.x + card.width / 2.0, card.y + card.height / 2.0)
+        };
+        unsafe { (*window.runtime).sampler = CursorSampler::script(vec![inside]) };
 
         // 收起 → 紧凑：起点定位 1 次，动画期间窗口盒不变，终点精确。
         let moves = reposition_calls();
@@ -2624,7 +2698,7 @@ mod tests
         projection.music.view.lyrics = vec![("合成歌词甲".into(), None), ("合成歌词乙".into(), None)];
         let local = IslandMessages::new(|| {});
         let theme = crate::native_ui::render::theme::builtin(&Default::default());
-        let config = build_config(&projection, &local, &[], false, &mut painter).unwrap();
+        let config = build_config(&projection, &local, &[], false, &mut painter, &mut Vec::new()).unwrap();
         let target = window_pixels(&geometry(&config, IslandState::Collapsed, work).unwrap(), pixel, dpi);
         let window = IslandWindow::open_with_sampler(config, IslandState::Collapsed, theme.clone(), &mut painter, &mut devices, pixel, work, dpi, CursorSampler::script(vec![(300., 25.)])).unwrap();
         window.use_authoritative_actions();
@@ -2652,10 +2726,11 @@ mod tests
         let manual = rt().config.hover_content.anchor_rect(hover_card, 1);
         click(manual.x + 14., manual.y + 14.);
         assert_eq!(selected(), Some(AnchorKind::Music));
+        let mut order = Vec::new();
         let mut refresh = |i, projection: &mut IslandProjection| {
             projection.music.view.bins = vec![i; 32];
             projection.music.view.current_lyric = Some(usize::from(i % 2));
-            let config = build_config(projection, &local, &[], window.state() != IslandState::Collapsed, &mut painter).unwrap();
+            let config = build_config(projection, &local, &[], window.state() != IslandState::Collapsed, &mut painter, &mut order).unwrap();
             window.replace(config, theme.clone()).unwrap();
         };
         refresh(1, &mut projection);
@@ -2892,7 +2967,7 @@ mod tests
     /// 带多个锚点的配置：消息 > 音乐 > 插件，用来测 hover 选中项的切换轨迹。
     fn anchors_config(edge: IslandEdge) -> IslandConfig
     {
-        let input = CapsuleInput { clock: "10:52".into(), music: MusicInput { session: true, playing: true, title: Some("晴天".into()), ..Default::default() }, messages: MessageInput { count: 3, text: Some("已加入收集箱".into()) }, plugins: vec!["fixture.plugin".into()] };
+        let input = CapsuleInput { clock: "10:52".into(), music: MusicInput { session: true, playing: true, title: Some("晴天".into()), ..Default::default() }, messages: MessageInput { count: 3, text: Some("已加入收集箱".into()) }, plugins: vec!["fixture.plugin".into()], order: Vec::new() };
         let notices = vec![("收集箱".into(), "已加入收集箱".into(), "10:52".into()), ("收集箱".into(), "收录条目 1".into(), "10:51".into()), ("收集箱".into(), "收录条目 2".into(), "10:50".into())];
         let mut hover_content = Hover::new(input, notices, "周杰伦".into(), "诊断播放器".into());
         let capsule = hover_content.refresh(edge.horizontal(), |text, size| Ok(text.chars().count() as f32 * size)).expect("锚点胶囊");
@@ -2954,6 +3029,98 @@ mod tests
             assert!(peak <= after[0] + 2, "{edge:?} 选中后卡片不得再长高（旧帧链回摆）：翻转帧 {} → 峰值 {peak}，轨迹 {trail:?}", after[0]);
             assert_eq!(*after.last().unwrap(), 108, "{edge:?} 终态应落到音乐详情的 108，实际 {trail:?}");
         }
+    }
+
+    /// 窗口在指针下变窄后不能沿用旧几何：最近指针落到卡片外就从那一刻起算 120ms，指针没动也一样。
+    ///
+    /// 多次展开/收起后回退概率失效就是这条路径：窗口尺寸变了但没有新的 WM_MOUSEMOVE。
+    #[test]
+    fn compact_margin_follows_geometry_change_under_stationary_pointer()
+    {
+        let _serial = ISLAND_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _apartment = ComApartment::enter().expect("COM");
+        let mut devices = Devices::new().expect("设备");
+        let mut painter = Painter::new().expect("画笔");
+        let work = Rect::new(0., 0., 1200., 800.);
+        let pixel = PixelRect::new(-12000, -12000, -10800, -11200);
+        let theme = crate::native_ui::render::theme::builtin(&Default::default());
+        let window = IslandWindow::open(config(), IslandState::Compact, theme.clone(), &mut painter, &mut devices, pixel, work, DpiScale::new(96)).expect("紧凑态窗口");
+        window.set_motion_enabled(false);
+        let card = window.geometry().cards[0];
+        let send = |x: f32, y: f32| unsafe {
+            let lx = (x as i32) & 0xFFFF;
+            let ly = (y as i32) & 0xFFFF;
+            SendMessageW(window.hwnd, WM_MOUSEMOVE, None, Some(LPARAM(((ly << 16) | lx) as isize)));
+        };
+        // 指针停在原卡片右缘内侧：命中内容，不计时。
+        send(card.right() - 4., card.y + 12.);
+        assert!(unsafe { (*window.runtime).hover_margin_since.is_none() }, "卡片内不应开始透明区计时");
+        // 换成很窄的时钟 hover：窗口变窄但指针没动，必须按新几何重新判定并开始计时。
+        let mut hover_content = Hover::new(CapsuleInput { clock: "10:52".into(), ..Default::default() }, Vec::new(), String::new(), String::new());
+        let capsule = hover_content.refresh(true, |text, size| Ok(text.chars().count() as f32 * size)).expect("时钟胶囊");
+        let narrow = IslandConfig { edge: IslandEdge::Top, offset: 0., radius: 12., notch: false, cards: fixture_cards(), capsule, hover_content };
+        window.replace(narrow, theme).expect("替换窄内容");
+        assert!(unsafe { (*window.runtime).hover_margin_since.is_some() }, "几何变了而指针没动，也必须重新开始 120ms 计时");
+        // 移回卡片内清零，再移出去重新计时：与用户「移到卡片再移回透明位置就恢复」同一路径。
+        send(60., 24.);
+        assert!(unsafe { (*window.runtime).hover_margin_since.is_none() }, "回到卡片内必须清零");
+        send(card.right() - 4., card.y + 12.);
+        assert!(unsafe { (*window.runtime).hover_margin_since.is_some() }, "再次离开必须重新计时");
+        window.pump_for(200).expect("泵到点");
+        assert_eq!(window.state(), IslandState::Collapsed, "透明区停留满 120ms 回退胶囊");
+        window.close();
+    }
+
+    /// 几何/窗口变化后的复核只认已记录的真实指针：没有 `WM_MOUSEMOVE` 时不得拿默认 `(0,0)` 起算 120ms。
+    #[test]
+    fn compact_margin_ignores_missing_pointer_record()
+    {
+        let _serial = ISLAND_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _apartment = ComApartment::enter().expect("COM");
+        let mut devices = Devices::new().expect("设备");
+        let mut painter = Painter::new().expect("画笔");
+        let window = IslandWindow::open(config(), IslandState::Collapsed, crate::native_ui::render::theme::builtin(&Default::default()), &mut painter, &mut devices, PixelRect::new(-12000, -12000, -10800, -11200), Rect::new(0., 0., 1200., 800.), DpiScale::new(96)).expect("收起态窗口");
+        assert!(unsafe { (*window.runtime).last_pointer.is_none() }, "没有指针消息就没有真实指针");
+        window.switch(IslandState::Compact, "测试紧凑").expect("切紧凑");
+        assert!(unsafe { (*window.runtime).hover_margin_since.is_none() }, "复核不得用默认 (0,0) 指针起算 120ms 回退");
+        window.close();
+    }
+
+    /// 收起态换来源：窗口跟着胶囊长度逐帧收放（旧实现逐帧测宽），终态精确落到新内容长。
+    #[test]
+    fn collapsed_capsule_relay_resizes_window_then_settles()
+    {
+        let _serial = ISLAND_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _apartment = ComApartment::enter().expect("COM");
+        let mut devices = Devices::new().expect("设备");
+        let mut painter = Painter::new().expect("画笔");
+        let theme = crate::native_ui::render::theme::builtin(&Default::default());
+        let pixel = PixelRect::new(-12000, -12000, -10800, -11200);
+        let content = |text: Option<&str>| {
+            let input = CapsuleInput { clock: "10:52".into(), messages: MessageInput { count: 1, text: text.map(str::to_owned) }, music: MusicInput { session: true, title: Some("晴天".into()), ..Default::default() }, plugins: Vec::new(), order: Vec::new() };
+            let mut hover = Hover::new(input, vec![], String::new(), String::new());
+            let capsule = hover.refresh(false, |t, s| Ok(t.chars().count() as f32 * s)).expect("胶囊");
+            IslandConfig { edge: IslandEdge::Top, offset: 0., radius: 12., notch: false, cards: fixture_cards(), capsule, hover_content: hover }
+        };
+        let old = content(None);
+        let new = content(Some("新消息"));
+        let (start, end) = (old.capsule.length, new.capsule.length);
+        let window = IslandWindow::open(old, IslandState::Collapsed, theme.clone(), &mut painter, &mut devices, pixel, Rect::new(0., 0., 1200., 800.), DpiScale::new(96)).expect("收起态窗口");
+        window.set_motion_enabled(true);
+        assert!((window.geometry().window.width - start).abs() < 0.01, "起点按旧正文宽");
+        window.replace(new, theme).expect("换来源");
+        assert!((window.geometry().window.width - start).abs() < 0.01, "首帧仍按旧正文宽落位");
+        // 240ms 时旧正文已收完，窗口窄到只剩锚点行。
+        window.pump_for(260).expect("泵到收回");
+        let shrunk = window.geometry().window.width;
+        assert!(shrunk < start - 20., "旧正文收回后窗口必须变窄：{shrunk} vs {start}");
+        assert!(shrunk < end, "收缩段应低于新内容终态宽：{shrunk} vs {end}");
+        assert!(unsafe { (*window.runtime).hover_margin_since.is_none() }, "胶囊逐帧收放不得触发透明区回退计时");
+        assert_eq!(window.state(), IslandState::Collapsed, "逐帧收放期间不得离开收起态");
+        // 540ms 后展开完，落到新内容宽。
+        window.pump_for(400).expect("泵完展开");
+        assert!((window.geometry().window.width - end).abs() < 1., "终态=新内容长 {} vs {end}", window.geometry().window.width);
+        window.close();
     }
 
     /// 125% 光栅：顶边刘海在分数像素交界处覆盖连续，补面为旧版凹弧。
@@ -3358,7 +3525,7 @@ pub fn run_island() -> Result<IslandReport>
     let (_, prefs) = crate::native_ui::render::workspace_scene::read_scene()?;
     let edge = IslandEdge::parse(&prefs.island_edge);
     let mut painter = Painter::new()?;
-    let input = CapsuleInput { clock: "10:52".into(), music: MusicInput { session: true, playing: true, title: Some("晴天".into()), ..Default::default() }, messages: MessageInput { count: 103, text: Some("已加入收集箱".into()) }, plugins: vec!["fixture.plugin".into(), "fixture.other".into()] };
+    let input = CapsuleInput { clock: "10:52".into(), music: MusicInput { session: true, playing: true, title: Some("晴天".into()), ..Default::default() }, messages: MessageInput { count: 103, text: Some("已加入收集箱".into()) }, plugins: vec!["fixture.plugin".into(), "fixture.other".into()], order: Vec::new() };
     let notices = (0..input.messages.count).map(|i| ("收集箱".into(), if i == 0 { "已加入收集箱".into() } else { format!("收录条目 {i}") }, "10:52".into())).collect();
     let mut hover_content = Hover::new(input, notices, "周杰伦".into(), "诊断播放器".into());
     let capsule = hover_content.refresh(edge.horizontal(), |text, size| painter.measure_caption_width(text, size, 400))?;
@@ -3523,7 +3690,7 @@ mod theme_tests
         palette.set(&ThemeToken::parse("--fence-surface").expect("令牌合法"), Color::rgba(10, 20, 30, 255));
         palette.set(&ThemeToken::parse("--fence-text").expect("令牌合法"), Color::rgba(1, 2, 3, 255));
         let accent = Color::rgba(0x25, 0x63, 0xeb, 0xff);
-        let theme = crate::native_ui::render::theme::NativeTheme { palette, item_text_shadow: true, menu: crate::native_ui::render::theme::MenuColors::builtin(true, accent), decor: Default::default() };
+        let theme = crate::native_ui::render::theme::NativeTheme { palette, dark: true, item_text_shadow: true, menu: crate::native_ui::render::theme::MenuColors::builtin(true, accent), decor: Default::default() };
         let config = IslandConfig { edge: IslandEdge::Top, offset: 0.0, radius: 12.0, notch: false, capsule: test_content().0, hover_content: test_content().1, cards: fixture_cards() };
         let work = Rect::new(0.0, 0.0, 1920.0, 1080.0);
         for (state, alpha) in [(IslandState::Collapsed,230), (IslandState::Compact,240), (IslandState::Expanded,250)] {

@@ -189,6 +189,83 @@ fn hourly_scroll_reaches_the_last_hour_without_paging()
     }
 }
 
+/// 小时列宽由可读内容宽决定：默认字号下比旧 56 DIP 更紧凑，字号放大仍不裁时间，且容得下 1.8 倍图标。
+#[test]
+fn hourly_columns_are_compact_and_keep_text_readable()
+{
+    assert!((HOUR_GLYPH - 28.8).abs() < 0.01, "小时图标是 16 DIP 的 1.8 倍：{HOUR_GLYPH}");
+    for font in [12., 13., 15., 18.]
+    {
+        let cell = hour_stride(454., 24, font) - HOUR_CELL_GAP;
+        let time = crate::native_ui::render::text_metrics::caption_width("00:00", (font - 2.).max(11.), 400);
+        assert!(cell >= time + 2. * HOUR_CELL_PAD - 0.01, "字号 {font} 的小时格不能裁时间：{cell} < {time}");
+        assert!(cell >= HOUR_GLYPH, "字号 {font} 的小时格要容得下 1.8 倍图标");
+    }
+    let stride = hour_stride(454., 24, 13.);
+    assert!(stride - HOUR_CELL_GAP < 40., "默认字号列宽应收紧到上一轮的约 46 DIP 以下：{stride}");
+    assert!((454. + HOUR_CELL_GAP) / stride >= 8., "默认字号一行至少排 8 个可读小时");
+    assert_eq!((HOUR_CELL_PAD, HOUR_CELL_GAP), (4., 4.), "列内边距与列间距比上一轮各再收 1–2 DIP");
+}
+
+/// 1.8 倍图标不挤压文字、行高不越界：时间在上、图标居中、温度在下，整行落在内容盒内。
+#[test]
+fn hourly_row_grows_with_the_bigger_glyph_and_stays_inside_the_content_box()
+{
+    let content = Content { weather: HashMap::from([("id".into(), geometry_weather("就绪"))]), ..Default::default() };
+    for (width, height) in [(454., 372.), (404., 172.), (360., 280.)]
+    {
+        let outer = Rect::new(0., 0., width, height);
+        let area = crate::native_ui::render::workspace_scene::component_area("official.weather", outer, 28.);
+        let weather = &content.weather["id"];
+        let layout = weather_layout::Layout::new(area, weather);
+        let hourly = layout.hourly.expect("这三种尺寸都应有小时模块");
+        assert!(hourly.bottom() <= area.bottom() + 0.01, "{width}×{height} 小时模块不能越出内容盒：{hourly:?} / {area:?}");
+        let mut list = DrawList::new();
+        content.draw(&mut list, "official.weather", "id", outer, 28., Color::TRANSPARENT);
+        let caption = |time: &str| list.commands().iter().find_map(|command| match command {
+            DrawCommand::Caption { rect, text, .. } if text == time => Some(*rect),
+            _ => None,
+        });
+        let (Some(start), Some(end)) = (caption("00:00"), caption("2°")) else { panic!("{width}×{height}：应有首个小时的时间与温度") };
+        assert!(start.y >= hourly.y - 0.01 && start.bottom() <= hourly.bottom() + 0.01, "时间行在模块内：{start:?} / {hourly:?}");
+        assert!(end.y >= start.bottom() && end.bottom() <= hourly.bottom() + 0.01, "温度行在时间下方且不越界：{start:?} {end:?} / {hourly:?}");
+    }
+}
+
+/// 滚动条拖动换算：按下不跳、拖动 1:1 跟手、拖出两端夹紧；按下与拖动共用同一份换算。
+#[test]
+fn hourly_bar_drag_keeps_the_grab_point_and_follows_the_pointer()
+{
+    let content = Content { weather: HashMap::from([("id".into(), geometry_weather("就绪"))]), ..Default::default() };
+    let area = crate::native_ui::render::workspace_scene::component_area("official.weather", Rect::new(0., 0., 454., 372.), 28.);
+    let (track, thumb) = content.weather_scrollbar("id", area).expect("应显示滚动条");
+    let press = (thumb.x + thumb.width / 2., thumb.y + thumb.height / 2.);
+    let grab = weather_bar_grab(track, thumb, press);
+    assert!((grab - thumb.width / 2.).abs() < 0.01, "按在滑块中部应保持抓取点");
+    // 按下本身不应让滑块跳位（位置仍等于按下点换算出的滑块起点）。
+    content.set_weather_scroll_fraction("id", area, weather_bar_fraction(track, thumb, press.0, grab));
+    let (_, pressed) = content.weather_scrollbar("id", area).unwrap();
+    assert!((pressed.x - thumb.x).abs() < 0.01, "按下不能跳位：{} → {}", thumb.x, pressed.x);
+    let (_, before) = content.weather_scrollbar("id", area).unwrap();
+    // 向右拖 40 DIP：滑块跟指针 1:1，不是按滚动上限放大。
+    assert!(content.set_weather_scroll_fraction("id", area, weather_bar_fraction(track, thumb, press.0 + 40., grab)));
+    let (_, after) = content.weather_scrollbar("id", area).unwrap();
+    assert!((after.x - before.x - 40.).abs() < 0.01, "滑块应跟手 40 DIP：{} → {}", before.x, after.x);
+    // 拖出轨道右端：夹在末端，最后一小时完整可见。
+    content.set_weather_scroll_fraction("id", area, weather_bar_fraction(track, thumb, press.0 + 10_000., grab));
+    let (_, end) = content.weather_scrollbar("id", area).unwrap();
+    assert!((end.right() - track.right()).abs() < 0.01, "拖出右端应停在末端");
+    // 按在轨道空白处：滑块中心对齐指针（不是按抓取点）。
+    content.set_weather_scroll_fraction("id", area, 0.);
+    let (face, tip) = content.weather_scrollbar("id", area).unwrap();
+    let blank = (face.x + face.width * 0.6, face.y + face.height / 2.);
+    let grab = weather_bar_grab(face, tip, blank);
+    assert!((grab - tip.width / 2.).abs() < 0.01, "按轨道空白处应让滑块居中");
+    content.set_weather_scroll_fraction("id", area, weather_bar_fraction(face, tip, blank.0, grab));
+    let (_, centered) = content.weather_scrollbar("id", area).unwrap();
+    assert!((centered.x + centered.width / 2. - blank.0).abs() < 0.01, "滑块中心应对齐按下点");
+}
+
 /// 逐模块错误：空列表用错误原因代替通用占位；没有错误时仍是通用占位。
 #[test]
 fn weather_module_errors_replace_generic_placeholders()
@@ -400,4 +477,68 @@ fn weather_glyph_kind_is_source_aware_for_foreca_codes()
     assert_eq!(weather_glyph_kind(Source::Qweather, Some("332")), Unknown);
     // 310 两家都算降水（和风暴雨、彩云阵雨），种类一致但依据不同分段。
     assert_eq!(weather_glyph_kind(Source::Qweather, Some("310")), Rain);
+}
+
+/// 回归（真机）：天气小时条要能按住拖动。
+///
+/// 复现实机 449×182 的天气格：绘制出来的小时条轨道与命中几何同源；轨道与整条小时列
+/// （时间/温度行）都登记为 `weather-scrollbar`，按在小时列上不跳位、拖动 1:1 跟手。
+#[test]
+fn hourly_strip_is_a_draggable_scroll_surface_not_only_the_thin_bar()
+{
+    use crate::native_ui::render::geometry::{DpiScale, HostGeometry, PixelRect};
+    use crate::native_ui::render::input::{HitScene, TargetKind};
+    use crate::native_ui::render::workspace_scene::{component_control_at, component_content_box, scene_hits};
+    const INSTANCE: &str = "official.weather.default";
+    let mut weather = geometry_weather("就绪");
+    weather.font = 13.;
+    let content = Content { weather: HashMap::from([(INSTANCE.into(), weather)]), ..Default::default() };
+    let p = ApplicationPreferences { weather_enabled: true, font_size: 13, ..Default::default() };
+    let g = HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, 1280, 720), DpiScale::new(96));
+    let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [],
+        "components": [{ "instanceId": INSTANCE, "componentId": "official.weather", "monitorId": "A", "bounds": { "left": 40, "top": 40, "width": 449, "height": 182 }, "stateVersion": 1, "state": {} }],
+        "tileAppearances": { "component:official.weather.default": { "title": null, "titleMode": "fixed", "buttonMode": "hover", "collapsed": false, "autoExpand": false } }
+    })).expect("天气场景");
+    let component = scene.components.iter().find(|component| component.instance_id == INSTANCE).expect("天气组件");
+    let area = component_content_box(&scene, &p, "A", g, INSTANCE).expect("内容盒");
+    let (track, thumb) = content.weather_scrollbar(INSTANCE, area).expect("24 小时应溢出并画出滑块");
+    let hourly = weather_layout::Layout::new(area, &content.weather[INSTANCE]).hourly.expect("小时模块");
+    // 绘制与命中同源：从正式绘制列表按标签取轨道细线，横向范围必须与命中轨道完全一致。
+    let mut list = DrawList::new();
+    content.draw(&mut list, "official.weather", INSTANCE, Rect::new(40., 40., 449., 182.), 28., Color::TRANSPARENT);
+    let painted = list.commands().iter().enumerate().find_map(|(index, command)| match command {
+        DrawCommand::FillRoundRect { rect, .. } if list.tag_at(index) == Some(crate::native_ui::render::geometry_dump::keys::WEATHER_HOURLY_TRACK) => Some(*rect),
+        _ => None,
+    }).expect("应画出小时条轨道");
+    assert!((painted.x - track.x).abs() < 0.01 && (painted.width - track.width).abs() < 0.01, "轨道绘制与命中同源：{painted:?} / {track:?}");
+    assert!(painted.y >= track.y && painted.bottom() <= track.bottom(), "细线在 24 DIP 可抓取轨道内：{painted:?} / {track:?}");
+    let control = |point: (f32, f32)| component_control_at(&scene, &p, g, component, &content, point);
+    // 真机按下落在小时列的时间行上：必须登记成滚动条控件，scroll_drag 才会启动。
+    let row_press = (hourly.x + 60., hourly.y + 48.);
+    assert!(content.weather_hourly_contains(INSTANCE, area, row_press), "按下点应在小时模块内");
+    assert_eq!(control(row_press).as_deref(), Some("weather-scrollbar"), "小时列可开始滚动拖动");
+    assert_eq!(control((track.x + track.width / 2., track.y + track.height / 2.)).as_deref(), Some("weather-scrollbar"), "细线轨道同样可拖");
+    // 常驻只查最上层组件：命中图必须把同一块天气登记在该点上，否则控件永远不可达。
+    let top = HitScene::new(scene_hits(&scene, &p, "A", g, None, None), None).hit(row_press.0, row_press.1).expect("小时列应命中组件");
+    assert_eq!((top.kind, top.id.as_str()), (TargetKind::Component, INSTANCE), "命中图最上层应是天气组件");
+    assert_eq!(control((area.x + 8., area.y + 8.)).as_deref(), None, "当前天气区不接管滚动");
+    // 细线离外壳底边还有内边距：下方的抓取带同样能起拖；最后 4 DIP 留给缩放手柄，不能被滚动条吃掉。
+    assert_eq!(control((hourly.x + 60., area.bottom() + 3.)).as_deref(), Some("weather-scrollbar"), "细线下方的内边距在抓取带内");
+    assert_eq!(control((hourly.x + 60., 222. - 2.)).as_deref(), None, "底部缩放手柄带不被滚动条接管");
+    // 抓取偏移：按在小时列上保持当前比例（按下不跳位），随后拖动 40 DIP 滑块 1:1 跟手。
+    let grab = weather_bar_grab(track, thumb, row_press);
+    let before = content.weather_scrollbar(INSTANCE, area).expect("滑块").1;
+    content.set_weather_scroll_fraction(INSTANCE, area, weather_bar_fraction(track, thumb, row_press.0, grab));
+    let pressed = content.weather_scrollbar(INSTANCE, area).expect("滑块").1;
+    assert!((pressed.x - before.x).abs() < 0.01, "按在小时列上不能跳位：{} → {}", before.x, pressed.x);
+    content.set_weather_scroll_fraction(INSTANCE, area, weather_bar_fraction(track, thumb, row_press.0 + 40., grab));
+    let moved = content.weather_scrollbar(INSTANCE, area).expect("滑块").1;
+    assert!((moved.x - before.x - 40.).abs() < 0.01, "拖动应 1:1 跟手：{} → {}", before.x, moved.x);
+    // 小时没有溢出时没有滚动条，也不接管拖动。
+    let mut few = geometry_weather("就绪");
+    few.font = 13.;
+    few.hours.truncate(2);
+    let few_content = Content { weather: HashMap::from([(INSTANCE.into(), few)]), ..Default::default() };
+    assert_eq!(component_control_at(&scene, &p, g, component, &few_content, row_press).as_deref(), None, "没有溢出时不接管拖动");
 }

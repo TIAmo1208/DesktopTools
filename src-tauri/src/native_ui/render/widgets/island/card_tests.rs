@@ -188,3 +188,130 @@ fn weather_card_restores_current_hours_days_and_source()
         }
     }
 }
+
+/// 小时格的时间、图标与温度共用格子中线：时间与温度都居中，且与同一格的另一行同轴。
+#[test]
+fn weather_card_hour_cells_share_center_axis()
+{
+    let card = fixture().into_iter().find(|card| card.id == "official.weather").unwrap();
+    let list = frame(&card);
+    let mut times = Vec::new();
+    let mut temperatures = Vec::new();
+    for command in list.commands()
+    {
+        if let DrawCommand::Caption { rect, text, align, .. } = command
+        {
+            if text.len() == 5 && text.as_bytes()[2] == b':'
+            {
+                assert_eq!(*align, TextAlign::Center, "小时时间应居中：{text}");
+                times.push(*rect);
+            }
+            if text == "27°" || text == "28°"
+            {
+                assert_eq!(*align, TextAlign::Center, "小时温度应居中：{text}");
+                temperatures.push(*rect);
+            }
+        }
+    }
+    assert!(!times.is_empty() && !temperatures.is_empty(), "样本应含小时时间与温度");
+    for temperature in temperatures
+    {
+        assert!(times.iter().any(|time| (time.x - temperature.x).abs() < 0.01 && (time.width - temperature.width).abs() < 0.01), "温度与时间不同轴：{temperature:?}");
+    }
+}
+
+/// 卡头工具轨：句柄与折叠/打开键都取 24 DIP 轨高，显示盒、命中盒与焦点描边外沿完全一致。
+#[test]
+fn toolbar_controls_share_display_hit_and_focus_geometry()
+{
+    let mut card = fixture().into_iter().find(|card| card.id == "official.music-control").unwrap();
+    card.open_uri = Some("dsh:home".into());
+    let r = Rect::new(0., 0., 400., card.height);
+    let handle = IslandCard::handle_box(r);
+    assert_eq!((handle.width, handle.height), (56., 24.), "句柄与工具轨同高");
+    assert!((handle.y - r.y - 16.).abs() < 0.01 && (handle.bottom() - (r.y + 40.)).abs() < 0.01, "句柄竖直居中于 24 DIP 工具轨：{handle:?}");
+    assert!(((handle.x - r.x) - (r.width - handle.width) / 2.).abs() < 0.01, "句柄水平居中");
+    // 焦点描边画在内沿：2 DIP 描边外沿（各外扩 1）正好等于显示/命中盒。
+    let ring = super::accessibility::focus_ring(handle);
+    assert!((ring.x - 1. - handle.x).abs() < 0.01 && (ring.y - 1. - handle.y).abs() < 0.01 && (ring.right() + 1. - handle.right()).abs() < 0.01 && (ring.bottom() + 1. - handle.bottom()).abs() < 0.01, "焦点描边不得比按钮大");
+    let fold = IslandCard::fold_box(r);
+    assert_eq!((fold.width, fold.height), (24., 24.));
+    assert!((fold.y - handle.y).abs() < 0.01, "折叠键与句柄同轨");
+    assert_eq!(card.hit(r, fold.x + 12., fold.y + 12.), Some(cards::Action::Fold));
+    let open = IslandCard::open_box(r);
+    assert_eq!((open.width, open.height), (24., 24.));
+    assert_eq!(card.hit(r, open.x + 12., open.y + 12.), Some(cards::Action::OpenPlugin));
+    assert!((fold.x - open.right() - 4.).abs() < 0.01, "两个工具键相隔 4 DIP");
+    // 常态不画底板：句柄区域只有居中的 20 × 3 抓取条，没有与 56 × 24 同盒的填充。
+    let list = frame(&card);
+    assert!(!list.commands().iter().any(|command| matches!(command, DrawCommand::FillRoundRect { rect, .. } if (rect.x - handle.x).abs() < 0.01 && (rect.y - handle.y).abs() < 0.01 && (rect.width - 56.).abs() < 0.01)), "句柄常态不铺背景");
+    let bar = list.commands().iter().find_map(|command| match command { DrawCommand::FillRoundRect { rect, .. } if (rect.width - 20.).abs() < 0.01 && (rect.height - 3.).abs() < 0.01 => Some(*rect), _ => None }).expect("抓取条");
+    assert!((bar.x + bar.width / 2. - (handle.x + handle.width / 2.)).abs() < 0.01 && (bar.y + bar.height / 2. - (handle.y + handle.height / 2.)).abs() < 0.01, "抓取条与句柄同心");
+}
+
+/// 折叠态天气：卡片加高到 128 DIP，左侧摘要贴顶贴底、右侧小时三项在 66 DIP 内铺满，两列同沿。
+#[test]
+fn folded_weather_columns_fill_and_align()
+{
+    let mut card = fixture().into_iter().find(|card| card.id == "official.weather").unwrap();
+    if !card.folded
+    {
+        card.apply(cards::Action::Fold);
+    }
+    assert!((card.height - 128.).abs() < 0.01, "折叠态天气卡应加高到 128 DIP，实际 {}", card.height);
+    let r = Rect::new(0., 0., 400., card.height);
+    let body = card.body_box(r);
+    let strip = card.weather_hour_area(r).expect("样本应有小时条");
+    assert!((strip.height - 66.).abs() < 0.01, "折叠态小时条高 66 DIP：{strip:?}");
+    assert!((strip.y - body.y).abs() < 0.01 && (strip.bottom() - body.bottom()).abs() < 0.01, "左右两列同顶同底：{strip:?} / {body:?}");
+    let list = frame(&card);
+    let text_box = |needle: &str| list.commands().iter().find_map(|command| match command
+    {
+        DrawCommand::Text { rect, text, .. } | DrawCommand::Caption { rect, text, .. } if text == needle => Some(*rect),
+        _ => None,
+    });
+    let detail = text_box("南沙").expect("折叠详情显示城市");
+    assert!((detail.bottom() - strip.bottom()).abs() < 0.01, "详情贴摘要底部：{detail:?}");
+    let temperature = text_box("26°").expect("当前温度");
+    assert!((temperature.y - body.y).abs() < 0.01, "当前温度贴顶：{temperature:?}");
+    // 小时三项：时间贴顶、温度贴底、图形居中，纵向铺满整条。
+    let time = list.commands().iter().find_map(|command| match command
+    {
+        DrawCommand::Caption { rect, text, .. } if text.len() == 5 && text.as_bytes()[2] == b':' => Some(*rect),
+        _ => None,
+    }).expect("小时时间");
+    let turn = text_box("27°").or_else(|| text_box("28°")).expect("小时温度");
+    assert!((time.y - strip.y).abs() < 0.01, "时间贴顶：{time:?}");
+    assert!((turn.bottom() - strip.bottom()).abs() < 0.01, "小时温度贴底：{turn:?}");
+}
+
+/// 当前天气的长天况与详情按摘要列宽换行：文本完整、不越到右侧小时列，卡片高度随之增加。
+#[test]
+fn weather_card_summary_wraps_instead_of_clipping()
+{
+    let mut card = fixture().into_iter().find(|card| card.id == "official.weather").unwrap();
+    let short_height = card.height;
+    let condition = "雷阵雨转阴伴有短时强降水".repeat(2);
+    let detail = format!("{} · 今天 22°–28°", "很长的城市与行政区域名称".repeat(2));
+    let cards::Body::Weather { city, detail: detail_field, condition: condition_field, .. } = &mut card.body else { panic!("天气样本") };
+    *city = "很长的城市".into();
+    *detail_field = detail.clone();
+    *condition_field = condition.clone();
+    card.apply(cards::Action::Fold);
+    card.apply(cards::Action::Fold); // 两次折叠恢复展开态，同时按新文本重算卡片高度。
+    assert!(card.height > short_height, "长文本应增高卡片：{} vs {short_height}", card.height);
+    let list = frame(&card);
+    let rect = Rect::new(0., 0., 400., card.height);
+    let strip_x = card.weather_hour_area(rect).expect("样本应有小时条").x;
+    let text_box = |needle: &str| list.commands().iter().find_map(|command| match command
+    {
+        DrawCommand::Text { rect, text, .. } if text == needle => Some(*rect),
+        _ => None,
+    });
+    for needle in [condition.as_str(), detail.as_str()]
+    {
+        let box_rect = text_box(needle).unwrap_or_else(|| panic!("长文本应按换行绘制：{needle}"));
+        assert!(box_rect.right() <= strip_x + 0.01, "摘要文本越到小时列：{box_rect:?} > {strip_x}");
+        assert!(box_rect.bottom() <= card.height + 0.01, "摘要文本超出卡片：{box_rect:?}");
+    }
+}

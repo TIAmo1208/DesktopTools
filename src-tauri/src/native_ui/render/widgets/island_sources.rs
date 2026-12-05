@@ -199,6 +199,12 @@ pub(crate) enum IslandAction
     },
 }
 
+/// 插件是否启用：停用名单与 `visible_island_instances` 同一判定（大小写不敏感）。
+fn plugin_enabled(preferences: &ApplicationPreferences, component_id: &str) -> bool
+{
+    !preferences.disabled_plugins.iter().any(|disabled| disabled.eq_ignore_ascii_case(component_id))
+}
+
 /// 单向读取正式浮岛投影；失败不产生半份缓存，由调用方保留上一帧或显示失败态。
 pub(crate) fn project(app: &AppHandle) -> Result<IslandProjection, String>
 {
@@ -211,7 +217,12 @@ pub(crate) fn project(app: &AppHandle) -> Result<IslandProjection, String>
 
     let mut manifests = runtime.manifests.into_iter().map(|manifest| (manifest.id.clone(), manifest)).collect::<std::collections::HashMap<_, _>>();
     let registrations = runtime.instances.into_iter().map(|registration| (registration.instance_id.clone(), registration)).collect::<std::collections::HashMap<_, _>>();
-    let instances = instances.into_iter().map(|instance| (instance.component_id.clone(), instance)).collect::<std::collections::HashMap<_, _>>();
+    // 停用的插件立即退出浮岛卡片来源：桌面格子按停用名单隐藏，浮岛也必须同源，不能只刷桌面。
+    let instances = instances
+        .into_iter()
+        .filter(|instance| plugin_enabled(&preferences, &instance.component_id))
+        .map(|instance| (instance.component_id.clone(), instance))
+        .collect::<std::collections::HashMap<_, _>>();
     let mut cards = Vec::new();
     for id in &preferences.island_card_order
     {
@@ -484,6 +495,20 @@ mod tests
         assert_eq!(source_event(crate::backend::platform::windows::audio::SPECTRUM_EVENT, r#"{"bins":[256]}"#), None);
         assert!(matches!(source_event(crate::contracts::ISLAND_PLUGIN_MESSAGE_EVENT, r#"{"source":"plugin.demo","key":"1","kind":"done","text":"完成","unixMillis":1}"#), Some(SourceEvent::PluginMessage(message)) if message.text == "完成"));
         assert_eq!(source_event("unrelated", "null"), None);
+    }
+
+    /// 停用插件后浮岛卡片来源同步移除；重新启用后恢复（判定与桌面格子同一停用名单）。
+    #[test]
+    fn disabled_plugins_leave_island_card_sources()
+    {
+        let mut preferences = ApplicationPreferences::default();
+        preferences.island_card_order = vec!["plugin.dsh-status".into(), "plugin.other".into()];
+        assert!(plugin_enabled(&preferences, "plugin.dsh-status"));
+        preferences.disabled_plugins = vec!["PLUGIN.DSH-STATUS".into()];
+        assert!(!plugin_enabled(&preferences, "plugin.dsh-status"), "停用后浮岛卡片来源必须同步移除");
+        assert!(plugin_enabled(&preferences, "plugin.other"), "其他插件不受影响");
+        preferences.disabled_plugins.clear();
+        assert!(plugin_enabled(&preferences, "plugin.dsh-status"), "重新启用后恢复");
     }
 
     #[test]

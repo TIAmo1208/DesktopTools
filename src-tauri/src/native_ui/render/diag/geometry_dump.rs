@@ -355,7 +355,7 @@ impl GeometryElement
                     element.opacity = Some(round2(layer_opacity));
                 }
             }
-            DrawCommand::Image { rect, .. } =>
+            DrawCommand::Image { rect, .. } | DrawCommand::ImageSlice { rect, .. } =>
             {
                 element.rect = Some(geometry_rect(*rect));
                 element.opacity = Some(round2(layer_opacity));

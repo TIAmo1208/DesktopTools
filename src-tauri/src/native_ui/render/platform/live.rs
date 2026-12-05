@@ -5,7 +5,7 @@ use super::{
     host::{ComApartment, DemoWindows, Devices, SurfaceHost},
     input::{FocusAction, FocusState, HitEntry, HitRegion, HitScene, TargetKind, identity_scene},
     painter::Painter,
-    content::{CollectSource, Content},
+    content::{CollectSource, Content, weather_bar_fraction, weather_bar_grab},
     preview_hover::{HoverAction, HoverPreview},
     preview_window::{PreviewContent, PreviewState},
     workspace_scene::{draw_with_focus_content_and_plugins, intersect, layout_fingerprint, read_scene, scene_hits, PluginStage},
@@ -254,7 +254,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
     let content = if fixture { None } else { super::workspace_scene::config_dir().ok().map(|directory| Content::read(&directory, &scene.s, &scene.p)) };
     let mut hover = HoverPreview::new();
     let mut preview: Option<PreviewState> = None;
-    let mut scroll_drag: Option<(String, f32)> = None; // 收集箱滚动条拖动：实例 + 抓取偏移。
+    let mut scroll_drag: Option<(String, f32)> = None; // 滚动条拖动：收集箱纵向、天气小时条横向；实例 + 抓取偏移。
     let mut hovered_control: Option<(String, String)> = None; // 悬停控件：实例 + 控件 id。
     let mut pressed_control: Option<(String, String)> = None; // 按下控件（松开或翻页后清掉）。
     let mut hits = scene.hits(None);
@@ -590,7 +590,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
             {
                 if msg.wParam.0 & 0x0001 != 0
                 {
-                    // 左键仍按下：指针位置 → 滚动偏移（与滑块几何同一换算）。
+                    // 左键仍按下：指针位置 → 滚动偏移（与滑块几何同一换算）；天气小时条走横向换算。
                     for component in scene.s.components.iter().filter(|component| component.instance_id == *instance)
                     {
                         let Some(area) = super::workspace_scene::component_content_box(&scene.s, &scene.p, &scene.id, scene.desktop, &component.instance_id)
@@ -598,6 +598,15 @@ pub fn run_live(fixture: bool) -> Result<Value>
                         {
                             continue;
                         };
+                        if component.component_id == "official.weather"
+                        {
+                            if let Some((track, thumb)) = content.weather_scrollbar(instance, area)
+                            {
+                                content.set_weather_scroll_fraction(instance, area, weather_bar_fraction(track, thumb, point[0], *grab));
+                                paint(&mut painter, focus.focused_id(), probe && activated_at.is_none())?;
+                            }
+                            break;
+                        }
                         let area = super::content::collect_bands(area).0;
                         let max = content.collect_scroll_max(area, instance);
                         content.set_collect_scroll(instance, super::content::collect_scroll_from_pointer(area, max, point[1], *grab));
@@ -804,6 +813,35 @@ pub fn run_live(fixture: bool) -> Result<Value>
                             let _ = unsafe { SetCapture(hwnd) };
                             paint(&mut painter, focus.focused_id(), probe && activated_at.is_none())?;
                         }
+                    }
+                    break;
+                }
+            }
+            // 天气小时条：整条轨道可按下；按在滑块上保持抓取点，按在轨道上让滑块居中，捕获指针拖出窗口仍跟随。
+            if let (Some(point), Some(content)) = (workspace, scene.content.as_ref())
+            {
+                for component in scene.s.components.iter().filter(|component| component.component_id == "official.weather")
+                {
+                    let Some(area) = super::workspace_scene::component_content_box(&scene.s, &scene.p, &scene.id, scene.desktop, &component.instance_id)
+                    else
+                    {
+                        continue;
+                    };
+                    if !area.contains(point[0], point[1])
+                    {
+                        continue;
+                    }
+                    if let Some((track, thumb)) = content.weather_scrollbar(&component.instance_id, area)
+                    {
+                        if !track.contains(point[0], point[1])
+                        {
+                            break;
+                        }
+                        let grab = weather_bar_grab(track, thumb, (point[0], point[1]));
+                        content.set_weather_scroll_fraction(&component.instance_id, area, weather_bar_fraction(track, thumb, point[0], grab));
+                        scroll_drag = Some((component.instance_id.clone(), grab));
+                        let _ = unsafe { SetCapture(hwnd) };
+                        paint(&mut painter, focus.focused_id(), probe && activated_at.is_none())?;
                     }
                     break;
                 }

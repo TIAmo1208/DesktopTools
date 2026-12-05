@@ -24,8 +24,9 @@ fn entries(rt: &IslandRuntime) -> Vec<(Focus, Rect)>
             continue;
         }
         let mut add = |action, rect| result.push((Focus { id: c.id.clone(), action }, rect));
-        add(None, Rect::new(r.x + (r.width - 56.) / 2., r.y + 16., 56., 28.));
-        let fold = Rect::new(r.right() - 44., r.y + 16., 28., 28.);
+        // 工具轨三项与绘制/命中同源：句柄 56 × 24，折叠键 24 × 24。
+        add(None, IslandCard::handle_box(*r));
+        let fold = IslandCard::fold_box(*r);
         if c.hit(*r, fold.x + 14., fold.y + 14.) == Some(Action::Fold)
         {
             add(Some(Action::Fold), fold);
@@ -73,13 +74,15 @@ fn entries(rt: &IslandRuntime) -> Vec<(Focus, Rect)>
     }
     result
 }
+/// 焦点描边画在控件盒内沿：2 DIP 描边的外沿正好等于显示/命中盒，不越出 24 DIP 工具轨。
+pub(super) fn focus_ring(r: Rect) -> Rect { Rect::new(r.x + 1., r.y + 1., (r.width - 2.).max(0.), (r.height - 2.).max(0.)) }
 pub(super) fn focus_ink(rt: &IslandRuntime, list: &mut DrawList, color: Color)
 {
     if let Some(f) = &rt.expanded.focus
     {
         if let Some((_, r)) = entries(rt).into_iter().find(|(k, _)| k == f)
         {
-            list.push(DrawCommand::StrokeRoundRect { rect: Rect::new(r.x - 2., r.y - 2., r.width + 4., r.height + 4.), radius: 5., width: 2., color });
+            list.push(DrawCommand::StrokeRoundRect { rect: focus_ring(r), radius: 5., width: 2., color });
         }
     }
 }

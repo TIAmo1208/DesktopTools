@@ -31,7 +31,7 @@ use windows::Win32::UI::Shell::CFSTR_LOGICALPERFORMEDDROPEFFECT;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::IShellFolder;
 use windows::Win32::UI::Shell::{
-    CFSTR_PREFERREDDROPEFFECT, CMF_NORMAL, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, CSIDL_DESKTOP, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FOLDERID_Desktop, FOLDERID_PublicDesktop, FileOperation, IContextMenu, IContextMenu2, IContextMenu3, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, ILGetSize, IShellItem, SEE_MASK_IDLIST, SEE_MASK_UNICODE, SHCNE_ALLEVENTS, SHCNE_RENAMEFOLDER, SHCNE_RENAMEITEM, SHCNRF_NewDelivery, SHCNRF_ShellLevel, SHCONTF_FOLDERS, SHCONTF_INCLUDEHIDDEN, SHCONTF_NONFOLDERS, SHChangeNotification_Lock, SHChangeNotification_Unlock, SHChangeNotifyDeregister, SHChangeNotifyEntry, SHChangeNotifyRegister, SHCreateItemFromIDList, SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SHFILEINFOW, SHGFI_PIDL, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetDesktopFolder, SHGetFileInfoW, SHGetImageList, SHGetKnownFolderIDList, SHGetNameFromIDList, SHGetSpecialFolderLocation, SHIL_EXTRALARGE, SHParseDisplayName, SIGDN,
+    CFSTR_PREFERREDDROPEFFECT, CMF_NORMAL, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, CSIDL_DESKTOP, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FOLDERID_Desktop, FOLDERID_PublicDesktop, FileOperation, IContextMenu, IContextMenu2, IContextMenu3, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, ILGetSize, IShellItem, SEE_MASK_IDLIST, SEE_MASK_UNICODE, SHCNE_ALLEVENTS, SHCNE_RENAMEFOLDER, SHCNE_RENAMEITEM, SHCNRF_InterruptLevel, SHCNRF_NewDelivery, SHCNRF_ShellLevel, SHCNRF_SOURCE, SHCONTF_FOLDERS, SHCONTF_INCLUDEHIDDEN, SHCONTF_NONFOLDERS, SHChangeNotification_Lock, SHChangeNotification_Unlock, SHChangeNotifyDeregister, SHChangeNotifyEntry, SHChangeNotifyRegister, SHCreateItemFromIDList, SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SHFILEINFOW, SHGFI_PIDL, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetDesktopFolder, SHGetFileInfoW, SHGetImageList, SHGetKnownFolderIDList, SHGetNameFromIDList, SHGetSpecialFolderLocation, SHIL_EXTRALARGE, SHParseDisplayName, SIGDN,
     SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEEDITING, ShellExecuteExW,
 };
 use windows::Win32::UI::Shell::{ILFindLastID, SHBindToParent};
@@ -632,6 +632,14 @@ pub struct ShellChangeWatcher
 /// Shell 变化通知使用的窗口消息编号。
 const SHELL_CHANGE_MESSAGE: u32 = WM_APP + 0x51;
 
+/// Shell 变化通知注册来源。
+///
+/// 三个来源缺一不可：`SHCNRF_InterruptLevel` 才是文件系统层的新建/删除/重命名；
+/// 只挂 `SHCNRF_ShellLevel` 时，直接在桌面目录里新建/删除/重命名文件一条通知都收不到
+/// （探针实测 0 条，补上中断级后收到创建、更新、重命名、删除 4 条），
+/// 拖到资源管理器后桌面层“慢几秒”就是没有通知、只能等其它刷新触发。
+const SHELL_CHANGE_SOURCES: SHCNRF_SOURCE = SHCNRF_SOURCE(SHCNRF_InterruptLevel.0 | SHCNRF_ShellLevel.0 | SHCNRF_NewDelivery.0);
+
 /// 将 SHChangeNotify 消息转换为失效或精确重命名事件。
 unsafe extern "system" fn shell_change_window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
 {
@@ -651,6 +659,8 @@ unsafe extern "system" fn shell_change_window_proc(hwnd: HWND, message: u32, wpa
         let mut event = 0;
         // 当前 NewDelivery 通知的共享内存锁。
         let lock = unsafe { SHChangeNotification_Lock(HANDLE(wparam.0 as *mut c_void), lparam.0 as u32, Some(&mut pidls), Some(&mut event)) };
+        // 每条通知留一行：能区分“通知没到”与“到了但锁定失败”，是排查桌面层不刷新的第一手证据。
+        crate::log_debug!("Shell：收到变化通知，事件=0x{event:08X}，锁定={}", !lock.is_invalid());
         if !lock.is_invalid() && !sender.is_null()
         {
             // 当前通知能够提供的精确变化事实。
@@ -689,6 +699,17 @@ unsafe extern "system" fn shell_change_window_proc(hwnd: HWND, message: u32, wpa
 }
 
 /// 启动桌面命名空间 SHChangeNotify 监听线程。
+///
+/// 注册根：桌面命名空间、用户桌面物理目录、公共桌面物理目录；每个根都按 [`SHELL_CHANGE_SOURCES`]
+/// 注册（文件系统中断级 + Shell 级 + 共享内存投递），窗口过程把通知转成 [`ShellChangeEvent`]，
+/// 协调线程再按 250 ms 合并窗口枚举并发布快照。
+///
+/// # 手工复现
+///
+/// 开发版运行中，在桌面新建、重命名、删除文件（可以不经本层，直接用资源管理器或 shell 命令）：
+/// 约 0.5 s 内桌面层应更新，日志应出现 `Shell：收到变化通知，事件=0x…` 与
+/// `Shell：桌面变化已协调` 各一条。若只有启动时那一条“桌面变化已协调”、后续操作没有这两行，
+/// 说明注册来源或消息泵退化（例如只剩 `SHCNRF_ShellLevel`，文件系统变化一条都收不到）。
 pub fn start_shell_change_watcher() -> Result<(ShellChangeWatcher, Receiver<ShellChangeEvent>), String>
 {
     // 变化事件发送到应用协调线程的通道。
@@ -752,7 +773,7 @@ pub fn start_shell_change_watcher() -> Result<(ShellChangeWatcher, Receiver<Shel
             for root in &roots
             {
                 let entry = SHChangeNotifyEntry { pidl: root.0, fRecursive: false.into() }; // 当前根直接子项的变化注册项。
-                let registration = unsafe { SHChangeNotifyRegister(hwnd, SHCNRF_ShellLevel | SHCNRF_NewDelivery, SHCNE_ALLEVENTS.0 as i32, SHELL_CHANGE_MESSAGE, 1, &entry) }; // 当前根独立的 Shell 变化注册标识。
+                let registration = unsafe { SHChangeNotifyRegister(hwnd, SHELL_CHANGE_SOURCES, SHCNE_ALLEVENTS.0 as i32, SHELL_CHANGE_MESSAGE, 1, &entry) }; // 当前根独立的 Shell 变化注册标识。
                 if registration == 0
                 {
                     for registration in registrations
@@ -1262,23 +1283,128 @@ pub(crate) fn transfer_paths_to_directory(owner: &ShellMenuOwner, effect: DROPEF
     transfer_data_to_directory(owner, &data, effect, directory, Some(references))
 }
 
-/// 使用 Shell IDataObject 启动跨 Desktop Tools、Explorer 和其他程序的 OLE 拖放。
-pub fn start_desktop_item_drag(data_object: IDataObject, references: &[String], pointer_offset: crate::contracts::WorkspacePoint, portal_source: bool, collect_names: Option<Vec<String>>, source_positions: Option<Vec<crate::contracts::WorkspacePoint>>, lifetime: Arc<DragLifetime>) -> Result<ShellOperationResult, String>
+/// 拖放源线程的 OLE 公寓守卫：`DoDragDrop` 要求调用线程先 `OleInitialize`。
+///
+/// 按引用计数进入/退出：线程已有公寓时 `OleInitialize` 返回 S_FALSE，也要配对一次
+/// `OleUninitialize`（与 [`initialize_shell_apartment`] 同一语义），不能在拖放后把别处的公寓清掉。
+struct OleApartment
 {
-    validate_reference_selection(references)?;
+    /// 本次 `OleInitialize` 是否成功；失败或已是公寓都不影响返回，由调用方决定是否记录。
+    initialized: bool,
+}
+
+impl OleApartment
+{
+    fn enter() -> Self
+    {
+        Self { initialized: unsafe { OleInitialize(None) }.is_ok() }
+    }
+
+    /// 本线程当前是否已具备 OLE 公寓；进入后为假只有初始化失败一种可能。
+    fn active(&self) -> bool { self.initialized }
+}
+
+impl Drop for OleApartment
+{
+    fn drop(&mut self)
+    {
+        if self.initialized
+        {
+            unsafe { OleUninitialize() };
+        }
+    }
+}
+
+/// 拖放期间的鼠标捕获守卫：把捕获交给输入线程的源窗口，让 OLE 模态循环收到移动与松键。
+///
+/// 只接管调用线程自己的窗口；`DoDragDrop` 返回后若捕获仍归该窗口就释放，不碰别处的捕获。
+struct DragCapture(Option<HWND>);
+
+impl DragCapture
+{
+    fn acquire(window: Option<isize>) -> Self
+    {
+        let hwnd = window.map(|raw| HWND(raw as *mut c_void));
+        if let Some(hwnd) = hwnd
+        {
+            unsafe { windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd) };
+        }
+        Self(hwnd)
+    }
+}
+
+impl Drop for DragCapture
+{
+    fn drop(&mut self)
+    {
+        if let Some(hwnd) = self.0 && unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() } == hwnd
+        {
+            let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture() };
+        }
+    }
+}
+
+/// 按已校验输入创建拖放数据对象；只能在真正调用 `DoDragDrop` 的线程上调用。
+///
+/// 桌面子项与收集条目都走同一入口；有冻结行图时按实际像素与抓取点初始化拖动图。
+pub(crate) fn build_prepared_drag_data(prepared: &crate::backend::platform::shell::PreparedShellDrag) -> Result<IDataObject, String>
+{
+    match &prepared.collect
+    {
+        // 有冻结图就走按图路径（尺寸/抓取点来自实际行像素），否则保持原来的文件图标语义。
+        Some((_, text)) => match (prepared.image.as_deref(), prepared.grab)
+        {
+            (Some(image), Some(grab)) => collect_data_object_image(&prepared.references, text, image, grab),
+            _ => collect_data_object(&prepared.references, text),
+        },
+        None => drag_data_object(HWND::default(), &prepared.references, prepared.portal_source, prepared.image.as_deref()),
+    }
+}
+
+/// 在同一线程创建 Shell 数据对象并启动跨 Desktop Tools、Explorer 和其他程序的 OLE 拖放。
+///
+/// Shell 拖放数据对象不是敏捷对象：在别的 STA 创建、解析后再登记会被 RPC_E_WRONG_THREAD 拒绝，
+/// 所以数据对象、拖动源、会话登记和 `DoDragDrop` 全部在调用线程自己的 OLE 公寓里完成。
+/// `owner_window` 非空时先把鼠标捕获交给该窗口：调用线程必须是拥有输入窗口与捕获的原生输入线程。
+pub fn start_desktop_item_drag(prepared: crate::backend::platform::shell::PreparedShellDrag, pointer_offset: crate::contracts::WorkspacePoint, source_positions: Option<Vec<crate::contracts::WorkspacePoint>>, lifetime: Arc<DragLifetime>, owner_window: Option<isize>) -> Result<ShellOperationResult, String>
+{
+    // 桌面接管模式启动时没有 WebView 宿主窗口，tao 只在首次建窗时才 OleInitialize：
+    // 本线程可能还没有 OLE 公寓，DoDragDrop 会直接以 CO_E_NOTINITIALIZED 失败。
+    let apartment = OleApartment::enter();
+    if !apartment.active()
+    {
+        crate::log_error!("拖放：当前线程 OLE 公寓初始化失败，系统拖放不可用，来源数={}", prepared.references.len());
+    }
+    let references = &prepared.references;
+    let portal_source = prepared.portal_source;
+    let collect_names = prepared.collect.as_ref().map(|(names, _)| names.clone()); // 收集条目身份只取自本进程登记。
     let collect_source = collect_names.is_some(); // 收集条目始终保留，不能协商移动或链接。
+    // 阶段日志：准备 → 登记 → DoDragDrop 返回；失败时能直接看出停在哪一步。
+    crate::log_info!("拖放：源数据对象准备开始，项目数量={}，收集源={}", references.len(), u8::from(collect_source));
+    let data_object = build_prepared_drag_data(&prepared).map_err(|error| {
+        crate::log_error!("拖放：源数据对象准备失败：{error}");
+        format!("创建系统拖放数据对象失败：{error}")
+    })?; // 数据对象必须在当前 OLE 公寓内创建，不能跨线程复用。
+    crate::log_info!("拖放：源数据对象准备完成，项目数量={}", references.len());
     let drop_started = Arc::new(AtomicBool::new(false)); // 目标已经开始 Drop 后不得取消真实文件操作。
     let drop_source: IDropSource = ShellDragSource { lifetime: lifetime.clone(), drop_started: Arc::clone(&drop_started) }.into(); // 使用系统默认光标的 OLE 拖动源。
     let allowed = if collect_source { DROPEFFECT_COPY } else { DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK }; // 原桌面和门户契约保持不变。
     let mut effect = DROPEFFECT_NONE; // DoDragDrop 返回的最终系统效果。
-    let session = super::drop_target::SourceDragGuard::register(&data_object, references, pointer_offset, portal_source, collect_names, source_positions).map_err(|error| format!("登记系统拖动会话失败：{error}"))?; // 原生目标只认可本次完整数据对象。
+    let session = super::drop_target::SourceDragGuard::register(&data_object, references, pointer_offset, portal_source, collect_names, source_positions).map_err(|error| {
+        // 登记失败多半是跨了公寓：阶段、HRESULT 与来源数一起留下。
+        crate::log_error!("拖放：登记系统拖动会话失败，HRESULT={:#010x}，来源数={}，错误={error}", error.code().0, references.len());
+        format!("登记系统拖动会话失败：{error}")
+    })?; // 原生目标只认可本次完整数据对象。
+    crate::log_info!("拖放：系统拖动会话已登记，项目数量={}", references.len());
     let source_thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }; // COM 与 OLE 所属 STA。
     let (stop_release_watch, release_watch) = watch_source_drag_release(source_thread, Arc::clone(&drop_started), lifetime.clone())?; // 松键检查不依赖可能失去消息的源循环。
     // 启动前置条件与占位**只走一处**（`run_source_drag_session`）：闸门先于占位、CAS 抢占、
     // RAII 还原；这里不复制同一套逻辑，避免两处顺序不一致又退回自拒。
+    // 先在输入线程把捕获交给源窗口：OLE 模态循环靠本线程捕获收鼠标移动与释放。
+    let capture = DragCapture::acquire(owner_window);
     let pressed = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(windows::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON.0 as i32) } < 0;
+    crate::log_info!("拖放：DoDragDrop 开始，项目数量={}，允许效果={:#010x}，源窗口捕获={}", references.len(), allowed.0, u8::from(capture.0.is_some()));
     let outcome = run_source_drag_session(pressed && lifetime.begin(), references.len(), || unsafe { DoDragDrop(&data_object, &drop_source, allowed, &mut effect) });
-    crate::log_info!("拖放：OLE 源会话准备，项目数量={}", references.len());
     let status = match outcome
     {
         Ok(effect) => effect,
@@ -1289,6 +1415,7 @@ pub fn start_desktop_item_drag(data_object: IDataObject, references: &[String], 
             DRAGDROP_S_CANCEL
         }
     };
+    crate::log_info!("拖放：DoDragDrop 返回，状态={status:?}，系统效果={}，内部布局已提交={}", effect.0, session.layout_committed());
     drop_started.store(true, Ordering::Release);
     let _ = stop_release_watch.send(()); // 不让检查线程延续到下一个用户操作。
     if release_watch.join().is_err()
@@ -1299,6 +1426,8 @@ pub fn start_desktop_item_drag(data_object: IDataObject, references: &[String], 
     crate::log_info!("拖放：OLE 源会话结束，状态={status:?}，系统效果={}，内部布局已提交={}", effect.0, session.layout_committed());
     if status.is_err() && !session.layout_committed()
     {
+        // DoDragDrop 失败最常见的原因是调用线程没有 OLE 公寓（CO_E_NOTINITIALIZED）；把 HRESULT 记全再返回。
+        crate::log_error!("拖放：系统 OLE 源会话失败，HRESULT={:#010x}（{status:?}），来源数={}，目标效果={}", status.0, references.len(), effect.0);
         return Err(format!("系统 OLE 拖放失败: {status:?}"));
     }
     let logical = read_drop_effect(&data_object, CFSTR_LOGICALPERFORMEDDROPEFFECT); // 优化移动的用户可见效果与删除责任分开解释。

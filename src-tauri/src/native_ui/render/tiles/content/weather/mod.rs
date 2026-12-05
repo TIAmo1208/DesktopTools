@@ -1,5 +1,6 @@
 //! 天气快照、分页交互与绘制。
 use super::*;
+use crate::native_ui::render::text_metrics::caption_width;
 
 mod weather_layout;
 #[cfg(test)]
@@ -337,17 +338,54 @@ impl Weather
     }
 }
 
-/// 可见小时列等宽，间隔 8 DIP；偏移使用实际像素距离而非页码。
-fn hour_stride(width: f32, hours: usize) -> f32
+/// 小时格两侧内边距（DIP）：只留文本呼吸，不再用固定 56 DIP 列宽撑出空白。
+const HOUR_CELL_PAD: f32 = 4.;
+/// 小时列间距（DIP）：比旧 8 DIP、上一轮 6 DIP 更紧凑，字号与内容不变。
+const HOUR_CELL_GAP: f32 = 4.;
+/// 一行最多显示 12 个完整小时（视觉规范上限）。
+const HOUR_VISIBLE_MAX: usize = 12;
+/// 小时格天气图标边长（DIP）：视觉稿 16 DIP 的 1.8 倍；与时间、温度共用列中线。
+const HOUR_GLYPH: f32 = 16. * 1.8;
+/// 普通小时行里时间/图标/温度之间的上下间距（DIP）。
+const HOUR_ROW_GAP: f32 = 6.;
+/// 紧凑小时行（摘要档）上下间距（DIP），比完整档更紧。
+const HOUR_ROW_GAP_COMPACT: f32 = 3.;
+/// 紧凑档滚动条预留高度（DIP）：滚轮线画在行底，留 2 DIP 不压温度；完整档仍用 10。
+const COMPACT_BAR_RESERVE: f32 = 8.;
+
+/// 单个小时格的可读最小宽度：时间与温度按当前字号实测，图标按 1.8 倍边长；字号放大也不裁字。
+fn hour_cell(font: f32) -> f32
 {
-    let visible = (((width + 8.) / 64.).floor() as usize).clamp(1, 12).min(hours.max(1));
-    (width + 8.) / visible as f32
+    let time = caption_width("00:00", (font - 2.).max(11.), 400);
+    let temperature = caption_width("-18°", font, 400);
+    time.max(temperature).max(HOUR_GLYPH) + 2. * HOUR_CELL_PAD
 }
-fn hour_limit(width:f32,hours:usize)->f32 { (hour_stride(width,hours)*hours as f32-8.-width).max(0.) }
+/// 可见小时列等宽：列宽由可读内容宽决定，可用宽度不足时按实测宽度等分并保留列间距。
+fn hour_stride(width: f32, hours: usize, font: f32) -> f32
+{
+    let slot = hour_cell(font) + HOUR_CELL_GAP;
+    let visible = (((width + HOUR_CELL_GAP) / slot).floor() as usize).clamp(1, HOUR_VISIBLE_MAX).min(hours.max(1));
+    (width + HOUR_CELL_GAP) / visible as f32
+}
+fn hour_limit(width: f32, hours: usize, font: f32) -> f32 { (hour_stride(width, hours, font) * hours as f32 - HOUR_CELL_GAP - width).max(0.) }
+
+/// 小时条按下：指针相对滑块的抓取偏移。按在滑块上保持手指位置；按在轨道空白处让滑块中心对齐指针。
+/// 按在小时列上（轨道以外的整条小时模块）也要能继续拖动：抓取偏移取「指针 - 滑块起点」，
+/// 按下瞬间比例不变、之后拖动 1:1 跟手，不会因为没按在细线上而跳位。
+pub(in crate::native_ui::render) fn weather_bar_grab(track: Rect, thumb: Rect, point: (f32, f32)) -> f32
+{
+    if thumb.contains(point.0, point.1) { point.0 - thumb.x } else if track.contains(point.0, point.1) { thumb.width / 2. } else { point.0 - thumb.x }
+}
+/// 小时滚动条拖动：指针 → 偏移比例。换算用的是滑块行程（不是滚动上限），因此按住后偏移不会跳、拖起来 1:1 跟手，两端夹紧。
+pub(in crate::native_ui::render) fn weather_bar_fraction(track: Rect, thumb: Rect, x: f32, grab: f32) -> f32
+{
+    let travel = (track.width - thumb.width).max(1.);
+    ((x - track.x - grab).clamp(0., travel)) / travel
+}
 
 impl weather_layout::Layout {
     fn bar(&self, hours:usize, offset:f32)->Option<(Rect,Rect)> {
-        let r=self.hourly?; let limit=hour_limit(r.width,hours);
+        let r=self.hourly?; let limit=hour_limit(r.width,hours,self.font);
         if limit<0.01 || r.width<=0. { return None; }
         // 整条 24 DIP 可抓取，细线画在点击带底部，不占用额外文字行高。
         let track=Rect::new(r.x,r.bottom()-24.,r.width,24.);
@@ -405,7 +443,7 @@ impl Content
     fn set_weather_offset(&self, instance:&str,area:Rect, value:impl FnOnce(f32,f32)->f32)->bool {
         let Some(w)=self.weather.get(instance) else {return false};
         let Some(r)=weather_layout::Layout::new(area,w).hourly else {return false};
-        let limit=hour_limit(r.width,w.hours.len()); let old=self.weather_offset(instance).clamp(0.,limit);
+        let limit=hour_limit(r.width,w.hours.len(),w.font); let old=self.weather_offset(instance).clamp(0.,limit);
         let next=value(old,limit).clamp(0.,limit); if old==next {return false;}
         self.weather_offsets.borrow_mut().insert(instance.into(),next); self.bump_instance(instance); true
     }

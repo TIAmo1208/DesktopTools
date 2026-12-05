@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
 
 import { interfaceFontStack, themeFontOptions } from "./themeFonts.ts";
 
@@ -38,4 +39,15 @@ test("字体列表合并系统名单与主题自带字体，同名只保留一�
     assert.deepEqual(options.slice(0, 6), ["Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "SimSun", "Arial"]);
     assert.deepEqual(options.slice(6), ["宋律宋体"]);
     assert.deepEqual(themeFontOptions(undefined), ["Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "SimSun", "Arial"]);
+});
+
+test("停用插件的主题字体不再进下拉与字体面板，启用后恢复", () => {
+    const themes = manifests([{ family: "宋律宋体", file: "主题-宋律/fonts/songti.woff2" }]);
+    assert.deepEqual(themeFontOptions(themes, ["plugin.theme-songlv"]), themeFontOptions(undefined)); // 停用后不列主题字体。
+    assert.deepEqual(themeFontOptions(themes, ["PLUGIN.THEME-SONGLV"]), themeFontOptions(undefined)); // 停用名单忽略大小写。
+    assert.deepEqual(themeFontOptions(themes, []).slice(6), ["宋律宋体"]); // 启用后恢复。
+    assert.match(
+        readFileSync(new URL("../../../app/preferences/PreferencesProvider.tsx", import.meta.url), "utf8"),
+        /registerThemeFonts\(runtimeSnapshot\?\.manifests, preferences\?\.disabledPlugins \?\? \[\]\)/,
+    ); // 字体面板与下拉读同一份停用名单。
 });

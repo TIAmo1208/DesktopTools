@@ -105,7 +105,7 @@ enum ShellRequest
     {
         effect: DROPEFFECT, references: Vec<String>, directory: String, reply: Sender<Result<ShellOperationResult, String>>
     },
-    /// 消费准备凭据并封送完整数据，真正拖放由接收输入的宿主 UI STA 执行。
+    /// 消费准备凭据并交出创建数据对象所需输入；数据对象由真正调用 `DoDragDrop` 的线程创建。
     TakePreparedDrag
     {
         token: u64,                                           // 只能使用一次的准备凭据。
@@ -140,13 +140,17 @@ enum ShellRequest
     Shutdown,
 }
 
-/// 原子消费后的拖放输入，COM 引用必须在接收方 STA 重新解析。
+/// 原子消费后的拖放输入：只带数据，不带 COM 对象。
+///
+/// 拖放数据对象必须由真正调用 `DoDragDrop` 的线程在自己的 OLE 公寓里创建；
+/// Shell 数据对象不是敏捷对象，跨公寓解析后再登记会被 RPC_E_WRONG_THREAD 拒绝。
 pub(crate) struct PreparedShellDrag
 {
-    pub data: AgileReference<IDataObject>,  // 原始完整数据对象的合法封送引用。
-    pub references: Vec<String>,            // 与原数据对象一致的完整来源身份。
-    pub collect_names: Option<Vec<String>>, // 本进程收集来源的条目身份。
-    pub portal_source: bool,                // 门户来源必须执行文件传输，不走内部布局提交。
+    pub references: Vec<String>,                                                                   // 已校验的完整来源身份。
+    pub portal_source: bool,                                                                       // 门户来源必须执行文件传输，不走内部布局提交。
+    pub collect: Option<(Vec<String>, String)>,                                                    // 收集来源的（条目身份，纯文本正文）。
+    pub image: Option<std::sync::Arc<crate::backend::platform::windows::shell_image::ShellImage>>, // 冻结的拖动行图。
+    pub grab: Option<(i32, i32)>,                                                                  // 冻结图物理抓取点；无图时为空。
 }
 
 /// 持有专用 Shell STA 线程及其请求通道。
@@ -208,7 +212,7 @@ impl ShellStaRuntime
                     }
                 };
                 let _ = ready.send(Ok(()));
-                let mut prepared_drag: Option<(u64, Vec<String>, IDataObject, bool, Option<Vec<String>>)> = None; // 当前唯一未消费准备，COM 对象始终留在所属 STA。
+                let mut prepared_drag: Option<(u64, PreparedShellDrag)> = None; // 当前唯一未消费准备；只存输入，COM 数据对象在拖动线程创建。
                 let mut next_drag_token = 0_u64; // 当前进程内递增的准备凭据。
                 let mut transfers = Vec::<JoinHandle<()>>::new(); // 长文件操作使用独立 STA，菜单、打开和源拖动继续响应。
 
@@ -247,26 +251,16 @@ impl ShellStaRuntime
                         ShellRequest::PrepareDrag { references, portal_source, collect, image, grab, reply } =>
                         {
                             prepared_drag = None;
-                            let collect_names = collect.as_ref().map(|(names, _)| names.clone()); // 固定已经校验的来源条目。
-                            let data = if let Some((_, text)) = collect.as_ref()
-                            {
-                                // 有冻结图就走按图路径（尺寸/抓取点来自实际行像素），否则保持原来的文件图标语义。
-                                match (image.as_deref(), grab)
-                                {
-                                    (Some(image), Some(grab)) => crate::backend::platform::windows::collect_data_object_image(&references, text, image, grab),
-                                    _ => crate::backend::platform::windows::collect_data_object(&references, text),
-                                }
-                            }
-                            else
-                            {
-                                crate::backend::platform::windows::drag_data_object(windows::Win32::Foundation::HWND::default(), &references, portal_source, image.as_deref())
-                            }; // 只改变内容表示，不另建拖放运行时。
-                            let result = match data
+                            let prepared = PreparedShellDrag { references, portal_source, collect, image, grab }; // 只保留创建数据对象所需输入。
+                            // 准备阶段用同一构建入口校验（含冻结图），成功后立即丢弃：
+                            // Shell 数据对象不是敏捷对象，真正拖动时必须由调用 DoDragDrop 的线程重建。
+                            let result = match crate::backend::platform::windows::build_prepared_drag_data(&prepared)
                             {
                                 Ok(data) =>
                                 {
+                                    drop(data);
                                     next_drag_token += 1;
-                                    prepared_drag = Some((next_drag_token, references, data, portal_source, collect_names));
+                                    prepared_drag = Some((next_drag_token, prepared));
                                     use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
                                     use windows::Win32::UI::WindowsAndMessaging::{SM_CXDRAG, SM_CYDRAG};
                                     Ok(Some(ShellDragPreparation { token: next_drag_token, threshold: WorkspacePoint { left: unsafe { GetSystemMetricsForDpi(SM_CXDRAG, 96) }.max(1) as f64, top: unsafe { GetSystemMetricsForDpi(SM_CYDRAG, 96) }.max(1) as f64 } }))
@@ -274,7 +268,7 @@ impl ShellStaRuntime
                                 Err(error) =>
                                 {
                                     crate::log_warn!("拖放：完整选择无法创建 Shell 数据对象，拒绝拖动：{error}");
-                                    Err(error.to_string())
+                                    Err(error)
                                 }
                             }; // 不缩减项目集合，也不改变原指针会话。
                             if reply.send(result).is_err()
@@ -374,8 +368,8 @@ impl ShellStaRuntime
                         {
                             let result = if prepared_drag.as_ref().is_some_and(|prepared| prepared.0 == token)
                             {
-                                let (_, references, data, portal_source, collect_names) = prepared_drag.take().expect("准备凭据已核实"); // 启动之前消费，不能重放。
-                                AgileReference::new(&data).map(|data| PreparedShellDrag { data, references, portal_source, collect_names }).map_err(|error| format!("封送源拖放数据失败：{error}"))
+                                let (_, prepared) = prepared_drag.take().expect("准备凭据已核实"); // 启动之前消费，不能重放。
+                                Ok(prepared)
                             }
                             else
                             {
@@ -521,7 +515,7 @@ impl ShellStaRuntime
         response.recv().map_err(|_| "Shell STA 线程已经停止".to_string())?
     }
 
-    /// 在所属 STA 原子消费凭据并建立可跨 apartment 解析的引用。
+    /// 在所属 STA 原子消费凭据，交出创建数据对象所需输入。
     fn take_prepared_drag(&self, token: u64) -> Result<PreparedShellDrag, String>
     {
         let (reply, response) = mpsc::sync_channel(0); // 只等待准备，不占用整个拖放生命周期。
@@ -798,10 +792,11 @@ impl DesktopItemState
     /// 文件处理完成后登记可补偿事实，由宿主继续协调共享归属。
     pub(crate) fn record_drop_transfer(&self, result: ShellOperationResult, layout: Option<crate::backend::features::workspace::DropLayoutChange>) -> Result<ShellOperationResult, DesktopItemError> { self.record_operation_with_layout(result, layout) }
 
-    /// 向应用层交接完整源数据，Shell STA 继续泵送跨 apartment 调用。
+    /// 向应用层交接创建数据对象所需输入；Shell STA 不等待拖放结束。
     pub(crate) fn take_prepared_drag(&self, token: u64) -> Result<PreparedShellDrag, DesktopItemError> { self.runtime.take_prepared_drag(token).map_err(|error| DesktopItemError::shell_operation_failed(&error)) }
 
     /// 校验并准备完整选择；任一项目或 Shell 数据对象失败都拒绝拖动。
+    /// 数据对象只在准备阶段校验，拖动时由调用 `DoDragDrop` 的线程重建。
     pub fn prepare_drag(&self, item_ids: &[String]) -> Result<Option<ShellDragPreparation>, DesktopItemError>
     {
         let references = self.selection_references(item_ids)?; // 不从选择中丢弃失效项目。

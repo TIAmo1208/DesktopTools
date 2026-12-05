@@ -21,7 +21,7 @@ import { invokeRuntime } from "../../../bridge/runtime";
 import { applyWorkspaceCommand, getWorkspaceSnapshot, listenWorkspaceSnapshots } from "../../../bridge/workspace";
 import type { ComponentInstanceSnapshot, ComponentManifest, ComponentRegistrationSnapshot, ComponentTileType } from "../../../contracts/component";
 import type { PluginInstallPlan } from "../../../contracts/plugin";
-import type { ApplicationPreferences } from "../../../contracts/settings";
+import { pluginDisabledByHost, type ApplicationPreferences } from "../../../contracts/settings";
 import { publishMessage } from "../../notifications/messageNotification";
 import {
     installFailureMessage,
@@ -116,7 +116,7 @@ export const usePluginSettings = ({ preferences, onPreferences }: PluginSettings
     useEffect(() => {
         if (!plugins || !preferences) return;
         for (const plugin of plugins) {
-            if (preferences.disabledPlugins.includes(plugin.id)) continue;
+            if (pluginDisabledByHost(plugin.id, preferences.disabledPlugins)) continue;
             requestPluginScript(plugin, (id, script) => void loadPluginScript(id, script));
         }
     }, [plugins, preferences]);
@@ -167,7 +167,7 @@ export const usePluginSettings = ({ preferences, onPreferences }: PluginSettings
     /** 写入停用名单。启用后的加载由上面的效果在偏好落地后再发起。 */
     const handleEnabled = (pluginId: string, enabled: boolean) => {
         if (!preferences) return;
-        const next = enabled ? preferences.disabledPlugins.filter((id) => id !== pluginId) : [...preferences.disabledPlugins, pluginId];
+        const next = enabled ? preferences.disabledPlugins.filter((id) => id.toLowerCase() !== pluginId.toLowerCase()) : [...preferences.disabledPlugins, pluginId]; // 名单比较忽略大小写，与后端一致。
         onPreferences({ disabledPlugins: next });
     };
 
@@ -198,7 +198,7 @@ export const usePluginSettings = ({ preferences, onPreferences }: PluginSettings
                 publishMessage({ type: "success", content: installNotice(plan.name, installSuccessMessage()), source: "plugin-settings" });
                 const installedId = applied.pluginId; // 重新装回同一个标识时，之前记下的「已卸载」必须撤销，否则该行会被一直过滤掉。
                 const currentPreferences = preferencesRef.current; // 装完默认停用，等用户点启动才加载脚本。
-                if (installedId && currentPreferences && !currentPreferences.disabledPlugins.includes(installedId)) {
+                if (installedId && currentPreferences && !pluginDisabledByHost(installedId, currentPreferences.disabledPlugins)) {
                     onPreferences({ disabledPlugins: [...currentPreferences.disabledPlugins, installedId] });
                 }
                 if (installedId) {

@@ -42,7 +42,7 @@ export const IslandSettings = ({
     const [shellEpoch, setShellEpoch] = useState(0); // 插件外壳到达后刷新设置条目。
     const unavailable = disabled || !preferences;
     const order = preferences?.islandCardOrder ?? [];
-    const cards = sortIslandCardManifests(manifests ?? [], order);
+    const cards = sortIslandCardManifests(manifests ?? [], order, preferences?.disabledPlugins ?? []); // 停用插件与后端可见实例同一判定，卡片与设置条目随之消失。
     // 消息通知是合成卡，不依赖插件清单；列表与详情都复用同一身份。
     const cardRows = sortIslandCardRows(
         [

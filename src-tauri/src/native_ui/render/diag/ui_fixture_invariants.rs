@@ -145,6 +145,12 @@ pub(super) fn validate(list: &DrawList) -> Result<(), String>
                 Ok(())
             }
             Image { rect, .. } => check_rect(*rect),
+            ImageSlice { rect, source, .. } =>
+            {
+                check_rect(*rect)?;
+                scalar("source width", source.width, true)?;
+                scalar("source height", source.height, true)
+            }
             PushClip { rect } =>
             {
                 check_rect(*rect)?;

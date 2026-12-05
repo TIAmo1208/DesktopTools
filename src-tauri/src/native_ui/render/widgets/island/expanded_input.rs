@@ -126,9 +126,68 @@ fn preview_only_after_hold_and_until_release()
     e.update_preview(&cards, 501);
     assert!(e.preview.is_none());
 }
-/// 目标行既决定插入标记，也决定松手提交；不能让视觉预告和实际重排各算一次不同规则。
-fn drop_index(layout: &Expanded, cards: &[IslandCard], y: f32) -> Option<usize> {
-    layout.visible_cards().filter(|(i,_)| cards.get(*i).is_some_and(|c| c.id != "scroll-fixture")).min_by(|(_,a),(_,b)| ((a.y+a.height/2.)-y).abs().total_cmp(&((b.y+b.height/2.)-y).abs())).map(|(i,_)| i)
+/// 卡间距（与 `expanded::layout` 的 8 DIP 一致）。
+const CARD_GAP: f32 = 8.;
+/// 插入槽触发带：可见卡间隙上下各加 12 DIP，指针靠近间隙就切换预览。
+const SORT_BAND: f32 = 12.;
+
+/// 拖排插入槽：按指针 y 落在哪个卡间隙带判定，返回「插到第几张（被拖卡已移出序列）」。
+///
+/// 目标槽既决定插入标记，也决定松手提交；不能让视觉预告和实际重排各算一次不同规则。
+/// 指针在卡上半区视作插在该卡之前；进入卡下沿与间隙带即视作插在该卡之后。
+/// 高于首卡落到槽 0，低于末卡落到末尾；被拖卡固定卡与滚动条不参与。
+fn drop_slot(layout: &Expanded, cards: &[IslandCard], from: usize, y: f32) -> usize
+{
+    let others = || {
+        layout.visible_cards().filter(|(index, _)| *index != from && cards.get(*index).is_some_and(|card| card.id != "scroll-fixture"))
+    };
+    for (slot, (_, rect)) in others().enumerate()
+    {
+        if y < rect.bottom() - SORT_BAND
+        {
+            return slot;
+        }
+        if y < rect.bottom() + SORT_BAND
+        {
+            return slot + 1;
+        }
+    }
+    others().count()
+}
+
+/// 插入槽 → 最终数组下标；`reorder` 的 `to` 是拖动卡落位后的数组位置。
+fn slot_target(layout: &Expanded, cards: &[IslandCard], from: usize, slot: usize) -> usize
+{
+    let others: Vec<usize> = layout.visible_cards().map(|(index, _)| index).filter(|index| *index != from && cards.get(*index).is_some_and(|card| card.id != "scroll-fixture")).collect();
+    match others.get(slot)
+    {
+        Some(&next) => if from < next { next - 1 } else { next },
+        None => others.last().map_or(from, |&last| if from > last { from } else { last }),
+    }
+}
+
+/// 拖排中的实时让位：被拖卡移出序列后按槽位重排，返回其余卡矩形与被拖卡槽位。
+fn preview_rects(layout: &Expanded, cards: &[IslandCard], from: usize, slot: usize) -> (Vec<(usize, Rect)>, Rect)
+{
+    let mut order: Vec<usize> = layout.visible_cards().map(|(index, _)| index).filter(|index| *index != from).collect();
+    order.insert(slot.min(order.len()), from);
+    let mut y = layout.geometry.cards.first().map_or(0., |rect| rect.y);
+    let mut others = Vec::new();
+    let mut anchor = Rect::new(layout.geometry.cards[from].x, y, EXPANDED_COLUMN_WIDTH, 0.);
+    for index in order
+    {
+        let height = cards.get(index).map_or(0., |card| card.height);
+        if index == from
+        {
+            anchor = Rect::new(layout.geometry.cards[from].x, y, EXPANDED_COLUMN_WIDTH, height);
+        }
+        else
+        {
+            others.push((index, Rect::new(layout.geometry.cards[index].x, y, EXPANDED_COLUMN_WIDTH, height)));
+        }
+        y += height + CARD_GAP;
+    }
+    (others, anchor)
 }
 
 /// 抓取最后成功发布的源卡一帧，后续指针移动仅改变合成图层的位置。原槽隐藏而不改其它卡的命中坐标。
@@ -138,9 +197,8 @@ pub(super) fn drag_layers(rt: &mut IslandRuntime) -> Option<Vec<super::super::ho
     let layout = rt.expanded.layout.as_ref()?;
     let from = rt.config.cards.iter().position(|card| &card.id == id)?;
     let (_, visible) = layout.visible_cards().find(|(i,_)| *i == from)?;
-    let to = drop_index(layout, &rt.config.cards, pointer.1)?;
+    let slot = drop_slot(layout, &rt.config.cards, from, pointer.1);
     let source = rt.geometry.cards[from];
-    let origin = rt.expanded.sort.as_ref()?.origin();
     let accent = rt.theme.palette.resolve_name("--color-focus").unwrap_or(Color(0x589fffff));
     if rt.expanded.frozen.is_none() {
         let local = Rect::new(0.,0.,visible.width,visible.height);
@@ -154,22 +212,31 @@ pub(super) fn drag_layers(rt: &mut IslandRuntime) -> Option<Vec<super::super::ho
     let text = rt.theme.palette.resolve_name("--fence-text").unwrap_or(Color(0xffffffff));
     let border = rt.theme.palette.resolve_name("--fence-border").unwrap_or(text);
     let surface = rt.theme.palette.resolve_name("--fence-surface").unwrap_or(Color(0x1c2224ff)).with_alpha(IslandState::Expanded.surface_alpha());
-    for (i, visible) in layout.visible_cards().filter(|(i,_)| *i != from) {
-        let rect = rt.geometry.cards[i]; let mut list = DrawList::new();
-        let local = Rect::new(0.,rect.y-visible.y,rect.width,rect.height);
-        list.push(DrawCommand::FillRoundRect {rect:local,radius:rt.geometry.radius,color:surface});
-        paint_card_body(&mut list,&rt.config.cards[i],local,text,border,rt.dpi,None);
+    // 其余卡按插入槽实时让位：预览与松手提交共用同一槽位。
+    let (others, anchor) = preview_rects(layout, &rt.config.cards, from, slot);
+    for (i, rect) in others {
+        let y = rect.y.max(0.);
+        let height = rect.bottom().min(layout.column.height) - y;
+        if height <= 0. { continue; }
+        let visible = Rect::new(rect.x, y, rect.width, height);
+        let mut list = DrawList::new();
+        list.push(DrawCommand::FillRoundRect {rect:Rect::new(0.,0.,rect.width,height),radius:rt.geometry.radius,color:surface});
+        paint_card_body(&mut list,&rt.config.cards[i],Rect::new(0.,0.,rect.width,height),text,border,rt.dpi,None);
         layers.push(StableLayer {id:format!("card:{}",rt.config.cards[i].id),rect:visible,list,opacity:1.});
     }
     if let Some((rect,color)) = rt.expanded.thumb(&rt.theme) {
         let mut list=DrawList::new(); list.push(DrawCommand::FillRoundRect {rect:Rect::new(0.,0.,rect.width,rect.height),radius:3.,color});
         layers.push(StableLayer{id:"scrollbar".into(),rect,list,opacity:1.});
     }
-    let target = rt.geometry.cards[to]; let h=3.; let y=if from<to {target.bottom()+2.} else {target.y-4.};
-    let mut line=DrawList::new(); line.push(DrawCommand::FillRoundRect {rect:Rect::new(0.,0.,target.width,h),radius:1.5,color:accent});
-    layers.push(StableLayer {id:"drag-insert".into(),rect:Rect::new(target.x,y.clamp(0.,(layout.column.height-h).max(0.)),target.width,h),list:line,opacity:1.});
-    let mut ghost=ghost.clone(); ghost.rect.x += pointer.0-origin.0; ghost.rect.y += pointer.1-origin.1;
-    layers.push(ghost); Some(layers)
+    // 空隙已由其余卡让位让出：冻结帧落在槽位（不再跟随指针），预览与松手落位是同一处。
+    let y = anchor.y.max(0.);
+    let height = visible.height.min((layout.column.height - y).max(0.));
+    if height > 0. {
+        let mut ghost = ghost.clone();
+        ghost.rect = Rect::new(anchor.x, y, visible.width, height);
+        layers.push(ghost);
+    }
+    Some(layers)
 }
 #[cfg(test)]
 #[test]
@@ -181,17 +248,55 @@ fn drag_uses_last_card_pixels_and_marks_committed_slot() {
     let dpi=DpiScale::new(96); let px=PixelRect::from_xywh(-12000,-12000,800,600);
     let w=IslandWindow::open(cfg, IslandState::Expanded, crate::native_ui::render::theme::builtin(&Default::default()), &mut painter,&mut devices,px,rect_from_pixels(px,dpi),dpi).unwrap();
     let rt=unsafe { &mut *w.runtime }; let r=rt.geometry.cards[0]; let second=rt.geometry.cards[1];
-    let grip=(r.x+r.width/2.,r.y+30.); let pointer=(grip.0+10.,second.y+second.height/2.);
+    let grip=(r.x+r.width/2.,r.y+30.);
+    // 指针落在两卡之间的间隙带：槽位取「第二张之后」，下方卡实时上移让位。
+    let pointer=(grip.0+10.,second.bottom()+2.);
     rt.expanded.sort=Some(gestures::Sort::new(rt.config.cards[0].id.clone(),grip.0,grip.1,100)); rt.expanded.pointer=pointer;
     rt.expanded.update_preview(&rt.config.cards,500); w.publish_frame().unwrap();
     let rt=unsafe { &mut *w.runtime }; let layers=drag_layers(rt).unwrap();
     assert!(!layers.iter().any(|l| l.id=="card:music")); let ghost=layers.last().unwrap();
-    assert_eq!(ghost.rect.x, r.x+10.); assert!(ghost.opacity<1. && ghost.list.commands().iter().any(|cmd| matches!(cmd,DrawCommand::Caption{text,..} if text=="播放状态")));
-    assert!(layers.iter().any(|l| l.id=="drag-insert" && l.rect.y>=second.bottom()));
+    // 拖拽键不再跟随指针：冻结帧落在让位后的空隙里，位置与松手槽位一致。
+    assert_eq!(ghost.rect.x, r.x); assert!(ghost.opacity<1. && ghost.list.commands().iter().any(|cmd| matches!(cmd,DrawCommand::Caption{text,..} if text=="播放状态")));
+    let moved=layers.iter().find(|l| l.id=="card:weather").expect("其余卡按预览让位");
+    assert_eq!(moved.rect.y, 0., "被拖卡移出后，下方卡顶到列首");
+    assert_eq!(ghost.rect.y, moved.rect.bottom()+8., "冻结帧落在卡间隙，填住预留空隙");
+    assert!(!layers.iter().any(|l| l.id=="drag-insert"), "留空隙 + 冻结帧预览不再叠插入线");
+    let before=drag_layers(rt).unwrap();
     let frozen=ghost.list.clone(); rt.config.cards[0].title="更新后的标题".into(); rt.expanded.pointer.0+=12.; rt.expanded.update_preview(&rt.config.cards,515);
-    assert_eq!(drag_layers(rt).unwrap().last().unwrap().list, frozen);
-    w.publish_frame().unwrap(); assert_eq!(unsafe { (*w.runtime).last_paint_area },0,"下一位置仅平移缓存，不再光栅");
+    let after=drag_layers(rt).unwrap();
+    assert_eq!(after.last().unwrap().list, frozen, "冻结帧不因内容或指针变化重画");
+    assert_eq!(after, before, "同一槽位内移动指针只保留同一套预览图层");
+    w.publish_frame().unwrap();
     let rt=unsafe { &mut *w.runtime }; rt.expanded.sort=None; rt.expanded.update_preview(&rt.config.cards,516); assert!(drag_layers(rt).is_none());
+}
+
+/// 插入槽按放大后的卡间隙取，且预览让位与松手落位共用同一槽位。
+#[test]
+fn sort_slot_uses_wide_gap_band_and_preview_shifts_cards()
+{
+    let (capsule, hover_content) = test_content();
+    let mut fixture = fixture_cards();
+    fixture.push(IslandCard::prepared("third", "第三", cards::Body::Plugin("第三张".into()), false));
+    for card in &mut fixture
+    {
+        card.height = 60.;
+    }
+    let cfg = IslandConfig { edge: IslandEdge::Top, offset: 0., radius: 12., notch: false, cards: fixture.clone(), capsule, hover_content };
+    let layout = expanded::layout(&cfg, Rect::new(0., 0., 800., 300.), 0., true).unwrap();
+    // 三张 60 高卡：0..60、68..128、136..196；间隙带上下各放宽 12 DIP。
+    assert_eq!(layout.geometry.cards[1].y, 68.);
+    assert_eq!(drop_slot(&layout, &fixture, 0, 30.), 0, "首卡上半区插在最前");
+    assert_eq!(drop_slot(&layout, &fixture, 0, 120.), 1, "卡下沿与间隙带都算「插在这张之后」");
+    assert_eq!(drop_slot(&layout, &fixture, 0, 130.), 1, "8 DIP 间隙内同样触发");
+    assert_eq!(drop_slot(&layout, &fixture, 0, 200.), 2, "低于末卡落到末尾");
+    // 预览：被拖卡移出序列，其余卡顶到新位置，被拖卡槽位落在末尾。
+    let (others, anchor) = preview_rects(&layout, &fixture, 0, 2);
+    assert_eq!(others.iter().map(|(i, rect)| (*i, rect.y)).collect::<Vec<_>>(), [(1, 0.), (2, 68.)]);
+    assert_eq!(anchor.y, 136.);
+    // 松手落位与预览同源：槽 2 → 数组末尾。
+    assert_eq!(slot_target(&layout, &fixture, 0, 2), 2);
+    assert_eq!(slot_target(&layout, &fixture, 0, 1), 1);
+    assert_eq!(slot_target(&layout, &fixture, 2, 0), 0);
 }
 fn release(hwnd: HWND)
 {
@@ -214,6 +319,7 @@ pub(super) fn handle(rt: &mut IslandRuntime, hwnd: HWND, msg: u32, wp: WPARAM, l
     let x = rt.dpi.px_to_dip(lp.0 as i16 as i32);
     let y = rt.dpi.px_to_dip((lp.0 >> 16) as i16 as i32);
     if matches!(msg, WM_MOUSEMOVE | WM_LBUTTONDOWN) { e.pointer = (x, y); }
+    if msg == WM_MOUSEMOVE { rt.last_pointer = Some((x, y)); }
     let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
     match msg
     {
@@ -249,7 +355,7 @@ pub(super) fn handle(rt: &mut IslandRuntime, hwnd: HWND, msg: u32, wp: WPARAM, l
         {
             let handle = layout.visible_cards().find_map(|(i, _)| {
                 let r = layout.geometry.cards[i];
-                (rt.config.cards[i].id != "scroll-fixture" && Rect::new(r.x + (r.width - 56.) / 2., r.y + 16., 56., 28.).contains(x, y)).then_some(i)
+                (rt.config.cards[i].id != "scroll-fixture" && IslandCard::handle_box(r).contains(x, y)).then_some(i)
             });
             e.dwell.observe(layout, x, y, now, false);
             // 小时条热区优先：命中轨道就开始按住拖动，不让卡片拖排抢走这个区域。
@@ -325,7 +431,8 @@ pub(super) fn handle(rt: &mut IslandRuntime, hwnd: HWND, msg: u32, wp: WPARAM, l
             }
             if let Some(sort) = &e.sort
             {
-                if sort.cancelled(x, y, now) || (sort.active(now) && !layout.column.contains(x, y))
+                // 拖排期间指针进卡片列外的透明区只让槽位夹到端部，不取消手势、也不触发回退胶囊。
+                if sort.cancelled(x, y, now)
                 {
                     e.sort = None;
                     release(hwnd);
@@ -380,12 +487,13 @@ pub(super) fn handle(rt: &mut IslandRuntime, hwnd: HWND, msg: u32, wp: WPARAM, l
             }
             if let Some(sort) = e.sort.take()
             {
+                // 拖拽期间允许指针进透明区（不回退胶囊），但只有落在卡列内才提交新顺序。
                 if sort.active(now) && layout.column.contains(x, y)
                 {
                     let from = rt.config.cards.iter().position(|c| c.id == sort.id);
-                    let to = drop_index(layout, &rt.config.cards, y);
-                    if let (Some(from), Some(to)) = (from, to)
+                    if let Some(from) = from
                     {
+                        let to = slot_target(layout, &rt.config.cards, from, drop_slot(layout, &rt.config.cards, from, y));
                         if gestures::reorder(&mut rt.config.cards, from, to)
                         {
                             e.dirty = true;

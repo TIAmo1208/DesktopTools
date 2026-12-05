@@ -7,11 +7,41 @@ use crate::{
 };
 use card_music::Music;
 use crate::native_ui::render::content::weather_glyph;
+use crate::native_ui::render::text_metrics::wrapped_height;
 use chrono::{Datelike, TimeZone, Timelike};
 const PAD: f32 = 16.;
-const HEAD: f32 = 28.;
+/// 卡头功能区高度：工具按钮、拖拽键的显示尺寸与命中尺寸都是这一条 `24 DIP` 轨高。
+const HEAD: f32 = 24.;
 const GAP: f32 = 6.;
 const W: f32 = 368.;
+/// 摘要列基准宽与小时列基准宽：沿用旧页面 `flex: 1 1 78px` / `flex: 4 1 106px`。
+const SUMMARY_BASIS: f32 = 78.;
+const HOURS_BASIS: f32 = 106.;
+/// 摘要与小时列之间的横向间距（旧 `gap: 6px 8px` 的列间距）。
+const COLUMN_GAP: f32 = 8.;
+/// 摘要列分走剩余宽的比例（旧 flex-grow 1 : 4）。
+const SUMMARY_SHARE: f32 = 0.2;
+/// 摘要详情行字号（旧 `island-weather__detail`）。
+const DETAIL_SIZE: f32 = 11.;
+/// 小时格最小列宽（旧 `minmax(min(100%, 34px), 1fr)`）。
+const HOUR_CELL_MIN: f32 = 34.;
+/// 折叠态天气有小时条时的内容高：摘要贴顶贴底、小时三项纵向铺满；出滚动条再加 10 DIP。
+const FOLDED_WEATHER_H: f32 = 66.;
+/// 摘要列宽：并排时按旧页面的 1 : 4 增长分配剩余宽，没有小时时独占整行。
+fn summary_column(width: f32) -> f32
+{
+    SUMMARY_BASIS + (width - SUMMARY_BASIS - COLUMN_GAP - HOURS_BASIS).max(0.) * SUMMARY_SHARE
+}
+/// 小时行内容高：折叠态用 `FOLDED_WEATHER_H`（出条再留 10 DIP），展开态仍是一行 48 DIP。
+fn hours_height(folded: bool, hours: usize, cols: usize) -> f32
+{
+    if hours == 0
+    {
+        return 0.;
+    }
+    let content = if folded { FOLDED_WEATHER_H } else { 48. };
+    content + if hours > cols { 10. } else { 0. }
+}
 #[derive(Clone, Debug)]
 pub(crate) enum Body
 {
@@ -170,19 +200,29 @@ impl Body
         Self::Weather { city, source, source_kind, temperature, condition, code: current_code, detail, hours, days, hour_offset:0., city_id:text("/city/id").into() }
     }
     /// 天气卡概览几何：摘要（左）与小时格（右）；宽度不足时小时块换到下一行。
-    /// 绘制与高度共用这一份，画的和量的永远一致。
-    fn weather_overview(folded: bool, width: f32, hours: usize) -> (bool, f32, f32)
+    /// 摘要文本按可用宽真实换行，绘制与高度共用这一份，画的和量的永远一致。
+    /// 返回（是否并排、摘要列宽、主行高、详情高、整块高）。
+    fn weather_overview(&self, folded: bool, width: f32) -> (bool, f32, f32, f32, f32)
     {
-        let glyph: f32 = if folded { 16. } else { 28. };
-        let temp: f32 = if folded { 13. } else { 20. };
-        let condition = if folded { 11. } else { 13. };
-        let summary_h = glyph.max(temp + 2. + condition) + 2. + 16.; // 图形跨温度与天况两行；详情单列。
-        let side = width >= 78. + 8. + 106.;
-        let hours_w = if side { (width - 78. - 8.).max(0.) } else { width };
-        let cols = ((hours_w / 34.).floor() as usize).max(1).min(hours.max(1));
-        let hours_h = if hours == 0 { 0. } else if hours > cols { 58. } else {48.};
-        let overview_h = if side { summary_h.max(hours_h) } else { summary_h + if hours == 0 { 0. } else { 8. + hours_h } };
-        (side, summary_h, overview_h)
+        let Self::Weather { city, detail, condition, hours, .. } = self else { return (false, width, 0., 0., 0.) };
+        // 收缩态不再缩成小字：图形、温度、天况与详情都放大到接近展开态，填满左侧摘要列。
+        let glyph: f32 = if folded { 24. } else { 28. };
+        let temp: f32 = if folded { 18. } else { 20. };
+        let condition_size = if folded { 12. } else { 13. };
+        let detail_size = if folded { DETAIL_SIZE + 1. } else { DETAIL_SIZE };
+        let side = width >= SUMMARY_BASIS + COLUMN_GAP + HOURS_BASIS;
+        let summary_w = if side && !hours.is_empty() { summary_column(width) } else { width };
+        let hours_w = if side { (width - summary_w - COLUMN_GAP).max(0.) } else { width };
+        let text_w = (summary_w - glyph - 6.).max(0.);
+        let condition_h = wrapped_height(condition, condition_size, 400, text_w).ceil().max(condition_size + 4.);
+        let detail_line = if folded { city.as_str() } else { detail.as_str() };
+        let detail_h = wrapped_height(detail_line, detail_size, 400, summary_w).ceil().max(16.);
+        let main_h = (temp + 2. + condition_h).max(glyph);
+        let summary_h = main_h + 2. + detail_h;
+        let cols = ((hours_w / HOUR_CELL_MIN).floor() as usize).max(1).min(hours.len().max(1));
+        let hours_h = hours_height(folded, hours.len(), cols);
+        let overview_h = if side { summary_h.max(hours_h) } else { summary_h + if hours.is_empty() { 0. } else { 8. + hours_h } };
+        (side, summary_w, main_h, detail_h, overview_h)
     }
     fn height(&self, fold: bool) -> f32
     {
@@ -191,9 +231,9 @@ impl Body
             Self::Music(m) => m.height(fold),
             Self::Messages(rows) => rows.iter().take(if fold { 1 } else { 5 }).map(|r| r.height + 9.).sum::<f32>() - 9.,
             Self::Plugin(_) => if fold { 0. } else { 20. },
-            Self::Weather { hours, days, .. } =>
+            Self::Weather { days, .. } =>
             {
-                let (_, _, overview_h) = Body::weather_overview(fold, W, hours.len());
+                let (_, _, _, _, overview_h) = self.weather_overview(fold, W);
                 let days_h = if fold { 0. } else { 4. + days.len() as f32 * 20. };
                 let source_h = if fold { 0. } else { 4. + 16. };
                 overview_h + days_h + source_h
@@ -249,11 +289,15 @@ impl IslandCard
     /// 摘要与小时条分列，右侧小时网格只占一行，视觉、指针和可滚距离都使用这个盒。
     fn hour_strip(&self,card:Rect)->Option<(Rect,f32,f32,f32)> {
         let Body::Weather {hours,hour_offset,..}=&self.body else{return None};if hours.is_empty(){return None;}
-        let b=self.body_box(card);let (side,summary,_)=Body::weather_overview(self.folded,b.width,hours.len());
-        let width=if side{b.width-86.}else{b.width};
-        let cols=((width/34.).floor() as usize).max(1).min(hours.len());let cell=width/cols as f32;
+        let b=self.body_box(card);let (side,summary_w,_,_,overview_h)=self.body.weather_overview(self.folded,b.width);
+        let width=if side{(b.width-summary_w-COLUMN_GAP).max(0.)}else{b.width};
+        let cols=((width/HOUR_CELL_MIN).floor() as usize).max(1).min(hours.len());let cell=width/cols as f32;
         let limit=cell*hours.len().saturating_sub(cols) as f32;
-        Some((Rect::new(if side{b.x+86.}else{b.x},if side{b.y}else{b.y+summary+8.},width,if limit>0.{58.}else{48.}),cell,limit,hour_offset.clamp(0.,limit)))
+        // 折叠并排时小时条取整块概览高，和左侧摘要上下沿对齐；展开态仍只占一行。
+        let height=if side&&self.folded{overview_h}else{hours_height(self.folded,hours.len(),cols)};
+        // 不并排时摘要在上、小时条在下：位置由同一份概览高度反推，绘制与高度仍同源。
+        let y=if side{b.y}else{b.y+overview_h-height-8.};
+        Some((Rect::new(if side{b.x+summary_w+COLUMN_GAP}else{b.x},y,width,height),cell,limit,hour_offset.clamp(0.,limit)))
     }
     pub(super) fn weather_hour_area(&self,card:Rect)->Option<Rect>{Some(self.hour_strip(card)?.0)}
     pub(super) fn weather_hour_bar(&self,card:Rect)->Option<(Rect,Rect)> {
@@ -273,8 +317,10 @@ impl IslandCard
             && !id.is_empty() && source_kind==prior && city_id==id {*hour_offset=*offset;}
     }
     fn toolbar(&self) -> bool { self.id.starts_with("official.") && self.id != "official.empty" || self.id.starts_with("plugin.") || matches!(self.body, Body::Music(_) | Body::Messages(_) | Body::Weather { .. } | Body::Collect { .. }) }
-    pub(super) fn open_box(r: Rect) -> Rect { Rect::new(r.right() - PAD - 60., r.y + PAD, 28., 28.) }
-    fn fold_box(r: Rect) -> Rect { Rect::new(r.right() - PAD - 28., r.y + PAD, 28., 28.) }
+    pub(super) fn open_box(r: Rect) -> Rect { Rect::new(r.right() - PAD - 2. * HEAD - 4., r.y + PAD, HEAD, HEAD) }
+    pub(super) fn fold_box(r: Rect) -> Rect { Rect::new(r.right() - PAD - HEAD, r.y + PAD, HEAD, HEAD) }
+    /// 卡头拖拽句柄：显示与命中同为 `56 × HEAD`，在工具轨里零边距、竖直居中（`浮岛.md` §100）。
+    pub(super) fn handle_box(r: Rect) -> Rect { Rect::new(r.x + (r.width - 56.) / 2., r.y + PAD, 56., HEAD) }
     pub(super) fn hit(&self, r: Rect, x: f32, y: f32) -> Option<Action>
     {
         if self.toolbar() && Self::fold_box(r).contains(x, y)
@@ -324,8 +370,11 @@ impl IslandCard
         let b = self.body_box(r);
         let label = |l: &mut DrawList, r: Rect, s: &str, size, color| capsule::caption(l, r, s.into(), size, color, TextAlign::Start);
         let muted = text.with_alpha(0.78);
-        label(list, Rect::new(r.x + PAD, r.y + PAD, 140., 28.), &self.title, 13., text);
-        list.push(DrawCommand::FillRoundRect { rect: Rect::new(r.x + (r.width - 20.) / 2., r.y + 29., 20., 3.), radius: 2., color: text.with_alpha(0.35) });
+        label(list, Rect::new(r.x + PAD, r.y + PAD, 140., HEAD), &self.title, 13., text);
+        // 拖拽句柄：显示盒与命中盒同为 56 × HEAD，但常态不铺底板，只画居中的 20 × 3 抓取条；
+        // 按下/聚焦的反馈由工具轨外沿内的焦点描边给出（不在句柄上加大于按钮的底板）。
+        let grip = Self::handle_box(r);
+        list.push(DrawCommand::FillRoundRect { rect: Rect::new(grip.x + (grip.width - 20.) / 2., grip.y + (grip.height - 3.) / 2., 20., 3.), radius: 2., color: text.with_alpha(0.35) });
         if self.id == "plugin.dsh-status"
         {
             capsule::caption(list, Self::open_box(r), "↗".into(), 16., if self.open_uri.is_some() { text } else { muted }, TextAlign::Center);
@@ -333,7 +382,7 @@ impl IslandCard
         if self.toolbar()
         {
             let f = Self::fold_box(r);
-            list.push(DrawCommand::Image { rect: Rect::new(f.x + 6., f.y + 6., 16., 16.), image: crate::native_ui::render::music_tile::collapse_icon(self.folded, text, dpi.scale()) });
+            list.push(DrawCommand::Image { rect: Rect::new(f.x + 4., f.y + 4., 16., 16.), image: crate::native_ui::render::music_tile::collapse_icon(self.folded, text, dpi.scale()) });
         }
         match &self.body
         {
@@ -342,30 +391,40 @@ impl IslandCard
             Body::Weather { city, source, source_kind, temperature, condition, code, detail, hours, days, .. } =>
             {
                 let folded = self.folded;
-                let glyph: f32 = if folded { 16. } else { 28. };
-                let temp_size: f32 = if folded { 13. } else { 20. };
-                let cond_size: f32 = if folded { 11. } else { 13. };
-                let (side, summary_h, overview_h) = Body::weather_overview(folded, b.width, hours.len());
+                // 收缩态与展开态只差一档：收缩态不再用 16/13/11 的小字小图。
+                let glyph: f32 = if folded { 24. } else { 28. };
+                let temp_size: f32 = if folded { 18. } else { 20. };
+                let cond_size: f32 = if folded { 12. } else { 13. };
+                let detail_size: f32 = if folded { DETAIL_SIZE + 1. } else { DETAIL_SIZE };
+                let (_, summary_w, main_h, detail_h, overview_h) = self.body.weather_overview(folded, b.width);
                 // 摘要：图形跨度两行，温度与天况在右（旧 `.island-weather__main` 网格）。
-                let main_h = summary_h - 2. - 16.;
-                let summary_width = if side && !hours.is_empty() {78.} else {b.width};
                 weather_glyph(list, Rect::new(b.x, b.y + (main_h - glyph) / 2., glyph, glyph), *source_kind, code.as_deref(), text);
                 let text_x = b.x + glyph + 6.;
-                let text_w = (summary_width - glyph - 6.).max(0.);
+                let text_w = (summary_w - glyph - 6.).max(0.);
                 label(list, Rect::new(text_x, b.y, text_w, temp_size), temperature, temp_size, text);
-                label(list, Rect::new(text_x, b.y + temp_size + 2., text_w, cond_size), condition, cond_size, muted);
-                // 折叠时详情行显示城市名，展开时显示「城市 · 今天 低–高」（旧 JSX 同一分支）。
+                // 天况在摘要列宽内换行：长天况不截断，也不压到右侧小时列。
+                list.push(DrawCommand::Text { rect: Rect::new(text_x, b.y + temp_size + 2., text_w, main_h - temp_size - 2.), text: condition.clone(), size: cond_size, weight: 400, color: muted, align: TextAlign::Start, max_lines: 0 });
+                // 折叠时详情行显示城市名，展开时显示「城市 · 今天 低–高」（旧 JSX 同一分支）；过长换行。
                 let detail_line = if folded { city.as_str() } else { detail.as_str() };
-                label(list, Rect::new(b.x, b.y + main_h + 2., summary_width, 16.), detail_line, 11., muted);
+                // 折叠态详情贴摘要底部，与右侧小时条下沿对齐；展开态仍紧跟主行。
+                let detail_y = if folded { b.y + overview_h - detail_h } else { b.y + main_h + 2. };
+                list.push(DrawCommand::Text { rect: Rect::new(b.x, detail_y, summary_w, detail_h), text: detail_line.into(), size: detail_size, weight: 400, color: muted, align: TextAlign::Start, max_lines: 0 });
                 if let Some((strip,cell,_,offset))=self.hour_strip(r) {
+                    // 折叠态时间/图标/温度 12/18/12，在整条小时内纵向三等分（最后一行贴底）；
+                    // 展开态仍是 11/16/11、行高 16 的一行。
+                    let (row_h, icon, font) = if folded { (18., 18., 12.) } else { (16., 16., 11.) };
+                    let bar = self.weather_hour_bar(r);
+                    let content_h = strip.height - if bar.is_some() { 10. } else { 0. };
+                    let step = if folded { ((content_h - row_h) / 2.).max(row_h) } else { row_h };
                     list.push(DrawCommand::PushClip{rect:strip});
                     for (i,hour) in hours.iter().enumerate().skip((offset/cell).floor() as usize) {
                         let x=strip.x+i as f32*cell-offset;if x>=strip.right(){break;}
-                        label(list,Rect::new(x,strip.y,cell,16.),&hour.time,11.,text.with_alpha(0.82));
-                        weather_glyph(list,Rect::new(x+(cell-16.)/2.,strip.y+16.,16.,16.),*source_kind,hour.code.as_deref(),text);
-                        label(list,Rect::new(x,strip.y+32.,cell,16.),&hour.temperature,11.,text);
+                        // 时间、图标与温度共用格子中线（旧页面 `justify-items: center`）。
+                        capsule::caption(list,Rect::new(x,strip.y,cell,row_h),hour.time.clone(),font,text.with_alpha(0.82),TextAlign::Center);
+                        weather_glyph(list,Rect::new(x+(cell-icon)/2.,strip.y+step,icon,icon),*source_kind,hour.code.as_deref(),text);
+                        capsule::caption(list,Rect::new(x,strip.y+2.*step,cell,row_h),hour.temperature.clone(),font,text,TextAlign::Center);
                     }
-                    if let Some((track,thumb))=self.weather_hour_bar(r) {
+                    if let Some((track,thumb))=bar {
                         for (rect,alpha) in [(track,0.12),(thumb,0.50)] {list.push(DrawCommand::FillRoundRect{rect:Rect::new(rect.x,rect.bottom()-6.,rect.width,4.),radius:2.,color:text.with_alpha(alpha)});}
                     }
                     list.push(DrawCommand::PopClip);

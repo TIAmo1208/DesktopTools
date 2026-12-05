@@ -696,3 +696,281 @@ fn portal_title_keeps_the_header_grid_gap_without_commands()
     assert!(!list.boxes().iter().any(|(key, _, _)| key == keys::FRAME_HEADER_COMMANDS), "门户外壳没有标题工具列");
     assert!(list.boxes().iter().any(|(key, _, _)| key == keys::FRAME_HEADER_COLLAPSE), "门户标题有折叠按钮");
 }
+
+/// 主题投影位图本身：中心不透明度就是主题色 alpha，向外单调衰减，边缘已衰减到看不见。
+///
+/// 这一条守住「真高斯」而不是叠层近似：位图只有一张，衰减必须连续。
+#[test]
+fn theme_shadow_bitmap_is_gaussian_and_keeps_theme_alpha()
+{
+    let color = Color(0x00000066); // 主题 `decoration.shadow` 的 `#00000066`：黑色、alpha 0.4。
+    let spec = super::shell::ShadowSpec::new(8., 26.);
+    let image = super::shell::shadow_bitmap(spec, color);
+    let side = image.width();
+    assert_eq!(image.height(), side, "位图是正方形，四角对称");
+    let alpha = |x: u32, y: u32| image.pixels()[((y * side + x) * 4 + 3) as usize];
+    let centre = alpha(side / 2, side / 2);
+    assert!((i32::from(centre) - 102).abs() <= 1, "中心不透明度等于主题 alpha 0.4（102/255）：{centre}");
+    assert!(alpha(0, side / 2) <= 4, "位图边缘已经衰减到几乎看不见：{}", alpha(0, side / 2));
+    let mut previous = 0;
+    for x in 0..=side / 2
+    {
+        let value = alpha(x, side / 2);
+        assert!(value >= previous, "从边框到中心的 alpha 单调不减：x={x} {value} < {previous}");
+        previous = value;
+    }
+    let levels = (0..side).map(|x| alpha(x, side / 2)).collect::<std::collections::BTreeSet<_>>();
+    assert!(levels.len() > 8, "边缘是连续衰减而不是几层台阶：{} 级", levels.len());
+}
+
+/// 位图按（圆角、模糊半径、颜色）缓存：同参数命中同一张，主题参数变化才重建。
+#[test]
+fn theme_shadow_bitmap_is_cached_per_theme_parameters()
+{
+    let color = Color(0x00000066);
+    let spec = super::shell::ShadowSpec::new(8., 26.);
+    let first = super::shell::shadow_bitmap(spec, color);
+    let again = super::shell::shadow_bitmap(spec, color);
+    assert_eq!(first.identity(), again.identity(), "同一主题参数位图只生成一次，后续命中缓存");
+    let blurrier = super::shell::shadow_bitmap(super::shell::ShadowSpec::new(8., 40.), color);
+    assert_ne!(first.identity(), blurrier.identity(), "模糊半径变化要重建位图");
+    assert!(blurrier.width() > first.width(), "模糊半径越大位图越大：{} vs {}", blurrier.width(), first.width());
+    let rounder = super::shell::shadow_bitmap(super::shell::ShadowSpec::new(8., 26.), Color(0x00000099));
+    assert_ne!(first.identity(), rounder.identity(), "颜色（含 alpha）变化要重建位图");
+    assert!(super::shell::ShadowSpec::new(8., 40.).inset > spec.inset, "模糊半径进入九宫格切片线");
+}
+
+/// 九宫格切片：角块原样、上下边只横向拉伸、左右边只纵向拉伸、中心双轴拉伸，9 块正好铺满外框。
+#[test]
+fn theme_shadow_nine_slice_stretches_edges_only()
+{
+    let spec = super::shell::ShadowSpec::new(8., 26.);
+    let outer = Rect::new(1., 11., 278., 198.);
+    let slices = super::shell::nine_slices(outer, spec.inset, spec.side as f32);
+    let covered: f32 = slices.iter().map(|slice| slice.dst.width * slice.dst.height).sum();
+    assert!((covered - outer.width * outer.height).abs() < 0.01, "9 块铺满外框且互不重叠");
+    for index in [0, 2, 6, 8]
+    {
+        assert_eq!(slices[index].dst.width, slices[index].src.width, "角块不横向拉伸：{index}");
+        assert_eq!(slices[index].dst.height, slices[index].src.height, "角块不纵向拉伸：{index}");
+    }
+    for index in [1, 7]
+    {
+        assert_eq!(slices[index].dst.height, slices[index].src.height, "上下边不纵向拉伸：{index}");
+        assert!(slices[index].dst.width > slices[index].src.width * 4., "上下边横向拉伸：{index}");
+    }
+    for index in [3, 5]
+    {
+        assert_eq!(slices[index].dst.width, slices[index].src.width, "左右边不横向拉伸：{index}");
+        assert!(slices[index].dst.height > slices[index].src.height * 4., "左右边纵向拉伸：{index}");
+    }
+    assert!(slices[4].dst.width > slices[4].src.width * 4. && slices[4].dst.height > slices[4].src.height * 4., "中心双轴拉伸");
+    for slice in slices
+    {
+        assert!(slice.src.x >= 0. && slice.src.y >= 0., "源矩形不越出位图：{:?}", slice.src);
+        assert!(slice.src.right() <= spec.side as f32 + 0.01 && slice.src.bottom() <= spec.side as f32 + 0.01, "源矩形不越出位图：{:?}", slice.src);
+    }
+}
+
+/// 主题投影：模糊位图按九宫格铺在格子边框盒外，整帧先铺投影再画表面，不落进任何格子矩形。
+///
+/// 位图是共享的同一张（每帧只生成一次）；格子间隙小于投影外扩时，裁剪带会被邻居矩形切成多段，
+/// 每段内的切片互不重叠（不会把 alpha 叠浓），也不得压进任何格子的标题带或圆角缺口。
+#[test]
+fn theme_shadow_precedes_surfaces_and_stays_outside_tile()
+{
+    let root = std::env::temp_dir().join(format!("desktop-tools-theme-shadow-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or_default()));
+    let folder = root.join("主题-投影");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("manifest.ini"), "[plugin]\nid = plugin.test-shadow\nname = 主题-投影\nversion = 1.0.0\nrole = theme\n").unwrap();
+    std::fs::write(folder.join("theme.json"), r##"{ "appearance": {}, "decoration": { "shadow": { "color": "#00000066", "blur": 26, "offsetY": 10 } } }"##).unwrap();
+    let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [],
+        "components": [
+            { "instanceId": "upper", "componentId": "official.local-clock", "monitorId": "A", "bounds": { "left": 40, "top": 40, "width": 200, "height": 120 }, "stateVersion": 1, "state": {} },
+            { "instanceId": "lower", "componentId": "official.local-clock", "monitorId": "A", "bounds": { "left": 40, "top": 170, "width": 200, "height": 120 }, "stateVersion": 1, "state": {} }
+        ]
+    }))
+    .unwrap();
+    let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
+    let p = ApplicationPreferences { theme_plugin_id: Some("plugin.test-shadow".into()), plugin_directory: root.to_string_lossy().to_string(), ..Default::default() };
+    let list = draw_snapshot(&scene, &p, "A", g);
+    let commands = list.commands();
+    let tiles: Vec<Rect> = scene_hits(&scene, &p, "A", g, None, None).iter().filter(|entry| entry.id == "upper" || entry.id == "lower").map(|entry| entry.rect).collect();
+    assert!(list.is_balanced(), "投影的裁剪层成对闭合");
+    assert_eq!(tiles.len(), 2, "两块格子都应有命中矩形");
+    // 表面（外壳填充/描边）之前只能是投影：裁剪带、切片、成对出栈。
+    let first_surface = commands.iter().position(|command| matches!(command, DrawCommand::FillRoundRect { .. } | DrawCommand::FillLinearGradient { .. } | DrawCommand::FillPolygon { .. } | DrawCommand::FillPolygonGradient { .. } | DrawCommand::StrokeRoundRect { .. } | DrawCommand::StrokePolygon { .. })).expect("场景里应有外壳表面");
+    assert!(commands[..first_surface].iter().all(|command| matches!(command, DrawCommand::PushClip { .. } | DrawCommand::PopClip | DrawCommand::ImageSlice { .. } | DrawCommand::Image { .. })), "投影前缀里没有别的东西");
+    // 逐条裁剪带检查：每段裁剪带都在所有格子矩形之外；切片落在带里、互不重叠（不会把 alpha 叠浓）、不压进格子。
+    let overlap = |a: Rect, b: Rect| a.x < b.right() - 0.01 && a.right() > b.x + 0.01 && a.y < b.bottom() - 0.01 && a.bottom() > b.y + 0.01;
+    let mut index = 0;
+    let mut clips = Vec::new();
+    let mut shadow_image: Option<usize> = None;
+    let mut slices = 0usize;
+    while index < first_surface
+    {
+        let clip = match &commands[index]
+        {
+            DrawCommand::PushClip { rect } => *rect,
+            other => panic!("投影前缀应当以裁剪带开头：{other:?}"),
+        };
+        assert!(tiles.iter().all(|tile| !overlap(clip, *tile)), "裁剪带不得进入任何格子的标题带或圆角缺口：{clip:?} vs {tiles:?}");
+        let mut pieces = Vec::new();
+        index += 1;
+        while index < first_surface
+        {
+            match &commands[index]
+            {
+                DrawCommand::PopClip => break,
+                DrawCommand::PushClip { .. } => panic!("投影裁剪层不得嵌套"),
+                DrawCommand::ImageSlice { rect, image, source } =>
+                {
+                    assert!(rect.x >= clip.x - 0.01 && rect.y >= clip.y - 0.01 && rect.right() <= clip.right() + 0.01 && rect.bottom() <= clip.bottom() + 0.01, "切片越出裁剪带：{rect:?} vs {clip:?}");
+                    assert!(tiles.iter().all(|tile| !overlap(*rect, *tile)), "投影切片不得压进格子矩形：{rect:?} vs {tiles:?}");
+                    assert_eq!(*shadow_image.get_or_insert(image.identity()), image.identity(), "整帧共用同一张位图，每帧只生成一次");
+                    assert!(source.x >= 0. && source.y >= 0. && source.right() <= image.width() as f32 + 0.01 && source.bottom() <= image.height() as f32 + 0.01, "源矩形不越出位图：{source:?}");
+                    pieces.push(*rect);
+                    slices += 1;
+                }
+                DrawCommand::Image { .. } => {} // 小格子配大模糊时退化为整张位图，仍由外层裁剪带限制。
+                other => panic!("投影前缀里出现了非切片指令：{other:?}"),
+            }
+            index += 1;
+        }
+        index += 1; // 跳过 PopClip。
+        for (offset, piece) in pieces.iter().enumerate()
+        {
+            for other in &pieces[offset + 1..]
+            {
+                assert!(!overlap(*piece, *other), "同一裁剪带内的切片不得重叠（会把投影叠浓）：{piece:?} vs {other:?}");
+            }
+        }
+        clips.push(clip);
+    }
+    assert_eq!(clips.len(), commands[..first_surface].iter().filter(|command| matches!(command, DrawCommand::PushClip { .. })).count(), "每条裁剪带都成对闭合");
+    assert!(slices >= 24, "两块格子各自的九宫格切片都应画出：{slices}");
+    assert!(clips.len() > 8, "间隙小于投影外扩时，裁剪带必须被邻居矩形切分：{} 段", clips.len());
+    // 用例有效性：两块格子的矩形确实落在对方的投影外扩范围内（否则上面的裁切断言是空的）。
+    let upper = *tiles.iter().find(|tile| tile.y < 100.).expect("上方格子");
+    let lower = *tiles.iter().find(|tile| tile.y > 100.).expect("下方格子");
+    assert!(lower.y - upper.bottom() < 20.4, "下方格子顶部落在上方格子的投影带里");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// 用户反馈「阴影半径/模糊太大」：σ 与位图外扩是主题 blur 的 40%，叠满 alpha 与垂直偏移保持主题值。
+#[test]
+fn theme_shadow_radius_is_forty_percent_of_theme_blur()
+{
+    let spec = super::shell::ShadowSpec::new(8., 26.);
+    assert!((spec.sigma - 26. * 0.4 * 0.5).abs() < 0.01, "σ = 主题 blur × 40% ÷ 2：{}", spec.sigma);
+    assert!((spec.pad - 2. * spec.sigma).abs() < 0.01, "位图外扩 = 2σ：{}", spec.pad);
+    // 叠满 alpha 仍取主题色；偏移由 shadow_commands 原样落位，不随缩放变化。
+    let image = super::shell::shadow_bitmap(spec, Color(0x00000066));
+    let side = image.width();
+    assert!((i32::from(image.pixels()[((side / 2 * side + side / 2) * 4 + 3) as usize]) - 102).abs() <= 1, "中心不透明度仍是主题 alpha 0.4");
+    let moved = super::shell::shadow_commands(Rect::new(0., 0., 100., 80.), 8., Color(0x00000066), 26., 10., &[]);
+    let top = moved.commands().iter().find_map(|command| match command { DrawCommand::PushClip { rect } => Some(*rect), _ => None }).expect("投影有裁剪带");
+    assert!((top.y - (-spec.pad - 10.)).abs() < 0.01, "裁剪带按原偏移 10 落位：{top:?}");
+}
+
+/// 真机反馈的两处像素问题：圆角/切角外必须是透明壁纸（纹理与邻居投影都不许铺成矩形底），
+/// 下方格子的标题带不能被上方投影压暗（半透明表面会透出底下的投影）。
+#[test]
+fn theme_shadow_and_texture_keep_corners_and_title_band_clean()
+{
+    let _apartment = crate::native_ui::render::host::ComApartment::enter().expect("需要 COM 线程");
+    let root = std::env::temp_dir().join(format!("desktop-tools-theme-corners-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or_default()));
+    let folder = root.join("主题-角");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("manifest.ini"), "[plugin]\nid = plugin.test-corners\nname = 主题-角\nversion = 1.0.0\nrole = theme\n").unwrap();
+    std::fs::write(folder.join("theme.json"), r##"{ "appearance": { "cornerRadius": 8 }, "fenceTokens": { "dark": { "surface": "#20262894", "border": "#d2e0e361", "text": "#e8eff0ff" } }, "decoration": { "shadow": { "color": "#00000066", "blur": 26, "offsetY": 10 }, "bevel": { "style": "bevel", "size": 8 }, "texture": { "kind": "scanlines", "color": "#000000", "opacity": 20, "spacing": 3 } } }"##).unwrap();
+    let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [],
+        "components": [
+            { "instanceId": "upper", "componentId": "official.local-clock", "monitorId": "A", "bounds": { "left": 40, "top": 40, "width": 200, "height": 120 }, "stateVersion": 1, "state": {} },
+            { "instanceId": "lower", "componentId": "official.local-clock", "monitorId": "A", "bounds": { "left": 40, "top": 170, "width": 200, "height": 120 }, "stateVersion": 1, "state": {} }
+        ]
+    }))
+    .unwrap();
+    let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 400, 400), DpiScale::new(96));
+    let p = ApplicationPreferences { theme_plugin_id: Some("plugin.test-corners".into()), plugin_directory: root.to_string_lossy().to_string(), corner_radius: 8, ..Default::default() };
+    let list = draw_snapshot(&scene, &p, "A", g);
+    let (width, _, pixels) = crate::native_ui::render::geometry_dump::ui_fixture::fixture_raster::render_rgba(&list, g.dpi, 400., 400., true).unwrap();
+    let alpha = |x: u32, y: u32| pixels[((y * width + x) * 4 + 3) as usize];
+    // 圆角/切角外侧：四角各取几个像素，纹理线和邻居投影都不许出现。
+    let mut corner_samples = Vec::new();
+    for (x0, y0, x1, y1) in [(40u32, 40u32, 240u32, 160u32), (40, 170, 240, 290)]
+    {
+        for (x, y) in [(x0 + 1, y0 + 1), (x0 + 2, y0 + 1), (x0 + 1, y0 + 2), (x0 + 1, y0 + 3), (x1 - 2, y0 + 1), (x1 - 3, y0 + 1), (x0 + 1, y1 - 2), (x0 + 2, y1 - 2), (x0 + 1, y1 - 3), (x1 - 2, y1 - 2), (x1 - 3, y1 - 2), (x1 - 2, y1 - 3)]
+        {
+            corner_samples.push((x, y, alpha(x, y)));
+        }
+    }
+    for (x, y, value) in corner_samples
+    {
+        // 允许 ≤8/255 的形状抗锯齿与折线描边斜接余量；纹理矩形底与灰色底会明显高于它。
+        assert!(value <= 8, "圆角外必须是透明壁纸：({x},{y}) = {value}");
+    }
+    // 下方格子的标题带（y=172）与干净表面（y=199）同色：上方投影不再从半透明表面下透出。
+    assert_eq!(alpha(140, 172), alpha(140, 199), "下方标题带被投影压暗");
+    assert!(alpha(140, 199) > 100, "格子表面应正常画出");
+    assert!(alpha(35, 100) > 0 && alpha(100, 165) > 0, "壁纸区域的投影仍在");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// 悬浮标题覆盖带按外壳轮廓裁剪：圆角/切角外不铺矩形底色。
+#[test]
+fn theme_hover_title_band_follows_shell_corners()
+{
+    let _apartment = crate::native_ui::render::host::ComApartment::enter().expect("需要 COM 线程");
+    let band = super::shell::header_band(Rect::new(40., 40., 200., 120.), HEADER, 8., Some(8.), Color(0x202628ff));
+    let (width, _, pixels) = crate::native_ui::render::geometry_dump::ui_fixture::fixture_raster::render_rgba(&band, DpiScale::new(96), 400., 400., true).unwrap();
+    let alpha = |x: u32, y: u32| pixels[((y * width + x) * 4 + 3) as usize];
+    // 标题带从 r+2 起：左上切角与右上圆角外都不许铺矩形底色（旧实现 radius 0 会整块铺满）。
+    for (x, y) in [(42u32, 42u32), (42, 43), (43, 43), (238, 42)]
+    {
+        assert!(alpha(x, y) <= 8, "标题带圆角外不铺底色：({x},{y}) = {}", alpha(x, y));
+    }
+    assert_eq!(alpha(140, 50), 255, "标题带内部铺满");
+}
+
+/// 回归：桌面项目没有标题轨道，命中图不能补默认标题带。
+///
+/// 补 28 DIP 标题带会让图标上半截命中 `Header`，`Selection::click` 清空选择，Del 也就删不了；
+/// 组件/围栏的 `header=0`（悬浮标题）仍保留默认标题带，两类判定互不牵连。
+#[test]
+fn desktop_item_top_hits_content_and_selects_while_tiles_keep_the_default_header_band()
+{
+    use crate::native_ui::render::input::{HitRegion, HitScene, Selection, TargetKind};
+    let p = ApplicationPreferences::default();
+    let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
+    let item = "C:\\Users\\TIAmo\\Desktop\\临时文件.txt";
+    let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 1, "revision": 1, "fences": [], "components": [], "unclassifiedItems": [
+            { "stableReference": item, "monitorId": "A", "position": { "left": 40.0, "top": 40.0 }, "zIndex": 0 }
+        ]
+    })).unwrap();
+    let hits = HitScene::new(scene_hits(&scene, &p, "A", g, None, None), None);
+    let entry = hits.entries().into_iter().find(|entry| entry.kind == TargetKind::Item).expect("应命中桌面项目");
+    assert_eq!(entry.header, 0., "桌面项目没有标题轨道");
+    // 图标上半截（矩形顶部 4 DIP）：修复前会落进补出来的 28 DIP 标题带。
+    let top = hits.hit(entry.rect.x + entry.rect.width / 2., entry.rect.y + 4.).expect("图标上沿应可命中");
+    assert_eq!(top.kind, TargetKind::Item);
+    assert_eq!(top.region, HitRegion::Content, "矩形顶部必须算项目本体，不能是 Header");
+    let mut selection = Selection::default();
+    assert!(selection.click(&hits, Some(&top), false, false), "点击项目应进入选择集合");
+    assert_eq!(selection.ids(), [item.to_string()].as_slice(), "选择集合就是该项目，Del 才能删除");
+
+    // 悬浮标题的围栏 header=0 时仍补默认标题带：标题带内的点仍是 Header。
+    let tile: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 1, "revision": 1, "unclassifiedItems": [], "components": [],
+        "tileAppearances": { "fence:f": { "title": null, "titleMode": "hover", "buttonMode": "hover", "collapsed": false, "autoExpand": false } },
+        "fences": [{ "id": "f", "title": "资料", "monitorId": "A", "bounds": { "left": 40.0, "top": 40.0, "width": 300.0, "height": 200.0 }, "members": [], "layoutMode": "tile", "scrollTop": 0, "collapsed": false, "lastExpandedHeight": 200.0, "zIndex": 1 }]
+    })).unwrap();
+    let tile_hits = HitScene::new(scene_hits(&tile, &p, "A", g, None, None), None);
+    let fence = tile_hits.entries().into_iter().find(|entry| entry.id == "f").expect("应命中围栏");
+    assert_eq!(fence.header, HEADER, "悬浮标题围栏仍补默认标题带");
+    let band = tile_hits.hit(fence.rect.x + fence.rect.width / 2., fence.rect.y + 4.).expect("标题带应可命中");
+    assert_eq!(band.region, HitRegion::Header, "组件/围栏顶部仍是标题动作，不是内容");
+}

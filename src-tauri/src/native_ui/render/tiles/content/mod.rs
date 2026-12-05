@@ -23,7 +23,7 @@ mod fixtures;
 mod tests;
 
 pub(super) use collect_box::{CollectMeta, CollectRow, CollectSort, CollectSource, CollectView, collect_bands, collect_scroll_from_pointer};
-pub(super) use weather::{Weather, WeatherDay, WeatherHour, WeatherMode, weather_mode};
+pub(super) use weather::{Weather, WeatherDay, WeatherHour, WeatherMode, weather_bar_fraction, weather_bar_grab, weather_mode};
 pub(super) use fixtures::geometry_content;
 use collect_box::collect_row;
 use std::{collections::HashMap, path::Path, time::Duration};

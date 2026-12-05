@@ -104,6 +104,8 @@ pub struct CapsuleInput
     pub messages: MessageInput,
     /// 插件常驻锚点（按顺序）。
     pub plugins: Vec<String>,
+    /// 锚点插入序：空表示按固定优先级（消息、音乐、插件）排列。
+    pub order: Vec<AnchorKind>,
 }
 
 /// 胶囊输出。
@@ -213,8 +215,8 @@ pub const HORIZONTAL_MIN_WIDTH: f32 = 44.0;
 /// 胶囊最多并排的锚点数。
 pub const MAX_ANCHORS: usize = 3;
 
-/// 组装胶囊内容。
-pub fn capsule(input: &CapsuleInput, vertical: bool) -> CapsuleContent
+/// 当前投影里的锚点，按固定优先级排列（消息、音乐、插件）。
+fn present_anchors(input: &CapsuleInput) -> Vec<Anchor>
 {
     // 锚点顺序：消息通知在前（抢占前台），音乐其次，插件按输入顺序。
     let mut all: Vec<Anchor> = Vec::new();
@@ -229,6 +231,47 @@ pub fn capsule(input: &CapsuleInput, vertical: bool) -> CapsuleContent
     for plugin in &input.plugins
     {
         all.push(Anchor { kind: AnchorKind::Plugin(plugin.clone()), count: None });
+    }
+    all
+}
+
+/// 当前投影里的锚点身份。
+pub fn present_kinds(input: &CapsuleInput) -> Vec<AnchorKind> { present_anchors(input).into_iter().map(|anchor| anchor.kind).collect() }
+
+/// 锚点插入序：已有项保持相对顺序，新出现的追加到右端，消失的直接移除。
+///
+/// 对齐旧实现 `islandArrive`：同来源复用原锚点，不同来源按到达顺序追加，
+/// 不按功能优先级把新锚点插到最前。
+pub fn retain_anchor_order(order: &mut Vec<AnchorKind>, present: &[AnchorKind])
+{
+    order.retain(|kind| present.contains(kind));
+    for kind in present
+    {
+        if !order.contains(kind)
+        {
+            order.push(kind.clone());
+        }
+    }
+}
+
+/// 按插入序排列；未登记的项按投影顺序补在后面。
+pub fn ordered_anchors(present: &[AnchorKind], order: &[AnchorKind]) -> Vec<AnchorKind>
+{
+    let mut ordered: Vec<AnchorKind> = order.iter().filter(|kind| present.contains(kind)).cloned().collect();
+    let rest: Vec<AnchorKind> = present.iter().filter(|kind| !ordered.contains(kind)).cloned().collect();
+    ordered.extend(rest);
+    ordered
+}
+
+/// 组装胶囊内容。
+pub fn capsule(input: &CapsuleInput, vertical: bool) -> CapsuleContent
+{
+    let mut all = present_anchors(input);
+    if !input.order.is_empty()
+    {
+        // 插入序只重排已有项，不改变各自的计数与身份。
+        let present: Vec<AnchorKind> = all.iter().map(|anchor| anchor.kind.clone()).collect();
+        all = ordered_anchors(&present, &input.order).into_iter().filter_map(|kind| all.iter().find(|anchor| anchor.kind == kind).cloned()).collect();
     }
     let overflow = all.len().saturating_sub(MAX_ANCHORS) as u32;
     let anchors: Vec<Anchor> = all.iter().take(MAX_ANCHORS).cloned().collect();
@@ -335,6 +378,28 @@ mod tests
         let content = capsule(&input, false);
         assert_eq!(content.anchors.len(), MAX_ANCHORS);
         assert_eq!(content.overflow, 1);
+    }
+
+    /// 新锚点追加到右端：已在的锚点保持相对顺序，消失的从插入序移除。
+    #[test]
+    fn new_anchors_append_to_the_right_end()
+    {
+        let mut order = Vec::new();
+        let with_music = CapsuleInput { music: MusicInput { session: true, ..Default::default() }, ..Default::default() };
+        retain_anchor_order(&mut order, &present_kinds(&with_music));
+        let both = CapsuleInput { messages: MessageInput { count: 2, text: Some("新消息".into()) }, music: MusicInput { session: true, ..Default::default() }, ..Default::default() };
+        retain_anchor_order(&mut order, &present_kinds(&both));
+        assert_eq!(order, [AnchorKind::Music, AnchorKind::Messages]);
+        let mut ordered = both.clone();
+        ordered.order = order.clone();
+        assert_eq!(capsule(&ordered, false).anchors.iter().map(|anchor| anchor.kind.clone()).collect::<Vec<_>>(), [AnchorKind::Music, AnchorKind::Messages]);
+        // 消息锚点消失后插入序同步收缩，再出现时回到右端。
+        retain_anchor_order(&mut order, &present_kinds(&with_music));
+        assert_eq!(order, [AnchorKind::Music]);
+        retain_anchor_order(&mut order, &present_kinds(&both));
+        assert_eq!(order, [AnchorKind::Music, AnchorKind::Messages]);
+        // 未提供插入序时仍按固定优先级排列。
+        assert_eq!(capsule(&both, false).anchors[0].kind, AnchorKind::Messages);
     }
 
     /// 单行截断：中文按 18 字、英文按 36 字符，超出加省略号并标记滚动。

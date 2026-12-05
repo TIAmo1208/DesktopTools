@@ -9,6 +9,7 @@ use windows::core::HSTRING;
 
 #[test]
 fn registered_phase_route_negotiates_before_any_content_or_layout_mutation(){
+    let _serial = crate::backend::platform::windows::drag_test_lock(); // 真实 OLE 投放路由用例串行。
     shell::initialize_shell_apartment().unwrap();
     let root=std::env::temp_dir().join(format!("dt-phase-{}",crate::backend::infrastructure::tools::time::next_timeline_timestamp()));fs::create_dir(&root).unwrap();
     let note=root.join("note.txt");let song=root.join("sample.wav");let portal=root.join("dest");fs::create_dir(&portal).unwrap();fs::write(&note,b"phase").unwrap();fs::write(&song,b"fixture (no playback)").unwrap();

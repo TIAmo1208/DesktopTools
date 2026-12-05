@@ -364,6 +364,18 @@ impl Painter
                     let destination = to_d2d(*rect);
                     unsafe { target.DrawBitmap(&bitmap, Some(&destination), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
                 }
+                // 位图的一块：源矩形（位图像素）交给 DrawBitmap，同一份位图与缓存，九宫格靠它拉伸。
+                DrawCommand::ImageSlice { rect, image, source } =>
+                {
+                    if rect.width <= 0.0 || rect.height <= 0.0 || source.width <= 0.0 || source.height <= 0.0
+                    {
+                        continue;
+                    }
+                    let bitmap = self.bitmap(target, image)?;
+                    let destination = to_d2d(*rect);
+                    let source = to_d2d(*source);
+                    unsafe { target.DrawBitmap(&bitmap, Some(&destination), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, Some(&source)) };
+                }
             }
         }
         Ok(())

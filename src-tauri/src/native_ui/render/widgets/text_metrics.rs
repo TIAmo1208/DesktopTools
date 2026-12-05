@@ -148,6 +148,8 @@ impl Metrics
             Ok(layout) => layout,
             Err(_) => return estimate_height(text, size, width),
         };
+        // 测量格式本身是单行（供宽度缓存复用），排版高度必须显式允许按给定宽度折行。
+        let _ = unsafe { layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP) };
         let mut metrics = DWRITE_TEXT_METRICS::default();
         unsafe {
             if layout.GetMetrics(&mut metrics).is_err()
@@ -243,6 +245,16 @@ mod tests
         let narrow = estimate_height("很长的目录名称需要折行", 13.0, 60.0);
         let wide = estimate_height("很长的目录名称需要折行", 13.0, 200.0);
         assert!(narrow > wide, "窄宽度需要更多行：{narrow} vs {wide}");
+    }
+
+    /// 给定宽度下真实排版必须折行：窄宽的高度大于宽宽，不再永远按单行计算。
+    #[test]
+    fn wrapped_height_folds_text_by_width()
+    {
+        let _apt = crate::native_ui::render::host::ComApartment::enter().ok();
+        let narrow = wrapped_height("很长的目录名称需要折行", 13., 400, 60.);
+        let wide = wrapped_height("很长的目录名称需要折行", 13., 400, 200.);
+        assert!(narrow > wide, "窄宽应折出更多行：{narrow} vs {wide}");
     }
 
     /// 字号量化到 0.1，避免 12.04 与 12.0 生成两份格式缓存。

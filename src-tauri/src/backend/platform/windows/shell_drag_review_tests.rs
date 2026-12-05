@@ -6,6 +6,7 @@ use windows::Win32::System::Ole::{DROPEFFECT_COPY,DROPEFFECT_NONE};
 
 #[test]
 fn source_gate_claims_once_rejects_reentry_and_releases_after_cancel_or_unwind(){
+    let _serial = crate::backend::platform::windows::drag_test_lock(); // 进程级拖放闸门/COM 用例串行。
     use std::cell::Cell;
     let calls=Cell::new(0);
     assert_eq!(run_source_drag_session(false,1,||panic!("释放后不能启动")),Err(DragStartBlocker::ButtonReleased));
@@ -22,6 +23,7 @@ fn source_gate_claims_once_rejects_reentry_and_releases_after_cancel_or_unwind()
 
 #[test]
 fn shell_dib_preserves_bgra_order_and_unpremultiplies_before_handoff(){
+    let _serial = crate::backend::platform::windows::drag_test_lock(); // 进程级拖放闸门/COM 用例串行。
     use windows::Win32::Graphics::Gdi::{BITMAP,GetObjectW};
     // 半透明纯红、纯蓝、各通道不同的颜色、透明黑；第二行取前三种反序以防错误行步长。
     let source=vec![0,0,128,128,128,0,0,128,16,32,64,128,0,0,0,0, 16,32,64,128,128,0,0,128,0,0,128,128,0,0,0,0];
@@ -36,6 +38,7 @@ fn shell_dib_preserves_bgra_order_and_unpremultiplies_before_handoff(){
 /// 只探测自建临时 IDataObject；不访问系统剪贴板，不猜格式号、不解析私有介质。
 #[test]
 fn enumerate_collect_formats_before_and_after_image_attachment(){
+    let _serial = crate::backend::platform::windows::drag_test_lock(); // 进程级拖放闸门/COM 用例串行。
     use windows::Win32::System::{Com::{DATADIR_GET,CoTaskMemFree},DataExchange::GetClipboardFormatNameW};
     fn inspect(data:&IDataObject,stage:&str)->Option<std::collections::BTreeSet<(u16,u32,u32,i32)>>{
         let e=match unsafe{data.EnumFormatEtc(DATADIR_GET.0 as u32)}{Ok(v)=>v,Err(err)=>{eprintln!("{stage} EnumFormatEtc DATADIR_GET={:#010x}",err.code().0);return None}};
