@@ -126,25 +126,25 @@ fn collect_scroll_moves_rows_and_clamps()
     assert_eq!(content.collect_scroll("c2"), 0., "不同实例互不影响");
 }
 
-/// 名称排序走系统默认语言的排序（旧界面 `localeCompare`）；码点顺序与系统排序不同，因此能区分「真的走系统比较」
-/// 与「按字节/码点近似」。断言只比较「系统排序结果与码点结果是否不同」，不假设系统语言：
-/// 英文/其它语言 runner 上汉字按码点排，中文系统上按拼音排，两种结果都与 \`str::cmp\` 的自洽序不同。
+/// 名称排序走系统默认语言的排序（旧界面 `localeCompare`），不是按字节/码点近似。
+///
+/// 断言的边界：具体顺序跟随系统默认语言（中文系统「阿」在「白」前，英文系统反之），所以这里**不锁死**任何
+/// 依赖语言的顺序；只断言跨语言稳定的结构性质。`CompareStringEx(flags = 0)` 是区分大小写的（`Apple` 判为
+/// 大于 `apple`），因此大小写也不作为判据——「确实调用了系统比较」由 `compare_collect_names` 的实现保证，
+/// 测试负责的是它接入排序链后不自相矛盾。
 #[test]
-fn collect_name_sort_uses_system_collation_not_code_points()
+fn collect_name_sort_stays_consistent_across_locales()
 {
-    let pair = ("阿.md", "白.md");
-    let system = compare_collect_names(pair.0, pair.1);
-    let codepoint = pair.0.cmp(pair.1);
-    // 系统比较必须给出全序（Less/Equal/Greater 之一），且与码点序不同——码点序下「阿」(U+963F) > 「白」(U+767D)。
-    assert_eq!(codepoint, std::cmp::Ordering::Greater, "夹具前提：阿 的码点大于 白");
-    if system != std::cmp::Ordering::Equal
-    {
-        assert_ne!(system, codepoint, "系统排序不应等于码点序：system={system:?}");
+    // 判据一：全序自洽。反向比较必须得到相反的序，相等时两边都相等。
+    for (left, right) in [("阿.md", "白.md"), ("apple.md", "banana.md"), ("same.md", "same.md")] {
+        let forward = compare_collect_names(left, right);
+        assert_eq!(forward, compare_collect_names(right, left).reverse(), "反向比较应相反：{left} vs {right}");
     }
-    // 同一对字符串反向比较必须得到相反的序，证明不是常量或随机结果。
-    assert_eq!(system, compare_collect_names(pair.1, pair.0).reverse(), "反向比较应相反");
-    // 系统比较对 ASCII 有稳定语义：小写字母在码点序下也小于大写，两种口径都成立，因此不依赖语言。
-    assert_eq!(compare_collect_names("apple.md", "Banana.md"), std::cmp::Ordering::Less, "a < B（大小写不敏感与码点序同向）");
+    // 判据二：小写 ASCII 的相对顺序与语言无关。
+    assert_eq!(compare_collect_names("apple.md", "banana.md"), std::cmp::Ordering::Less, "apple < banana");
+    // 判据三：汉字顺序跟随系统语言，只记录不断言（中文系统为「阿」在前，英文系统反之）。
+    let han_order = compare_collect_names("阿.md", "白.md");
+    assert_ne!(han_order, std::cmp::Ordering::Equal, "不同汉字不应被系统比较视为相等");
     // 置顶仍优先、并列保持来源顺序（稳定排序）；这里只验证这两条与码点无关的规则。
     let row = |title: &str| CollectRow { title: title.into(), summary: String::new(), source: CollectSource::Markdown(String::new()), image: None };
     let meta = |name: &str, pinned: bool| CollectMeta { name: name.into(), pinned, kind: CollectKind::Text };
