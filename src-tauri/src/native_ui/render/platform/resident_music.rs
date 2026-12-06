@@ -413,7 +413,7 @@ mod tests
             content.music_session = facts.session;
         };
         let area = crate::native_ui::render::workspace_scene::component_content_box(&scene, &p, "A", g, "tile").unwrap();
-        let hit = |c: &Content, x: f32, y: f32| music_control_at(&scene, &p, g, "tile", c, (x, y), Some(c.music_layout("tile", area, &p).buttons));
+        let hit = |c: &Content, x: f32, y: f32| music_control_at(&scene, &p, g, "tile", c, (x, y), Some(c.music_layout("tile", area, &p, &crate::native_ui::render::ui_params::UiParams::baseline()).buttons));
         assert!(hit(&content, 260., 162.).is_none());
         apply(&mut content, "S1", "playing");
         assert_eq!(hit(&content, 175., 161.).as_deref(), Some("music:previous:S1"));

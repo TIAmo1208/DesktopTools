@@ -65,7 +65,22 @@ test("主题界面令牌按解析后的深浅模式写入变量", () => {
     assert.equal(resolveAppearance(preferences(), false, undefined, null).variables["--color-background"], undefined, "没有令牌时不写界面令牌");
 });
 
-test("应用外观前先清掉 13 个界面令牌的内联值，避免换主题残留", () => {
+test("主题 ui 段投影颜色/字体/半径，并压过 uiTokens 同键", () => {
+    const tokens = { light: { background: "#f7f5ef" } };
+    const ui = { "settings.color.background": { light: "#101010", dark: "#1a1a1a" }, "settings.color.text": "#e8e3d6", "settings.radius.surface": 3, "settings.radius.island": 4, "settings.font.family": "宋律", "settings.font.size": 12, "unknown.key": 1 };
+    const light = resolveAppearance(preferences({ theme: "light" }), true, undefined, tokens, ui);
+    assert.equal(light.variables["--color-background"], "#101010", "ui 段同键压过 uiTokens");
+    assert.equal(light.variables["--color-text"], "#e8e3d6");
+    assert.equal(light.variables["--surface-radius"], "3px");
+    assert.equal(light.variables["--island-radius"], "4px");
+    assert.equal(light.variables["--interface-font-size"], "12px");
+    assert.match(light.variables["--interface-font"], /宋律/);
+    assert.equal(light.variables["unknown.key"], undefined, "未知键不投影");
+    const dark = resolveAppearance(preferences({ theme: "dark" }), true, undefined, null, ui);
+    assert.equal(dark.variables["--color-background"], "#1a1a1a", "浅/深对象按当前模式取值");
+});
+
+test("应用外观前先清掉 13 个界面令牌与主题 ui 变量的内联值，避免换主题残留", () => {
     const removed: string[] = [];
     const root = {
         documentElement: {
@@ -79,8 +94,9 @@ test("应用外观前先清掉 13 个界面令牌的内联值，避免换主题�
         },
     };
     applyAppearanceToDocument(root, { theme: "light", desktopTheme: "light", variables: {} });
-    assert.equal(removed.length, 13, "清掉全部 13 个界面令牌：{removed}");
+    assert.equal(removed.length, 17, "清掉 13 个界面令牌与 4 个主题 ui 变量：{removed}");
     assert.ok(removed.includes("--color-background") && removed.includes("--color-error-surface"));
+    assert.ok(removed.includes("--surface-radius") && removed.includes("--interface-font-size"));
 });
 
 test("把解析结果写到文档根的数据集与样式属性", () => {

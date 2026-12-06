@@ -112,10 +112,13 @@ impl Content
     }
 
     /// 同一实例的绘制和命中都复用本次布局及宽窄、歌词滞回。
-    pub(super) fn music_layout(&self, instance: &str, area: Rect, p: &ApplicationPreferences) -> super::music_tile::MusicLayout
+    pub(super) fn music_layout(&self, instance: &str, area: Rect, p: &ApplicationPreferences, params: &crate::native_ui::render::ui_params::UiParams) -> super::music_tile::MusicLayout
     {
         let mut modes = self.music_modes.borrow_mut();
-        let layout = super::music_tile::music_layout(area, &self.music, p.font_size as f32, p.music_spectrum_enabled, p.music_show_source, modes.get(instance).copied());
+        let mut layout = super::music_tile::music_layout(area, &self.music, p.font_size as f32, p.music_spectrum_enabled, p.music_show_source, modes.get(instance).copied());
+        // 曲名/艺人只改绘制字号，标题与艺人行框仍按基础字号排版。
+        layout.title_size = params.len("official.music-control.title.fontSize", p.font_size as f32, 6., 32.);
+        layout.artist_size = params.len("official.music-control.artist.fontSize", p.font_size as f32, 6., 32.);
         modes.insert(instance.to_string(), (layout.kind, layout.placement));
         layout
     }
@@ -387,6 +390,12 @@ impl Content
     /// 每条行框受格子内容内边距与剩余高度双重限制；收集箱按行模型绘制，超出内容盒的行不画（原生暂无滚动）。
     pub(super) fn draw(&self, list: &mut DrawList, component: &str, id: &str, r: Rect, header: f32, color: Color)
     {
+        self.draw_with_params(list, component, id, r, header, color, &crate::native_ui::render::ui_params::UiParams::baseline());
+    }
+
+    /// 带场景参数快照的绘制：天气的文字尺寸按元素键取值。
+    pub(super) fn draw_with_params(&self, list: &mut DrawList, component: &str, id: &str, r: Rect, header: f32, color: Color, params: &crate::native_ui::render::ui_params::UiParams)
+    {
         let area = if component == "official.weather" { super::workspace_scene::component_area(component,r,header) } else { Rect::new(r.x + 10., r.y + header + 6., (r.width - 20.).max(0.), (r.height - header - 12.).max(0.)) };
         if area.width <= 0. || area.height <= 0.
         {
@@ -406,16 +415,18 @@ impl Content
             "official.local-clock" =>
             {
                 let clock = self.clock.borrow().clone();
+                let size = params.len("official.local-clock.time.fontSize", 20., 8., 48.);
+                let weight = params.len("official.local-clock.time.fontWeight", 400., 100., 900.) as u16;
                 // 时钟用等宽数字：走秒时字宽不跳（页面 font-variant-numeric: tabular-nums）。
-                let y = ((area.height - 30.) / 2.).max(0.);
-                let h = (area.height - y).min(20. * 1.5);
+                let y = ((area.height - size * 1.5) / 2.).max(0.);
+                let h = (area.height - y).min(size * 1.5);
                 if h > 0.
                 {
-                    list.push(DrawCommand::TabularCaption { rect: Rect::new(area.x, area.y + y, area.width, h), text: clock, size: 20., weight: 400, color, align: TextAlign::Center });
+                    list.push(DrawCommand::TabularCaption { rect: Rect::new(area.x, area.y + y, area.width, h), text: clock, size, weight, color, align: TextAlign::Center });
                 }
             }
-            "official.collect-box" => self.draw_collect(list, area, id, color),
-            "official.weather" => self.draw_weather(list, area, id, color),
+            "official.collect-box" => self.draw_collect(list, area, id, color, params),
+            "official.weather" => self.draw_weather(list, area, id, color, params),
             _ => {}
         }
         list.push(DrawCommand::PopClip);

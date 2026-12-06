@@ -6,32 +6,38 @@
         "fontFamily": "Microsoft YaHei UI",
         "fontSize": 14
     },
-    "fenceTokens": {
-        "light": {
-            "border": "#5a483047",
-            "surface": "#d6c4a894",
-            "text": "#2a241cff",
-            "itemTextShadow": "none"
+    "ui": {
+        "fence.color.border": {
+            "light": "#5a483047",
+            "dark": "#baa88c6b"
         },
-        "dark": {
-            "border": "#baa88c6b",
-            "surface": "#302a2294",
-            "text": "#f3ecdfff",
-            "itemTextShadow": "default"
-        }
-    },
-    "menuTokens": {
-        "light": {
-            "border": "#3f5a463d",
-            "surface": "#ecf4edf5",
-            "text": "#1d2a22ff",
-            "hover": "#3f5a461a"
+        "fence.color.surface": {
+            "light": "#d6c4a894",
+            "dark": "#302a2294"
         },
-        "dark": {
-            "border": "#96a89a66",
-            "surface": "#1c2820f5",
-            "text": "#e7f0e6ff",
-            "hover": "#4e6e56b8"
+        "fence.color.text": {
+            "light": "#2a241cff",
+            "dark": "#f3ecdfff"
+        },
+        "fence.itemTextShadow": {
+            "light": "none",
+            "dark": "default"
+        },
+        "menu.color.border": {
+            "light": "#3f5a463d",
+            "dark": "#96a89a66"
+        },
+        "menu.color.surface": {
+            "light": "#ecf4edf5",
+            "dark": "#1c2820f5"
+        },
+        "menu.color.text": {
+            "light": "#1d2a22ff",
+            "dark": "#e7f0e6ff"
+        },
+        "menu.color.hover": {
+            "light": "#3f5a461a",
+            "dark": "#4e6e56b8"
         }
     },
     "uiTokens": {

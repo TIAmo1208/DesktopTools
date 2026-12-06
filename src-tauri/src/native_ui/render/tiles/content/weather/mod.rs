@@ -450,14 +450,14 @@ impl Content
     pub(in crate::native_ui::render) fn set_weather_scroll_fraction(&self,instance:&str,area:Rect,fraction:f32)->bool { self.set_weather_offset(instance,area,|_,limit|fraction*limit) }
     pub(in crate::native_ui::render) fn scroll_weather(&self,instance:&str,area:Rect,delta:f32)->bool { self.set_weather_offset(instance,area,|old,_|old+delta) }
 
-    pub(super) fn draw_weather(&self, list: &mut DrawList, area: Rect, id: &str, color: Color)
+    pub(super) fn draw_weather(&self, list: &mut DrawList, area: Rect, id: &str, color: Color, params: &crate::native_ui::render::ui_params::UiParams)
     {
         if let Some(w) = self.weather.get(id)
         {
             let layout = weather_layout::Layout::new(area,w);
             let offset = self.weather_offset(id);
             let (hover,press) = self.hover_press(id);
-            layout.paint(list,w,color,offset,hover.as_deref(),press.as_deref());
+            layout.paint(list,w,color,offset,hover.as_deref(),press.as_deref(),params);
         }
     }
 }

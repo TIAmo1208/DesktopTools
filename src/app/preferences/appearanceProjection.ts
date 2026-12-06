@@ -49,6 +49,40 @@ const UI_TOKEN_VARIABLES: Record<keyof NonNullable<ThemeUiTokens["light"]>, stri
     errorSurface: "--color-error-surface",
 };
 
+/** 主题 ui 值：标量或浅/深两套；颜色多数按模式声明。 */
+type ThemeUiValue = string | number | boolean | { light?: string | number | boolean; dark?: string | number | boolean };
+
+/** 主题 `ui` 扁平键 → 页面 CSS 变量；颜色/字体取字符串，尺寸取数值（DIP）。 */
+const THEME_UI_VARIABLES: Record<string, string> = {
+    "settings.color.background": "--color-background",
+    "settings.color.surface": "--color-surface",
+    "settings.color.subtle": "--color-subtle",
+    "settings.color.border": "--color-border",
+    "settings.color.text": "--color-text",
+    "settings.color.muted": "--color-muted",
+    "settings.color.ready": "--color-ready",
+    "settings.color.active": "--color-active",
+    "settings.color.action": "--color-action",
+    "settings.color.actionHover": "--color-action-hover",
+    "settings.color.actionText": "--color-action-text",
+    "settings.color.error": "--color-error",
+    "settings.color.errorSurface": "--color-error-surface",
+    "settings.radius.surface": "--surface-radius",
+    "settings.radius.island": "--island-radius",
+    "settings.font.family": "--interface-font",
+    "settings.font.size": "--interface-font-size",
+};
+
+/** 尺寸类键写成 px；字体族走与偏好相同的字体栈；浅/深对象按当前模式取值。 */
+const themeUiValue = (name: string, value: ThemeUiValue, dark: boolean): string | null => {
+    const scalar = typeof value === "object" && value !== null ? (dark ? value.dark : value.light) : value;
+    if (scalar === undefined) return null;
+    if (typeof scalar === "number") return Number.isFinite(scalar) ? `${scalar}px` : null;
+    if (typeof scalar === "boolean") return null; // 布尔令牌不属于 CSS 变量投影。
+    if (!scalar) return null;
+    return name === "--interface-font" ? interfaceFontStack(scalar) : scalar;
+};
+
 /** 强调色：跟随系统且已读到系统颜色时用系统值，读取失败或未开启时保留自定义颜色。 */
 const resolveAccent = (useWindowsAccentColor: boolean, customColor: string, windowsAccentColor: string | undefined) =>
     useWindowsAccentColor ? (windowsAccentColor ?? customColor) : customColor;
@@ -57,7 +91,7 @@ const resolveAccent = (useWindowsAccentColor: boolean, customColor: string, wind
  * 解析当前外观：界面与桌面各自解析系统深浅模式，强调色各自决定是否跟随系统。
  * 只做纯计算，不读写 DOM；偏好未加载时只给出系统深浅模式。
  */
-export const resolveAppearance = (preferences: AppearancePreferences | undefined, systemDark: boolean, windowsAccentColor: string | undefined, themeUiTokens?: ThemeUiTokens | null): AppearanceProjection => {
+export const resolveAppearance = (preferences: AppearancePreferences | undefined, systemDark: boolean, windowsAccentColor: string | undefined, themeUiTokens?: ThemeUiTokens | null, themeUi?: Record<string, ThemeUiValue> | null): AppearanceProjection => {
     const theme = resolveTheme(preferences?.theme ?? "system", systemDark); // 加载期间沿用系统主题。
     const desktopTheme = resolveTheme(preferences?.desktopAppearance.theme ?? "system", systemDark); // 桌面独立解析系统深浅模式。
     if (!preferences) return { theme, desktopTheme, variables: {} };
@@ -90,6 +124,15 @@ export const resolveAppearance = (preferences: AppearancePreferences | undefined
             if (typeof value === "string" && value) variables[name] = value;
         }
     }
+    // 主题 ui 段最后写入：同键优先于 uiTokens 与偏好投影，颜色/字体/半径共用一套变量。
+    if (themeUi) {
+        for (const [key, name] of Object.entries(THEME_UI_VARIABLES)) {
+            const value = themeUi[key];
+            if (value === undefined) continue;
+            const resolved = themeUiValue(name, value, theme === "dark");
+            if (resolved !== null) variables[name] = resolved;
+        }
+    }
     return { theme, desktopTheme, variables };
 };
 
@@ -97,7 +140,7 @@ export const resolveAppearance = (preferences: AppearancePreferences | undefined
 export const applyAppearanceToDocument = (root: AppearanceRoot, projection: AppearanceProjection) => {
     root.documentElement.dataset.theme = projection.theme;
     root.documentElement.dataset.desktopTheme = projection.desktopTheme;
-    // 先把 13 个界面令牌清回内置值，避免换到无令牌主题时残留上一主题的内联色。
-    for (const name of Object.values(UI_TOKEN_VARIABLES)) (root.documentElement.style as AppearanceStyle & { removeProperty?: (name: string) => void }).removeProperty?.(name);
+    // 先把界面令牌与主题 ui 投影的变量清回内置值，避免换到未声明主题时残留上一主题的内联值。
+    for (const name of new Set([...Object.values(UI_TOKEN_VARIABLES), ...Object.values(THEME_UI_VARIABLES)])) (root.documentElement.style as AppearanceStyle & { removeProperty?: (name: string) => void }).removeProperty?.(name);
     for (const [name, value] of Object.entries(projection.variables)) root.documentElement.style.setProperty(name, value);
 };

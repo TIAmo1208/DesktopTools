@@ -57,10 +57,10 @@ Desktop Tools 支持通过本地插件扩展桌面格子、浮岛卡与设置页
 | [示例-格子与设置](./示例/示例-格子与设置) | `plugin.example.combined` | **复合型插件**：同时具备桌面格子与独立设置页条目。演示设置变更驱动格子重新渲染、多实例限制（`maxTiles=2`）及通过 `import.meta.url` 加载独立样式表 `style.css`。 |
 | [示例-多类型格子](./示例/示例-多类型格子) | `plugin.example.multi` | **一插件多格子类型**：清单 `[tiles]` 声明时钟、日期、标签三种类型，创建时先选类型；`renderTile` 按 `context.tileType` 画不同粒度，`maxTiles` 按类型分别计算。 |
 | [示例-浮岛卡](./示例/示例-浮岛卡) | `plugin.example.island` | **浮岛卡**：清单 `island = 1`、`creatable = 0`，同一份 `renderTile` 只画一行状态，只用 `--fence-*` 令牌上色。浮岛卡不占 `maxTiles`，展开可拖动排序，外壳尺寸与交互约束见[开发指南](./docs/开发指南.md)「浮岛卡」。 |
-| [主题-青笺](./主题-青笺) | `plugin.theme-qingjian` | **主题插件**：`role=theme`，纯数据主题（无入口脚本、无样式表）。界面令牌写 `theme.json` 的 `uiTokens`，围栏/菜单令牌写 `fenceTokens`/`menuTokens`，外观四项写 `appearance`。 |
+| [主题-青笺](./主题-青笺) | `plugin.theme-qingjian` | **主题插件**：`role=theme`，纯数据主题（无入口脚本、无样式表）。界面令牌写 `theme.json` 的 `uiTokens`，围栏/菜单颜色写 `ui` 的 `fence.color.*`/`menu.color.*`（浅/深对象），外观四项写 `appearance`。 |
 | [主题-宋律](./主题-宋律) | `plugin.theme-songlv` | **主题插件**：宣纸浅色与夜墨深色两套宋制配色，青绿承担交互强调色、窑铜用于桌面与菜单边框；自带裁剪过的思源宋体（SIL OFL 1.1），安装后进入外观字体列表。 |
-| [主题-夜之城](./主题-夜之城) | `plugin.theme-nightcity` | **主题插件**（纯数据）：NC 黄与霓虹青的夜之搭配色；CRT 扫描线、全屏网格叠层、悬停冷光、45° 切角与等宽数字都写在 `theme.json` 的 `decoration`，不打包字体、没有入口脚本与样式表。原脚本附带的「夜之城时钟」格子已移除。 |
-| [主题-封锁橙](./主题-封锁橙) | `plugin.theme-blockade` | **主题插件**（纯数据）：暖灰纸与冷灰墨两套调色板；45° 切角、等宽数字、标题字距与单层投影写在 `theme.json` 的 `decoration`，不打包字体、没有入口脚本与样式表。 |
+| [主题-夜之城](./主题-夜之城) | `plugin.theme-nightcity` | **主题插件**（纯数据）：NC 黄与霓虹青的夜之搭配色；CRT 扫描线、全屏网格叠层、悬停冷光、45° 切角与等宽数字都写在 `theme.json` 的 `ui` 段（`decoration.*` 键），不打包字体、没有入口脚本与样式表。原脚本附带的「夜之城时钟」格子已移除。 |
+| [主题-封锁橙](./主题-封锁橙) | `plugin.theme-blockade` | **主题插件**（纯数据）：暖灰纸与冷灰墨两套调色板；45° 切角、等宽数字、标题字距与单层投影写在 `theme.json` 的 `ui` 段（`decoration.*` 键），不打包字体、没有入口脚本与样式表。 |
 | [AstrBot 状态](./AstrBot%20状态) | `plugin.astrbot-status` | **声明宿主能力的功能插件**：清单只声明 `required_capabilities = loopback-channel`，经宿主的本机 loopback 通道读取 AstrBot 采集插件推送的快照（v2），自己解析、缓存与判过期。格子按功能拆成六个类型（状态、就绪时长、平台连接、资源占用、消息量、运行日志），各自声明默认与最小尺寸，设计见 `docs/design/AstrBot状态格子.md`。 |
 
 ## 快速开始

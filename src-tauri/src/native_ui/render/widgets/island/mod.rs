@@ -540,10 +540,10 @@ fn compact_margin(rt: &mut IslandRuntime, now: u64)
 }
 
 /// 正常绘制与保留图层共享一份卡片内容；卡片坐标系由调用者指定。
-fn paint_card_body(list: &mut DrawList, card: &IslandCard, rect: Rect, text: Color, border: Color, dpi: DpiScale, draft: Option<u64>)
+fn paint_card_body(list: &mut DrawList, card: &IslandCard, rect: Rect, text: Color, border: Color, dpi: DpiScale, draft: Option<u64>, ui: &std::collections::BTreeMap<String, f32>)
 {
     list.push(DrawCommand::PushClip { rect });
-    card.paint(list, rect, text, border, dpi, draft);
+    card.paint(list, rect, text, border, dpi, draft, ui);
     list.push(DrawCommand::PopClip);
 }
 
@@ -565,7 +565,7 @@ fn scroll_layers(rt: &IslandRuntime) -> Option<Vec<super::host::StableLayer>>
         let local = Rect::new(0., 0., rect.width, rect.height);
         let mut list = DrawList::new();
         list.push(DrawCommand::FillRoundRect { rect: local, radius: rt.geometry.radius, color: surface });
-        paint_card_body(&mut list, card, local, text, border, rt.dpi, None);
+        paint_card_body(&mut list, card, local, text, border, rt.dpi, None, &rt.theme.ui);
         layers.push(StableLayer { id: format!("card:{}", card.id), list, rect, opacity: 1. });
     }
     let (rect, color) = thumb;
@@ -625,7 +625,7 @@ fn draw_with_draft(config: &IslandConfig, geometry: &IslandGeometry, theme: &sup
         {
             // 内容额外淡入一层，保留既有 reveal²。
             if fading { list.push(DrawCommand::PushOpacity { opacity: alpha }); }
-            paint_card_body(&mut list, card, rect, text, theme.palette.resolve_name("--fence-border").unwrap_or(muted), dpi, draft);
+            paint_card_body(&mut list, card, rect, text, theme.palette.resolve_name("--fence-border").unwrap_or(muted), dpi, draft, &theme.ui);
             if fading { list.push(DrawCommand::PopOpacity); }
         }
         if fading { list.push(DrawCommand::PopOpacity); }
@@ -1205,7 +1205,9 @@ impl IslandWindow
         use super::island_motion::{MotionFrame, Transition};
         let rt = unsafe { &mut *self.runtime };
         let from = rt.motion.take().map(|motion| motion.at(now)).unwrap_or_else(|| MotionFrame { geometry: rt.geometry.clone(), alphas: rt.ink.alphas.clone() });
-        let motion = Transition::new(from, target, rt.config.edge, now);
+        // 切态时长可由主题/覆盖声明；上下限防止动画卡死或跳到下一帧。
+        let duration = |key: &str, base: u64| rt.theme.ui.get(key).copied().filter(|value| (60. ..=2000.).contains(value)).map(|value| value.round() as u64).unwrap_or(base);
+        let motion = Transition::new(from, target, rt.config.edge, now, duration("island.motion.expand.duration", 340), duration("island.motion.collapse.duration", 240));
         let Some(next) = motion.next_after(now) else { return self.settle_motion(); };
         let frame = motion.at(now);
         rt.ink = MotionInk::of(&frame);
@@ -1640,7 +1642,7 @@ impl IslandWindow
         let border=palette.resolve_name("--fence-border").or_else(||palette.resolve_name("--fence-muted")).unwrap_or(Color(0xa8b4b6ff));
         let surface=palette.resolve_name("--fence-surface").unwrap_or(Color(0x1c2224f7)).with_alpha(IslandState::Expanded.surface_alpha());
         list.push(DrawCommand::FillRoundRect{rect,radius:rt.geometry.radius,color:surface});
-        if rect.bottom()>0. && rect.y<rt.geometry.window.height {paint_card_body(&mut list,card,rect,text,border,rt.dpi,live_input::draft(rt));}
+        if rect.bottom()>0. && rect.y<rt.geometry.window.height {paint_card_body(&mut list,card,rect,text,border,rt.dpi,live_input::draft(rt),&rt.theme.ui);}
         let (x,y,w,h)=window_pixels(&rt.geometry,rt.work_px,rt.dpi);let key=HostGeometry::for_work_area(PixelRect::from_xywh(x,y,w,h),rt.dpi);
         let view=Rect::new(0.,0.,rt.geometry.window.width,rt.geometry.window.height);
         let result=rt.frames.flush_block(id,list,view,|list,rs|rt.host.submit_regions(key,unsafe{&mut *rt.painter},unsafe{&*rt.devices},list,Some(rs)))?;
@@ -3690,7 +3692,7 @@ mod theme_tests
         palette.set(&ThemeToken::parse("--fence-surface").expect("令牌合法"), Color::rgba(10, 20, 30, 255));
         palette.set(&ThemeToken::parse("--fence-text").expect("令牌合法"), Color::rgba(1, 2, 3, 255));
         let accent = Color::rgba(0x25, 0x63, 0xeb, 0xff);
-        let theme = crate::native_ui::render::theme::NativeTheme { palette, dark: true, item_text_shadow: true, menu: crate::native_ui::render::theme::MenuColors::builtin(true, accent), decor: Default::default() };
+        let theme = crate::native_ui::render::theme::NativeTheme { palette, dark: true, item_text_shadow: true, menu: crate::native_ui::render::theme::MenuColors::builtin(true, accent), decor: Default::default(), ui: Default::default() };
         let config = IslandConfig { edge: IslandEdge::Top, offset: 0.0, radius: 12.0, notch: false, capsule: test_content().0, hover_content: test_content().1, cards: fixture_cards() };
         let work = Rect::new(0.0, 0.0, 1920.0, 1080.0);
         for (state, alpha) in [(IslandState::Collapsed,230), (IslandState::Compact,240), (IslandState::Expanded,250)] {

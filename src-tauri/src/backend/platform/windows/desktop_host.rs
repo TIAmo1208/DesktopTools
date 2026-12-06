@@ -1472,6 +1472,28 @@ pub(crate) fn frontend_asset_response(path: &str, app: &AppHandle) -> Response<C
 /// 设置窗口自定义协议名。Windows 上页面来源为 `http://desktop-tools-settings.localhost`。
 pub(crate) const SETTINGS_PROTOCOL: &str = "desktop-tools-settings";
 
+/// 调参覆盖投影为 WebView CSS 变量：debug 开关未启用时为空，release 恒为空。
+pub(crate) fn ui_overrides_css() -> Option<String> { ui_css_from(&crate::native_ui::render::tuning::overrides()) }
+
+/// 覆盖键 → 页面 CSS 变量；只投影 WebView 已消费的数值令牌（圆角/字号），颜色不在此列。
+fn ui_css_from(overrides: &std::collections::BTreeMap<String, f32>) -> Option<String>
+{
+    let mut declarations = Vec::new();
+    for (key, value) in overrides
+    {
+        let name = match key.as_str()
+        {
+            "settings.radius.surface" => "--surface-radius",
+            "settings.radius.island" => "--island-radius",
+            "settings.font.size" => "--interface-font-size",
+            _ => continue,
+        };
+        // !important 压过页面按主题写入的行内变量：覆盖层始终最高优先级。
+        declarations.push(format!("{name}:{value}px !important;"));
+    }
+    (!declarations.is_empty()).then(|| format!(":root{{{}}}", declarations.join("")))
+}
+
 /// 页面地址序号：每次创建页面窗口都换一个，让入口页重新读取而不依赖缓存头。
 static PAGE_SEQUENCE: LazyLock<AtomicU64> = LazyLock::new(|| AtomicU64::new(0));
 
@@ -1481,7 +1503,12 @@ static PAGE_SEQUENCE: LazyLock<AtomicU64> = LazyLock::new(|| AtomicU64::new(0));
 pub(crate) fn settings_page_url() -> tauri::Url
 {
     let sequence = PAGE_SEQUENCE.fetch_add(1, Ordering::AcqRel);
-    tauri::Url::parse(&format!("http://{SETTINGS_PROTOCOL}.localhost/?boot={}-{sequence}", std::process::id())).expect("设置窗口协议地址无效")
+    let mut url = tauri::Url::parse(&format!("http://{SETTINGS_PROTOCOL}.localhost/?boot={}-{sequence}", std::process::id())).expect("设置窗口协议地址无效");
+    if let Some(css) = ui_overrides_css()
+    {
+        url.query_pairs_mut().append_pair("ui-css", &css); // debug 开关下的本地覆盖，release 不产生该字段。
+    }
+    url
 }
 
 /// 设置窗口协议入口。页面、插件资产和原生命令都交给现有处理函数。

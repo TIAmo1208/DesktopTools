@@ -357,7 +357,7 @@ fn focus_glow_uses_theme_light()
     let folder = root.join("主题-冷光");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("manifest.ini"), "[plugin]\nid = plugin.test-glow\nname = 主题-冷光\nversion = 1.0.0\nrole = theme\n").unwrap();
-    std::fs::write(folder.join("theme.json"), r##"{ "appearance": {}, "decoration": { "light": { "hoverGlow": "#00f0ff", "intensity": 50 } } }"##).unwrap();
+    std::fs::write(folder.join("theme.json"), r##"{ "appearance": {}, "ui": { "decoration.light.hoverGlow": "#00f0ff", "decoration.light.intensity": 50 } }"##).unwrap();
     let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
         "schemaVersion": 1, "revision": 1, "unclassifiedItems": [],
         "fences": [{ "id": "f", "title": "资料", "monitorId": "A", "bounds": { "left": 40, "top": 40, "width": 300, "height": 200 }, "members": [], "layoutMode": "tile", "scrollTop": 0, "collapsed": false, "lastExpandedHeight": 200, "zIndex": 1 }]
@@ -387,7 +387,7 @@ fn decoration_changes_drawing_but_not_hit_geometry()
     let folder = root.join("主题-测试");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("manifest.ini"), "[plugin]\nid = plugin.test-decor\nname = 主题-测试\nversion = 1.0.0\nrole = theme\n").unwrap();
-    std::fs::write(folder.join("theme.json"), r##"{ "appearance": {}, "decoration": { "gradient": { "from": "#101820", "to": "#203040", "angle": 90 }, "typography": { "titleWeight": 700 }, "surface": { "border": "#ff8800" }, "bevel": { "style": "bevel", "size": 8 }, "overlay": { "kind": "scanlines", "color": "#00f0ff", "opacity": 5 } } }"##).unwrap();
+    std::fs::write(folder.join("theme.json"), r##"{ "appearance": {}, "ui": { "decoration.gradient.from": "#101820", "decoration.gradient.to": "#203040", "decoration.gradient.angle": 90, "decoration.typography.titleWeight": 700, "decoration.surface.border": "#ff8800", "decoration.bevel.style": "bevel", "decoration.bevel.size": 8, "decoration.overlay.kind": "scanlines", "decoration.overlay.color": "#00f0ff", "decoration.overlay.opacity": 5 } }"##).unwrap();
     let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
         "schemaVersion": 1, "revision": 1, "unclassifiedItems": [],
         "fences": [{ "id": "f", "title": "资料", "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 300, "height": 200 }, "members": ["a"], "layoutMode": "tile", "scrollTop": 0, "collapsed": false, "lastExpandedHeight": 200, "zIndex": 1 }]
@@ -783,7 +783,7 @@ fn theme_shadow_precedes_surfaces_and_stays_outside_tile()
     let folder = root.join("主题-投影");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("manifest.ini"), "[plugin]\nid = plugin.test-shadow\nname = 主题-投影\nversion = 1.0.0\nrole = theme\n").unwrap();
-    std::fs::write(folder.join("theme.json"), r##"{ "appearance": {}, "decoration": { "shadow": { "color": "#00000066", "blur": 26, "offsetY": 10 } } }"##).unwrap();
+    std::fs::write(folder.join("theme.json"), r##"{ "appearance": {}, "ui": { "decoration.shadow.color": "#00000066", "decoration.shadow.blur": 26, "official.card.shadow.offsetY": 10 } }"##).unwrap();
     let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
         "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [],
         "components": [
@@ -884,7 +884,7 @@ fn theme_shadow_and_texture_keep_corners_and_title_band_clean()
     let folder = root.join("主题-角");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("manifest.ini"), "[plugin]\nid = plugin.test-corners\nname = 主题-角\nversion = 1.0.0\nrole = theme\n").unwrap();
-    std::fs::write(folder.join("theme.json"), r##"{ "appearance": { "cornerRadius": 8 }, "fenceTokens": { "dark": { "surface": "#20262894", "border": "#d2e0e361", "text": "#e8eff0ff" } }, "decoration": { "shadow": { "color": "#00000066", "blur": 26, "offsetY": 10 }, "bevel": { "style": "bevel", "size": 8 }, "texture": { "kind": "scanlines", "color": "#000000", "opacity": 20, "spacing": 3 } } }"##).unwrap();
+    std::fs::write(folder.join("theme.json"), r##"{ "appearance": { "cornerRadius": 8 }, "ui": { "fence.color.surface": { "dark": "#20262894" }, "fence.color.border": { "dark": "#d2e0e361" }, "fence.color.text": { "dark": "#e8eff0ff" }, "decoration.shadow.color": "#00000066", "decoration.shadow.blur": 26, "official.card.shadow.offsetY": 10, "decoration.bevel.style": "bevel", "decoration.bevel.size": 8, "decoration.texture.kind": "scanlines", "decoration.texture.color": "#000000", "decoration.texture.opacity": 20, "decoration.texture.spacing": 3 } }"##).unwrap();
     let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
         "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [],
         "components": [

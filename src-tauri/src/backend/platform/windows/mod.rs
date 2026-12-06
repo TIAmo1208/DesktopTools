@@ -6,7 +6,7 @@ pub(crate) mod directory_watch;
 pub(crate) mod refresh_policy;
 pub(crate) use desktop_host::cache_host_hit_regions;
 pub(crate) use desktop_host::drag_payload_limit;
-pub(crate) use desktop_host::{SETTINGS_PROTOCOL, active_theme_stylesheet, dispatch_settings_protocol, frontend_asset_response, settings_page_url};
+pub(crate) use desktop_host::{SETTINGS_PROTOCOL, active_theme_stylesheet, dispatch_settings_protocol, frontend_asset_response, settings_page_url, ui_overrides_css};
 mod desktop_sources;
 pub(crate) mod drop_content;
 pub mod drop_target;

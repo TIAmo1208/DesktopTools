@@ -8,6 +8,14 @@ use std::{
 
 use chrono::Timelike;
 use tauri::{AppHandle, Emitter, Listener, Manager};
+
+/// 主题数据 + 调参覆盖：浮岛绘制只读 `theme.ui`，覆盖层在这里并进同一份主题。
+fn theme_with_overrides(preferences: &crate::contracts::settings::ApplicationPreferences) -> super::theme::NativeTheme
+{
+    let mut theme = super::theme::resolve(preferences);
+    theme.ui = super::ui_params::UiParams::load(preferences).merged_ui();
+    theme
+}
 use windows::{
     Win32::{
         System::Ole::{OleInitialize, OleUninitialize},
@@ -432,7 +440,7 @@ fn open_surface(app: &AppHandle, sender: &mpsc::Sender<Signal>, projection: &Isl
 {
     let (px, dip, dpi) = primary_work().map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))?;
     let config = build_config(projection, local_messages, plugin_notices, state != IslandState::Collapsed, painter, anchor_order)?;
-    let window = IslandWindow::open(config, state, super::theme::resolve(&projection.preferences), painter, devices, px, dip, dpi)?;
+    let window = IslandWindow::open(config, state, theme_with_overrides(&projection.preferences), painter, devices, px, dip, dpi)?;
     let drop = window.register_drop(Arc::new(RuntimeDropPort { inner: crate::backend::app::desktop_drop::AppDesktopDrop { app: app.clone() }, sender: sender.clone() })).map_err(|e| crate::log_warn!("原生浮岛：OLE 注册降级：{e}")).ok();
     window.use_authoritative_actions();
     window.set_motion_enabled(effective_motion(&projection.preferences, system_animations_enabled()));
@@ -883,7 +891,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
                 {
                     s.window.set_motion_enabled(effective_motion(&projection.preferences, system_motion));
                     let reading = s.window.state() != IslandState::Collapsed;
-                    if let Err(error) = build_config(&projection, &local_messages, &plugin_notices, reading, &mut painter, &mut anchor_order).and_then(|config| s.window.replace(config, super::theme::resolve(&projection.preferences)))
+                    if let Err(error) = build_config(&projection, &local_messages, &plugin_notices, reading, &mut painter, &mut anchor_order).and_then(|config| s.window.replace(config, theme_with_overrides(&projection.preferences)))
                     {
                         if device_lost(&error) { recovery = Some(error); }
                         else { crate::log_warn!("原生浮岛：刷新失败：{error}"); }

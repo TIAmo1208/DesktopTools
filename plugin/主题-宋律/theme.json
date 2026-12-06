@@ -6,32 +6,38 @@
         "fontFamily": "宋律宋体",
         "fontSize": 14
     },
-    "fenceTokens": {
-        "light": {
-            "border": "#9a6b5042",
-            "surface": "#f7f5ef9e",
-            "text": "#26221cff",
-            "itemTextShadow": "none"
+    "ui": {
+        "fence.color.border": {
+            "light": "#9a6b5042",
+            "dark": "#7fb4c457"
         },
-        "dark": {
-            "border": "#7fb4c457",
-            "surface": "#161c239e",
-            "text": "#e8e3d6ff",
-            "itemTextShadow": "default"
-        }
-    },
-    "menuTokens": {
-        "light": {
-            "border": "#9a6b5047",
-            "surface": "#fbfaf6f5",
-            "text": "#26221cff",
-            "hover": "#3a72841f"
+        "fence.color.surface": {
+            "light": "#f7f5ef9e",
+            "dark": "#161c239e"
         },
-        "dark": {
-            "border": "#7fb4c457",
-            "surface": "#191f26f5",
-            "text": "#e8e3d6ff",
-            "hover": "#3a72848c"
+        "fence.color.text": {
+            "light": "#26221cff",
+            "dark": "#e8e3d6ff"
+        },
+        "fence.itemTextShadow": {
+            "light": "none",
+            "dark": "default"
+        },
+        "menu.color.border": {
+            "light": "#9a6b5047",
+            "dark": "#7fb4c457"
+        },
+        "menu.color.surface": {
+            "light": "#fbfaf6f5",
+            "dark": "#191f26f5"
+        },
+        "menu.color.text": {
+            "light": "#26221cff",
+            "dark": "#e8e3d6ff"
+        },
+        "menu.color.hover": {
+            "light": "#3a72841f",
+            "dark": "#3a72848c"
         }
     },
     "fonts": [

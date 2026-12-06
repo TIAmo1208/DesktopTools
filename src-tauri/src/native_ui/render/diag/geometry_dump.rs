@@ -647,10 +647,22 @@ fn fixture_snapshot(screen: &str, state: &str, bounds: WorkspaceRect) -> Workspa
     snapshot
 }
 
+/// 夹具组件名 → 参数作用域：契约检查按同一份默认值核对标题字号。
+pub(super) fn fixture_scope(component: &str) -> &str
+{
+    match component
+    {
+        "weather" => "official.weather",
+        "collect-box" => "official.collect-box",
+        "music" => "official.music-control",
+        "portal" => "portal",
+        _ => "fence",
+    }
+}
+
 /// 夹具偏好：只改本任务需要的开关，其余取应用默认值；不指向任何主题插件目录（不读盘）。
 fn fixture_preferences(theme: &str) -> ApplicationPreferences
-{
-    let dark = theme == "dark";
+{    let dark = theme == "dark";
     let mut preferences = ApplicationPreferences::default();
     preferences.desktop_appearance = DesktopAppearance { theme: if dark { ApplicationTheme::Dark } else { ApplicationTheme::Light }, accent_color: "#2563eb".to_string(), use_windows_accent_color: false };
     preferences.plugin_directory = String::new();

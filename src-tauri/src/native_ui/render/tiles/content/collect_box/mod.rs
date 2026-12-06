@@ -429,8 +429,11 @@ impl Content
     /// 第 `index` 行的收集项文件名（与绘制行同序，双击打开编辑窗用）。
     pub(in crate::native_ui::render) fn collect_name(&self, index: usize) -> Option<&str> { self.collect_meta.get(index).map(|meta| meta.name.as_str()) }
 
-    pub(super) fn draw_collect(&self, list: &mut DrawList, area: Rect, id: &str, color: Color)
+    pub(super) fn draw_collect(&self, list: &mut DrawList, area: Rect, id: &str, color: Color, params: &crate::native_ui::render::ui_params::UiParams)
     {
+        // 行文字尺寸可按元素覆盖；默认值取自调参定稿（12 / 11），行框与命中几何仍按基础档。
+        let title_size = params.len("official.collect-box.row.title.fontSize", 12., 6., 32.);
+        let detail_size = params.len("official.collect-box.row.detail.fontSize", 11., 6., 32.);
         let mut row = |label: &str, y: f32, size: f32, weight: u16, align: TextAlign, key: &str| {
             let h = (area.height - y).min(size * 1.5);
             if h > 0.
@@ -507,13 +510,13 @@ impl Content
                 let title_y = rect.y + 1. + 6.;
                 if text_w > 0. && title_y < visible_rect.bottom() && title_y + title_h > visible_rect.y
                 {
-                    list.push_tagged(crate::native_ui::render::geometry_dump::keys::COLLECT_ITEM_TITLE, DrawCommand::Caption { rect: Rect::new(text_x, title_y, text_w, title_h), text: item.title.clone(), size: 13., weight: 400, color, align: TextAlign::Start });
+                    list.push_tagged(crate::native_ui::render::geometry_dump::keys::COLLECT_ITEM_TITLE, DrawCommand::Caption { rect: Rect::new(text_x, title_y, text_w, title_h), text: item.title.clone(), size: title_size, weight: 400, color, align: TextAlign::Start });
                 }
                 let summary_top = title_y + title_h;
                 if !item.summary.is_empty() && text_w > 0. && visible_rect.bottom() > summary_top && rect.bottom() - 7. > visible_rect.y
                 {
                     // 摘要沿用正文 13px、行高 1.5、最多三行（旧 `-webkit-line-clamp: 3` 与 `opacity: 0.78`）。
-                    list.push_tagged(crate::native_ui::render::geometry_dump::keys::COLLECT_ITEM_SUMMARY, DrawCommand::Text { rect: Rect::new(text_x, summary_top, text_w, (rect.bottom() - 7. - summary_top).max(0.)), text: item.summary.clone(), size: 13., weight: 400, color: color.with_alpha(0.78), align: TextAlign::Start, max_lines: 0 });
+                    list.push_tagged(crate::native_ui::render::geometry_dump::keys::COLLECT_ITEM_SUMMARY, DrawCommand::Text { rect: Rect::new(text_x, summary_top, text_w, (rect.bottom() - 7. - summary_top).max(0.)), text: item.summary.clone(), size: detail_size, weight: 400, color: color.with_alpha(0.78), align: TextAlign::Start, max_lines: 0 });
                 }
             }
             list.push(DrawCommand::PopClip);

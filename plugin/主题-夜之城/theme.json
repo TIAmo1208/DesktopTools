@@ -6,33 +6,52 @@
         "fontFamily": "Microsoft YaHei UI",
         "fontSize": 13
     },
-    "fenceTokens": {
-        "light": {
-            "border": "#0b12203d",
-            "surface": "#e9edf49e",
-            "text": "#0b1220ff",
-            "itemTextShadow": "none"
+    "ui": {
+        "fence.color.border": {
+            "light": "#0b12203d",
+            "dark": "#00f0ff4d"
         },
-        "dark": {
-            "border": "#00f0ff4d",
-            "surface": "#05070d94",
-            "text": "#e8f1ffff",
-            "itemTextShadow": "default"
-        }
-    },
-    "menuTokens": {
-        "light": {
-            "border": "#0b12202e",
-            "surface": "#fffffff5",
-            "text": "#0b1220ff",
-            "hover": "#0b122014"
+        "fence.color.surface": {
+            "light": "#e9edf49e",
+            "dark": "#05070d94"
         },
-        "dark": {
-            "border": "#00f0ff42",
-            "surface": "#0d1322f5",
-            "text": "#e8f1ffff",
-            "hover": "#00f0ff24"
-        }
+        "fence.color.text": {
+            "light": "#0b1220ff",
+            "dark": "#e8f1ffff"
+        },
+        "fence.itemTextShadow": {
+            "light": "none",
+            "dark": "default"
+        },
+        "menu.color.border": {
+            "light": "#0b12202e",
+            "dark": "#00f0ff42"
+        },
+        "menu.color.surface": {
+            "light": "#fffffff5",
+            "dark": "#0d1322f5"
+        },
+        "menu.color.text": {
+            "light": "#0b1220ff",
+            "dark": "#e8f1ffff"
+        },
+        "menu.color.hover": {
+            "light": "#0b122014",
+            "dark": "#00f0ff24"
+        },
+        "decoration.texture.kind": "scanlines",
+        "decoration.texture.color": "#000000",
+        "decoration.texture.opacity": 20,
+        "decoration.texture.spacing": 3,
+        "decoration.light.hoverGlow": "#00f0ff",
+        "decoration.light.intensity": 45,
+        "decoration.bevel.style": "bevel",
+        "decoration.bevel.size": 6,
+        "decoration.typography.tabularNumbers": true,
+        "decoration.typography.titleLetterSpacing": 2,
+        "decoration.overlay.kind": "scanlines",
+        "decoration.overlay.color": "#00f0ff",
+        "decoration.overlay.opacity": 5
     },
     "notification": {
         "surface": "#0d1322",
@@ -49,31 +68,6 @@
     },
     "boot": {
         "durationMs": 2600
-    },
-    "decoration": {
-        "texture": {
-            "kind": "scanlines",
-            "color": "#000000",
-            "opacity": 20,
-            "spacing": 3
-        },
-        "light": {
-            "hoverGlow": "#00f0ff",
-            "intensity": 45
-        },
-        "bevel": {
-            "style": "bevel",
-            "size": 6
-        },
-        "typography": {
-            "tabularNumbers": true,
-            "titleLetterSpacing": 2
-        },
-        "overlay": {
-            "kind": "scanlines",
-            "color": "#00f0ff",
-            "opacity": 5
-        }
     },
     "uiTokens": {
         "light": {

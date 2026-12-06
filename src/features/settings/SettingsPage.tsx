@@ -36,6 +36,7 @@ import { GridSettings } from "./grid/GridSettings";
 import { FeatureSettings } from "./features/FeatureSettings";
 import { IslandSettings } from "./island/IslandSettingsPage";
 import { PluginSettingsPage } from "./plugins/PluginSettingsPage";
+import { UiParamSettings } from "./ui/UiParamSettings";
 import { SettingsSwitch } from "./ui/SettingsSwitch";
 import { SettingsInfo } from "./ui/SettingsInfo";
 import { invokeRuntime } from "../../bridge/runtime";
@@ -50,6 +51,7 @@ const PAGES = [
     { id: "features", label: "功能格子", icon: settingsGridIcon },
     { id: "island", label: "浮岛", icon: settingsIslandIcon },
     { id: "plugins", label: "插件", icon: settingsPluginIcon },
+    { id: "params", label: "卡片参数", icon: settingsGridIcon },
     { id: "performance", label: "性能", icon: settingsPerformanceIcon },
     { id: "diagnostics", label: "诊断与维护", icon: settingsDiagnosticsIcon },
     { id: "about", label: "关于", icon: settingsInfoIcon },
@@ -555,6 +557,7 @@ export const SettingsPage = () => {
                 )}
                 {page === "island" && <IslandSettings preferences={preferences} disabled={busy || !preferences} onPreferences={handlePreferences} />}
                 {page === "plugins" && <PluginSettingsPage preferences={preferences} disabled={busy || !preferences} onPreferences={handlePreferences} />}
+                {page === "params" && <UiParamSettings preferences={preferences} disabled={busy || !preferences} onPreferences={handlePreferences} />}
                 {page === "performance" && (
                     <div className="settings__rows settings__groups">
                         <div className="settings__group" role="group" aria-label="刷新">

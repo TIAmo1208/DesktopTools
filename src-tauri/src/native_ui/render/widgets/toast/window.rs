@@ -167,9 +167,14 @@ pub(crate) fn paint(manager: &ToastManager) -> Result<(), String>
         return Ok(());
     }
     unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), info.rcWork.right - size.cx - (14.0 * scale).round() as i32, info.rcWork.top, size.cx, size.cy, SWP_NOACTIVATE | SWP_NOOWNERZORDER) }.map_err(|error| error.to_string())?;
+    // 文字字号/透明度取当前偏好的 UI 参数快照；锁只取一份克隆，绘制期间不再加锁。
+    let params = {
+        let runtime = manager.runtime.lock().unwrap_or_else(|error| error.into_inner());
+        crate::native_ui::render::ui_params::UiParams::load(&runtime.preferences)
+    };
     SURFACE.with(|surface| -> Result<(), String> {
         let mut surface = surface.borrow_mut(); // 绘制时不持消息锁。
-        let result = surface.as_mut().expect("非空队列表面已准备").flush(&frames, same_frames, appearance, hover_id, expanded, |surface| surface.present(hwnd));
+        let result = surface.as_mut().expect("非空队列表面已准备").flush_with(&frames, same_frames, appearance, hover_id, expanded, |surface| surface.present(hwnd), &params);
         if result.is_err()
         {
             surface.take(); // 下次刷新重建绘图目标，不沿用失败的设备与提交记录。

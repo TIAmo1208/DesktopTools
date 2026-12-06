@@ -126,7 +126,8 @@ fn prepare_menu_icons(directory: &std::path::Path) -> Result<(), String>
 /// 在启动 Shell 与 guardian 之前处理安装、移除和已有实例命令。
 pub fn prepare_startup() -> Result<Startup, String>
 {
-    let arguments: Vec<String> = std::env::args().skip(1).collect(); // 固定命令入口。
+    // `--tuning` 只给原生桌面调参层用，不参与启动模式判定；启动时由渲染层单独读取。
+    let arguments: Vec<String> = std::env::args().skip(1).filter(|argument| argument != "--tuning").collect(); // 固定命令入口。
     let action = match arguments.as_slice()
     {
         [] => None,

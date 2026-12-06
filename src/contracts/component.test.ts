@@ -202,6 +202,34 @@ test("主题界面令牌按已知键解析，类型非法拒绝，未知键忽�
     assert.throws(() => parse("tokens"), { name: "ComponentContractError" });
 });
 
+test("主题 ui 段接受标量与浅/深对象，非法模式对象拒绝", () => {
+    const parse = (themeUi: unknown) =>
+        parseComponentRuntimeSnapshot({
+            revision: 1,
+            manifests: [
+                {
+                    id: "plugin.theme",
+                    name: "主题",
+                    role: "theme",
+                    stylesheet: "theme/theme.css",
+                    entry: "plugin:slot",
+                    script: "",
+                    requiredCapabilities: [],
+                    persistenceVersion: 1,
+                    themeUi,
+                },
+            ],
+            instances: [],
+            failures: [],
+        }).manifests[0].themeUi;
+    const ui = parse({ "settings.color.surface": { light: "#fff", dark: "#000" }, "settings.font.size": 14, "decoration.bevel.size": 8 });
+    assert.deepEqual(ui?.["settings.color.surface"], { light: "#fff", dark: "#000" });
+    assert.equal(ui?.["settings.font.size"], 14);
+    assert.throws(() => parse({ bad: { light: [] } }), { name: "ComponentContractError" });
+    assert.throws(() => parse({ bad: { other: "#fff" } }), { name: "ComponentContractError" });
+    assert.throws(() => parse("ui"), { name: "ComponentContractError" });
+});
+
 test("rejects an unknown component capability", () => {
     assert.throws(
         () =>

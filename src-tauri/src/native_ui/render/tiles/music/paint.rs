@@ -122,7 +122,7 @@ pub(super) fn frame(view: &MusicView, layout: &MusicLayout, text: Color, border:
     {
         list.push_child_opacity(0.78 * 0.78);
     }
-    for (key, rect, value, size, opacity) in [(keys::MUSIC_TITLE, layout.title, view.title.as_str(), layout.font_size, 1.0), (keys::MUSIC_ARTIST, layout.artist, view.artist.as_str(), layout.font_size, 0.78), ("music.source", layout.source, source.as_str(), layout.font_size * 12.0 / 13.0, 0.78)]
+    for (key, rect, value, size, opacity) in [(keys::MUSIC_TITLE, layout.title, view.title.as_str(), layout.title_size, 1.0), (keys::MUSIC_ARTIST, layout.artist, view.artist.as_str(), layout.artist_size, 0.78), ("music.source", layout.source, source.as_str(), layout.font_size * 12.0 / 13.0, 0.78)]
     {
         label(&mut list, key, caption(rect, if view.has_session { value } else { "" }, size, ink.with_alpha(opacity)));
     }

@@ -1,5 +1,9 @@
 use super::*;
 use crate::native_ui::render::common::{LabelStyle, caption_width, label as draw_label};
+use crate::native_ui::render::ui_params::UiParams;
+
+/// 音乐/天气内容盒的内边距（DIP）：绘制与命中共用。
+const COMPONENT_PADDING: f32 = 12.;
 
 /// 源矩形是工作区局部 DIP，不加全局显示器偏移；超宽高先缩到工作区，再将边缘移回。
 pub(super) fn local_rect(bounds: WorkspaceRect, geometry: HostGeometry, collapsed: Option<f32>) -> Rect
@@ -123,7 +127,8 @@ pub(in crate::native_ui::render) fn component_area(component: &str, r: Rect, hea
 {
     if matches!(component, "official.music-control" | "official.weather")
     {
-        Rect::new(r.x + 12., r.y + header + 12., (r.width - 24.).max(0.), (r.height - header - 24.).max(0.))
+        let pad = COMPONENT_PADDING;
+        Rect::new(r.x + pad, r.y + header + pad, (r.width - 2. * pad).max(0.), (r.height - header - 2. * pad).max(0.))
     }
     else
     {
@@ -281,14 +286,15 @@ pub(super) fn shell_rects(bounds: WorkspaceRect, g: HostGeometry, appearance: Op
 /// 扣掉「右内边距 4 + 间距 2 + 工具列宽」，门户外壳因此拿到 6,6.5·466×19 的文本盒。
 /// `fence_header` 为 `Some` 时画围栏的三枚按钮，否则画音乐/天气的一枚折叠（天气另有详情）；
 /// `collect_header` 为真时改用收集箱的两行标题与 76 DIP 工具列（只有折叠按钮）。
-pub(super) fn shell_with_commands(p: &ApplicationPreferences, g: HostGeometry, bounds: WorkspaceRect, title: &str, appearance: Option<&TileAppearance>, collapsed: bool, closed_h: f32, subtitle: Option<&str>, commands_opacity: Option<f32>, detail_enabled: Option<bool>, commands_width: f32, fence_header: Option<FenceHeaderStyle>, collect_header: bool, focused: bool) -> (DrawList, Rect, f32)
+pub(super) fn shell_with_commands(p: &ApplicationPreferences, g: HostGeometry, bounds: WorkspaceRect, title: &str, appearance: Option<&TileAppearance>, collapsed: bool, closed_h: f32, subtitle: Option<&str>, commands_opacity: Option<f32>, detail_enabled: Option<bool>, commands_width: f32, fence_header: Option<FenceHeaderStyle>, collect_header: bool, focused: bool, title_key: &str, params: &UiParams) -> (DrawList, Rect, f32)
 {
     // 原生主题：外壳三色与装饰都取自主题数据（令牌覆盖内置值）。
     let theme = crate::native_ui::render::theme::resolve(p);
     let fill = theme.palette.resolve_name("--fence-surface").unwrap_or(Color(0x20262894));
     let edge = theme.palette.resolve_name("--fence-border").unwrap_or(Color(0xd2e0e361));
     let text = theme.palette.resolve_name("--fence-text").unwrap_or(Color(0xe8eff0ff));
-    let radius = p.corner_radius.min(8) as f32;
+    // 卡片圆角：组件键 > 全局键 official.card.radius > 调用处默认（天气 3，其余取偏好圆角）。
+    let radius = params.len_scoped(title_key, "card.radius", super::card_radius_base(title_key, p), 0., CARD_RADIUS_MAX);
     let decor = theme.decor.clone(); // 主题装饰：只影响绘制，不参与几何与命中。
     // 焦点格子的表面提高不透明度：内容在壁纸与图标上要可读；只作用于该块的底色，不改主题令牌、
     // 不改圆角/边框/命中。旧界面只换描边，实机反馈需要更实的底。
@@ -356,7 +362,8 @@ pub(super) fn shell_with_commands(p: &ApplicationPreferences, g: HostGeometry, b
     l.note_box(crate::native_ui::render::geometry_dump::keys::FRAME_VIEWPORT, Rect::new(inset.x, inset.y + track, inset.width, (inset.height - track).max(0.)));
     if header > 0.
     {
-        let size = p.font_size as f32;
+        // 标题字号/字重可按元素键覆盖（组件键 > 全局键 official.title.* > 调用处默认）；轨道高度与按钮几何不变。
+        let size = params.len_scoped(title_key, "title.fontSize", super::title_size_base(title_key, p), 6., 32.);
         let label: String = appearance.and_then(|a| a.title.as_deref()).unwrap_or(title).into();
         // 标题内边距 4 DIP、字重 650（页面 `.desktop-tile-header` padding: 2px 4px、h2 font-weight: 650）。
         if let Some(rule) = decor.title_rule
@@ -364,7 +371,7 @@ pub(super) fn shell_with_commands(p: &ApplicationPreferences, g: HostGeometry, b
             // 标题下细线：只装饰标题轨道底部，不改变轨道高度。
             l.push(DrawCommand::FillRoundRect { rect: Rect::new(r.x + 4., r.y + header - 1., (r.width - 8.).max(0.), 1.), radius: 0., color: rule });
         }
-        let weight = decor.title_weight.unwrap_or(650);
+        let weight = params.len_scoped(title_key, "title.fontWeight", decor.title_weight.unwrap_or(650) as f32, 100., 900.) as u16;
         match subtitle
         {
             // 收集箱收起态：标题与折叠摘要是居中的两行块，工具列只有折叠按钮。

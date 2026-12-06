@@ -86,6 +86,15 @@ pub(super) fn card_rect(work: Rect, pointer: (f32, f32), width: f32, height: f32
 /// 测量作参数而不是直接读绘制器：排版可在单测里用假测量验证，绘制器只在窗口里承担真实测量。
 pub(super) fn layout_markdown(blocks: &[PreviewBlock], width: f32, max_height: f32, measure: &mut dyn FnMut(&str, f32, u16, f32) -> f32) -> Vec<PreviewItem>
 {
+    layout_markdown_with(blocks, width, max_height, measure, &crate::native_ui::render::ui_params::UiParams::baseline())
+}
+
+/// 带参数快照的 Markdown 排版：标题/正文/代码字号按键取值，行高与窗口大小随排版结果。
+pub(super) fn layout_markdown_with(blocks: &[PreviewBlock], width: f32, max_height: f32, measure: &mut dyn FnMut(&str, f32, u16, f32) -> f32, params: &crate::native_ui::render::ui_params::UiParams) -> Vec<PreviewItem>
+{
+    let text_size = params.len("preview.text.fontSize", 13., 8., 32.);
+    let code_size = params.len("preview.code.fontSize", 12., 8., 32.);
+    let title_size = params.len("preview.title.fontSize", 18., 10., 40.);
     let inner_width = (width - PADDING * 2.).max(1.);
     let mut items = Vec::new();
     let mut y = PADDING; // 相对内容盒。
@@ -97,17 +106,17 @@ pub(super) fn layout_markdown(blocks: &[PreviewBlock], width: f32, max_height: f
             {
                 let size = match level
                 {
-                    1 => 18.,
-                    2 => 16.,
-                    _ => 14.,
+                    1 => title_size,
+                    2 => (title_size - 2.).max(10.),
+                    _ => (title_size - 4.).max(10.),
                 };
                 (text.clone(), size, 600, PreviewTone::Title, if *level == 1 { 0. } else { 6. }, 8.)
             }
-            PreviewBlock::Paragraph { text } => (text.clone(), 13., 400, PreviewTone::Text, 0., 8.),
-            PreviewBlock::ListItem { marker, text } => (format!("{marker}{text}"), 13., 400, PreviewTone::Text, 0., 4.),
-            PreviewBlock::Code { text } => (text.clone(), 12., 400, PreviewTone::Code, 0., 8.),
-            PreviewBlock::Quote { text } => (text.clone(), 12., 400, PreviewTone::Muted, 0., 8.),
-            PreviewBlock::Image { alt } => (format!("［图片］{alt}"), 12., 400, PreviewTone::Muted, 0., 8.),
+            PreviewBlock::Paragraph { text } => (text.clone(), text_size, 400, PreviewTone::Text, 0., 8.),
+            PreviewBlock::ListItem { marker, text } => (format!("{marker}{text}"), text_size, 400, PreviewTone::Text, 0., 4.),
+            PreviewBlock::Code { text } => (text.clone(), code_size, 400, PreviewTone::Code, 0., 8.),
+            PreviewBlock::Quote { text } => (text.clone(), code_size, 400, PreviewTone::Muted, 0., 8.),
+            PreviewBlock::Image { alt } => (format!("［图片］{alt}"), code_size, 400, PreviewTone::Muted, 0., 8.),
             PreviewBlock::Rule =>
             {
                 if y + 9. <= max_height - PADDING
@@ -164,6 +173,12 @@ pub(super) fn preview_box(work: Rect, dpi: DpiScale) -> (f32, f32, (u32, u32))
 /// 生成卡片：Markdown 先排版再定高，图片按 contain 放入最大内容盒。
 pub(super) fn build_card(content: &PreviewContent, painter: &mut Painter, work: Rect, dpi: DpiScale) -> Result<Card>
 {
+    build_card_with(content, painter, work, dpi, &crate::native_ui::render::ui_params::UiParams::baseline())
+}
+
+/// 带参数快照的卡片：字号按键取值，窗口高度取同一份排版结果。
+pub(super) fn build_card_with(content: &PreviewContent, painter: &mut Painter, work: Rect, dpi: DpiScale, params: &crate::native_ui::render::ui_params::UiParams) -> Result<Card>
+{
     match content
     {
         PreviewContent::Markdown(text) =>
@@ -172,7 +187,7 @@ pub(super) fn build_card(content: &PreviewContent, painter: &mut Painter, work: 
             let (width, height_limit, _) = preview_box(work, dpi);
             let height_limit = height_limit;
             let mut measure = |text: &str, size: f32, weight: u16, width: f32| painter.measure(text, size, weight, width).unwrap_or(size * 1.5);
-            let items = layout_markdown(&blocks, width, height_limit, &mut measure);
+            let items = layout_markdown_with(&blocks, width, height_limit, &mut measure, params);
             let bottom = items
                 .iter()
                 .map(|item| match item
@@ -279,9 +294,9 @@ pub(super) struct PreviewWindow
 impl PreviewWindow
 {
     /// 建窗、附着合成表面并画一帧；窗口不接收焦点。
-    pub(super) fn show(content: &PreviewContent, work: Rect, pointer: (f32, f32), dpi: DpiScale, offset_px: (i32, i32), palette: &crate::native_ui::render_tree::TokenPalette, devices: &Devices, painter: &mut Painter) -> Result<Self>
+    pub(super) fn show(content: &PreviewContent, work: Rect, pointer: (f32, f32), dpi: DpiScale, offset_px: (i32, i32), palette: &crate::native_ui::render_tree::TokenPalette, devices: &Devices, painter: &mut Painter, params: &crate::native_ui::render::ui_params::UiParams) -> Result<Self>
     {
-        Self::show_card(build_card(content, painter, work, dpi)?, work, pointer, dpi, offset_px, palette, devices, painter)
+        Self::show_card(build_card_with(content, painter, work, dpi, params)?, work, pointer, dpi, offset_px, palette, devices, painter)
     }
     fn show_card(card: Card, work: Rect, pointer: (f32, f32), dpi: DpiScale, offset_px: (i32,i32), palette: &crate::native_ui::render_tree::TokenPalette, devices: &Devices, painter: &mut Painter) -> Result<Self> {
         let rect = card_rect(work, pointer, card.width, card.height);
@@ -382,7 +397,7 @@ pub fn run_preview(image: bool) -> Result<serde_json::Value>
     };
     let pointer = (work.width / 2., work.height / 2.);
     let foreground_before = unsafe { GetForegroundWindow() }; // 显示前的前台窗口（打开预览不得改变它）。
-    let window = PreviewWindow::show(&content, work, pointer, dpi, (monitor.work_x, monitor.work_y), &palette, &devices, &mut painter)?;
+    let window = PreviewWindow::show(&content, work, pointer, dpi, (monitor.work_x, monitor.work_y), &palette, &devices, &mut painter, &crate::native_ui::render::ui_params::UiParams::load(&preferences))?;
     let style = window.diagnostics();
     std::thread::sleep(std::time::Duration::from_millis(200)); // 等显示消息处理完再看前台与可见性。
     let foreground_after = unsafe { GetForegroundWindow() };
@@ -432,6 +447,8 @@ pub(super) fn preview_idle_expired(shown_at: Instant, now: Instant) -> bool { no
 pub(super) struct PreviewState
 {
     palette: crate::native_ui::render_tree::TokenPalette,
+    /// UI 参数快照：预览文字字号随主题/覆盖更新。
+    params: crate::native_ui::render::ui_params::UiParams,
     window: Option<PreviewWindow>,
     generation: u64,
     decoding: Option<(u64, std::sync::mpsc::Receiver<std::result::Result<PreviewFrame, String>>)>,
@@ -445,10 +462,10 @@ impl PreviewState
 {
     pub(super) fn new(preferences: &ApplicationPreferences) -> Self
     {
-        Self { palette: super::theme::resolve(preferences).palette, window: None, generation: 0, decoding: None, next_image: None, anchor: None, shown_at: Instant::now(), owner: None }
+        Self { palette: super::theme::resolve(preferences).palette, params: crate::native_ui::render::ui_params::UiParams::load(preferences), window: None, generation: 0, decoding: None, next_image: None, anchor: None, shown_at: Instant::now(), owner: None }
     }
 
-    pub(super) fn set_theme(&mut self, preferences: &ApplicationPreferences) { self.palette = super::theme::resolve(preferences).palette; }
+    pub(super) fn set_theme(&mut self, preferences: &ApplicationPreferences) { self.palette = super::theme::resolve(preferences).palette; self.params = crate::native_ui::render::ui_params::UiParams::load(preferences); }
 
     /// 显示一张预览卡；已有预览先关，单实例。
     pub(super) fn show(&mut self, content: &PreviewContent, work: Rect, pointer: (f32, f32), dpi: DpiScale, offset_px: (i32, i32), devices: &Devices, painter: &mut Painter) -> Result<()>
@@ -460,7 +477,7 @@ impl PreviewState
             self.finish_decode(devices,painter);
             return Ok(());
         }
-        self.window = Some(PreviewWindow::show(content, work, pointer, dpi, offset_px, &self.palette, devices, painter)?);
+        self.window = Some(PreviewWindow::show(content, work, pointer, dpi, offset_px, &self.palette, devices, painter, &self.params)?);
         self.shown_at = Instant::now();
         Ok(())
     }

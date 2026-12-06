@@ -497,7 +497,7 @@ fn plugin_manifest_from_ini(folder_name: &str, folder: &std::path::Path, text: &
     {
         confirm_plugin_entry(folder, &entry)?;
     }
-    let (stylesheet, stylesheet_cache_key, theme_appearance, theme_fonts, theme_notification, theme_boot, theme_ui_tokens) = if role == ComponentRole::Theme
+    let (stylesheet, stylesheet_cache_key, theme_appearance, theme_fonts, theme_notification, theme_boot, theme_ui_tokens, theme_ui) = if role == ComponentRole::Theme
     {
         // 样式表可缺省：主题数据化后只靠 theme.json 也能成主题。
         let stylesheet = values.get("stylesheet").map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
@@ -511,12 +511,12 @@ fn plugin_manifest_from_ini(folder_name: &str, folder: &std::path::Path, text: &
             }
             None => (String::new(), String::new()),
         };
-        let (appearance, fonts, notification, boot, ui_tokens) = read_theme_data(folder, folder_name)?;
-        (stylesheet, cache_key, Some(appearance), fonts, notification, boot, ui_tokens)
+        let (appearance, fonts, notification, boot, ui_tokens, ui) = read_theme_data(folder, folder_name)?;
+        (stylesheet, cache_key, Some(appearance), fonts, notification, boot, ui_tokens, ui)
     }
     else
     {
-        (String::new(), String::new(), None, Vec::new(), None, None, None)
+        (String::new(), String::new(), None, Vec::new(), None, None, None, None)
     };
     let app_version = parse_plugin_version(env!("CARGO_PKG_VERSION")).ok_or_else(|| "程序版本无效".to_string())?; // 与 package_info 使用同一份 Cargo 版本。
     if let Some(minimum) = optional_version(&values, "minAppVersion")?
@@ -556,7 +556,7 @@ fn plugin_manifest_from_ini(folder_name: &str, folder: &std::path::Path, text: &
     let creatable = creatable && (role == ComponentRole::Tile || !script.is_empty());
     let max_tiles = if role == ComponentRole::Theme && !creatable { 0 } else { max_tiles }; // 不能创建的主题忽略格子上限。
     let icon_path = plugin_icon_path(folder, folder_name, &id, values.get("icon").map(String::as_str)); // 图标失败只清空该字段。
-    let manifest = ComponentManifest { id, name, version, entry: PLUGIN_SLOT_ENTRY.to_string(), script, role, stylesheet, stylesheet_cache_key, icon_path, theme_appearance, theme_ui_tokens, theme_notification, theme_boot, theme_fonts, required_capabilities, creatable, removable, island, persistence_version: 1, max_tiles, tile_types, repository, description, author };
+    let manifest = ComponentManifest { id, name, version, entry: PLUGIN_SLOT_ENTRY.to_string(), script, role, stylesheet, stylesheet_cache_key, icon_path, theme_appearance, theme_ui_tokens, theme_ui, theme_notification, theme_boot, theme_fonts, required_capabilities, creatable, removable, island, persistence_version: 1, max_tiles, tile_types, repository, description, author };
     validate_manifest(&manifest).map_err(|error| error.message)?;
     Ok(manifest)
 }
@@ -846,7 +846,7 @@ struct ThemeFontDocument
 }
 
 /// 有界读取主题外观与自带字体，所有覆盖值必须满足现有偏好校验。
-fn read_theme_data(folder: &std::path::Path, folder_name: &str) -> Result<(ThemeAppearance, Vec<ThemeFont>, Option<ThemeNotification>, Option<ThemeBoot>, Option<crate::contracts::ThemeUiTokens>), String>
+fn read_theme_data(folder: &std::path::Path, folder_name: &str) -> Result<(ThemeAppearance, Vec<ThemeFont>, Option<ThemeNotification>, Option<ThemeBoot>, Option<crate::contracts::ThemeUiTokens>, Option<serde_json::Value>), String>
 {
     use std::io::Read;
     /// 主题数据承载外观覆盖与自带字体，不接受未知顶层字段。
@@ -863,12 +863,8 @@ fn read_theme_data(folder: &std::path::Path, folder_name: &str) -> Result<(Theme
         fonts: Vec<ThemeFontDocument>, // 字体声明，缺省没有自带字体。
         #[serde(default, rename = "uiTokens")]
         ui_tokens: Option<crate::contracts::ThemeUiTokens>, // 界面调色板令牌，缺省沿用内置值。
-        #[serde(default, rename = "fenceTokens")]
-        fence_tokens: Option<crate::contracts::ThemeFenceTokens>, // 原生呈现用的围栏令牌，缺省沿用内置值。
-        #[serde(default, rename = "menuTokens")]
-        menu_tokens: Option<crate::contracts::ThemeMenuTokens>, // 自绘菜单的配色令牌，缺省沿用内置值。
         #[serde(default)]
-        decoration: Option<crate::contracts::ThemeDecoration>, // 原生装饰参数，缺省不装饰。
+        ui: Option<serde_json::Value>, // 扁平 dotted-key 的 UI 参数：原生取数值/颜色/装饰，WebView 取颜色/字体/圆角；缺省沿用内置值。
     }
     confirm_plugin_asset(folder, "theme.json", "json", false)?;
     let mut bytes = Vec::new(); // 64 KiB 加溢出哨兵，与清单读取上限一致。
@@ -882,6 +878,10 @@ fn read_theme_data(folder: &std::path::Path, folder_name: &str) -> Result<(Theme
     if let Some(tokens) = &document.ui_tokens
     {
         validate_ui_tokens(tokens)?;
+    }
+    if let Some(ui) = &document.ui
+    {
+        validate_theme_ui_shape(ui)?;
     }
     let fonts = read_theme_fonts(folder, folder_name, document.fonts)?; // 字体文件缺失或越界同样拒绝注册。
     for color in [&appearance.accent_color, &appearance.desktop_accent_color].into_iter().flatten()
@@ -906,14 +906,6 @@ fn read_theme_data(folder: &std::path::Path, folder_name: &str) -> Result<(Theme
     if appearance.font_family.as_deref().is_some_and(|value| !APPLICATION_FONTS.contains(&value) && !fonts.iter().any(|font| font.family == value))
     {
         return Err("主题字体必须是系统字体或本主题声明的字体".to_string());
-    }
-    if let Some(tokens) = &document.fence_tokens
-    {
-        validate_fence_tokens(tokens)?;
-    }
-    if let Some(tokens) = &document.menu_tokens
-    {
-        validate_menu_tokens(tokens)?;
     }
     let notification = document.notification; // 缺省整套落回内置调色板。
     if let Some(colors) = &notification
@@ -944,7 +936,7 @@ fn read_theme_data(folder: &std::path::Path, folder_name: &str) -> Result<(Theme
     {
         return Err("主题启动覆盖层时长超过 10 秒".to_string()); // 上限挡住“永远挡着桌面”的错误配置。
     }
-    Ok((appearance, fonts, notification, boot, document.ui_tokens))
+    Ok((appearance, fonts, notification, boot, document.ui_tokens, document.ui))
 }
 
 /// 主题配色只接受 `#` 加六位十六进制。
@@ -1010,6 +1002,7 @@ pub(crate) struct ThemeTokenData
     pub fence: crate::contracts::ThemeFenceTokens, // 桌面围栏令牌。
     pub menu: crate::contracts::ThemeMenuTokens,   // 自绘菜单令牌。
     pub decoration: Option<crate::contracts::ThemeDecoration>, // 原生装饰参数（十类），缺省不装饰。
+    pub ui: std::collections::BTreeMap<String, serde_json::Value>, // UI 参数（扁平键 → 原始值），类型与范围由渲染侧逐键校验。
 }
 
 /// 校验主题声明的菜单令牌：只认四个配色键，颜色格式与围栏令牌同一规则。
@@ -1090,10 +1083,6 @@ fn validate_decoration(decoration: &crate::contracts::ThemeDecoration) -> Result
         {
             return Err("主题装饰 shadow.blur 超出范围".to_string());
         }
-        if shadow.offset_y.is_some_and(|value| !(-16..=16).contains(&value))
-        {
-            return Err("主题装饰 shadow.offsetY 超出范围".to_string());
-        }
     }
     if let Some(bevel) = &decoration.bevel
     {
@@ -1151,7 +1140,139 @@ fn validate_decoration(decoration: &crate::contracts::ThemeDecoration) -> Result
     Ok(())
 }
 
-/// 读取主题声明的原生令牌（围栏 + 菜单）。文件缺失、超限、字段或颜色非法都返回原因。
+/// 校验主题 ui 段结构：扁平对象；值可以是数值、字符串，或浅/深两套的标量对象。
+fn validate_theme_ui_shape(value: &serde_json::Value) -> Result<(), String>
+{
+    let object = value.as_object().ok_or_else(|| "主题 ui 必须是对象".to_string())?;
+    for (key, value) in object
+    {
+        let scalar = |value: &serde_json::Value| value.is_number() || value.is_string() || value.is_boolean();
+        match value
+        {
+            serde_json::Value::Number(_) | serde_json::Value::String(_) | serde_json::Value::Bool(_) => {}
+            serde_json::Value::Object(modes) if !modes.is_empty() && modes.keys().all(|mode| mode == "light" || mode == "dark") && modes.values().all(scalar) => {}
+            _ => return Err(format!("主题 ui 键 {key} 只接受数值、字符串、布尔或浅/深对象")),
+        }
+    }
+    Ok(())
+}
+
+/// 取一个扁平 ui 键；浅/深对象按当前模式取标量。
+fn ui_mode(ui: &serde_json::Map<String, serde_json::Value>, key: &str, mode: &str) -> Option<serde_json::Value>
+{
+    match ui.get(key)?
+    {
+        serde_json::Value::Object(modes) => modes.get(mode).cloned(),
+        value => Some(value.clone()),
+    }
+}
+
+/// 把 `fence.*`/`menu.*`/`decoration.*` 键适配成内部令牌结构；未知键不参与，其它扁平键保留给原生参数。
+fn tokens_from_ui(ui: &serde_json::Map<String, serde_json::Value>) -> Result<(crate::contracts::ThemeFenceTokens, crate::contracts::ThemeMenuTokens, Option<crate::contracts::ThemeDecoration>), String>
+{
+    let mut fence = serde_json::Map::new();
+    for mode in ["light", "dark"]
+    {
+        let mut set = serde_json::Map::new();
+        for (field, key) in [
+            ("border", "fence.color.border"),
+            ("surface", "fence.color.surface"),
+            ("text", "fence.color.text"),
+            ("active", "fence.color.active"),
+            ("warning", "fence.color.warning"),
+            ("error", "fence.color.error"),
+            ("muted", "fence.color.muted"),
+            ("itemTextShadow", "fence.itemTextShadow"),
+        ]
+        {
+            if let Some(value) = ui_mode(ui, key, mode)
+            {
+                set.insert(field.to_string(), value);
+            }
+        }
+        if !set.is_empty()
+        {
+            fence.insert(mode.to_string(), serde_json::Value::Object(set));
+        }
+    }
+    let fence: crate::contracts::ThemeFenceTokens = serde_json::from_value(serde_json::Value::Object(fence)).map_err(|error| format!("主题围栏令牌无效：{error}"))?;
+    validate_fence_tokens(&fence)?;
+
+    let mut menu = serde_json::Map::new();
+    for mode in ["light", "dark"]
+    {
+        let mut set = serde_json::Map::new();
+        for (field, key) in [("border", "menu.color.border"), ("surface", "menu.color.surface"), ("text", "menu.color.text"), ("hover", "menu.color.hover")]
+        {
+            if let Some(value) = ui_mode(ui, key, mode)
+            {
+                set.insert(field.to_string(), value);
+            }
+        }
+        if !set.is_empty()
+        {
+            menu.insert(mode.to_string(), serde_json::Value::Object(set));
+        }
+    }
+    let menu: crate::contracts::ThemeMenuTokens = serde_json::from_value(serde_json::Value::Object(menu)).map_err(|error| format!("主题菜单令牌无效：{error}"))?;
+    validate_menu_tokens(&menu)?;
+
+    let mut decor = serde_json::Map::new();
+    for (path, key) in [
+        ("surface.fill", "decoration.surface.fill"),
+        ("surface.border", "decoration.surface.border"),
+        ("surface.titleRule", "decoration.surface.titleRule"),
+        ("texture.kind", "decoration.texture.kind"),
+        ("texture.color", "decoration.texture.color"),
+        ("texture.opacity", "decoration.texture.opacity"),
+        ("texture.spacing", "decoration.texture.spacing"),
+        ("light.hoverGlow", "decoration.light.hoverGlow"),
+        ("light.intensity", "decoration.light.intensity"),
+        ("gradient.from", "decoration.gradient.from"),
+        ("gradient.to", "decoration.gradient.to"),
+        ("gradient.angle", "decoration.gradient.angle"),
+        ("shadow.color", "decoration.shadow.color"),
+        ("shadow.blur", "decoration.shadow.blur"),
+        ("bevel.style", "decoration.bevel.style"),
+        ("bevel.size", "decoration.bevel.size"),
+        ("blur.radius", "decoration.blur.radius"),
+        ("blur.tint", "decoration.blur.tint"),
+        ("motion.durationMs", "decoration.motion.durationMs"),
+        ("motion.easing", "decoration.motion.easing"),
+        ("typography.titleWeight", "decoration.typography.titleWeight"),
+        ("typography.titleLetterSpacing", "decoration.typography.titleLetterSpacing"),
+        ("typography.tabularNumbers", "decoration.typography.tabularNumbers"),
+        ("overlay.kind", "decoration.overlay.kind"),
+        ("overlay.color", "decoration.overlay.color"),
+        ("overlay.opacity", "decoration.overlay.opacity"),
+    ]
+    {
+        if let Some(value) = ui.get(key)
+        {
+            let (section, field) = path.split_once('.').expect("装饰路径固定两段");
+            let section = decor.entry(section.to_string()).or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            if let serde_json::Value::Object(object) = section
+            {
+                object.insert(field.to_string(), value.clone());
+            }
+        }
+    }
+    let decoration = if decor.is_empty()
+    {
+        None
+    }
+    else
+    {
+        Some(serde_json::from_value(serde_json::Value::Object(decor)).map_err(|error| format!("主题装饰参数无效：{error}"))?)
+    };
+    if let Some(decoration) = &decoration
+    {
+        validate_decoration(decoration)?;
+    }
+    Ok((fence, menu, decoration))
+}
+
+/// 读取主题声明的原生令牌：扁平 `ui` 段适配为围栏/菜单/装饰结构；旧段不再读取。文件缺失、超限或值非法都返回原因。
 pub(crate) fn read_theme_tokens(folder: &std::path::Path) -> Result<ThemeTokenData, String>
 {
     use std::io::Read;
@@ -1163,28 +1284,17 @@ pub(crate) fn read_theme_tokens(folder: &std::path::Path) -> Result<ThemeTokenDa
         return Err("主题数据超过 64 KiB".to_string());
     }
     let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| format!("主题数据无效：{error}"))?;
-    let fence = match value.get("fenceTokens")
+    let ui = match value.get("ui")
     {
-        Some(value) => serde_json::from_value::<crate::contracts::ThemeFenceTokens>(value.clone()).map_err(|error| format!("主题围栏令牌无效：{error}"))?,
-        None => crate::contracts::ThemeFenceTokens::default(),
+        Some(value) =>
+        {
+            validate_theme_ui_shape(value)?;
+            value.as_object().cloned().ok_or_else(|| "主题 ui 必须是对象".to_string())?
+        }
+        None => Default::default(),
     };
-    let menu = match value.get("menuTokens")
-    {
-        Some(value) => serde_json::from_value::<crate::contracts::ThemeMenuTokens>(value.clone()).map_err(|error| format!("主题菜单令牌无效：{error}"))?,
-        None => crate::contracts::ThemeMenuTokens::default(),
-    };
-    validate_fence_tokens(&fence)?;
-    let decoration = match value.get("decoration")
-    {
-        Some(value) => Some(serde_json::from_value::<crate::contracts::ThemeDecoration>(value.clone()).map_err(|error| format!("主题装饰参数无效：{error}"))?),
-        None => None,
-    };
-    if let Some(decoration) = &decoration
-    {
-        validate_decoration(decoration)?;
-    }
-    validate_menu_tokens(&menu)?;
-    Ok(ThemeTokenData { fence, menu, decoration })
+    let (fence, menu, decoration) = tokens_from_ui(&ui)?;
+    Ok(ThemeTokenData { fence, menu, decoration, ui: ui.into_iter().collect() })
 }
 
 /// 校验字体声明并转成插件根相对路径。文件必须存在，数量、体积和扩展名都有上限。

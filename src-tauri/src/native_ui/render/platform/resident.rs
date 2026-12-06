@@ -2361,7 +2361,9 @@ impl Shared
         self.rename_generation = self.rename_generation.wrapping_add(1);
         self.rename_monitor = Some(monitor.to_string());
         let generation = self.rename_generation;
-        match RenameEdit::open(fence_id, generation, &title, rename_pixels(rect, dpi.scale(), offset_px), dpi.scale(), &self.p.font_family, self.p.font_size, colors)
+        let params = crate::native_ui::render::ui_params::UiParams::load(&self.p);
+        let edit_font = params.len("edit.fence-title.fontSize", self.p.font_size as f32, 8., 32.).round() as u8;
+        match RenameEdit::open(fence_id, generation, &title, rename_pixels(rect, dpi.scale(), offset_px), dpi.scale(), &self.p.font_family, edit_font, colors)
         {
             Ok(edit) =>
             {
@@ -2635,7 +2637,8 @@ impl Shared
             }
         };
         let colors = super::theme::resolve(&self.p).menu;
-        let list = menu.draw(&style, &colors);
+        let params = crate::native_ui::render::ui_params::UiParams::load(&self.p);
+        let list = menu.draw_with_params(&style, &colors, &params);
         let rect = menu.rect();
         match MenuPopup::show(rect, dpi, offset_px, devices, painter, list)
         {
@@ -2662,7 +2665,8 @@ impl Shared
     {
         let menu = self.menu_child.as_ref()?;
         let colors = super::theme::resolve(&self.p).menu;
-        Some(menu.draw(&MenuStyle::default(), &colors))
+        let params = crate::native_ui::render::ui_params::UiParams::load(&self.p);
+        Some(menu.draw_with_params(&MenuStyle::default(), &colors, &params))
     }
 
     /// 二级菜单内容变化后重画它的置顶弹层。
@@ -2820,7 +2824,8 @@ impl Shared
     {
         let menu = self.menu.as_ref()?;
         let colors = super::theme::resolve(&self.p).menu;
-        Some(menu.draw(&MenuStyle::default(), &colors))
+        let params = crate::native_ui::render::ui_params::UiParams::load(&self.p);
+        Some(menu.draw_with_params(&MenuStyle::default(), &colors, &params))
     }
 
     /// 菜单内容变化后重画置顶弹层；没有弹层时什么都不做。
@@ -3685,6 +3690,13 @@ fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, dev
     let now_ms = now.duration_since(shared.music_epoch).as_millis() as u64;
     let animations = (if shared.p.follow_system_reduced_motion { shared.system_animated } else { shared.p.interface_animations }) && !crate::backend::platform::windows::refresh_policy::is_paused(&screen.monitor);
     let mut next_frame = false;
+    // `--tuning`：记录当前悬停格子，浮层在帧尾读取；未激活时一次原子读即返回。
+    if crate::native_ui::render::tuning::enabled()
+        && let Some(id) = screen.hovered.as_deref()
+        && let Some(frame) = super::workspace_scene::tile_frame(&shared.s, &shared.p, &screen.monitor, screen.desktop, id)
+    {
+        crate::native_ui::render::tuning::hover(&frame.id, frame.component_id.as_deref(), frame.rect, &screen.monitor);
+    }
     let mut list = {
         let plugins = shared.plugins.borrow();
         // 只有出现在这次真实绘制中的实例会写回按钮框；收起、移屏与删除后释放历史。
@@ -3767,6 +3779,11 @@ fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, dev
         let rect = super::draw::Rect::new(sx.min(cx), sy.min(cy), (cx - sx).abs(), (cy - sy).abs());
         list.push(super::draw::DrawCommand::FillRoundRect { rect, radius: 2., color: accent.with_alpha(0.12) });
         list.push(super::draw::DrawCommand::StrokeRoundRect { rect, radius: 2., width: 1., color: accent });
+    }
+    // `--tuning` 浮层：只画指令、不参与命中；未激活时零成本。
+    if crate::native_ui::render::tuning::enabled()
+    {
+        crate::native_ui::render::tuning::append_overlay(&mut list, screen.desktop, &shared.p, &screen.monitor, &screen.scene_cache.params());
     }
     // 增量：与上一帧比差异包围盒；完全相同时不重绘，变化只画脏区。
     let submitted = screen.frames.flush_regions(screen.desktop, list, screen.work_dip, |list, region| screen.host.submit_regions(screen.desktop, painter, devices, list, region))?;
@@ -3898,6 +3915,8 @@ fn focus_label(s: &WorkspaceSnapshot, id: &str) -> String
 pub fn spawn_native_desktop(app: tauri::AppHandle)
 {
     std::thread::spawn(move || {
+        // `--tuning` 只在 debug 构建生效：先读覆盖文件，再启动常驻循环。
+        crate::native_ui::render::tuning::initialize_from_args();
         // 常驻线程只在这里初始化一次 Shell OLE 公寓：Shell PIDL 解析、打开动词与拖放源都需要它；
         // 线程退出前配对释放，拓扑重建仍在同一线程内复用这一份公寓。
         if let Err(error) = crate::backend::platform::windows::initialize_shell_apartment()
@@ -3963,6 +3982,8 @@ pub fn spawn_native_desktop(app: tauri::AppHandle)
 /// 诊断入口：不带 Tauri 上下文运行常驻桌面。
 pub fn run_resident() -> Result<serde_json::Value>
 {
+    // 诊断入口同样支持 `--tuning`：手工验证不必走完整 Tauri 启动。
+    crate::native_ui::render::tuning::initialize_from_args();
     // 诊断入口自己创建一个线程：与 `spawn_native_desktop` 一样，本线程开一次 Shell OLE 公寓，
     // 运行结束配对释放；拓扑重建复用这同一线程，不在重建循环里重复初始化。
     let _ = crate::backend::platform::windows::initialize_shell_apartment();
@@ -4228,6 +4249,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
     let limit = resident_limit();
     let mut preview_anchor = None;
     let mut last_clock = Instant::now();
+    // 调参覆盖版本：文件保存或滚轮调整后清逐块缓存并重绘（未激活时恒为 0、不进分支）。
+    let mut tuning_revision = crate::native_ui::render::tuning::revision();
     // 指纹计时的临时标记：读取与比较分开计时，才能区分「磁盘卡」和「重建场景卡」。
     // 场景/内容重载走后台线程，桌面线程只取结果，不再被 Shell 枚举或读盘阻塞。
     let (reload_tx, reload_rx) = std::sync::mpsc::channel::<(u8, Option<ReloadPayload>)>();
@@ -4510,6 +4533,11 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     if let Some(content) = &mut shared.content { content.header_commands.pointer(index, None, true, header_now_ms); }
                     screens[index].hovered = None;
                     screens[index].hover_member = None;
+                    // 调参浮层只画在最近悬停所在的屏：离开时补一帧，清掉旧屏上的面板。
+                    if crate::native_ui::render::tuning::enabled()
+                    {
+                        screens[index].dirty = true;
+                    }
                     // 指针离开宿主：该格子自己的菜单还开着时保持临时展开（菜单与表面同一悬停范围），
                     // 其余情况立刻还原；菜单销毁后由下一次指针移动收敛。
                     if shared.preview.as_ref().is_some_and(PreviewState::is_over_cursor) && shared.hover_expand.as_ref().is_some_and(|(id, _)| cursor_target(&screens).as_ref() == Some(id)) { continue; }
@@ -4570,6 +4598,11 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     {
                         screen.hovered = hovered.clone();
                         shared.hover_changes += 1;
+                        // 调参浮层跟随悬停目标切换（只在目标变化时补一帧，不增加平时开销）。
+                        if crate::native_ui::render::tuning::enabled()
+                        {
+                            screen.dirty = true;
+                        }
                     }
                     // 折叠格子的悬停临时展开：指针进入格子即展开，换目标或离开时还原；只改内存快照，
                     // 不写盘、不进布局事务（围栏、门户与组件同一条规则，旧界面见 `useDesktopTileExpansion`）。
@@ -5100,6 +5133,27 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 WM_MOUSEWHEEL =>
                 {
                     let delta = (wp >> 16) as i16;
+                    // `--tuning`：Ctrl/Shift+滚轮调整浮层选中的键；未按修饰键时原样落到正式滚动路径。
+                    if crate::native_ui::render::tuning::enabled()
+                    {
+                        let ctrl = unsafe { GetKeyState(0x11) } < 0;
+                        let shift = unsafe { GetKeyState(0x10) } < 0;
+                        if (ctrl || shift)
+                            && let Some(hovered) = screens[index].hovered.clone()
+                            && let Some(component_id) = shared.s.components.iter().find(|component| component.instance_id == hovered).map(|component| component.component_id.clone())
+                        {
+                            let params = screens[index].scene_cache.params();
+                            if let Some(changed) = crate::native_ui::render::tuning::wheel(&component_id, &shared.p, &params, delta, ctrl, shift)
+                            {
+                                if changed
+                                {
+                                    screens[index].dirty = true;
+                                    request_repaint();
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     // 围栏内容区：滚轮滚动成员列表（旧页面由内容容器 overflow 滚动）。
                     // 先只改本地快照让画面跟手，停手后再合并成一次布局事务（见循环顶部的 flush）。
                     if let Some((fence_id, next)) = fence_wheel_target(&shared, &screens[index], (x, y), delta)
@@ -5376,6 +5430,37 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 }
                 WM_KEYDOWN =>
                 {
+                    // `--tuning`：数字键选择浮层里的键，Tab 循环切换；只在悬停组件时接管。
+                    if crate::native_ui::render::tuning::enabled()
+                        && let Some(hovered) = screens[index].hovered.clone()
+                        && let Some(component_id) = shared.s.components.iter().find(|component| component.instance_id == hovered).map(|component| component.component_id.clone())
+                    {
+                        let params = screens[index].scene_cache.params();
+                        let forward = unsafe { GetKeyState(0x10) } >= 0;
+                        let handled = match wp as u16
+                        {
+                            0x31..=0x39 => crate::native_ui::render::tuning::select_index(&params, &component_id, (wp as u16 - 0x31) as usize),
+                            0x09 => crate::native_ui::render::tuning::cycle_selected(&params, &component_id, forward),
+                            _ => false,
+                        };
+                        if handled
+                        {
+                            screens[index].dirty = true;
+                            continue;
+                        }
+                    }
+                    // `--tuning`：Ctrl+Shift+C 把本帧覆盖偏离写成 `{"ui":{...}}`，写剪贴板并由浮层标注结果。
+                    if crate::native_ui::render::tuning::enabled()
+                        && wp as u16 == 0x43
+                        && unsafe { GetKeyState(0x11) } < 0
+                        && unsafe { GetKeyState(0x10) } < 0
+                    {
+                        let params = screens[index].scene_cache.params();
+                        let json = crate::native_ui::render::tuning::copy_patch(&params);
+                        crate::log_info!("调参补丁：{json}");
+                        screens[index].dirty = true;
+                        continue;
+                    }
                     // Esc 取消进行中的格子手势：只清状态不提交（旧页面 pointercancel 同义）。
                     // 输入队列里 `wp` 是原始 `usize`（不是 `WPARAM`），与下方子菜单取键一致按 `u16` 读。
                     if wp as u16 == 0x1B
@@ -5597,6 +5682,17 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             thumbs.adopt_prepared(facts, folders);
             for screen in &mut screens
             {
+                screen.dirty = true;
+            }
+        }
+        // 调参覆盖变化（文件保存/滚轮调整）：让逐块缓存整体失效，下一帧用新快照重画。
+        let next_tuning = crate::native_ui::render::tuning::revision();
+        if next_tuning != tuning_revision
+        {
+            tuning_revision = next_tuning;
+            for screen in screens.iter_mut()
+            {
+                screen.scene_cache.clear();
                 screen.dirty = true;
             }
         }

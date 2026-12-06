@@ -16,9 +16,11 @@ fn check_targets(hits: &[HitTarget]) -> Result<(), String>
     if violations.is_empty() { Ok(()) } else { Err(violations.join("；")) }
 }
 
-pub(super) fn check(list: &DrawList, prefs: &ApplicationPreferences, hits: &[HitTarget]) -> Result<(), String>
+pub(super) fn check(list: &DrawList, prefs: &ApplicationPreferences, hits: &[HitTarget], scope: &str) -> Result<(), String>
 {
     let title_color = theme::resolve(prefs).palette.resolve_name("--fence-text").ok_or("主题缺少标题颜色 --fence-text")?;
+    // 标题字号按作用域取默认（天气/收集箱比正文小 3 DIP），契约检查与装配用同一份默认值。
+    let expected_title = crate::native_ui::render::workspace_scene::title_size_base(scope, prefs);
     let mut frame = None;
     let mut weather_bar = [None; 2];
     for (i, cmd) in list.commands().iter().enumerate() {
@@ -27,8 +29,8 @@ pub(super) fn check(list: &DrawList, prefs: &ApplicationPreferences, hits: &[Hit
         if key == keys::FRAME_HEADER_TITLE {
             if frame.is_none() { return Err(format!("{key} 位于第 {} 条指令，底层 frame 尚未绘制", i + 1)); }
             if let DrawCommand::Text { size, color, .. } | DrawCommand::Caption { size, color, .. } = cmd {
-                if *size != prefs.font_size as f32 || *color != title_color {
-                    return Err(format!("{key} 第 {} 条指令实测字号 {size} DIP、颜色 #{:08X}；期望 {} DIP、--fence-text #{:08X}", i + 1, color.0, prefs.font_size, title_color.0));
+                if *size != expected_title || *color != title_color {
+                    return Err(format!("{key} 第 {} 条指令实测字号 {size} DIP、颜色 #{:08X}；期望 {expected_title} DIP、--fence-text #{:08X}", i + 1, color.0, title_color.0));
                 }
             }
         }

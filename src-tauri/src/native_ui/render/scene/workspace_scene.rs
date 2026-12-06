@@ -24,6 +24,22 @@ use windows::{
 };
 
 const HEADER: f32 = 28.;
+/// 卡片圆角可调上限（DIP）：外壳绘制、焦点描边与投影共用一个范围。
+const CARD_RADIUS_MAX: f32 = 32.;
+/// 卡片投影垂直偏移可调范围（DIP）。
+const SHADOW_OFFSET_LIMIT: f32 = 64.;
+
+/// 卡片圆角默认值：天气格调参定为 3 DIP，其它格子沿用外观设置的圆角（全局键 `official.card.radius` 可统一覆盖）。
+pub(in crate::native_ui::render) fn card_radius_base(scope: &str, p: &ApplicationPreferences) -> f32
+{
+    if scope == "official.weather" { 3. } else { p.corner_radius.min(8) as f32 }
+}
+
+/// 卡片标题字号默认值：天气格与收集箱定为比正文小 3 DIP，其它标题用正文字号（全局键 `official.title.fontSize` 可统一覆盖）。
+pub(in crate::native_ui::render) fn title_size_base(scope: &str, p: &ApplicationPreferences) -> f32
+{
+    if matches!(scope, "official.weather" | "official.collect-box") { (p.font_size as f32 - 3.).max(6.) } else { p.font_size as f32 }
+}
 /// 平铺图像外框（规范：「未归类桌面项目和围栏平铺使用 48×48px 图像外框」）。
 const ITEM_TILE_ICON: f32 = 48.;
 /// 围栏列表图像外框（规范：「围栏列表使用 36×36px」）。
@@ -521,7 +537,7 @@ mod assembly;
 mod hit;
 use shell::{local_rect, component_bounds, portal_style, collapse_button, header_buttons, component_view, shell_rects, shell_with_commands, draw_component_header, draw_fence_header, FenceHeaderStyle};
 pub(super) use shell::{component_bounds_live, content_area, component_area, component_content_box, component_minimum, fence_minimum, weather_mode_size, portal_content_box, portal_collapse_button, fence_commands_rect, fence_header_buttons, fence_header_button_at, fence_title_rect, collect_header_layout, collect_sort_button, component_closed_height};
-pub(super) use assembly::{draw_snapshot, draw_snapshot_with_plugins, draw_snapshot_with, Block, scene_blocks, MusicPainter, draw_with_content, draw_with_content_with_plugins, draw_with_focus_and_plugins, draw_with_focus_content_and_plugins, draw_with_focus_content_thumbs_and_plugins, draw_with_focus, draw_with_focus_content_thumbs_plugins_selected, draw_with_focus_content_thumbs_plugins_selected_cached, focus_border_hex, BlockKeys, SceneCache, fence_grid};
+pub(super) use assembly::{draw_snapshot, draw_snapshot_with_plugins, draw_snapshot_with, Block, scene_blocks, MusicPainter, draw_with_content, draw_with_content_with_plugins, draw_with_focus_and_plugins, draw_with_focus_content_and_plugins, draw_with_focus_content_thumbs_and_plugins, draw_with_focus, draw_with_focus_content_thumbs_plugins_selected, draw_with_focus_content_thumbs_plugins_selected_cached, focus_border_hex, BlockKeys, SceneCache, fence_grid, tile_frame};
 pub(super) use hit::{control_at, component_control_at, music_control_at, scene_hits, intersect};
 
 #[cfg(test)]

@@ -83,6 +83,8 @@ export interface ComponentTileType {
     minimumSize: ComponentTileSize | null; // 该类型的有效下限，未声明为 null。
 }
 
+export type ThemeUiValue = string | number | boolean | { light?: string | number | boolean; dark?: string | number | boolean };
+
 /** 一个官方组件的版本化清单。 */
 export interface ComponentManifest {
     id: string;
@@ -93,6 +95,7 @@ export interface ComponentManifest {
     stylesheet?: string; // 插件根内的主题样式表路径。
     stylesheetCacheKey?: string; // 仅用于主题样式表 URL 缓存失效。
     themeUiTokens?: ThemeUiTokens | null; // 主题声明的界面调色板（浅/深各一套）；非主题为 null。
+    themeUi?: Record<string, ThemeUiValue> | null; // 主题声明的扁平 UI 参数；非主题或未声明为 null。
     iconPath: string; // 插件根内的图标相对路径；未声明为空串。
     themeAppearance?: ThemeAppearance | null; // 非主题为 null。
     themeFonts?: ThemeFont[]; // 主题自带的字体，非主题缺省为空。
@@ -281,6 +284,34 @@ const parseThemeUiTokens = (raw: unknown): ThemeUiTokens | null => {
     return tokens;
 };
 
+const parseThemeUiValue = (value: unknown): ThemeUiValue => {
+    if (typeof value === "string" || typeof value === "boolean") return value;
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+    if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+        const modes = value as Record<string, unknown>;
+        const keys = Object.keys(modes);
+        if (keys.length === 0 || !keys.every((mode) => mode === "light" || mode === "dark")) throw new ComponentContractError();
+        const resolved: { light?: string | number | boolean; dark?: string | number | boolean } = {};
+        for (const mode of ["light", "dark"] as const) {
+            const item = modes[mode];
+            if (item === undefined) continue;
+            if (typeof item === "string" || typeof item === "boolean") resolved[mode] = item;
+            else if (typeof item === "number" && Number.isFinite(item)) resolved[mode] = item;
+            else throw new ComponentContractError();
+        }
+        return resolved;
+    }
+    throw new ComponentContractError();
+};
+
+const parseThemeUi = (raw: unknown): Record<string, ThemeUiValue> | null => {
+    if (raw === undefined || raw === null) return null;
+    if (typeof raw !== "object" || Array.isArray(raw)) throw new ComponentContractError();
+    const ui: Record<string, ThemeUiValue> = {};
+    for (const [key, value] of Object.entries(raw as Record<string, unknown>)) ui[key] = parseThemeUiValue(value);
+    return ui;
+};
+
 const parseThemeAppearance = (value: unknown): ThemeAppearance | null => {
     if (value === undefined || value === null) return null;
     if (typeof value !== "object" || Array.isArray(value)) throw new ComponentContractError();
@@ -370,6 +401,7 @@ export const parseComponentRuntimeSnapshot = (value: unknown): ComponentRuntimeS
             stylesheet,
             themeAppearance: parseThemeAppearance(item.themeAppearance),
             themeUiTokens: parseThemeUiTokens(item.themeUiTokens),
+            themeUi: parseThemeUi(item.themeUi),
             themeFonts: parseThemeFonts(item.themeFonts),
             id: item.id,
             name: item.name,

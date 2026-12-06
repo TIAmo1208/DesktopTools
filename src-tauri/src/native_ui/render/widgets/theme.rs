@@ -1,8 +1,8 @@
 //! 原生呈现的主题数据：把偏好外观与主题声明的围栏令牌落成可绘制的颜色表。
 //!
 //! 原生路径不加载主题样式表（ADR-0053 阶段 4「主题数据化」）：主题把桌面围栏令牌写进
-//! `theme.json` 的 `fenceTokens`，这里按当前深浅模式合并到内置值上，并把焦点边框接到桌面强调色
-//! （主题变量契约：`--fence-focus-border` 由 `--desktop-accent` 派生）。主题数据只在键变化时重读，
+//! `theme.json` 的 `ui` 段（`fence.color.*`/`menu.color.*`/`decoration.*`），这里按当前深浅模式合并到内置值上，并把焦点边框接到桌面强调色
+//! （主题变量契约：`--fence-focus-border` 由 `--desktop-accent` 派生）。主题数据只在键或文件指纹变化时重读，
 //! 每帧绘制不碰磁盘；读不到就回落到内置值，不编造主题色。
 
 use std::sync::Mutex;
@@ -14,7 +14,7 @@ use crate::native_ui::render_tree::{ThemeToken, TokenPalette};
 
 const FALLBACK_ACCENT: Color = Color::rgba(0x25, 0x63, 0xeb, 0xff); // 与偏好默认强调色一致。
 
-/// 一次解析出的原生主题：围栏颜色表、项目名称阴影开关与自绘菜单颜色。
+/// 一次解析出的原生主题：围栏颜色表、项目名称阴影开关、自绘菜单颜色与 UI 参数。
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct NativeTheme
 {
@@ -23,6 +23,8 @@ pub(super) struct NativeTheme
     pub item_text_shadow: bool,
     pub menu: MenuColors,
     pub decor: NativeDecor,
+    /// 主题 `ui` 段里的数值参数（扁平键 → 值）；非数值类型留给后续阶段。
+    pub ui: std::collections::BTreeMap<String, f32>,
 }
 
 /// 已解析的主题装饰：颜色与数值都过了注册校验，绘制方直接消费；缺省即不装饰。
@@ -33,7 +35,7 @@ pub(super) struct NativeDecor
     pub border: Option<Color>,                // 边框色。
     pub title_rule: Option<Color>,            // 标题下细线。
     pub gradient: Option<(Color, Color, f32)>, // 表面渐变（两色 + 角度）。
-    pub shadow: Option<(Color, f32, f32)>,    // 投影（颜色、模糊、垂直偏移）。
+    pub shadow: Option<(Color, f32)>,       // 投影（颜色、模糊）；垂直偏移由 ui 键 official.card.shadow.offsetY 提供。
     pub texture: Option<(Color, f32)>,        // 扫描线（颜色含不透明度、行距）。
     pub overlay: Option<(Color, bool)>,       // 覆盖层（颜色、是否扫描线）。
     pub light: Option<(Color, f32)>,          // 冷光（颜色、强度 0–1）。
@@ -78,18 +80,32 @@ pub(super) fn resolve(p: &ApplicationPreferences) -> NativeTheme
     // 「跟随系统」的深浅值随系统切换：把它并进缓存键，系统变化后的下一次解析不读旧主题。
     let system_dark = crate::backend::platform::windows::system_theme::system_dark();
     let key = format!("{}|{}|{}|{:?}|{}", p.theme_plugin_id.as_deref().unwrap_or("-"), p.desktop_appearance.accent_color, p.desktop_appearance.theme as u8, p.plugin_directory, system_dark);
-    static CACHE: Mutex<Option<(String, NativeTheme)>> = Mutex::new(None);
+    static CACHE: Mutex<Option<(String, NativeTheme, Option<(std::path::PathBuf, (u64, u64))>)>> = Mutex::new(None);
     {
         let cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some((cached_key, theme)) = cache.as_ref().filter(|(cached_key, _)| *cached_key == key)
+        if let Some((cached_key, theme, source)) = cache.as_ref().filter(|(cached_key, _, _)| *cached_key == key)
         {
-            return theme.clone();
+            // 主题文件修改后指纹变化，下一次解析重读，不必重启；文件缺失时沿用上次结果。
+            let fresh = source.as_ref().is_none_or(|(folder, stamp)| theme_stamp(folder) == Some(*stamp));
+            if fresh
+            {
+                return theme.clone();
+            }
         }
     }
-    let tokens = active_theme_tokens(p); // 读盘只发生在键变化时。
-    let theme = theme_from(p, tokens.as_ref(), system_dark);
-    *CACHE.lock().unwrap_or_else(|error| error.into_inner()) = Some((key, theme.clone()));
+    let loaded = active_theme_tokens(p); // 读盘只发生在键或文件指纹变化时。
+    let source = loaded.as_ref().and_then(|(_, folder)| theme_stamp(folder).map(|stamp| (folder.clone(), stamp)));
+    let theme = theme_from(p, loaded.as_ref().map(|(tokens, _)| tokens), system_dark);
+    *CACHE.lock().unwrap_or_else(|error| error.into_inner()) = Some((key, theme.clone(), source));
     theme
+}
+
+/// 主题数据文件的内容指纹：修改时间 + 字节数；读不到元数据时返回空。
+fn theme_stamp(folder: &std::path::Path) -> Option<(u64, u64)>
+{
+    let meta = std::fs::metadata(folder.join("theme.json")).ok()?;
+    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() as u64;
+    Some((modified, meta.len()))
 }
 
 /// 内置主题（不读盘、不读系统）：测试用，固定按深色系统值保持既有断言。
@@ -144,7 +160,21 @@ fn theme_from(p: &ApplicationPreferences, tokens: Option<&crate::backend::featur
         menu.hover = set.hover.as_deref().and_then(parse_rgba);
     }
     let decor = decor_from(tokens.and_then(|tokens| tokens.decoration.as_ref()));
-    NativeTheme { palette, dark, item_text_shadow, menu, decor }
+    // 主题 UI 参数先只取数值：颜色/字体等字符串键由 WebView 与装饰解析消费，不在原生参数表里告警。
+    let mut ui = std::collections::BTreeMap::new();
+    if let Some(tokens) = tokens
+    {
+        for (key, value) in &tokens.ui
+        {
+            match value.as_f64()
+            {
+                Some(number) if number.is_finite() => _ = ui.insert(key.clone(), number as f32),
+                _ if key.starts_with("fence.color.") || key.starts_with("fence.itemTextShadow") || key.starts_with("menu.color.") || key.starts_with("decoration.") || key.starts_with("settings.") => {}
+                _ => crate::log_warn!("主题 ui：键 {key} 需要数值，当前值 {value} 已忽略"),
+            }
+        }
+    }
+    NativeTheme { palette, dark, item_text_shadow, menu, decor, ui }
 }
 
 /// 把主题装饰参数解析成绘制用颜色与数值；只做格式之外的默认值与透明度换算。
@@ -170,7 +200,7 @@ fn decor_from(decoration: Option<&crate::contracts::ThemeDecoration>) -> NativeD
     if let Some(shadow) = &decoration.shadow
         && let Some(color) = shadow.color.as_deref().and_then(parse_rgba)
     {
-        decor.shadow = Some((color, shadow.blur.unwrap_or(0) as f32, shadow.offset_y.unwrap_or(0) as f32));
+        decor.shadow = Some((color, shadow.blur.unwrap_or(0) as f32));
     }
     if let Some(texture) = &decoration.texture
         && texture.kind.as_deref() == Some("scanlines")
@@ -226,8 +256,8 @@ fn parse_rgba(value: &str) -> Option<Color>
 /// 令牌名已在白名单内，解析失败属编程错误，直接取运行时名字。
 fn token(name: &str) -> ThemeToken { ThemeToken::parse(name).expect("围栏令牌名在桌面层白名单") }
 
-/// 读当前主题插件的围栏令牌；没有主题、找不到插件或数据不合法都回落到 `None`。
-fn active_theme_tokens(p: &ApplicationPreferences) -> Option<crate::backend::features::component_runtime::ThemeTokenData>
+/// 读当前主题插件的 ui 令牌；没有主题、找不到插件或数据不合法都回落到 `None`。返回文件夹供指纹复核。
+fn active_theme_tokens(p: &ApplicationPreferences) -> Option<(crate::backend::features::component_runtime::ThemeTokenData, std::path::PathBuf)>
 {
     let plugin_id = p.theme_plugin_id.as_deref()?.trim();
     if plugin_id.is_empty()
@@ -239,7 +269,7 @@ fn active_theme_tokens(p: &ApplicationPreferences) -> Option<crate::backend::fea
     let folder = std::fs::read_dir(root).ok()?.flatten().map(|entry| entry.path()).find(|folder| folder.is_dir() && crate::backend::features::component_runtime::parse_plugin_ini(&std::fs::read_to_string(folder.join("manifest.ini")).unwrap_or_default()).is_ok_and(|values| values.get("id").is_some_and(|id| id.trim() == plugin_id) && values.get("role").is_some_and(|role| role.trim() == "theme")))?;
     match crate::backend::features::component_runtime::read_theme_tokens(&folder)
     {
-        Ok(tokens) => Some(tokens),
+        Ok(tokens) => Some((tokens, folder)),
         Err(reason) =>
         {
             crate::log_warn!("原生主题：围栏令牌不可用，按内置值绘制，主题={plugin_id}，原因={reason}");
@@ -253,6 +283,18 @@ mod tests
 {
     use super::*;
 
+    /// 主题 `ui` 只收数值；颜色等其它类型留给后续阶段，当前忽略。
+    #[test]
+    fn theme_ui_keeps_only_numbers()
+    {
+        let mut tokens = crate::backend::features::component_runtime::ThemeTokenData::default();
+        tokens.ui.insert("official.weather.card.radius".to_string(), serde_json::json!(10.5));
+        tokens.ui.insert("official.weather.card.fill".to_string(), serde_json::json!("#112233"));
+        let theme = theme_from(&ApplicationPreferences::default(), Some(&tokens), true);
+        assert_eq!(theme.ui.get("official.weather.card.radius").copied(), Some(10.5));
+        assert!(!theme.ui.contains_key("official.weather.card.fill"), "非数值键当前不进入快照");
+    }
+
     /// 一套浅色令牌覆盖内置值，焦点边框始终跟随桌面强调色。
     #[test]
     fn theme_tokens_override_builtin_palette()
@@ -262,7 +304,7 @@ mod tests
             light: Some(FenceTokens { border: Some("#1c1a14ff".to_string()), surface: Some("#fcfbf8db".to_string()), text: Some("#16181bff".to_string()), active: None, warning: None, error: None, muted: None, item_text_shadow: Some(FenceItemTextShadow::Default) }),
             dark: None,
         };
-        let theme = theme_from(&p, Some(&crate::backend::features::component_runtime::ThemeTokenData { fence: tokens, menu: Default::default(), decoration: None }), false);
+        let theme = theme_from(&p, Some(&crate::backend::features::component_runtime::ThemeTokenData { fence: tokens, menu: Default::default(), decoration: None, ui: Default::default() }), false);
         let surface = theme.palette.resolve_name("--fence-surface").expect("应有表面色");
         assert_eq!(surface, Color::rgba(0xfc, 0xfb, 0xf8, 0xdb), "主题表面色应覆盖内置值");
         assert_eq!(theme.palette.resolve_name("--fence-border").expect("应有边框色"), Color::rgba(0x1c, 0x1a, 0x14, 0xff));
@@ -300,7 +342,7 @@ mod tests
     {
         let builtin = theme_from(&ApplicationPreferences::default(), None, true).palette.resolve_name("--fence-text");
         let tokens = ThemeFenceTokens { light: None, dark: Some(FenceTokens { text: Some("rgb(1 2 3)".to_string()), ..Default::default() }) };
-        let theme = theme_from(&ApplicationPreferences::default(), Some(&crate::backend::features::component_runtime::ThemeTokenData { fence: tokens, menu: Default::default(), decoration: None }), true);
+        let theme = theme_from(&ApplicationPreferences::default(), Some(&crate::backend::features::component_runtime::ThemeTokenData { fence: tokens, menu: Default::default(), decoration: None, ui: Default::default() }), true);
         assert_eq!(theme.palette.resolve_name("--fence-text"), builtin);
     }
 
@@ -313,6 +355,7 @@ mod tests
             fence: Default::default(),
             menu: ThemeMenuTokens { light: None, dark: Some(MenuTokens { border: Some("#ff0000ff".to_string()), surface: Some("#00ff00ff".to_string()), text: None, hover: Some("#0000ff80".to_string()) }) },
             decoration: None,
+            ui: Default::default(),
         };
         let themed = theme_from(&ApplicationPreferences::default(), Some(&tokens), true);
         assert_eq!(themed.menu.surface, Color::rgba(0x00, 0xff, 0x00, 0xff));
@@ -337,7 +380,7 @@ mod tests
             typography: Some(DecorationTypography { title_weight: Some(700), title_letter_spacing: None, tabular_numbers: None }),
             ..Default::default()
         };
-        let tokens = crate::backend::features::component_runtime::ThemeTokenData { fence: Default::default(), menu: Default::default(), decoration: Some(decoration) };
+        let tokens = crate::backend::features::component_runtime::ThemeTokenData { fence: Default::default(), menu: Default::default(), decoration: Some(decoration), ui: Default::default() };
         let theme = theme_from(&ApplicationPreferences::default(), Some(&tokens), true);
         assert_eq!(theme.decor.fill, Some(Color::rgba(0x11, 0x22, 0x33, 0x44)));
         assert_eq!(theme.decor.border, Some(Color::rgba(0x55, 0x66, 0x77, 0xff)));
@@ -353,6 +396,26 @@ mod tests
         assert_eq!(theme.decor.title_weight, Some(700));
         assert_eq!(theme.decor.bevel, Some(8.));
         assert_eq!(theme.decor.motion_ms, Some(240.));
+    }
+
+    /// 主题文件修改后指纹变化，下一次解析重读，不需要重启。
+    #[test]
+    fn theme_file_edit_invalidates_cache()
+    {
+        let root = std::env::temp_dir().join(format!("desktop-tools-theme-stamp-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or_default()));
+        let folder = root.join("主题-指纹");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("manifest.ini"), "[plugin]\nid = plugin.test-stamp\nname = 主题-指纹\nversion = 1.0.0\nrole = theme\n").unwrap();
+        let write = |color: &str| std::fs::write(folder.join("theme.json"), format!(r##"{{ "appearance": {{}}, "ui": {{ "fence.color.surface": {{ "light": "{color}", "dark": "{color}" }} }} }}"##)).unwrap();
+        write("#010203");
+        let p = ApplicationPreferences { theme_plugin_id: Some("plugin.test-stamp".into()), plugin_directory: root.to_string_lossy().into_owned(), ..Default::default() };
+        let first = resolve(&p);
+        assert_eq!(first.palette.resolve_name("--fence-surface"), Some(Color::rgba(1, 2, 3, 255)));
+        std::thread::sleep(std::time::Duration::from_millis(10)); // 保证修改时间与上一次不同。
+        write("#040506");
+        let second = resolve(&p);
+        assert_eq!(second.palette.resolve_name("--fence-surface"), Some(Color::rgba(4, 5, 6, 255)), "改主题文件应让缓存失效");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// 十六进制颜色解析接受 6 位与 8 位，其余一律 None。

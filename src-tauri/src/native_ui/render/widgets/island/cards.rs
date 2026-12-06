@@ -278,6 +278,10 @@ pub(super) fn collect_rects(items: &[(CollectItem, Option<ImageRef>)], limit: us
         })
         .collect()
 }
+/// 卡片绘制字号：`ui_values` 是主题+覆盖的生效值表，键或值不合法时回退基础档。
+fn card_size(ui_values: &std::collections::BTreeMap<String, f32>, key: &str, base: f32, min: f32, max: f32) -> f32 { ui_values.get(&format!("island.card.{key}")).copied().filter(|value| (min..=max).contains(value)).unwrap_or(base) }
+
+/// 一张展开卡片的绘制：标题轨、拖拽句柄与内容体；只读布局，不改命中几何。
 impl IslandCard
 {
     pub(crate) fn prepared(id: &str, title: &str, body: Body, folded: bool) -> Self
@@ -365,12 +369,15 @@ impl IslandCard
         self.height = 2. * PAD + HEAD + GAP + self.body.height(self.folded);
         true
     }
-    pub(super) fn paint(&self, list: &mut DrawList, r: Rect, text: Color, border: Color, dpi: DpiScale, draft: Option<u64>)
+    pub(super) fn paint(&self, list: &mut DrawList, r: Rect, text: Color, border: Color, dpi: DpiScale, draft: Option<u64>, ui_values: &std::collections::BTreeMap<String, f32>)
     {
         let b = self.body_box(r);
         let label = |l: &mut DrawList, r: Rect, s: &str, size, color| capsule::caption(l, r, s.into(), size, color, TextAlign::Start);
         let muted = text.with_alpha(0.78);
-        label(list, Rect::new(r.x + PAD, r.y + PAD, 140., HEAD), &self.title, 13., text);
+        let title_size = card_size(ui_values, "title.fontSize", 13., 6., 32.);
+        let plugin_size = card_size(ui_values, "plugin.fontSize", 13., 6., 32.);
+        let message_size = card_size(ui_values, "message.fontSize", 12., 6., 32.);
+        label(list, Rect::new(r.x + PAD, r.y + PAD, 140., HEAD), &self.title, title_size, text);
         // 拖拽句柄：显示盒与命中盒同为 56 × HEAD，但常态不铺底板，只画居中的 20 × 3 抓取条；
         // 按下/聚焦的反馈由工具轨外沿内的焦点描边给出（不在句柄上加大于按钮的底板）。
         let grip = Self::handle_box(r);
@@ -387,15 +394,15 @@ impl IslandCard
         match &self.body
         {
             Body::Music(m) => m.draw(list, b, self.folded, text, border, dpi, draft),
-            Body::Plugin(s) => { if !self.folded { label(list, b, s, 13., text); } },
+            Body::Plugin(s) => { if !self.folded { label(list, b, s, plugin_size, text); } },
             Body::Weather { city, source, source_kind, temperature, condition, code, detail, hours, days, .. } =>
             {
                 let folded = self.folded;
                 // 收缩态与展开态只差一档：收缩态不再用 16/13/11 的小字小图。
-                let glyph: f32 = if folded { 24. } else { 28. };
-                let temp_size: f32 = if folded { 18. } else { 20. };
-                let cond_size: f32 = if folded { 12. } else { 13. };
-                let detail_size: f32 = if folded { DETAIL_SIZE + 1. } else { DETAIL_SIZE };
+                let glyph: f32 = card_size(ui_values, "weather.glyphSize", if folded { 24. } else { 28. }, 12., 48.);
+                let temp_size: f32 = card_size(ui_values, "weather.tempFontSize", if folded { 18. } else { 20. }, 10., 48.);
+                let cond_size: f32 = card_size(ui_values, "weather.condFontSize", if folded { 12. } else { 13. }, 8., 28.);
+                let detail_size: f32 = card_size(ui_values, "weather.detailFontSize", if folded { DETAIL_SIZE + 1. } else { DETAIL_SIZE }, 8., 24.);
                 let (_, summary_w, main_h, detail_h, overview_h) = self.body.weather_overview(folded, b.width);
                 // 摘要：图形跨度两行，温度与天况在右（旧 `.island-weather__main` 网格）。
                 weather_glyph(list, Rect::new(b.x, b.y + (main_h - glyph) / 2., glyph, glyph), *source_kind, code.as_deref(), text);
@@ -523,7 +530,7 @@ impl IslandCard
                     {
                         list.push(DrawCommand::Image { rect: Rect::new(x, y + 2., 16., 16.), image: capsule::icon(s, text.with_alpha(alpha), 0.8 * dpi.scale()) });
                     }
-                    list.push(DrawCommand::Text { rect: Rect::new(b.x + 28., y, 304., row.height - 18.), text: n.content.clone(), size: 12., weight: 400, color: text, align: TextAlign::Start, max_lines: 4 });
+                    list.push(DrawCommand::Text { rect: Rect::new(b.x + 28., y, 304., row.height - 18.), text: n.content.clone(), size: message_size, weight: 400, color: text, align: TextAlign::Start, max_lines: 4 });
                     let stamp = Rect::new(b.right() - 36. - 76., y + row.height - 16., 76., 16.);
                     label(list, Rect::new(b.x + 28., stamp.y, 224., 16.), &n.source, 11., muted);
                     capsule::caption(list, stamp, row.stamp.clone(), 11., muted, TextAlign::End);

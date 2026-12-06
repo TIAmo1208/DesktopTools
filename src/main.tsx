@@ -76,6 +76,20 @@ const playBootSplash = () => {
 };
 
 mountFirstFrameTheme();
+
+/**
+ * 调参覆盖投影：debug 开关启用时宿主把覆盖写成 `ui-css` 查询字段；release 不产生该字段。
+ * `!important` 规则压过页面按主题写入的行内变量，保证本地覆盖优先。
+ */
+const mountUiOverrides = () => {
+    const css = query.get("ui-css");
+    if (!css) return;
+    const style = document.createElement("style");
+    style.setAttribute("data-ui-overrides", "");
+    style.textContent = css;
+    document.head.append(style);
+};
+mountUiOverrides();
 playBootSplash();
 
 createRoot(rootElement).render(

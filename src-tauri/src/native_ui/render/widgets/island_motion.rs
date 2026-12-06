@@ -162,7 +162,7 @@ pub(super) struct Transition
 
 impl Transition
 {
-    pub fn new(from: MotionFrame, target: IslandGeometry, edge: IslandEdge, start: u64) -> Self
+    pub fn new(from: MotionFrame, target: IslandGeometry, edge: IslandEdge, start: u64, expand_ms: u64, normal_ms: u64) -> Self
     {
         let duration = if same_content(&from.geometry, &target) && from.alphas.is_empty()
         {
@@ -170,11 +170,11 @@ impl Transition
         }
         else if target.state == IslandState::Expanded
         {
-            EXPAND_MS
+            expand_ms
         }
         else
         {
-            NORMAL_MS
+            normal_ms
         };
         Self { from, target, edge, start, duration }
     }
@@ -243,7 +243,7 @@ pub(crate) fn transition(from: &IslandGeometry, to: &IslandGeometry, edge: Islan
     {
         return vec![MotionFrame { geometry: to.clone(), alphas: Vec::new() }];
     }
-    let motion = Transition::new(MotionFrame { geometry: from.clone(), alphas: Vec::new() }, to.clone(), edge, 0);
+    let motion = Transition::new(MotionFrame { geometry: from.clone(), alphas: Vec::new() }, to.clone(), edge, 0, EXPAND_MS, NORMAL_MS);
     let steps = motion.duration.div_ceil(FRAME_MS).max(1);
     (0..=steps).map(|step| motion.sample(motion.duration as f32 * (step as f32 / steps as f32))).collect()
 }
@@ -505,16 +505,27 @@ mod tests
         let f = transition(&b, &e, IslandEdge::Top, true);
         assert_eq!(f.last().unwrap().geometry, e);
         assert!(f.len() >= 11 && f.len() <= 13);
-        let motion = Transition::new(MotionFrame { geometry: b, alphas: vec![] }, e.clone(), IslandEdge::Top, 1000);
+        let motion = Transition::new(MotionFrame { geometry: b, alphas: vec![] }, e.clone(), IslandEdge::Top, 1000, EXPAND_MS, NORMAL_MS);
         assert_eq!(motion.next_after(1100), Some(1132));
         assert_ne!(motion.at(1100), motion.at(1033), "晚醒 100ms 不补播第一个时隙");
         assert_eq!(motion.next_after(1400), None);
         assert_eq!(motion.at(1400).geometry, e);
     }
 
+    /// 切态时长由调用方传入：覆盖声明不同毫秒数时终止时刻随之前后移动。
     #[test]
-    fn ordinary_transition_uses_240ms_budget()
+    fn transition_uses_supplied_durations()
     {
+        let b = g(IslandState::Collapsed, Rect::new(100., 6., 100., 44.));
+        let e = g(IslandState::Expanded, Rect::new(0., 0., 1920., 1040.));
+        let fast = Transition::new(MotionFrame { geometry: b.clone(), alphas: vec![] }, e.clone(), IslandEdge::Top, 0, 500, 200);
+        let normal = Transition::new(MotionFrame { geometry: b, alphas: vec![] }, e, IslandEdge::Top, 0, EXPAND_MS, NORMAL_MS);
+        assert_eq!(fast.next_after(450), Some(462), "500ms 轨道在 450ms 时仍有下一帧");
+        assert_eq!(normal.next_after(450), None, "340ms 轨道在 450ms 时已到终点");
+    }
+
+    #[test]
+    fn ordinary_transition_uses_240ms_budget()    {
         let a = g(IslandState::Collapsed, Rect::new(0., 0., 100., 44.));
         let b = g(IslandState::Compact, Rect::new(0., 0., 320., 120.));
         let f = transition(&a, &b, IslandEdge::Top, true);

@@ -71,7 +71,7 @@ pub(super) fn targets(component: &str, b: &Block, content: Option<&Content>, pre
     let collapse = b.list.boxes().iter().find(|(k, _, _)| k == "frame.header.collapse").map(|(_, r, _)| *r);
     match component {
         "music" => {
-            let buttons = data.music_layout(&b.id, area, prefs).buttons;
+            let buttons = data.music_layout(&b.id, area, prefs, &crate::native_ui::render::ui_params::UiParams::baseline()).buttons;
             let hit = |r| workspace_scene::music_control_at(snapshot, prefs, g, &b.id, data, center(r), Some(buttons));
             if let Some(r) = collapse && hit(r).as_deref() == Some("music-collapse") { add("frame.header.collapse".into(), Role::Button, r, tile); }
             for (i, (key, rect)) in ["music.previous", "music.play-pause", "music.next"].into_iter().zip(buttons).enumerate() {

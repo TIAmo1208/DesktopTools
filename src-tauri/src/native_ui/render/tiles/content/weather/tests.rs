@@ -63,7 +63,8 @@ fn compact_weather_preserves_status_and_bounds()
         use windows::{Win32::Graphics::DirectWrite::*, core::w};
         let _apt = crate::native_ui::render::host::ComApartment::enter().unwrap();
         let factory: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.unwrap();
-        let format = unsafe { factory.CreateTextFormat(w!("Microsoft YaHei UI"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13., w!("zh-CN")) }.unwrap();
+        // 状况文字按调参定稿的默认字号（正文 13 时 10 DIP）测量，与绘制同一份默认值。
+        let format = unsafe { factory.CreateTextFormat(w!("Microsoft YaHei UI"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 10., w!("zh-CN")) }.unwrap();
         let text: Vec<u16> = rows[1].1.encode_utf16().collect();
         let layout = unsafe { factory.CreateTextLayout(&text, &format, 4096., 100.) }.unwrap();
         let mut metrics = DWRITE_TEXT_METRICS::default();
@@ -74,7 +75,7 @@ fn compact_weather_preserves_status_and_bounds()
         {
             assert!(rect.width > 0. && rect.height >= 12. && rect.x >= clip.x && rect.y >= clip.y && rect.bottom() <= clip.bottom() && rect.right() <= clip.right());
         }
-        assert_eq!((rows[0].0.height, *rows[0].2, *rows[0].3), (26., 26., 400));
+        assert_eq!((rows[0].0.height, *rows[0].2, *rows[0].3), (40., 40., 400));
         assert_eq!(rows[1].1, "仅供测试的长天气描述");
         assert_eq!(rows[2].1, "今天 10° – 20°");
         assert!(rows[2].0.y >= rows[1].0.bottom());
@@ -541,4 +542,31 @@ fn hourly_strip_is_a_draggable_scroll_surface_not_only_the_thin_bar()
     few.hours.truncate(2);
     let few_content = Content { weather: HashMap::from([(INSTANCE.into(), few)]), ..Default::default() };
     assert_eq!(component_control_at(&scene, &p, g, component, &few_content, row_press).as_deref(), None, "没有溢出时不接管拖动");
+}
+
+/// 元素键只改指定文字尺寸：小时时间用覆盖值，其它文字保持默认；读取记录供浮层清单使用。
+#[test]
+fn element_font_sizes_are_scoped()
+{
+    let content = Content { weather: HashMap::from([("id".into(), geometry_weather("就绪"))]), ..Default::default() };
+    let area = Rect::new(0., 0., 454., 372.);
+    let mut base = DrawList::new();
+    content.draw(&mut base, "official.weather", "id", area, 28., Color::TRANSPARENT);
+    let key = "official.weather.hourly.time.fontSize";
+    let params = crate::native_ui::render::ui_params::UiParams::build(&std::collections::BTreeMap::new(), &std::collections::BTreeMap::new(), &std::collections::BTreeMap::from([(key.to_string(), 20.)]));
+    let mut tuned = DrawList::new();
+    content.draw_with_params(&mut tuned, "official.weather", "id", area, 28., Color::TRANSPARENT, &params);
+    let weather = &content.weather["id"];
+    let hour = weather.hours.first().expect("夹具应有小时");
+    let size_of = |list: &DrawList, text: &str| {
+        list.commands().iter().find_map(|command| match command
+        {
+            DrawCommand::Caption { text: candidate, size, .. } if candidate.as_str() == text => Some(*size),
+            _ => None,
+        })
+    };
+    assert_eq!(size_of(&base, &hour.time), Some((weather.font - 2.).max(11.)), "默认小时时间字号按基础档");
+    assert_eq!(size_of(&tuned, &hour.time), Some(20.), "覆盖后只改小时时间");
+    assert_eq!(size_of(&tuned, &hour.temperature), size_of(&base, &hour.temperature), "小时温度不受影响");
+    assert!(params.reads_for("official.weather").iter().any(|(read, ..)| read == key), "取值应进入读取记录");
 }

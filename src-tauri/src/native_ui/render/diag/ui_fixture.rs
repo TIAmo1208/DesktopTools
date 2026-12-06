@@ -4,7 +4,7 @@
 //! `--warp` 指定软件驱动，供无 GPU 环境产生同一套基准图。
 use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
 
-use super::{CONTRACT, draw_fixture_screen, fixture_preferences, host_geometry, screen_states};
+use super::{CONTRACT, draw_fixture_screen, fixture_preferences, fixture_scope, host_geometry, screen_states};
 #[path = "fixture_selection.rs"]
 mod fixture_selection;
 use crate::native_ui::render::{draw::DrawList, host::ComApartment};
@@ -86,7 +86,7 @@ impl Fixture
         if self.component == "fence" && self.state == "选中" { fixture_selection::check(&list)?; }
         if list.commands().is_empty() { return Err(format!("组件 {} 未产生绘制指令", self.component)); }
         invariants::validate(&list).map_err(|error| format!("{}/{}：{error}", self.component, self.state))?;
-        fixture_contract::check(&list, &prefs, &hits).map_err(|error| format!("{}/{}：{error}", self.component, self.state))?;
+        fixture_contract::check(&list, &prefs, &hits, fixture_scope(&self.component)).map_err(|error| format!("{}/{}：{error}", self.component, self.state))?;
         fixture_text::check_text(&list).map_err(|error| format!("{}/{}：{error}", self.component, self.state))?;
         Ok(list)
     }

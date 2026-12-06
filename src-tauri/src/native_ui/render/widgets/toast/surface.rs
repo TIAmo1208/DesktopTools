@@ -163,6 +163,7 @@ pub(super) struct Surface
     pub size: SIZE,                                  // 物理像素尺寸。
     pub scale: f32,                                  // 主显示器 DPI 比例。
     font: (String, u8, i32),                         // 格式缓存键：字体、字号、字重。
+    format_size: f32,                                // 当前文字格式字号：元素键覆盖后与主题值不同。
     presented: Option<(Appearance, Option<u64>, bool)>, // 最近一次成功提交的样式；帧几何复用命中快照。
     bitmap: Bitmap,                                  // 最后释放像素存储。
 }
@@ -196,7 +197,7 @@ impl Surface
             let loading_mask = target.CreateBitmap(D2D_SIZE_U { width: icon_size, height: icon_size }, Some(alpha.as_ptr().cast()), icon_size, &D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0 * scale, dpiY: 96.0 * scale })?;
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?; // 复用系统文本工厂。
             let format = write.CreateTextFormat(&HSTRING::from(&appearance.font), None, DWRITE_FONT_WEIGHT(appearance.weight), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, appearance.font_size as f32, w!("zh-CN"))?; // 已保存的界面字体与主题字重。
-            Ok(Self { loading_mask, stroke, factory, target, write, format, layouts: HashMap::new(), size, scale, font: (appearance.font.clone(), appearance.font_size, appearance.weight), presented: None, bitmap })
+            Ok(Self { loading_mask, stroke, factory, target, write, format, layouts: HashMap::new(), size, scale, font: (appearance.font.clone(), appearance.font_size, appearance.weight), format_size: appearance.font_size as f32, presented: None, bitmap })
         }
     }
 
@@ -209,6 +210,7 @@ impl Surface
         }
         self.format = unsafe { self.write.CreateTextFormat(&HSTRING::from(&appearance.font), None, DWRITE_FONT_WEIGHT(appearance.weight), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, appearance.font_size as f32, w!("zh-CN"))? };
         self.font = (appearance.font.clone(), appearance.font_size, appearance.weight);
+        self.format_size = appearance.font_size as f32;
         self.layouts.clear();
         Ok(())
     }
@@ -268,13 +270,19 @@ impl Surface
     /// 不为相同画面重画或调用 ULW；失败不确认提交，下一次刷新须重试。
     pub fn flush(&mut self, frames: &[Frame], same_frames: bool, appearance: Appearance, hover_id: Option<u64>, expanded: bool, present: impl FnOnce(&Self) -> windows::core::Result<()>) -> windows::core::Result<()>
     {
+        self.flush_with(frames, same_frames, appearance, hover_id, expanded, present, &crate::native_ui::render::ui_params::UiParams::baseline())
+    }
+
+    /// 带场景参数快照的提交：文字字号/透明度按键取值。
+    pub fn flush_with(&mut self, frames: &[Frame], same_frames: bool, appearance: Appearance, hover_id: Option<u64>, expanded: bool, present: impl FnOnce(&Self) -> windows::core::Result<()>, params: &crate::native_ui::render::ui_params::UiParams) -> windows::core::Result<()>
+    {
         let style = (appearance, hover_id, expanded);
         if same_frames && self.presented.as_ref() == Some(&style)
         {
             return Ok(());
         }
         self.presented = None;
-        self.draw(frames, &style.0, hover_id, expanded)?;
+        self.draw_with(frames, &style.0, hover_id, expanded, params)?;
         present(self)?;
         self.presented = Some(style);
         Ok(())
@@ -283,6 +291,21 @@ impl Surface
     /// 独立绘制每条消息的背景、文本及 Lucide 路径，不改变整个窗口透明度。
     pub fn draw(&mut self, frames: &[Frame], appearance: &Appearance, hover_id: Option<u64>, expanded: bool) -> windows::core::Result<()>
     {
+        self.draw_with(frames, appearance, hover_id, expanded, &crate::native_ui::render::ui_params::UiParams::baseline())
+    }
+
+    /// 带参数快照的绘制：文字字号变化会重建排版缓存，透明度只作用于正文墨色。
+    pub fn draw_with(&mut self, frames: &[Frame], appearance: &Appearance, hover_id: Option<u64>, expanded: bool, params: &crate::native_ui::render::ui_params::UiParams) -> windows::core::Result<()>
+    {
+        let text_size = params.len("toast.text.fontSize", appearance.font_size as f32, 8., 32.);
+        if (self.format_size - text_size).abs() > f32::EPSILON
+        {
+            self.format_size = text_size;
+            self.layouts.clear();
+            // IDWriteTextFormat 没有可用的 SetFontSize 绑定：按新字号重建格式（只换字号，字体/字重沿用主题）。
+            self.format = unsafe { self.write.CreateTextFormat(&HSTRING::from(&appearance.font), None, DWRITE_FONT_WEIGHT(appearance.weight), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, text_size, w!("zh-CN"))? };
+        }
+        let text_alpha = params.len("toast.text.alpha", 1., 0., 1.);
         self.layouts.retain(|id, _| frames.iter().any(|frame| frame.id == *id));
         let (surface, border, text, muted, subtle) = appearance.palette_colors(); // 主题声明了消息配色时逐项覆盖内置两套。
         unsafe {
@@ -331,7 +354,7 @@ impl Surface
                     continue;
                 }
                 self.target.PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE); // 正文与图标都在轮廓内侧；不让几何 layer 掩膜吃掉文字。
-                self.draw_content(frame, appearance, hover_id, &brush, text, muted, subtle, content_alpha)?;
+                self.draw_content(frame, appearance, hover_id, &brush, text, muted, subtle, content_alpha, text_alpha)?;
                 self.target.PopAxisAlignedClip();
             }
             self.target.EndDraw(None, None)
@@ -339,7 +362,7 @@ impl Surface
     }
 
     /// 绘制正文、关闭与状态图标，外层负责当前轮廓裁剪。
-    fn draw_content(&self, frame: &Frame, appearance: &Appearance, hover_id: Option<u64>, source_brush: &ID2D1SolidColorBrush, text: u32, muted: u32, subtle: u32, content_alpha: f32) -> windows::core::Result<()>
+    fn draw_content(&self, frame: &Frame, appearance: &Appearance, hover_id: Option<u64>, source_brush: &ID2D1SolidColorBrush, text: u32, muted: u32, subtle: u32, content_alpha: f32, text_alpha: f32) -> windows::core::Result<()>
     {
         let brush = source_brush; // 绘制借用同一画刷，避免二次引用传入 COM 参数。
         let rect = frame.rect;
@@ -350,7 +373,7 @@ impl Surface
             position
         };
         unsafe {
-            brush.SetColor(&Self::color(text, content_alpha));
+            brush.SetColor(&Self::color(text, content_alpha * text_alpha));
             if let Some((layout, _)) = self.layouts.get(&frame.id)
             {
                 let mut metrics = DWRITE_TEXT_METRICS::default(); // 垂直居中当前多行正文。

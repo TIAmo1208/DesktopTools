@@ -89,6 +89,47 @@ mod preview_markdown;
 mod text_metrics;
 #[path = "widgets/theme.rs"]
 mod theme;
+/// UI 参数取值快照：主题 `ui` 段 + 本地覆盖，内置默认由调用处传入。
+pub(crate) mod ui_params;
+/// 开发期调参（`--tuning`）：覆盖、热重载、浮层与补丁导出；release 构建不编译这些代码。
+#[cfg(debug_assertions)]
+#[path = "tuning.rs"]
+pub(crate) mod tuning;
+/// release 的空实现：调用点保持无条件，调参 UI 与覆盖层不进入 release 构建。
+#[cfg(not(debug_assertions))]
+pub(crate) mod tuning
+{
+    use crate::contracts::settings::ApplicationPreferences;
+    use crate::native_ui::render::{draw::DrawList, geometry::HostGeometry};
+    use std::collections::BTreeMap;
+
+    /// release 没有调参入口：收到开关只记一条日志并忽略。
+    pub(in crate::native_ui::render) fn initialize_from_args()
+    {
+        if std::env::args_os().skip(1).any(|arg| arg == "--tuning")
+        {
+            crate::log_info!("调参：release 构建忽略 --tuning");
+        }
+    }
+    /// release 永远未激活。
+    pub(in crate::native_ui::render) fn enabled() -> bool { false }
+    /// 版本恒为 0，宿主不会因此清缓存。
+    pub(in crate::native_ui::render) fn revision() -> u64 { 0 }
+    /// 没有本地覆盖层。
+    pub(crate) fn overrides() -> BTreeMap<String, f32> { BTreeMap::new() }
+    /// 没有浮层。
+    pub(in crate::native_ui::render) fn hover(_id: &str, _component_id: Option<&str>, _rect: crate::native_ui::render::draw::Rect, _monitor: &str) {}
+    /// 没有浮层。
+    pub(in crate::native_ui::render) fn append_overlay(_list: &mut DrawList, _g: HostGeometry, _p: &ApplicationPreferences, _monitor: &str, _params: &crate::native_ui::render::ui_params::UiParams) {}
+    /// 没有滚轮调参。
+    pub(in crate::native_ui::render) fn wheel(_component: &str, _p: &ApplicationPreferences, _params: &crate::native_ui::render::ui_params::UiParams, _delta: i16, _ctrl: bool, _shift: bool) -> Option<bool> { None }
+    /// release 没有键选择。
+    pub(in crate::native_ui::render) fn select_index(_params: &crate::native_ui::render::ui_params::UiParams, _component: &str, _slot: usize) -> bool { false }
+    /// release 没有键切换。
+    pub(in crate::native_ui::render) fn cycle_selected(_params: &crate::native_ui::render::ui_params::UiParams, _component: &str, _forward: bool) -> bool { false }
+    /// 没有补丁可复制。
+    pub(in crate::native_ui::render) fn copy_patch(_params: &crate::native_ui::render::ui_params::UiParams) -> String { "{\"ui\":{}}".to_string() }
+}
 #[path = "widgets/thumbs.rs"]
 pub mod thumbs;
 

@@ -277,7 +277,7 @@ pub(crate) struct Runtime
 {
     pub(crate) suppressed: bool,                    // 全屏或锁屏期间不绘制，恢复时清理过期消息。
     pub(crate) queue: ToastState,                   // 有界消息与动画状态。
-    preferences: ApplicationPreferences, // 已保存偏好。
+    pub(crate) preferences: ApplicationPreferences, // 已保存偏好；调参快照按它构造。
     pub(crate) appearance: Appearance,              // 当前有效外观。
     pub(crate) frames: Vec<Frame>,                  // 上一帧呈现区域。
     pub(crate) scale: f32,                          // 主显示器 DPI。

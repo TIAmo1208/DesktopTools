@@ -297,7 +297,7 @@ fn collect_box_collapsed_header_matches_contract()
     use crate::native_ui::render::draw::{DrawCommand, Rect};
     let prefs = fixture_preferences("dark");
     let (list, hits) = draw_fixture_screen("collect-box", "折叠", 420, 360, &prefs, host_geometry(1.)).unwrap();
-    let title = Rect::new(6., 18.5, 330., 19.);
+    let title = Rect::new(6., 20.5, 330., 15.);
     let rect = list
         .commands()
         .iter()

@@ -200,6 +200,10 @@ fn editor_page_url(name: &str) -> tauri::Url
 {
     let mut url = tauri::Url::parse(&format!("http://{EDITOR_PROTOCOL}.localhost/index.html")).expect("静态编辑器来源");
     url.query_pairs_mut().append_pair("collect-editor", "1").append_pair("name", name);
+    if let Some(css) = crate::backend::platform::windows::ui_overrides_css()
+    {
+        url.query_pairs_mut().append_pair("ui-css", &css); // 与设置页同一份 debug 覆盖投影。
+    }
     url
 }
 #[tauri::command]

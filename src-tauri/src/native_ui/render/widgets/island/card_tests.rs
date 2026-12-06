@@ -3,7 +3,7 @@ use super::*;
 fn frame(c: &IslandCard) -> DrawList
 {
     let mut l = DrawList::new();
-    c.paint(&mut l, Rect::new(0., 0., 400., c.height), Color(0xffffffff), Color(0x505050ff), DpiScale::new(144), None);
+    c.paint(&mut l, Rect::new(0., 0., 400., c.height), Color(0xffffffff), Color(0x505050ff), DpiScale::new(144), None, &Default::default());
     l
 }
 fn labels(l: &DrawList) -> Vec<&str>

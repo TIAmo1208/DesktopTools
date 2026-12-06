@@ -150,6 +150,8 @@ pub struct ApplicationPreferences
     pub island_collect_collapsed_default: bool, // 收集箱默认收起；没有记忆状态时以此为准。
     #[serde(default, deserialize_with = "deserialize_disabled_plugins")]
     pub disabled_plugins: Vec<String>, // 宿主停用的插件标识，不属于插件自己的设置文件。
+    #[serde(default, deserialize_with = "deserialize_ui_params")]
+    pub ui_params: std::collections::BTreeMap<String, f32>, // 界面参数的设置层：扁平 dotted-key（与主题 ui 同一格式）；优先级 默认值 < 设置值 < 主题值 < 本地参数。
 }
 
 /// 岛展开卡默认圆角，偏好与主题基线共用。
@@ -225,6 +227,7 @@ impl Default for ApplicationPreferences
             island_collect_collapsed_count: default_island_collect_collapsed_count(),
             island_collect_collapsed_default: true,
             disabled_plugins: Vec::new(),
+            ui_params: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -258,6 +261,51 @@ where
     D: serde::Deserializer<'de>,
 {
     Ok(normalize_disabled_plugins(Vec::<String>::deserialize(deserializer)?))
+}
+
+/// 设置层界面参数上限：与主题 ui 同一扁平键格式，超出的条目丢弃。
+pub const UI_PARAMS_LIMIT: usize = 128;
+
+/// 界面参数键格式：字母（含 camelCase 属性）、数字、点、连字符（与主题 `ui` 段、本地覆盖同一格式）。
+fn is_ui_param_key(key: &str) -> bool { !key.is_empty() && key.len() <= 128 && key.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-') }
+
+/// 设置层界面参数：非法键与非有限值丢弃并记日志，最多 [`UI_PARAMS_LIMIT`] 条。
+pub fn normalize_ui_params(values: impl IntoIterator<Item = (String, f32)>) -> std::collections::BTreeMap<String, f32>
+{
+    let mut kept = std::collections::BTreeMap::new();
+    let mut dropped = 0u32;
+    for (key, value) in values
+    {
+        if !is_ui_param_key(&key) || !value.is_finite() || kept.len() >= UI_PARAMS_LIMIT
+        {
+            dropped += 1;
+            continue;
+        }
+        kept.insert(key, value);
+    }
+    if dropped > 0
+    {
+        crate::log_warn!("界面参数：设置层已丢弃 {dropped} 条非法或超出上限的条目");
+    }
+    kept
+}
+
+/// 缺失字段按空映射；值只接受数值，非法条目在反序列化时丢弃。
+fn deserialize_ui_params<'de, D>(deserializer: D) -> Result<std::collections::BTreeMap<String, f32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = std::collections::BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
+    let mut values = Vec::new();
+    for (key, value) in raw
+    {
+        if let serde_json::Value::Number(number) = value
+            && let Some(parsed) = number.as_f64()
+        {
+            values.push((key, parsed as f32));
+        }
+    }
+    Ok(normalize_ui_params(values))
 }
 
 /// 岛卡只保留带 official. 或 plugin. 前缀的非空标识，去重后最多 32 条。
@@ -510,6 +558,21 @@ impl ApplicationPreferences
         if !(15..=60).contains(&self.music_spectrum_fps)
         {
             return Err("频谱帧率必须为 15 到 60 之间的整数".to_string());
+        }
+        if self.ui_params.len() > UI_PARAMS_LIMIT
+        {
+            return Err(format!("界面参数最多 {UI_PARAMS_LIMIT} 条"));
+        }
+        for (key, value) in &self.ui_params
+        {
+            if !is_ui_param_key(key)
+            {
+                return Err(format!("界面参数键无效：{key}"));
+            }
+            if !value.is_finite()
+            {
+                return Err(format!("界面参数值必须是有限数值：{key}"));
+            }
         }
         Ok(())
     }
@@ -805,10 +868,25 @@ mod music_tests
         }
     }
 
+    /// 设置层界面参数：扁平键与有限数值保留并往返，非法键与非数值条目丢弃。
+    #[test]
+    fn ui_params_roundtrip_and_normalize()
+    {
+        let kept = super::normalize_ui_params([("official.weather.card.radius".to_string(), 3.), ("Bad Key!".to_string(), 1.), ("official.weather.card.offsetY".to_string(), f32::NAN)]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept["official.weather.card.radius"], 3.);
+        let parsed: ApplicationPreferences = serde_json::from_str(r#"{"uiParams":{"official.card.shadow.offsetY":6.5,"menu.row.fontSize":"13"}}"#).expect("合法设置层应可解析");
+        assert_eq!(parsed.ui_params["official.card.shadow.offsetY"], 6.5);
+        assert!(!parsed.ui_params.contains_key("menu.row.fontSize"), "非数值条目丢弃");
+        let value = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(serde_json::from_value::<ApplicationPreferences>(value).unwrap().ui_params["official.card.shadow.offsetY"], 6.5, "设置层往返不丢值");
+        let dropped = serde_json::from_str::<ApplicationPreferences>(r#"{"uiParams":{"official.card.radius":"3"}}"#).unwrap();
+        assert!(dropped.ui_params.is_empty(), "字符串值条目静默丢弃，不让整份偏好失效");
+    }
+
     /// 动画控制缺失时跟随系统，两个开关值分别通过序列化保留。
     #[test]
-    fn animation_preference_roundtrip()
-    {
+    fn animation_preference_roundtrip()    {
         let defaults: ApplicationPreferences = serde_json::from_str("{}").unwrap(); // 默认开启装饰动画。
         assert!(defaults.follow_system_reduced_motion);
         assert!(defaults.interface_animations);

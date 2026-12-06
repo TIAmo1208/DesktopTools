@@ -6,41 +6,62 @@
         "fontFamily": "Microsoft YaHei UI",
         "fontSize": 13
     },
-    "fenceTokens": {
-        "light": {
-            "border": "#1c1a1633",
-            "surface": "#fcfbf8db",
-            "text": "#16181bff",
-            "active": "#3f6b12ff",
-            "warning": "#8a5600ff",
-            "error": "#b32400ff",
-            "muted": "#5a5f66ff",
-            "itemTextShadow": "none"
+    "ui": {
+        "fence.color.border": {
+            "light": "#1c1a1633",
+            "dark": "#ffffff21"
         },
-        "dark": {
-            "border": "#ffffff21",
-            "surface": "#1b1c2085",
-            "text": "#f2f4f7ff",
-            "active": "#7dbb42ff",
-            "warning": "#e0a23aff",
-            "error": "#ff5533ff",
-            "muted": "#8f949cff",
-            "itemTextShadow": "default"
-        }
-    },
-    "menuTokens": {
-        "light": {
-            "border": "#1c1a1633",
-            "surface": "#fcfbf8f0",
-            "text": "#16181bff",
-            "hover": "#1c1a160d"
+        "fence.color.surface": {
+            "light": "#fcfbf8db",
+            "dark": "#1b1c2085"
         },
-        "dark": {
-            "border": "#ffffff21",
-            "surface": "#16171bf0",
-            "text": "#f2f4f7ff",
-            "hover": "#ffffff0f"
-        }
+        "fence.color.text": {
+            "light": "#16181bff",
+            "dark": "#f2f4f7ff"
+        },
+        "fence.color.active": {
+            "light": "#3f6b12ff",
+            "dark": "#7dbb42ff"
+        },
+        "fence.color.warning": {
+            "light": "#8a5600ff",
+            "dark": "#e0a23aff"
+        },
+        "fence.color.error": {
+            "light": "#b32400ff",
+            "dark": "#ff5533ff"
+        },
+        "fence.color.muted": {
+            "light": "#5a5f66ff",
+            "dark": "#8f949cff"
+        },
+        "fence.itemTextShadow": {
+            "light": "none",
+            "dark": "default"
+        },
+        "menu.color.border": {
+            "light": "#1c1a1633",
+            "dark": "#ffffff21"
+        },
+        "menu.color.surface": {
+            "light": "#fcfbf8f0",
+            "dark": "#16171bf0"
+        },
+        "menu.color.text": {
+            "light": "#16181bff",
+            "dark": "#f2f4f7ff"
+        },
+        "menu.color.hover": {
+            "light": "#1c1a160d",
+            "dark": "#ffffff0f"
+        },
+        "decoration.bevel.style": "bevel",
+        "decoration.bevel.size": 8,
+        "decoration.typography.tabularNumbers": true,
+        "decoration.typography.titleLetterSpacing": 1,
+        "decoration.shadow.color": "#00000066",
+        "decoration.shadow.blur": 26,
+        "official.card.shadow.offsetY": 10
     },
     "notification": {
         "surface": "#16171b",
@@ -54,21 +75,6 @@
         "weight": "medium",
         "cornerStyle": "bevel",
         "cornerSize": 10
-    },
-    "decoration": {
-        "bevel": {
-            "style": "bevel",
-            "size": 8
-        },
-        "typography": {
-            "tabularNumbers": true,
-            "titleLetterSpacing": 1
-        },
-        "shadow": {
-            "color": "#00000066",
-            "blur": 26,
-            "offsetY": 10
-        }
     },
     "uiTokens": {
         "light": {

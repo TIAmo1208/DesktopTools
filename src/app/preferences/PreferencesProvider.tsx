@@ -123,9 +123,11 @@ export const PreferencesProvider = ({ children }: { children: ReactNode }) => {
     }, []);
 
     useEffect(() => {
-        // 当前主题清单里的界面令牌：没有主题或未声明时为空，按解析后的深浅模式套用。
-        const themeTokens = preferences?.themePluginId ? (runtimeSnapshot?.manifests.find((manifest) => manifest.id === preferences.themePluginId && manifest.role === "theme")?.themeUiTokens ?? null) : null;
-        const projection = resolveAppearance(preferences, systemDark, windowsAccentColor, themeTokens); // 主题与文档变量只在这里解析。
+        // 当前主题清单里的界面令牌与 ui 段：没有主题或未声明时为空，按解析后的深浅模式套用。
+        const themeManifest = preferences?.themePluginId ? runtimeSnapshot?.manifests.find((manifest) => manifest.id === preferences.themePluginId && manifest.role === "theme") : undefined;
+        const themeTokens = themeManifest?.themeUiTokens ?? null;
+        const themeUi = themeManifest?.themeUi ?? null;
+        const projection = resolveAppearance(preferences, systemDark, windowsAccentColor, themeTokens, themeUi); // 主题与文档变量只在这里解析。
         applyAppearanceToDocument(document, projection);
         if (!preferences) return;
         void invokeRuntime("sync_message_appearance", {

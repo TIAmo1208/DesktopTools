@@ -180,6 +180,7 @@ export interface ApplicationPreferences {
     islandRadius: number; // 岛展开卡圆角，独立于界面圆角。
     islandForm: "capsule" | "notch"; // 胶囊离边 6px；刘海贴边并以贴边侧直角衔接。
     disabledPlugins: string[]; // 宿主停用的插件标识，不属于插件自己的设置文件。
+    uiParams: Record<string, number>; // 界面参数的设置层：扁平 dotted-key 数值（与主题 ui、本地覆盖同一格式）；优先级 默认值 < 设置值 < 主题值 < 本地参数。
 }
 
 /** 设置页读取的真实应用和 Windows 状态。 */
@@ -350,7 +351,21 @@ export const parsePreferences = (value: unknown): ApplicationPreferences => {
         islandCollectCollapsedCount,
         islandCollectCollapsedDefault,
         disabledPlugins,
+        uiParams: parseUiParams(candidate.uiParams),
     };
+};
+
+/** 设置层界面参数：键与数值校验同 Rust `normalize_ui_params`——字母/数字/点/连字符、有限数值、最多 128 条；非法条目丢弃。 */
+export const parseUiParams = (value: unknown): Record<string, number> => {
+    if (value === undefined || value === null) return {};
+    if (typeof value !== "object" || Array.isArray(value)) throw new Error("界面参数设置层数据无效");
+    const params: Record<string, number> = {}; // 通过校验的扁平键值。
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+        if (key.length === 0 || key.length > 128 || !/^[\w.-]+$/.test(key)) continue; // 非法键静默丢弃，不让整份偏好失效。
+        if (typeof entry === "number" && Number.isFinite(entry)) params[key] = entry;
+    }
+    if (Object.keys(params).length > 128) throw new Error("界面参数设置层条目过多");
+    return params;
 };
 
 /** 锚点显隐只接受 music、message、plugin 的布尔值；未知键与非布尔值拒绝整份配置。缺字段按空映射。 */

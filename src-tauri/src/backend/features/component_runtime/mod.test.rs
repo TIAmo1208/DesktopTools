@@ -129,7 +129,7 @@ fn theme_manifest_validates_assets_and_appearance()
     std::fs::write(folder.join("theme.css"), ":root {}").unwrap();
     let base = "[plugin]\nid=plugin.theme\nname=theme\nversion=1.0.0\nentry=main.js\ncreatable=true\nmaxTiles=5\n"; // 保留原有 entry 校验。
     let theme = format!("{base}role=theme\nstylesheet=theme.css\n"); // 合法主题声明。
-    std::fs::write(folder.join("theme.json"), r##"{"appearance":{"accentColor":"#Ab12Cd","desktopAccentColor":"#123456","cornerRadius":12,"islandRadius":16,"fontFamily":"Arial","fontSize":18},"notification":{"surface":"#0d1322","text":"#e8f1ff","success":"#00f5a0","weight":"semibold","cornerStyle":"bevel","cornerSize":12},"boot":{"durationMs":2600},"uiTokens":{"light":{"background":"#f7f5ef","text":"#26221c","actionHover":"#2f5f70"},"dark":{"surface":"#191f26","errorSurface":"#2b1d1c"}}}"##).unwrap();
+    std::fs::write(folder.join("theme.json"), r##"{"appearance":{"accentColor":"#Ab12Cd","desktopAccentColor":"#123456","cornerRadius":12,"islandRadius":16,"fontFamily":"Arial","fontSize":18},"notification":{"surface":"#0d1322","text":"#e8f1ff","success":"#00f5a0","weight":"semibold","cornerStyle":"bevel","cornerSize":12},"boot":{"durationMs":2600},"uiTokens":{"light":{"background":"#f7f5ef","text":"#26221c","actionHover":"#2f5f70"},"dark":{"surface":"#191f26","errorSurface":"#2b1d1c"}},"ui":{"settings.radius.surface":10,"settings.color.surface":"#101010","official.weather.card.radius":8}}"##).unwrap();
     std::fs::write(folder.join("manifest.ini"), &theme).unwrap();
     let runtime = ComponentRuntimeState::new(&directory); // 检查运行时下发载荷。
     assert!(runtime.catalog().failures.is_empty());
@@ -148,6 +148,10 @@ fn theme_manifest_validates_assets_and_appearance()
     let ui_tokens = manifest.theme_ui_tokens.clone().expect("主题可以声明界面调色板");
     assert_eq!(ui_tokens.light.as_ref().and_then(|set| set.background.as_deref()), Some("#f7f5ef"));
     assert_eq!(ui_tokens.dark.as_ref().and_then(|set| set.error_surface.as_deref()), Some("#2b1d1c"));
+    let theme_ui = manifest.theme_ui.as_ref().expect("主题可以声明 UI 参数");
+    assert_eq!(theme_ui["settings.radius.surface"], 10);
+    assert_eq!(theme_ui["settings.color.surface"], "#101010");
+    assert_eq!(theme_ui["official.weather.card.radius"], 8);
     assert_eq!(notification.border, None);
     assert_eq!(notification.success.as_deref(), Some("#00f5a0")); // 状态色可选，逐项覆盖内置语义色。
     assert_eq!(notification.weight.as_deref(), Some("semibold")); // 字重只接受四个枚举。
@@ -489,7 +493,7 @@ fn time_subscriptions_are_scoped_and_do_not_reuse_identity()
 #[test]
 fn manifest_rejects_an_unauthorized_capability_set()
 {
-    let manifest = ComponentManifest { theme_ui_tokens: None, theme_notification: None, theme_boot: None, id: "official.local-clock".to_string(), name: "本地时间".to_string(), version: String::new(), stylesheet_cache_key: String::new(), icon_path: String::new(), entry: "official:local-clock".to_string(), script: String::new(), role: crate::contracts::ComponentRole::Tile, stylesheet: String::new(), theme_appearance: None, theme_fonts: Vec::new(), required_capabilities: Vec::new(), creatable: true, removable: true, island: false, persistence_version: 1, max_tiles: 0, tile_types: Vec::new(), repository: String::new(), description: String::new(), author: String::new() }; // 缺少宿主时间能力的无效官方清单。
+    let manifest = ComponentManifest { theme_ui_tokens: None, theme_ui: None, theme_notification: None, theme_boot: None, id: "official.local-clock".to_string(), name: "本地时间".to_string(), version: String::new(), stylesheet_cache_key: String::new(), icon_path: String::new(), entry: "official:local-clock".to_string(), script: String::new(), role: crate::contracts::ComponentRole::Tile, stylesheet: String::new(), theme_appearance: None, theme_fonts: Vec::new(), required_capabilities: Vec::new(), creatable: true, removable: true, island: false, persistence_version: 1, max_tiles: 0, tile_types: Vec::new(), repository: String::new(), description: String::new(), author: String::new() }; // 缺少宿主时间能力的无效官方清单。
 
     assert_eq!(validate_manifest(&manifest).expect_err("空能力集合应被拒绝").code, "invalid-component-manifest");
 }
@@ -916,31 +920,29 @@ fn entries_settings_supplies_page_script_without_entry()
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-/// 主题装饰参数：十类可选，颜色/枚举/区间非法或未知键都让整份主题注册失败。
+/// 主题装饰参数：键在扁平 ui 段，颜色/枚举/区间非法让读取失败；未知键不参与装饰。
 #[test]
 fn theme_decoration_is_validated()
 {
     let directory = std::env::temp_dir().join(format!("desktop-tools-theme-decoration-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or_default()));
     std::fs::create_dir_all(&directory).unwrap();
-    let write = |top: &str| std::fs::write(directory.join("theme.json"), format!("{{ \"appearance\": {{}}, {top} }}")).unwrap();
-    write("\"decoration\": { \"bevel\": { \"style\": \"bevel\", \"size\": 8 }, \"typography\": { \"titleWeight\": 650 }, \"texture\": { \"kind\": \"scanlines\", \"opacity\": 40 } }");
+    let write = |ui: &str| std::fs::write(directory.join("theme.json"), format!("{{ \"appearance\": {{}}, \"ui\": {ui} }}")).unwrap();
+    write(r#"{ "decoration.bevel.style": "bevel", "decoration.bevel.size": 8, "decoration.typography.titleWeight": 650, "decoration.texture.kind": "scanlines", "decoration.texture.opacity": 40 }"#);
     let tokens = super::read_theme_tokens(&directory).expect("合法装饰应可读");
     let decoration = tokens.decoration.expect("应解析出装饰参数");
     assert_eq!(decoration.bevel.as_ref().and_then(|bevel| bevel.size), Some(8));
     assert_eq!(decoration.typography.as_ref().and_then(|typography| typography.title_weight), Some(650));
-    write("\"decoration\": { \"bevel\": { \"size\": 25 } }");
+    write(r#"{ "decoration.bevel.size": 25 }"#);
     assert!(super::read_theme_tokens(&directory).is_err(), "切角越界应失败");
-    write("\"decoration\": { \"shadow\": { \"blur\": 40 } }");
+    write(r#"{ "decoration.shadow.blur": 40 }"#);
     assert!(super::read_theme_tokens(&directory).is_err(), "阴影模糊越界应失败");
-    write("\"decoration\": { \"texture\": { \"kind\": \"dots\" } }");
+    write(r#"{ "decoration.texture.kind": "dots" }"#);
     let error = super::read_theme_tokens(&directory).expect_err("未知纹理应失败");
     assert!(error.contains("texture.kind"), "原因应点名字段：{error}");
-    write("\"decoration\": { \"surface\": { \"fill\": \"rgb(1 2 3)\" } }");
+    write(r#"{ "decoration.surface.fill": "rgb(1 2 3)" }"#);
     assert!(super::read_theme_tokens(&directory).is_err(), "非法颜色应失败");
-    write("\"decoration\": { \"unknown\": {} }");
-    assert!(super::read_theme_tokens(&directory).is_err(), "未知装饰类应失败");
-    write("\"decoration\": { \"bevel\": { \"style\": \"bevel\", \"size\": 8, \"extra\": 1 } }");
-    assert!(super::read_theme_tokens(&directory).is_err(), "装饰类内的未知键应失败");
+    write(r#"{ "decoration.unknown": 1 }"#);
+    assert!(super::read_theme_tokens(&directory).expect("未知标量键应忽略").decoration.is_none(), "未知键不进入装饰结构");
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
@@ -967,24 +969,24 @@ fn theme_ui_tokens_are_validated()
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
-/// 主题围栏令牌：6/8 位十六进制可读，非法颜色与未知键让主题数据失败。
+/// 主题围栏/菜单令牌：从扁平 ui 的浅/深对象读取，非法颜色失败；未知键忽略。
 #[test]
 fn theme_fence_tokens_are_validated()
 {
     let directory = std::env::temp_dir().join(format!("desktop-tools-theme-fence-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or_default())); // 本测试独占目录。
     std::fs::create_dir_all(&directory).unwrap();
-    let write = |top: &str| std::fs::write(directory.join("theme.json"), format!("{{ \"appearance\": {{}}, {top} }}")).unwrap();
-    write("\"fenceTokens\": { \"light\": { \"border\": \"#11223344\", \"itemTextShadow\": \"none\" }, \"dark\": { \"surface\": \"#05070d94\" } }");
+    let write = |ui: &str| std::fs::write(directory.join("theme.json"), format!("{{ \"appearance\": {{}}, \"ui\": {ui} }}")).unwrap();
+    write(r##"{ "fence.color.border": { "light": "#11223344" }, "fence.itemTextShadow": { "light": "none" }, "fence.color.surface": { "dark": "#05070d94" }, "menu.color.hover": { "dark": "#00f0ff24" } }"##);
     let tokens = super::read_theme_tokens(&directory).expect("合法令牌应可读");
-    assert!(tokens.menu.light.is_none() && tokens.menu.dark.is_none(), "没有菜单令牌时为空");
     assert_eq!(tokens.fence.light.expect("应有浅色").border.as_deref(), Some("#11223344"));
     assert_eq!(tokens.fence.dark.expect("应有深色").surface.as_deref(), Some("#05070d94"));
-    write("\"fenceTokens\": { \"light\": { \"border\": \"rgb(1 2 3)\" } }");
+    assert_eq!(tokens.menu.dark.expect("应有深色菜单").hover.as_deref(), Some("#00f0ff24"));
+    write(r#"{ "fence.color.border": { "light": "rgb(1 2 3)" } }"#);
     let error = super::read_theme_tokens(&directory).expect_err("非法颜色应失败");
     assert!(error.contains("围栏令牌"), "原因应点名令牌：{error}");
-    write("\"fenceTokens\": { \"light\": { \"glow\": \"#112233\" } }");
-    assert!(super::read_theme_tokens(&directory).is_err(), "未知键应失败");
-    write("\"menuTokens\": { \"dark\": { \"hover\": \"rgb(1 2 3)\" } }");
+    write(r##"{ "fence.glow": "#112233" }"##);
+    assert!(super::read_theme_tokens(&directory).is_ok(), "未知键忽略");
+    write(r#"{ "menu.color.hover": { "dark": "rgb(1 2 3)" } }"#);
     assert!(super::read_theme_tokens(&directory).is_err(), "菜单令牌非法颜色应失败");
     std::fs::remove_dir_all(directory).unwrap();
 }

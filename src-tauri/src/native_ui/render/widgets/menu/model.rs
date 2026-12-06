@@ -392,6 +392,14 @@ impl MenuState
     /// 生成绘制列表（菜单局部坐标）。
     pub fn draw(&self, style: &MenuStyle, colors: &crate::native_ui::render::theme::MenuColors) -> DrawList
     {
+        self.draw_with_params(style, colors, &crate::native_ui::render::ui_params::UiParams::baseline())
+    }
+
+    /// 带场景参数快照的绘制：行字号与窗口圆角按键取值，行高与命中仍按菜单布局。
+    pub fn draw_with_params(&self, style: &MenuStyle, colors: &crate::native_ui::render::theme::MenuColors, params: &crate::native_ui::render::ui_params::UiParams) -> DrawList
+    {
+        let font_size = params.len("menu.row.fontSize", style.font_size, 6., 32.);
+        let radius = params.len("menu.window.radius", style.radius, 0., 16.);
         let mut list = DrawList::new();
         let theme = colors;
         let surface = theme.surface;
@@ -402,8 +410,8 @@ impl MenuState
         let accent = theme.accent;
         let hover = theme.hover;
         let rect = Rect::new(0.0, 0.0, self.layout.rect.width, self.layout.rect.height);
-        list.push(DrawCommand::FillRoundRect { rect, radius: style.radius, color: surface });
-        list.push(DrawCommand::StrokeRoundRect { rect: Rect::new(0.5, 0.5, rect.width - 1.0, rect.height - 1.0), radius: (style.radius - 0.5).max(0.0), width: 1.0, color: border });
+        list.push(DrawCommand::FillRoundRect { rect, radius: radius, color: surface });
+        list.push(DrawCommand::StrokeRoundRect { rect: Rect::new(0.5, 0.5, rect.width - 1.0, rect.height - 1.0), radius: (radius - 0.5).max(0.0), width: 1.0, color: border });
         for row in &self.layout.rows
         {
             match &self.entries[row.index]
@@ -418,9 +426,9 @@ impl MenuState
                 {
                     // 分组标题：旧基线 `padding: 4px 9px; opacity: .7`，只作说明。
                     list.push(DrawCommand::Text {
-                        rect: Rect::new(row.rect.x + style.icon_inset, row.rect.y + (row.rect.height - style.font_size * 1.5).max(0.0) / 2.0, (row.rect.width - style.icon_inset * 2.0).max(0.0), style.font_size * 1.5),
+                        rect: Rect::new(row.rect.x + style.icon_inset, row.rect.y + (row.rect.height - font_size * 1.5).max(0.0) / 2.0, (row.rect.width - style.icon_inset * 2.0).max(0.0), font_size * 1.5),
                         text: label.clone(),
-                        size: style.font_size,
+                        size: font_size,
                         weight: 400,
                         color: text.with_alpha(0.7),
                         align: TextAlign::Start,
@@ -450,7 +458,7 @@ impl MenuState
                         list.push(DrawCommand::Text {
                             rect: Rect::new(row.rect.x + style.icon_inset, row.rect.y + (style.item_height - style.icon_size) / 2.0, style.icon_size, style.icon_size),
                             text: if *radio { "●".to_string() } else { "✓".to_string() },
-                            size: style.font_size,
+                            size: font_size,
                             weight: 400,
                             color,
                             align: TextAlign::Center,
@@ -462,9 +470,9 @@ impl MenuState
                     let label_x = row.rect.x + style.icon_column + style.icon_gap;
                     let right_pad = if children.is_some() { 28.0 } else { 8.0 };
                     list.push(DrawCommand::Text {
-                        rect: Rect::new(label_x, row.rect.y + (style.item_height - style.font_size * 1.5).max(0.0) / 2.0, (row.rect.width - style.icon_column - style.icon_gap - right_pad).max(0.0), style.item_height),
+                        rect: Rect::new(label_x, row.rect.y + (style.item_height - font_size * 1.5).max(0.0) / 2.0, (row.rect.width - style.icon_column - style.icon_gap - right_pad).max(0.0), style.item_height),
                         text: label.clone(),
-                        size: style.font_size,
+                        size: font_size,
                         weight: 400,
                         color,
                         align: TextAlign::Start,
@@ -476,7 +484,7 @@ impl MenuState
                         list.push(DrawCommand::Text {
                             rect: Rect::new(row.rect.right() - style.icon_inset - style.icon_size, row.rect.y + (style.item_height - style.icon_size) / 2.0, style.icon_size, style.icon_size),
                             text: "›".to_string(),
-                            size: style.font_size,
+                            size: font_size,
                             weight: 400,
                             color,
                             align: TextAlign::Center,

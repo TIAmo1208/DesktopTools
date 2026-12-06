@@ -110,3 +110,17 @@ fn enumerated_monitors_expose_unique_stable_ids()
         assert!(seen.insert(stable.clone()), "两台显示器拿到同一个稳定身份：{stable}");
     }
 }
+
+/// 覆盖键只投影 WebView 已消费的数值令牌；未知键与空覆盖不注入。
+#[test]
+fn ui_overrides_projection_maps_known_tokens_only()
+{
+    let overrides = std::collections::BTreeMap::from([
+        ("settings.radius.surface".to_string(), 10.),
+        ("settings.font.size".to_string(), 15.),
+        ("official.weather.card.radius".to_string(), 8.),
+    ]);
+    assert_eq!(super::ui_css_from(&overrides).as_deref(), Some(":root{--interface-font-size:15px !important;--surface-radius:10px !important;}"));
+    assert_eq!(super::ui_css_from(&std::collections::BTreeMap::new()), None);
+    assert_eq!(super::ui_css_from(&std::collections::BTreeMap::from([("unknown.key".to_string(), 1.)])), None);
+}

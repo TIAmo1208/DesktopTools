@@ -253,14 +253,13 @@ pub struct DecorationGradient
     pub angle: Option<u16>,
 }
 
-/// 阴影装饰：颜色、模糊 0–32 DIP、垂直偏移 -16–16 DIP。
+/// 阴影装饰：颜色与模糊 0–32 DIP；垂直偏移由 `ui` 键 `official.card.shadow.offsetY` 声明（默认 0）。
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DecorationShadow
 {
     pub color: Option<String>,
     pub blur: Option<u8>,
-    pub offset_y: Option<i8>,
 }
 
 /// 切角装饰：`round` 或 `bevel`，切角量 1–24 DIP。
@@ -489,6 +488,9 @@ pub struct ComponentManifest
     /// 主题声明的界面调色板，非主题或未声明时为空。
     #[serde(default)]
     pub theme_ui_tokens: Option<ThemeUiTokens>,
+    /// 主题声明的 UI 参数原始数据（扁平 dotted-key），供 WebView 令牌投影；非主题或未声明时为空。
+    #[serde(default)]
+    pub theme_ui: Option<serde_json::Value>,
     /// 主题声明的原生消息配色，非主题或未声明时为空。
     #[serde(default)]
     pub theme_notification: Option<ThemeNotification>,
