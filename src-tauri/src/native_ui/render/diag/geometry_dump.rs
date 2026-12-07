@@ -124,6 +124,16 @@ pub(super) mod keys
 
     /// 收集箱内容盒。
     pub const COLLECT_CONTENT: &str = "collect.content";
+    /// 待办筛选头。
+    pub const TODO_FILTER: &str = "todo.filter";
+    /// 待办列表区。
+    pub const TODO_LIST: &str = "todo.list";
+    /// 待办行标题。
+    pub const TODO_ITEM_TITLE: &str = "todo.item.title";
+    /// 待办行状态文案。
+    pub const TODO_ITEM_STATUS: &str = "todo.item.status";
+    /// 待办空态、无匹配或读取失败。
+    pub const TODO_EMPTY: &str = "todo.empty";
     /// 收集项列表区。
     pub const COLLECT_LIST: &str = "collect.list";
     /// 收集项。

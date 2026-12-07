@@ -1135,6 +1135,20 @@ fn tile_menu_entries(s: &WorkspaceSnapshot, content: Option<&crate::native_ui::r
                 entries.push(MenuEntry::Separator);
                 entries.push(MenuEntry::danger("tile-remove", "移除"));
             }
+            Some("official.todo") =>
+            {
+                let view = content.and_then(|content| content.todo_view(instance)).unwrap_or_default();
+                entries.push(MenuEntry::Separator);
+                entries.push(MenuEntry::item("tile-todo-create", "新建待办"));
+                // 已完成筛选本身就在看已完成组，这时隐藏该筛选项避免自相矛盾。
+                if view.filter != crate::backend::features::todo::model::TodoFilter::Completed
+                {
+                    entries.push(MenuEntry::submenu("tile-todo-filter", "筛选", [("all", "全部"), ("today", "今天"), ("overdue", "逾期"), ("completed", "已完成")].into_iter().map(|(id, label)| MenuEntry::radio(&format!("todo-filter-{id}"), label, view.filter.key() == id)).collect()));
+                }
+                entries.push(MenuEntry::Separator);
+                entries.push(MenuEntry::danger("tile-todo-clear", "清除已完成"));
+                entries.push(MenuEntry::danger("tile-remove", "移除"));
+            }
             Some(_) =>
             {
                 // 普通功能格与插件格的移除由清单能力决定；旧页面同一条 `tileRemoveMenuItem`。
@@ -2057,6 +2071,21 @@ impl Shared
     /// 指针落在哪个收集箱条目上：只要行号（预览按行号取内容，与绘制同一份布局）。
     fn collect_row_under(&self, screen: &Screen, point: (f32, f32)) -> Option<usize> { self.collect_row_hit(screen, point).map(|(_, row)| row) }
 
+    /// 指针落在哪个待办行以及命中区；行间距与筛选头不命中。
+    fn todo_row_hit(&self, screen: &Screen, point: (f32, f32)) -> Option<(String, Option<String>, crate::native_ui::render::content::TodoHitZone)>
+    {
+        let hit = screen.hits.hit(point.0, point.1)?;
+        let component = self.s.components.iter().find(|component| component.instance_id == hit.id && component.component_id == "official.todo")?;
+        let area = component_content_box(&self.s, &self.p, &screen.monitor, screen.desktop, &component.instance_id)?;
+        // 与绘制同一份切法：筛选头占顶部 30 DIP，列表区是其余部分。
+        let body = crate::native_ui::render::draw::Rect::new(area.x, area.y + 30., area.width, (area.height - 30.).max(0.));
+        if body.height <= 0.
+        {
+            return None;
+        }
+        self.content.as_ref()?.todo_row_hit(body, &component.instance_id, point, crate::backend::infrastructure::tools::time::host_unix_millis())
+    }
+
     /// 指针是否落在某个门户标题的公共折叠按钮上：与绘制同一枚按钮几何，折叠态也能命中。
     fn portal_collapse_at(&self, screen: &Screen, point: (f32, f32)) -> Option<String>
     {
@@ -2270,6 +2299,40 @@ impl Shared
                     self.hits_request = true;
                 }
                 "tile-collect-restore" => self.restore_latest_collect(),
+                "tile-todo-create" =>
+                {
+                    // 新建待办：只开编辑窗，草稿在窗内落盘。
+                    if let Some(app) = self.app.clone()
+                    {
+                        std::thread::spawn(move || {
+                            if let Err(error) = crate::backend::commands::todo::execute_todo_open_editor(&app, None)
+                            {
+                                crate::log_warn!("原生常驻：打开待办新建窗失败：{error}");
+                            }
+                            request_repaint();
+                        });
+                    }
+                }
+                "tile-todo-clear" =>
+                {
+                    if let Some(app) = self.app.clone()
+                    {
+                        std::thread::spawn(move || {
+                            match crate::backend::commands::todo::execute_todo_clear_completed(&app)
+                            {
+                                Ok(result) => crate::log_info!("原生常驻：已清除 {} 个已完成待办", result.removed),
+                                Err(error) => crate::log_warn!("原生常驻：清除已完成待办失败：{error}"),
+                            }
+                            request_repaint();
+                        });
+                    }
+                }
+                id if id.starts_with("todo-filter-") =>
+                {
+                    // 筛选项写回组件状态：与其它格子偏好同一条布局事务。
+                    let filter = crate::backend::features::todo::model::TodoFilter::parse(id.trim_start_matches("todo-filter-"));
+                    self.commit_todo_filter(&instance, filter);
+                }
                 "tile-collect-create" =>
                 {
                     if let Some(app) = self.app.clone()
@@ -3336,6 +3399,32 @@ impl Shared
         }
     }
 
+    /// 待办筛选提交：只改组件 state 的 filter 字段，走与其它格子偏好同一条布局事务。
+    fn commit_todo_filter(&mut self, instance: &str, filter: crate::backend::features::todo::model::TodoFilter)
+    {
+        let Some(component) = self.s.components.iter().find(|component| component.instance_id == instance)
+        else
+        {
+            return;
+        };
+        let state_version = component.state_version;
+        let mut state = component.state.clone();
+        // 状态必须是对象才能挂筛选字段；不是对象时不猜，直接记录原因。
+        let Some(object) = state.as_object_mut()
+        else
+        {
+            crate::log_warn!("原生常驻：待办组件状态不是对象，实例={instance}");
+            return;
+        };
+        object.insert("filter".to_string(), serde_json::json!(filter.key()));
+        match self.with_workspace(|workspace| workspace.apply_on_monitor(None, crate::contracts::WorkspaceCommand::UpdateComponentState { instance_id: instance.to_string(), state_version, state }))
+        {
+            Some(Ok(next)) => self.pending_adopt = Some(next),
+            Some(Err(error)) => crate::log_warn!("原生常驻：保存待办筛选失败，实例={instance}，原因={}", error.message),
+            None => crate::log_warn!("原生常驻：诊断入口没有应用上下文，忽略待办筛选"),
+        }
+    }
+
     /// 切换显示模式：保留当前固定档开关，只换档位。
     fn apply_weather_mode(&mut self, instance: &str, mode: &str)
     {
@@ -3929,7 +4018,7 @@ pub fn spawn_native_desktop(app: tauri::AppHandle)
             // 每个通知只声明它真正改变的内容类别：别的功能块不会跟着重读。
             for (event, kinds) in [
                 // 工作区变化可能创建/移除/换绑门户，门户也要重读（深目录由会话状态保留）。
-                (crate::contracts::WORKSPACE_SNAPSHOT_CHANGED_EVENT, crate::native_ui::render::content::RELOAD_SCENE | crate::native_ui::render::content::RELOAD_WEATHER | crate::native_ui::render::content::RELOAD_PORTAL),
+                (crate::contracts::WORKSPACE_SNAPSHOT_CHANGED_EVENT, crate::native_ui::render::content::RELOAD_SCENE | crate::native_ui::render::content::RELOAD_WEATHER | crate::native_ui::render::content::RELOAD_PORTAL | crate::native_ui::render::content::RELOAD_TODO),
                 (crate::contracts::COMPONENT_RUNTIME_SNAPSHOT_CHANGED_EVENT, crate::native_ui::render::content::RELOAD_SCENE | crate::native_ui::render::content::RELOAD_WEATHER),
                 (crate::contracts::PLUGIN_SETTINGS_CHANGED_EVENT, crate::native_ui::render::content::RELOAD_SCENE),
                 // 收集项保存/删除只换收集列表，不重读天气与门户目录。
@@ -3940,6 +4029,8 @@ pub fn spawn_native_desktop(app: tauri::AppHandle)
                 ("weather-configuration-changed", crate::native_ui::render::content::RELOAD_WEATHER | crate::native_ui::render::content::RELOAD_SCENE),
                 // 门户目录内容变化只重读门户会话。
                 ("folder-portal-changed", crate::native_ui::render::content::RELOAD_PORTAL),
+                // 待办任务变化只重读待办；工作区变化已经带走场景重读，这里补一个独立通道。
+                ("todo-changed", crate::native_ui::render::content::RELOAD_TODO),
             ]
             {
                 let _ = app.listen(event, move |_| request_reload_kinds(kinds));
@@ -5014,6 +5105,29 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 WM_LBUTTONUP =>
                 {
                     let screen = &mut screens[index];
+                    // 待办勾选：只完成、不开窗，与正文命中区独立。失败保留原状并就地记日志，不乐观移出列表。
+                    if let Some((task_id, subtask_id, crate::native_ui::render::content::TodoHitZone::Checkbox)) = shared.todo_row_hit(screen, (x, y))
+                        && let Some(app) = shared.app.clone()
+                    {
+                        shared.opened += 1;
+                        let label = task_id.clone();
+                        let child = subtask_id.clone();
+                        // 写盘与广播放后台线程，避免冻住桌面层消息循环；完成后重画以反映真实结果。
+                        std::thread::spawn(move || {
+                            let result = match &child
+                            {
+                                Some(subtask_id) => crate::backend::commands::todo::execute_toggle_subtask_by_id(&app, &task_id, subtask_id),
+                                None => crate::backend::commands::todo::execute_toggle_task_completed(&app, &task_id),
+                            };
+                            match result
+                            {
+                                Ok(()) => request_repaint(),
+                                Err(error) => crate::log_warn!("原生常驻：切换待办完成态失败，任务={label}，原因={error}"),
+                            }
+                        });
+                        screen.dirty = true;
+                        continue;
+                    }
                     // 格子手势收尾：有位移才提交一次边界，纯点击只清按压态（不提交）。
                     if let Some(gesture) = screen.tile_drag.take()
                     {
@@ -5210,6 +5324,20 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                                 screen.dirty = true;
                                 break;
                             }
+                            if component.component_id == "official.todo"
+                            {
+                                // 待办列表：只滚内容区（筛选头以下），每格 48 DIP。
+                                let box_area = crate::native_ui::render::draw::Rect::new(area.x, area.y + 30., area.width, (area.height - 30.).max(0.));
+                                if box_area.height > 0.
+                                {
+                                    let step = delta as f32 / 120.0 * 48.0;
+                                    let max = content.todo_scroll_max(box_area, &component.instance_id, crate::backend::infrastructure::tools::time::host_unix_millis());
+                                    let next = (content.todo_scroll(&component.instance_id) - step).clamp(0., max);
+                                    content.set_todo_scroll(&component.instance_id, next);
+                                    screen.dirty = true;
+                                }
+                                break;
+                            }
                             if component.component_id == "official.debug-test"
                             {
                                 // 调试格的日志区只滚自己：details 与绘制同源，滚轮量按 48 DIP/格。
@@ -5387,6 +5515,23 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     }
                     // 双击收集箱条目：打开编辑窗（需要 Tauri 上下文；诊断入口没有时退回 Shell 打开）。
                     let screen = &screens[index];
+                    // 双击待办行正文：打开该任务的编辑窗；勾选区不在这里处理。
+                    if let Some((task_id, _, zone)) = shared.todo_row_hit(screen, (x, y))
+                        && zone == crate::native_ui::render::content::TodoHitZone::Body
+                        && let Some(app) = shared.app.clone()
+                    {
+                        // 建 WebView 窗要等 Tauri 主线程；在这里同步调用会把整个桌面层的消息循环冻住。
+                        shared.opened += 1;
+                        let label = task_id.clone();
+                        std::thread::spawn(move || {
+                            if let Err(error) = crate::backend::commands::todo::execute_todo_open_editor(&app, Some(task_id))
+                            {
+                                crate::log_warn!("原生常驻：打开待办编辑窗失败，任务={label}，原因={error}");
+                            }
+                            request_repaint();
+                        });
+                        continue;
+                    }
                     if let Some(row) = shared.collect_row_under(screen, (x, y))
                         && let Some(name) = shared.content.as_ref().and_then(|content| content.collect_name(row).map(str::to_string))
                         && let Some(app) = shared.app.clone()

@@ -17,6 +17,7 @@ const FEATURES = [
     { id: "clock", componentId: "official.local-clock", key: "clockEnabled", label: "本地时间", maxTiles: 1 },
     { id: "music", componentId: "official.music-control", key: "musicEnabled", label: "音乐控制", maxTiles: 1 },
     { id: "collect", componentId: "official.collect-box", key: "collectEnabled", label: "收集箱", maxTiles: 0 },
+    { id: "todo", componentId: "official.todo", key: "todoEnabled", label: "待办", maxTiles: 0 },
     { id: "folder", componentId: "", key: "folderPortalEnabled", label: "文件夹映射", maxTiles: 0 },
     { id: "weather", componentId: "official.weather", key: "weatherEnabled", label: "天气", maxTiles: 0 },
 ] as const;
@@ -61,7 +62,7 @@ export const FeatureSettings = ({
     onCreateFolderPortal: () => Promise<void>; // 选择目录并创建文件夹映射格子。
     leaveGuard: RefObject<((action: () => void) => void) | undefined>; // 天气草稿离开保护。
 }) => {
-    const [detail, setDetail] = useState<"clock" | "music" | "collect" | "folder" | "debug" | "weather">(); // 当前二级菜单。
+    const [detail, setDetail] = useState<"clock" | "music" | "collect" | "todo" | "folder" | "debug" | "weather">(); // 当前二级菜单。
     const [audioDevices, setAudioDevices] = useState<AudioOutputDevice[]>([]); // 进入音乐面板时读取的输出设备。
     const [weatherStatus, setWeatherStatus] = useState<string>(); // 天气页交给统一页头的来源摘要。
     const [weatherBusy, setWeatherBusy] = useState(false); // 天气页是否有正在进行中的动作。

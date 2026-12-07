@@ -153,6 +153,7 @@ fn enable_feature_preferences(app: &tauri::AppHandle, component_id: &str) -> Res
         "official.local-clock" => enabled.clock_enabled = true,
         "official.music-control" => enabled.music_enabled = true,
         "official.debug-test" => enabled.debug_enabled = true,
+        "official.todo" => enabled.todo_enabled = true,
         WEATHER_COMPONENT_ID => enabled.weather_enabled = true,
         _ => return Ok(()),
     }
@@ -340,10 +341,10 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter};
 
-use crate::contracts::{DesktopHostError, WorkspaceCommand, WorkspaceContextMenuTarget};
 use crate::backend::app::host::DesktopHostRuntime;
-use crate::backend::platform::shell::DesktopItemState;
 use crate::backend::features::workspace::WorkspaceState;
+use crate::backend::platform::shell::DesktopItemState;
+use crate::contracts::{DesktopHostError, WorkspaceCommand, WorkspaceContextMenuTarget};
 
 pub use application::{get_application_snapshot, set_application_status};
 pub use component::{get_component_runtime_snapshot, invoke_component_capability};

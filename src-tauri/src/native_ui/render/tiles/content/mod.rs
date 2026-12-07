@@ -16,6 +16,7 @@ mod collect_box;
 mod header_commands;
 mod debug;
 pub(super) use debug::debug_notifications;
+mod todo;
 mod weather;
 pub(crate) use self::weather::weather_glyph;
 mod fixtures;
@@ -23,6 +24,7 @@ mod fixtures;
 mod tests;
 
 pub(super) use collect_box::{CollectMeta, CollectRow, CollectSort, CollectSource, CollectView, collect_bands, collect_scroll_from_pointer};
+pub(super) use todo::{TodoHitZone, TodoView, view_from_state};
 pub(super) use weather::{Weather, WeatherDay, WeatherHour, WeatherMode, weather_bar_fraction, weather_bar_grab, weather_mode};
 pub(super) use fixtures::geometry_content;
 use collect_box::collect_row;
@@ -51,7 +53,9 @@ pub(super) const RELOAD_WEATHER: u8 = 1;
 pub(super) const RELOAD_COLLECT: u8 = 2;
 pub(super) const RELOAD_PORTAL: u8 = 4;
 pub(super) const RELOAD_SCENE: u8 = 8;
-pub(super) const RELOAD_ALL: u8 = RELOAD_WEATHER | RELOAD_COLLECT | RELOAD_PORTAL | RELOAD_SCENE;
+/// 待办任务变化只重读待办列表。
+pub(super) const RELOAD_TODO: u8 = 16;
+pub(super) const RELOAD_ALL: u8 = RELOAD_WEATHER | RELOAD_COLLECT | RELOAD_PORTAL | RELOAD_SCENE | RELOAD_TODO;
 
 #[derive(Default)]
 pub(super) struct Content
@@ -89,6 +93,12 @@ pub(super) struct Content
     instance_epochs: std::cell::RefCell<HashMap<String, u64>>,
     /// 文件夹门户目录会话：当前路径、条目、滚动与选中（不持久化）。
     portals: super::portal_session::PortalSessions,
+    /// 待办任务：权威事实来自配置目录 tasks.json，绘制只读行投影。
+    todo_tasks: Vec<crate::backend::features::todo::TodoTask>,
+    /// 实例 → 待办视图（持久筛选）；视图只影响呈现，不改变共享任务集合。
+    todo_views: HashMap<String, TodoView>,
+    todo_note: Option<String>, // 读取失败原因；有值时显示错误态而不是空列表。
+    todo_scrolls: std::cell::RefCell<HashMap<String, f32>>, // 实例 → 待办滚动偏移（DIP，不持久化）。
 }
 
 impl Content
@@ -233,6 +243,21 @@ impl Content
         if kinds & RELOAD_PORTAL != 0
         {
             content.portals = super::portal_session::PortalSessions::read_targets(&s.folder_portals, p.folder_portal_enabled, portal_targets);
+        }
+        if kinds & RELOAD_TODO != 0
+        {
+            // 待办视图来自各实例的组件 state；任务事实只读一次。
+            content.todo_views = s.components.iter().filter(|component| component.component_id == "official.todo").map(|component| (component.instance_id.clone(), view_from_state(&component.state))).collect();
+            match crate::backend::features::todo::snapshot(dir)
+            {
+                Ok(snapshot) => content.todo_tasks = snapshot.tasks,
+                Err(error) =>
+                {
+                    // 读取失败与空列表分开：失败给原因，不伪装成「没有待办」。
+                    content.todo_tasks = Vec::new();
+                    content.todo_note = Some(format!("待办暂不可用：{error}"));
+                }
+            }
         }
         content
     }
@@ -426,6 +451,7 @@ impl Content
                 }
             }
             "official.collect-box" => self.draw_collect(list, area, id, color, params),
+            "official.todo" => self.draw_todo(list, area, id, color, params, crate::backend::infrastructure::tools::time::host_unix_millis()),
             "official.weather" => self.draw_weather(list, area, id, color, params),
             _ => {}
         }

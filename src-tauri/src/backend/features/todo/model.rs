@@ -21,6 +21,33 @@ pub enum TodoFilter
     Completed,
 }
 
+impl TodoFilter
+{
+    /// 从稳定键解析；未知键回落「全部」，不把拼错的值当成筛选。
+    pub fn parse(value: &str) -> Self
+    {
+        match value
+        {
+            "today" => Self::Today,
+            "overdue" => Self::Overdue,
+            "completed" => Self::Completed,
+            _ => Self::All,
+        }
+    }
+
+    /// 稳定键：菜单 id 与组件 state 共用同一组字符串。
+    pub fn key(self) -> &'static str
+    {
+        match self
+        {
+            Self::All => "all",
+            Self::Today => "today",
+            Self::Overdue => "overdue",
+            Self::Completed => "completed",
+        }
+    }
+}
+
 /// 提醒原因；紧急度顺序 overdue > due > reminder > high。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

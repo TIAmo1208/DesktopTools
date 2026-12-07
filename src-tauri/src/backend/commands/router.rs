@@ -5,11 +5,11 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::backend::features::component_runtime::ComponentRuntimeState;
-use crate::contracts::{ComponentCapability, DesktopHostError, FrontendHostReadiness, HitRegion, WorkspaceCommand, WorkspaceContextMenuTarget, WorkspaceInteractionCommand};
 use crate::backend::app::host::DesktopHostRuntime;
-use crate::backend::platform::shell::DesktopItemState;
+use crate::backend::features::component_runtime::ComponentRuntimeState;
 use crate::backend::features::workspace::WorkspaceState;
+use crate::backend::platform::shell::DesktopItemState;
+use crate::contracts::{ComponentCapability, DesktopHostError, FrontendHostReadiness, HitRegion, WorkspaceCommand, WorkspaceContextMenuTarget, WorkspaceInteractionCommand};
 
 use super::{STARTED_EVENT_SENT, add_weather_city, command_argument, create_collect_box, create_tile_to_desktop, enable_feature, open_settings_window, remove_weather_city, serialize_error, serialize_result};
 use super::{audio, collect, component, desktop_host, desktop_item, folder_portal, island, loopback, music, notifications, plugin, todo, weather, workspace};
@@ -790,7 +790,7 @@ pub(crate) fn route_todo(command: &str, app: &AppHandle, runtime: &DesktopHostRu
         })()),
         "todo_open_editor" => Some((|| -> Result<Value, Value> {
             let task_id: Option<String> = arguments.get("taskId").cloned().map(serde_json::from_value).transpose().map_err(|error| serialize_error(DesktopHostError::invalid_readiness(format!("待办任务标识无效: {error}"))))?;
-            todo::execute_todo_open_editor(task_id).map_err(serialize_error).and_then(serialize_result)
+            todo::execute_todo_open_editor(app, task_id).map_err(serialize_error).and_then(serialize_result)
         })()),
         _ => None,
     }

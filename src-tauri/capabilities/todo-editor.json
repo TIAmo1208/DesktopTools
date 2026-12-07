@@ -1,0 +1,7 @@
+{
+    "$schema": "../gen/schemas/desktop-schema.json",
+    "identifier": "todo-editor-close",
+    "description": "待办编辑窗完成保存或明确放弃后关闭自身",
+    "windows": ["todo-editor-*"],
+    "permissions": ["core:window:allow-destroy"]
+}

@@ -135,6 +135,22 @@ pub(crate) fn execute_todo_subtask_toggle(app: &AppHandle, task_id: &str, subtas
     Ok(task)
 }
 
+/// 按当前状态取反父任务完成态：桌面勾选只需一次调用，不必先读再写。
+pub(crate) fn execute_toggle_task_completed(app: &AppHandle, task_id: &str) -> Result<(), String>
+{
+    let snapshot = todo::snapshot(&config(app)?).map_err(|error| format!("读取待办失败：{error}"))?; // 当前完成态。
+    let completed = snapshot.tasks.iter().find(|task| task.id == task_id).is_some_and(|task| task.completed_at.is_some());
+    execute_todo_set_completed(app, task_id, !completed).map(|_| ())
+}
+
+/// 按当前状态取反子任务完成态。
+pub(crate) fn execute_toggle_subtask_by_id(app: &AppHandle, task_id: &str, subtask_id: &str) -> Result<(), String>
+{
+    let snapshot = todo::snapshot(&config(app)?).map_err(|error| format!("读取待办失败：{error}"))?; // 当前完成态。
+    let done = snapshot.tasks.iter().find(|task| task.id == task_id).and_then(|task| task.subtasks.iter().find(|child| child.id == subtask_id)).map(|child| child.done).ok_or_else(|| format!("子任务不存在，子任务={subtask_id}"))?;
+    execute_todo_subtask_toggle(app, task_id, subtask_id, !done).map(|_| ())
+}
+
 /// 读取标签库。
 pub(crate) fn execute_todo_tag_list(app: &AppHandle) -> Result<Vec<String>, String> { todo::tag_list(&config(app)?).map_err(|error| format!("读取标签库失败：{error}")) }
 
@@ -165,11 +181,50 @@ pub(crate) fn execute_todo_prefs_set(app: &AppHandle, patch: TodoPrefsPatch) -> 
     Ok(prefs)
 }
 
-/// 打开待办编辑窗；编辑窗由后续阶段实现，当前只保留占位错误。
-pub(crate) fn execute_todo_open_editor(task_id: Option<String>) -> Result<(), String>
+/// 待办编辑窗的窗口标签前缀：同一任务只开一扇，任务身份进入标签。
+const TODO_EDITOR_LABEL: &str = "todo-editor-";
+
+/// 构造待办编辑窗地址：复用收集项编辑窗的自定义协议，只追加待办自己的查询参数。
+fn todo_editor_page_url(task_id: Option<&str>) -> tauri::Url
 {
-    let _ = task_id; // 缺省为新建，编辑窗实现后启用。
-    Err("待办编辑窗尚未实现".into())
+    let mut url = tauri::Url::parse(&format!("http://{}.localhost/index.html", super::collect::EDITOR_PROTOCOL)).expect("静态编辑器来源"); // 与收集项编辑窗同一份前端产物。
+    url.query_pairs_mut().append_pair("todo-editor", "1");
+    if let Some(task_id) = task_id
+    {
+        url.query_pairs_mut().append_pair("taskId", task_id); // 缺省为新建草稿，不写该参数。
+    }
+    if let Some(css) = crate::backend::platform::windows::ui_overrides_css()
+    {
+        url.query_pairs_mut().append_pair("ui-css", &css); // 与设置页同一份 debug 覆盖投影。
+    }
+    url
+}
+
+/// 打开待办编辑窗：同一任务复用同一扇窗并聚焦，新建草稿单窗；窗口按需创建、关闭即销毁。
+pub(crate) fn execute_todo_open_editor(app: &AppHandle, task_id: Option<String>) -> Result<(), String>
+{
+    let task_id = task_id.filter(|value| !value.trim().is_empty()); // 空串按新建处理。
+    if let Some(id) = &task_id
+    {
+        // 只接受当前数据里真实存在的任务，避免拿任意字符串拼出窗口。
+        let snapshot = todo::snapshot(&config(app)?).map_err(|error| format!("读取待办失败：{error}"))?;
+        if !snapshot.tasks.iter().any(|task| &task.id == id)
+        {
+            return Err(format!("待办任务不存在，任务={id}"));
+        }
+    }
+    let label = match &task_id
+    {
+        Some(id) => format!("{TODO_EDITOR_LABEL}{id}"),
+        None => format!("{TODO_EDITOR_LABEL}new"), // 新建草稿只有一扇窗。
+    };
+    if let Some(window) = app.get_webview_window(&label)
+    {
+        // 已有同一任务的窗口时只聚焦，不重放数据、不覆盖草稿、不重置用户尺寸。
+        return window.unminimize().and_then(|_| window.show()).and_then(|_| window.set_focus()).map_err(|error| error.to_string());
+    }
+    let title = if task_id.is_some() { "编辑待办".to_string() } else { "新建待办".to_string() };
+    tauri::WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::CustomProtocol(todo_editor_page_url(task_id.as_deref()))).title(title).inner_size(720.0, 640.0).min_inner_size(480.0, 520.0).build().map(|_| ()).map_err(|error| format!("打开待办编辑窗失败：{error}"))
 }
 
 /// 读取全量待办快照。
@@ -238,4 +293,4 @@ pub fn todo_prefs_set(app: AppHandle, prefs: TodoPrefsPatch) -> Result<TodoPrefs
 
 /// 打开待办编辑窗（占位，编辑窗由后续阶段实现）。
 #[tauri::command]
-pub fn todo_open_editor(task_id: Option<String>) -> Result<(), String> { execute_todo_open_editor(task_id) }
+pub fn todo_open_editor(app: AppHandle, task_id: Option<String>) -> Result<(), String> { execute_todo_open_editor(&app, task_id) }
