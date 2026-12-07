@@ -554,10 +554,9 @@ fn scroll_layers(rt: &IslandRuntime) -> Option<Vec<super::host::StableLayer>>
     let thumb = rt.expanded.thumb(&rt.theme)?;
     if rt.geometry.state != IslandState::Expanded || rt.motion.is_some() || rt.expanded.focus.is_some() || rt.moving.is_some() || rt.config.cards.len() < 2 || rt.config.cards.iter().any(|c| matches!(c.body, cards::Body::Music(_))) { return None; }
     let height = rt.geometry.window.height;
-    let palette = &rt.theme.palette;
-    let surface = palette.resolve_name("--fence-surface").unwrap_or(Color::rgba(0x1C, 0x22, 0x24, 0xF7)).with_alpha(IslandState::Expanded.surface_alpha());
-    let text = palette.resolve_name("--fence-text").unwrap_or(Color::rgba(0xE8, 0xEF, 0xF0, 0xFF));
-    let border = palette.resolve_name("--fence-border").or_else(|| palette.resolve_name("--fence-muted")).unwrap_or(Color::rgba(0xA8, 0xB4, 0xB6, 0xFF));
+    let (base_surface, text, muted) = fence_palette(&rt.theme);
+    let surface = base_surface.with_alpha(IslandState::Expanded.surface_alpha());
+    let border = rt.theme.palette.resolve_name("--fence-border").unwrap_or(muted);
     let mut layers = Vec::new();
     for (card, &rect) in rt.config.cards.iter().zip(&rt.geometry.cards).filter(|(_, r)| r.bottom() > 0. && r.y < height)
     {
@@ -574,16 +573,23 @@ fn scroll_layers(rt: &IslandRuntime) -> Option<Vec<super::host::StableLayer>>
     layers.push(StableLayer { id: "scrollbar".into(), list, rect, opacity: 1. });
     Some(layers)
 }
+/// 浮岛只消费围栏令牌（主题变量契约）：表面、正文、次要文字的默认值只在这里定义一次。
+///
+/// 拖动预览（`expanded_input`）刻意保留自己的默认值（不透明白底与白字），不走本函数。
+fn fence_palette(theme: &super::theme::NativeTheme) -> (Color, Color, Color)
+{
+    let palette = &theme.palette;
+    (palette.resolve_name("--fence-surface").unwrap_or(Color::rgba(0x1C, 0x22, 0x24, 0xF7)), palette.resolve_name("--fence-text").unwrap_or(Color::rgba(0xE8, 0xEF, 0xF0, 0xFF)), palette.resolve_name("--fence-muted").unwrap_or(Color::rgba(0xA8, 0xB4, 0xB6, 0xFF)))
+}
+
 /// 生成浮岛绘制列表（窗口局部 DIP）。
 pub fn draw(config: &IslandConfig, geometry: &IslandGeometry, theme: &super::theme::NativeTheme, dpi: DpiScale) -> DrawList { draw_with_draft(config, geometry, theme, dpi, None, &MotionInk::default()) }
 fn draw_with_draft(config: &IslandConfig, geometry: &IslandGeometry, theme: &super::theme::NativeTheme, dpi: DpiScale, draft: Option<u64>, ink: &MotionInk) -> DrawList
 {
     let mut list = DrawList::new();
     // 浮岛只消费围栏令牌（主题变量契约）：表面按形态固定不透明度，正文与次要文字取主题色。
-    let base_surface = theme.palette.resolve_name("--fence-surface").unwrap_or(Color::rgba(0x1C, 0x22, 0x24, 0xF7));
+    let (base_surface, text, muted) = fence_palette(theme);
     let surface = base_surface.with_alpha(geometry.state.surface_alpha());
-    let text = theme.palette.resolve_name("--fence-text").unwrap_or(Color::rgba(0xE8, 0xEF, 0xF0, 0xFF));
-    let muted = theme.palette.resolve_name("--fence-muted").unwrap_or(Color::rgba(0xA8, 0xB4, 0xB6, 0xFF));
     if geometry.state != IslandState::Expanded
     {
         let rect = geometry.cards[0];
@@ -881,6 +887,7 @@ impl IslandWindow
                 }
             }
             let rt = unsafe { &mut *self.runtime };
+            // 消息循环自己的节拍：与注入时钟分开，否则测试脚本会被泵的每次迭代取走，定时器时间戳不再是确定序列。
             let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
             if rt.pending_seek.as_ref().is_some_and(|(_, deadline)| now >= *deadline)
             {
@@ -1196,7 +1203,8 @@ impl IslandWindow
         {
             return Ok(());
         }
-        self.retarget(target, unsafe { windows::Win32::System::SystemInformation::GetTickCount64() })
+        let now = runtime.clock.now();
+        self.retarget(target, now)
     }
 
     /// 改目标时先在同一绝对时间采样旧轨道；之后消息泵只能看到新轨道。
@@ -1289,7 +1297,8 @@ impl IslandWindow
         runtime.geometry = geometry;
         runtime.ink = Default::default();
         runtime.refresh_expanded()?;
-        compact_margin(runtime, unsafe { windows::Win32::System::SystemInformation::GetTickCount64() });
+        let now = runtime.clock.now();
+        compact_margin(runtime, now);
         self.publish_frame()
     }
 
@@ -1314,7 +1323,8 @@ impl IslandWindow
         runtime.events.push(format!("[island] state {} -> {}（{reason}）", before.as_str(), state.as_str()));
         if runtime.motion_enabled && before != state
         {
-            self.retarget(self.target_geometry()?, unsafe { windows::Win32::System::SystemInformation::GetTickCount64() })?;
+            let now = runtime.clock.now();
+            self.retarget(self.target_geometry()?, now)?;
         }
         else
         {
@@ -1394,7 +1404,8 @@ impl IslandWindow
         runtime.geometry = target;
         runtime.ink = Default::default();
         runtime.refresh_expanded()?;
-        compact_margin(runtime, unsafe { windows::Win32::System::SystemInformation::GetTickCount64() });
+        let now = runtime.clock.now();
+        compact_margin(runtime, now);
         self.publish_frame()
     }
 
@@ -1637,10 +1648,9 @@ impl IslandWindow
         if rt.geometry.state!=IslandState::Expanded || rt.motion.is_some() || rt.expanded.focus.is_some() || rt.expanded.blocked() || !rt.frames.last().is_some_and(|f| f.has_block(id)) {return self.publish_frame();}
         let Some(i)=rt.config.cards.iter().position(|c|c.id==id) else{return self.publish_frame()};
         let card=&rt.config.cards[i]; let rect=rt.geometry.cards[i]; let mut list=DrawList::new();
-        let palette=&rt.theme.palette;
-        let text=palette.resolve_name("--fence-text").unwrap_or(Color(0xe8eff0ff));
-        let border=palette.resolve_name("--fence-border").or_else(||palette.resolve_name("--fence-muted")).unwrap_or(Color(0xa8b4b6ff));
-        let surface=palette.resolve_name("--fence-surface").unwrap_or(Color(0x1c2224f7)).with_alpha(IslandState::Expanded.surface_alpha());
+        let (base_surface, text, muted) = fence_palette(&rt.theme);
+        let border = rt.theme.palette.resolve_name("--fence-border").unwrap_or(muted);
+        let surface = base_surface.with_alpha(IslandState::Expanded.surface_alpha());
         list.push(DrawCommand::FillRoundRect{rect,radius:rt.geometry.radius,color:surface});
         if rect.bottom()>0. && rect.y<rt.geometry.window.height {paint_card_body(&mut list,card,rect,text,border,rt.dpi,live_input::draft(rt),&rt.theme.ui);}
         let (x,y,w,h)=window_pixels(&rt.geometry,rt.work_px,rt.dpi);let key=HostGeometry::for_work_area(PixelRect::from_xywh(x,y,w,h),rt.dpi);
@@ -1679,7 +1689,8 @@ impl IslandWindow
         let runtime = unsafe { &mut *self.runtime };
         // 同一条目的投影更新保留手势与锚点选择；命中在释放时再以最新身份复核。
         config.hover_content.preserve_selection(&runtime.config.hover_content);
-        config.capsule.resume(&runtime.config.capsule, unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }, runtime.motion_enabled && runtime.hover.current == IslandState::Collapsed);
+        let now = runtime.clock.now();
+        config.capsule.resume(&runtime.config.capsule, now, runtime.motion_enabled && runtime.hover.current == IslandState::Collapsed);
         // 整份投影重建时同样按条目保住小时条偏移：接口内部再按 source + city.id 过滤。
         for card in &mut config.cards
         {
@@ -1990,7 +2001,8 @@ unsafe extern "system" fn island_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             }
             else if rt.press.is_none()
             {
-                rt.hover.pointer_leave(unsafe { windows::Win32::System::SystemInformation::GetTickCount64() });
+                let now = rt.clock.now();
+                rt.hover.pointer_leave(now);
             }
             return LRESULT(0);
         }
@@ -2017,10 +2029,8 @@ unsafe extern "system" fn island_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             {
                 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
                 let mut track = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, ..Default::default() };
-                let now = unsafe {
-                    let _ = TrackMouseEvent(&mut track);
-                    windows::Win32::System::SystemInformation::GetTickCount64()
-                };
+                let _ = unsafe { TrackMouseEvent(&mut track) };
+                let now = rt.clock.now();
                 if inside
                 {
                     rt.hover_margin_since = None;
@@ -2048,7 +2058,7 @@ unsafe extern "system" fn island_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             {
                 rt.press = Some((x, y, hit));
                 rt.pressed_command = if rt.authoritative { live_input::hover_command(&rt.config.hover_content, hit) } else { None };
-                rt.pressed_at = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+                rt.pressed_at = rt.clock.now();
                 rt.hover.pending = None;
                 rt.hover_margin_since = None;
                 unsafe {
