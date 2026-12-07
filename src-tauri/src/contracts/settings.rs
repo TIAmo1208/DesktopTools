@@ -517,6 +517,11 @@ impl ApplicationPreferences
         {
             return Err("图片预览宽度必须为 48 到 156 DIP 的整数".into());
         }
+        // 与前端 settings.ts 的 1–10 同一条范围：后端过去接受 0 与 11 以上，前端解析随即抛错、设置页整页失败。
+        if !(1..=10).contains(&self.island_collect_collapsed_count)
+        {
+            return Err("收集箱收起条数必须为 1 到 10 之间的整数".to_string());
+        }
         self.fence_grid.validate()?;
         validate_appearance(&self.accent_color, &self.desktop_appearance.accent_color, self.corner_radius, self.island_radius, &self.font_family, self.font_size)?;
         if self.theme_plugin_id.as_ref().is_some_and(|id| id.trim().is_empty())
@@ -843,6 +848,25 @@ mod music_tests
         for width in [0, 47, 157]
         {
             assert!(ApplicationPreferences { collect_image_preview_width: width, ..defaults.clone() }.validate().is_err());
+        }
+    }
+
+    /// 收集箱收起条数与前端 1–10 同一范围：后端接受的值前端必定能解析。
+    #[test]
+    fn island_collect_collapsed_count_matches_frontend_range()
+    {
+        let defaults: ApplicationPreferences = serde_json::from_str("{}").unwrap(); // 当前默认偏好。
+        assert_eq!(defaults.island_collect_collapsed_count, 3);
+        for count in [1, 3, 10]
+        {
+            let preferences = ApplicationPreferences { island_collect_collapsed_count: count, ..defaults.clone() }; // 合法边界。
+            assert!(preferences.validate().is_ok());
+            let saved = serde_json::to_string(&preferences).unwrap(); // 实际存储表示。
+            assert_eq!(serde_json::from_str::<ApplicationPreferences>(&saved).unwrap().island_collect_collapsed_count, count);
+        }
+        for count in [0, 11, 15, u8::MAX]
+        {
+            assert!(ApplicationPreferences { island_collect_collapsed_count: count, ..defaults.clone() }.validate().is_err());
         }
     }
 
