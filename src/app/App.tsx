@@ -6,7 +6,6 @@ import { getSettings } from "../bridge/settings";
 import type { ApplicationSnapshot, ApplicationStatus } from "../contracts/application";
 import type { DesktopItemSnapshot } from "../contracts/desktopItem";
 import { DesktopItemGrid } from "../features/desktop-items/DesktopItemGrid";
-import { IslandPage } from "../features/island/island";
 import { WorkspaceSurface } from "../features/workspace/surface/WorkspaceSurface";
 import "./App.css";
 
@@ -21,8 +20,7 @@ const errorMessage = (error: unknown): string => (error instanceof Error ? error
 
 /** 呈现正式应用状态并验证 command/event 纵向链路。 */
 export const App = () => {
-    const query = new URLSearchParams(window.location.search); // 岛与桌面是并列的独立呈现位。
-    if (query.get("island") === "1") return <IslandPage />;
+    const query = new URLSearchParams(window.location.search);
     return query.get("desktop-host") === "1" ? <WorkspaceSurface /> : <ApplicationStatusPage />;
 };
 

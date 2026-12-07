@@ -4,7 +4,7 @@ import test from "node:test";
 import { runInNewContext } from "node:vm";
 
 test("宿主初始化脚本在 React 加载前记录逐屏异常并去重", async () => {
-    const source = readFileSync(new URL("../../src-tauri/src/platform/windows/desktop_host.rs", import.meta.url), "utf8"); // 执行实际注入脚本。
+    const source = readFileSync(new URL("../../src-tauri/src/backend/platform/windows/desktop_host.rs", import.meta.url), "utf8"); // 执行实际注入脚本。
     const script = source.split('const NATIVE_BRIDGE_SCRIPT: &str = r#"')[1].split('"#;')[0]; // 原生脚本边界。
     const handlers = new Map<string, (event: any) => void>(); // 模拟浏览器事件源。
     const reports: any[] = []; // 实际发往 Rust 的诊断载荷。

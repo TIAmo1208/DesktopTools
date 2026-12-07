@@ -1,0 +1,59 @@
+use super::*;
+fn measure(s: &str, n: f32) -> Result<f32> { Ok(s.chars().count() as f32 * n) }
+#[test]
+fn longest_visible_detail_sets_width_until_removed_and_all_anchors_fit()
+{
+    let input = CapsuleInput { messages: MessageInput { count: 1, text: Some("消息".into()) }, plugins: (0..17).map(|i| format!("卡片{i}")).collect(), ..Default::default() };
+    let mut h = Hover::new(input, vec![("消息".into(), "长".repeat(200), "10:52".into())], "".into(), "".into());
+    h.refresh(false, measure).unwrap();
+    assert_eq!(h.width, 392.);
+    assert_eq!(h.anchors.len(), 18);
+    let r = Rect::new(12., 17., h.width, h.height());
+    for i in 0..18
+    {
+        let a = h.anchor_rect(r, i);
+        assert!(a.right() <= r.right() - 12. && a.bottom() < r.bottom());
+        assert_eq!(h.hit(r, a.x + 14., a.y + 14.), Hit::Anchor(i));
+    }
+    h.selected = Some(17);
+    assert_eq!(h.width, 392.);
+    h.enter();
+    assert_eq!(h.selected, Some(0));
+    assert!(h.act(Hit::Dismiss(0)));
+    h.input.plugins.truncate(2);
+    h.refresh(false, measure).unwrap();
+    assert!(h.width < 392.);
+    assert_eq!(h.anchors.len(), 2);
+    assert!(matches!(h.anchors[h.selected.unwrap()], AnchorKind::Plugin(_)));
+}
+#[test]
+fn music_controls_do_not_share_capsule_expansion_and_disabled_controls_stay_inert()
+{
+    let input = CapsuleInput { music: MusicInput { session: true, playing: true, title: Some("歌名".into()), ..Default::default() }, ..Default::default() };
+    let mut h = Hover::new(input, vec![], "艺人".into(), "播放器".into());
+    h.refresh(false, measure).unwrap();
+    let r = Rect::new(0., 0., h.width, h.height());
+    for (i, action) in [Hit::Disabled, Hit::TogglePlayback, Hit::Disabled].into_iter().enumerate()
+    {
+        let b = h.control(r, i, true);
+        assert_eq!(h.hit(r, b.x + 2., b.y + 2.), action);
+        assert_eq!(h.act(action), action == Hit::TogglePlayback);
+    }
+    assert!(!h.input.music.playing);
+    assert_eq!(h.hit(r, r.x + 4., r.y + r.height / 2.), Hit::Body);
+}
+#[test]
+fn every_move_does_not_extend_hover_entry_or_leave_deadline()
+{
+    let mut state = HoverState::new();
+    state.pointer_enter(100);
+    state.pointer_enter(270);
+    assert!(state.tick(279).is_none());
+    assert!(state.tick(280).is_some());
+    state.pointer_leave(400);
+    state.pointer_enter(550);
+    assert!(state.tick(600).is_none());
+    state.pointer_leave(700);
+    state.pointer_leave(850);
+    assert!(state.tick(880).is_some());
+}

@@ -3,9 +3,8 @@ import test from "node:test";
 import { readFileSync } from "node:fs";
 import { parseComponentRuntimeSnapshot } from "../../../contracts/component.ts";
 
-import { islandCardCollapseDefault } from "../../island/islandMessageCard.ts"; // 设置页「默认收起」回显共用同一规则。
 import { ISLAND_MESSAGE_CARD_ID } from "../../../contracts/settings.ts";
-import { islandCardAvailability, moveIslandCard, normalizeIslandCardOrder, sortIslandCardManifests, updateIslandCardOrder } from "./islandSettings.ts";
+import { islandCardCollapseDefault, islandCardAvailability, moveIslandCard, normalizeIslandCardOrder, sortIslandCardManifests, updateIslandCardOrder } from "./islandSettings.ts";
 
 test("真实官方音乐清单进入岛设置列表，勾选才写入顺序", () => {
     const official = JSON.parse(readFileSync(new URL("../../../../src-tauri/components/official.music-control.json", import.meta.url), "utf8")); // 与 Rust include_str 使用同一清单。
@@ -200,4 +199,19 @@ test("消息槽满额时不静默挤掉既有卡，设置页给出满额说明",
     const page = readFileSync(new URL("./IslandSettingsPage.tsx", import.meta.url), "utf8");
     assert.match(page, /卡片顺序已满 \{ISLAND_CARD_ORDER_LIMIT\} 项，消息通知暂未加入/); // 满额反馈。
     assert.match(page, /preferences\.islandCardOrder\.length >= ISLAND_CARD_ORDER_LIMIT/);
+});
+
+test("停用插件不出现在浮岛设置里，启用后恢复", () => {
+    const manifest = (id: string) => ({ id, name: id, island: true, script: "", requiredCapabilities: [] });
+    const manifests = [manifest("plugin.dsh-status"), manifest("plugin.other"), manifest("official.music-control")];
+    // 停用 DSH 后它的卡片、锚点开关与插件设置条目一并从设置页消失；其它插件不受影响。
+    assert.deepEqual(
+        sortIslandCardManifests(manifests as never, ["plugin.dsh-status", "plugin.other"], ["plugin.dsh-status"]).map((card) => card.id),
+        ["plugin.other", "official.music-control"],
+    );
+    assert.deepEqual(sortIslandCardManifests(manifests as never, [], []).map((card) => card.id), ["official.music-control", "plugin.dsh-status", "plugin.other"]); // 启用后恢复。
+    // 停用名单忽略大小写，与后端 visible_island_instances 同一判定。
+    assert.deepEqual(sortIslandCardManifests(manifests as never, [], ["PLUGIN.DSH-STATUS"]).map((card) => card.id), ["official.music-control", "plugin.other"]);
+    const page = readFileSync(new URL("./IslandSettingsPage.tsx", import.meta.url), "utf8");
+    assert.match(page, /sortIslandCardManifests\(manifests \?\? \[\], order, preferences\?\.disabledPlugins \?\? \[\]\)/); // 数据源带上停用名单。
 });

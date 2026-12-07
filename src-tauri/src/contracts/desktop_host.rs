@@ -175,6 +175,9 @@ impl DesktopHostError
     /// 创建宿主状态暂时不可用错误。
     pub fn state_unavailable() -> Self { Self { code: "desktop-host-state-unavailable".to_string(), message: "桌面宿主状态暂时不可用".to_string() } }
 
+    /// 创建显示器不可用错误（原生呈现路径按系统枚举校验显示器）。
+    pub fn monitor_unavailable() -> Self { Self { code: "desktop-host-monitor-unavailable".to_string(), message: "桌面宿主显示器不可用".to_string() } }
+
     /// 创建宿主输入参数错误。
     pub fn invalid_readiness(message: impl Into<String>) -> Self { Self { code: "invalid-desktop-host-readiness".to_string(), message: message.into() } }
 
@@ -184,3 +187,22 @@ impl DesktopHostError
 
 /// 正式宿主快照变化事件名称。
 pub const DESKTOP_HOST_SNAPSHOT_CHANGED_EVENT: &str = "desktop-host-snapshot-changed";
+
+/// 校验前端发布的完整语义命中图。
+pub(crate) fn validate_hit_regions(hit_regions: &[HitRegion], viewport_width: f64, viewport_height: f64) -> Result<(), DesktopHostError>
+{
+    if hit_regions.is_empty()
+    {
+        return Err(DesktopHostError::invalid_readiness("交互命中图为空"));
+    }
+    for region in hit_regions
+    {
+        // 当前区域需要逐项校验的坐标与尺寸。
+        let values = [region.left, region.top, region.width, region.height];
+        if region.id.is_empty() || region.kind.is_empty() || values.iter().any(|value| !value.is_finite()) || region.left < 0.0 || region.top < 0.0 || region.width <= 0.0 || region.height <= 0.0 || region.left + region.width > viewport_width + 1.0 || region.top + region.height > viewport_height + 1.0
+        {
+            return Err(DesktopHostError::invalid_readiness(format!("交互命中图包含越界或无效区域: {} [{:.1}, {:.1}, {:.1}, {:.1}]", region.id, region.left, region.top, region.width, region.height)));
+        }
+    }
+    Ok(())
+}

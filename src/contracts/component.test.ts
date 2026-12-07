@@ -174,6 +174,62 @@ test("主题岛圆角缺省不覆盖，合法整数通过且非法值拒绝", ()
     for (const islandRadius of [-1, 17, 12.5, "12", NaN, Infinity]) assert.throws(() => parse({ islandRadius }));
 });
 
+test("主题界面令牌按已知键解析，类型非法拒绝，未知键忽略", () => {
+    const parse = (themeUiTokens: unknown) =>
+        parseComponentRuntimeSnapshot({
+            revision: 1,
+            manifests: [
+                {
+                    id: "plugin.theme",
+                    name: "主题",
+                    role: "theme",
+                    stylesheet: "theme/theme.css",
+                    entry: "plugin:slot",
+                    script: "",
+                    requiredCapabilities: [],
+                    persistenceVersion: 1,
+                    themeUiTokens,
+                },
+            ],
+            instances: [],
+            failures: [],
+        }).manifests[0].themeUiTokens;
+    const tokens = parse({ light: { background: "#f7f5ef", actionHover: "#2f5f70", unknown: "#ffffff" }, dark: { errorSurface: "#2b1d1c" } });
+    assert.deepEqual(tokens, { light: { background: "#f7f5ef", actionHover: "#2f5f70" }, dark: { errorSurface: "#2b1d1c" } });
+    assert.equal(parse(undefined), null);
+    assert.throws(() => parse({ light: { background: 12 } }), { name: "ComponentContractError" });
+    assert.throws(() => parse({ light: [] }), { name: "ComponentContractError" });
+    assert.throws(() => parse("tokens"), { name: "ComponentContractError" });
+});
+
+test("主题 ui 段接受标量与浅/深对象，非法模式对象拒绝", () => {
+    const parse = (themeUi: unknown) =>
+        parseComponentRuntimeSnapshot({
+            revision: 1,
+            manifests: [
+                {
+                    id: "plugin.theme",
+                    name: "主题",
+                    role: "theme",
+                    stylesheet: "theme/theme.css",
+                    entry: "plugin:slot",
+                    script: "",
+                    requiredCapabilities: [],
+                    persistenceVersion: 1,
+                    themeUi,
+                },
+            ],
+            instances: [],
+            failures: [],
+        }).manifests[0].themeUi;
+    const ui = parse({ "settings.color.surface": { light: "#fff", dark: "#000" }, "settings.font.size": 14, "decoration.bevel.size": 8 });
+    assert.deepEqual(ui?.["settings.color.surface"], { light: "#fff", dark: "#000" });
+    assert.equal(ui?.["settings.font.size"], 14);
+    assert.throws(() => parse({ bad: { light: [] } }), { name: "ComponentContractError" });
+    assert.throws(() => parse({ bad: { other: "#fff" } }), { name: "ComponentContractError" });
+    assert.throws(() => parse("ui"), { name: "ComponentContractError" });
+});
+
 test("rejects an unknown component capability", () => {
     assert.throws(
         () =>

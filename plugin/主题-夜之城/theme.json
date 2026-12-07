@@ -6,6 +6,53 @@
         "fontFamily": "Microsoft YaHei UI",
         "fontSize": 13
     },
+    "ui": {
+        "fence.color.border": {
+            "light": "#0b12203d",
+            "dark": "#00f0ff4d"
+        },
+        "fence.color.surface": {
+            "light": "#e9edf49e",
+            "dark": "#05070d94"
+        },
+        "fence.color.text": {
+            "light": "#0b1220ff",
+            "dark": "#e8f1ffff"
+        },
+        "fence.itemTextShadow": {
+            "light": "none",
+            "dark": "default"
+        },
+        "menu.color.border": {
+            "light": "#0b12202e",
+            "dark": "#00f0ff42"
+        },
+        "menu.color.surface": {
+            "light": "#fffffff5",
+            "dark": "#0d1322f5"
+        },
+        "menu.color.text": {
+            "light": "#0b1220ff",
+            "dark": "#e8f1ffff"
+        },
+        "menu.color.hover": {
+            "light": "#0b122014",
+            "dark": "#00f0ff24"
+        },
+        "decoration.texture.kind": "scanlines",
+        "decoration.texture.color": "#000000",
+        "decoration.texture.opacity": 20,
+        "decoration.texture.spacing": 3,
+        "decoration.light.hoverGlow": "#00f0ff",
+        "decoration.light.intensity": 45,
+        "decoration.bevel.style": "bevel",
+        "decoration.bevel.size": 6,
+        "decoration.typography.tabularNumbers": true,
+        "decoration.typography.titleLetterSpacing": 2,
+        "decoration.overlay.kind": "scanlines",
+        "decoration.overlay.color": "#00f0ff",
+        "decoration.overlay.opacity": 5
+    },
     "notification": {
         "surface": "#0d1322",
         "border": "#1f2c47",
@@ -21,5 +68,37 @@
     },
     "boot": {
         "durationMs": 2600
+    },
+    "uiTokens": {
+        "light": {
+            "background": "#e9edf4",
+            "surface": "#ffffff",
+            "subtle": "#f1f4f9",
+            "border": "#c8d2e2",
+            "text": "#0b1220",
+            "muted": "#586680",
+            "ready": "#007d8f",
+            "active": "#067a58",
+            "action": "#0b1220",
+            "actionHover": "#16223a",
+            "actionText": "#fce300",
+            "error": "#c01238",
+            "errorSurface": "#fdeef1"
+        },
+        "dark": {
+            "background": "#05070d",
+            "surface": "#0d1322",
+            "subtle": "#121a2c",
+            "border": "#1f2c47",
+            "text": "#e8f1ff",
+            "muted": "#8fa3c8",
+            "ready": "#00f0ff",
+            "active": "#00f5a0",
+            "action": "#fce300",
+            "actionHover": "#ffee33",
+            "actionText": "#0a0a05",
+            "error": "#ff3b69",
+            "errorSurface": "#2b0e1a"
+        }
     }
 }

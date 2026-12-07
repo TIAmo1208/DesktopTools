@@ -18,11 +18,9 @@ if (!rootElement) throw new Error("缺少 React 应用挂载节点");
 // 正式透明桌面宿主页面标记。
 const query = new URLSearchParams(window.location.search);
 const isDesktopHost = query.get("desktop-host") === "1";
-const isIsland = query.get("island") === "1"; // 独立岛不装配设置页或桌面工作区。
 const isCollectEditor = query.get("collect-editor") === "1";
 const isPopupLayer = query.get("popup-layer") === "1"; // 置顶弹层窗口：菜单、确认与天气弹窗。
 document.documentElement.dataset.desktopHost = String(isDesktopHost);
-document.documentElement.dataset.island = String(isIsland);
 document.documentElement.dataset.collectEditor = String(isCollectEditor);
 document.documentElement.dataset.popupLayer = String(isPopupLayer);
 document.documentElement.dataset.theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
@@ -78,6 +76,20 @@ const playBootSplash = () => {
 };
 
 mountFirstFrameTheme();
+
+/**
+ * 调参覆盖投影：debug 开关启用时宿主把覆盖写成 `ui-css` 查询字段；release 不产生该字段。
+ * `!important` 规则压过页面按主题写入的行内变量，保证本地覆盖优先。
+ */
+const mountUiOverrides = () => {
+    const css = query.get("ui-css");
+    if (!css) return;
+    const style = document.createElement("style");
+    style.setAttribute("data-ui-overrides", "");
+    style.textContent = css;
+    document.head.append(style);
+};
+mountUiOverrides();
 playBootSplash();
 
 createRoot(rootElement).render(
@@ -87,7 +99,7 @@ createRoot(rootElement).render(
                 <Suspense fallback={null}>
                     <PopupLayerPage />
                 </Suspense>
-            ) : isDesktopHost || isIsland ? (
+            ) : isDesktopHost ? (
                 <App />
             ) : isCollectEditor ? (
                 <Suspense fallback={<p>正在加载编辑器…</p>}>

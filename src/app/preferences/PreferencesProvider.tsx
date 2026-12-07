@@ -123,7 +123,11 @@ export const PreferencesProvider = ({ children }: { children: ReactNode }) => {
     }, []);
 
     useEffect(() => {
-        const projection = resolveAppearance(preferences, systemDark, windowsAccentColor); // 主题与文档变量只在这里解析。
+        // 当前主题清单里的界面令牌与 ui 段：没有主题或未声明时为空，按解析后的深浅模式套用。
+        const themeManifest = preferences?.themePluginId ? runtimeSnapshot?.manifests.find((manifest) => manifest.id === preferences.themePluginId && manifest.role === "theme") : undefined;
+        const themeTokens = themeManifest?.themeUiTokens ?? null;
+        const themeUi = themeManifest?.themeUi ?? null;
+        const projection = resolveAppearance(preferences, systemDark, windowsAccentColor, themeTokens, themeUi); // 主题与文档变量只在这里解析。
         applyAppearanceToDocument(document, projection);
         if (!preferences) return;
         void invokeRuntime("sync_message_appearance", {
@@ -131,7 +135,7 @@ export const PreferencesProvider = ({ children }: { children: ReactNode }) => {
             dark: projection.theme === "dark",
             animationsEnabled,
         }).catch((error: unknown) => setFailure(settingsErrorMessage(error))); // 原生消息只消费程序已经解析的界面外观，不另行监听系统颜色。
-    }, [preferences, animationsEnabled, systemDark, windowsAccentColor]);
+    }, [preferences, animationsEnabled, systemDark, windowsAccentColor, runtimeSnapshot]);
 
     useEffect(() => {
         let active = true; // 卸载后不接收迟到快照。
@@ -152,10 +156,10 @@ export const PreferencesProvider = ({ children }: { children: ReactNode }) => {
         };
     }, []);
 
-    // 主题自带字体按快照注册进当前文档，字体列表与正文排版共用这份注册结果。
+    // 主题自带字体按快照注册进当前文档，停用插件的字体随之撤销；字体列表与正文排版共用这份注册结果。
     useEffect(() => {
-        registerThemeFonts(runtimeSnapshot?.manifests);
-    }, [runtimeSnapshot]);
+        registerThemeFonts(runtimeSnapshot?.manifests, preferences?.disabledPlugins ?? []);
+    }, [runtimeSnapshot, preferences?.disabledPlugins]);
 
     // 样式装配必须位于偏好变量副作用之后，逐屏和设置窗使用相同路径。
     useEffect(() => {

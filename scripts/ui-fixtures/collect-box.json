@@ -1,0 +1,6 @@
+[
+    {"size":"420x360","state":"展开","theme":"dark","dpi":1},
+    {"size":"260x300","state":"折叠","theme":"light","dpi":1.25},
+    {"size":"420x360","state":"空","theme":"light","dpi":1},
+    {"size":"260x300","state":"读取错误","theme":"dark","dpi":1}
+]

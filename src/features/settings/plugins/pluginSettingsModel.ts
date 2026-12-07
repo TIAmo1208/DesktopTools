@@ -1,7 +1,7 @@
 import { readPluginApi } from "../../../bridge/pluginScripts";
 import type { ComponentCapability, ComponentInstanceSnapshot, ComponentManifest, ComponentTileType } from "../../../contracts/component";
 import type { PluginInstallPlan } from "../../../contracts/plugin";
-import type { ApplicationPreferences } from "../../../contracts/settings";
+import { pluginDisabledByHost, type ApplicationPreferences } from "../../../contracts/settings";
 
 /** 设置页里的一个插件清单。 */
 export interface PluginRow {
@@ -98,7 +98,7 @@ export const pluginIslandCardActive = (
 ): boolean =>
     island &&
     preferences?.islandEnabled === true &&
-    !preferences.disabledPlugins.includes(pluginId) &&
+    !pluginDisabledByHost(pluginId, preferences.disabledPlugins) &&
     preferences.islandCardOrder.includes(pluginId);
 
 /** 二级页可用的实例身份：工作区已就绪实例优先，其次已启用的浮岛卡；都没有时为空串。 */

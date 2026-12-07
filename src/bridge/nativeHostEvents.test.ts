@@ -5,7 +5,7 @@ import { runInNewContext } from "node:vm";
 import { stripTypeScriptTypes } from "node:module";
 
 test("天气配置失效通知在暂停时仍交付且退订后停止", async () => {
-    const source = readFileSync(new URL("../../src-tauri/src/platform/windows/desktop_host.rs", import.meta.url), "utf8");
+    const source = readFileSync(new URL("../../src-tauri/src/backend/platform/windows/desktop_host.rs", import.meta.url), "utf8");
     const script = source.split('const NATIVE_BRIDGE_SCRIPT: &str = r#"')[1].split('"#;')[0];
     for (const paused of [false, true]) {
         const window: any = { addEventListener() {}, setTimeout() {}, clearTimeout() {} };
@@ -30,7 +30,7 @@ test("天气配置失效通知在暂停时仍交付且退订后停止", async ()
 });
 
 test("收集箱主动删除事件同时交付所有格子，退订后停止", async () => {
-    const source = readFileSync(new URL("../../src-tauri/src/platform/windows/desktop_host.rs", import.meta.url), "utf8");
+    const source = readFileSync(new URL("../../src-tauri/src/backend/platform/windows/desktop_host.rs", import.meta.url), "utf8");
     const script = source.split('const NATIVE_BRIDGE_SCRIPT: &str = r#"')[1].split('"#;')[0];
     const window: any = { addEventListener() {}, setTimeout() {}, clearTimeout() {} };
     runInNewContext(script, {
@@ -107,7 +107,7 @@ for (const eventName of [
     "component-host-event",
 ]) {
     test(`${eventName} 保留先到事件且退订移除接收者`, async () => {
-        const source = readFileSync(new URL("../../src-tauri/src/platform/windows/desktop_host.rs", import.meta.url), "utf8"); // 产品注入脚本。
+        const source = readFileSync(new URL("../../src-tauri/src/backend/platform/windows/desktop_host.rs", import.meta.url), "utf8"); // 产品注入脚本。
         const script = source.split('const NATIVE_BRIDGE_SCRIPT: &str = r#"')[1].split('"#;')[0]; // 未复制业务实现。
         let finish!: (value: unknown) => void; // 控制旧快照的返回时机。
         const response = new Promise((resolve) => {

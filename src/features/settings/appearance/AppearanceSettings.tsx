@@ -226,7 +226,7 @@ export const AppearanceSettings = ({ preferences, disabled, onPreferences, onThe
                         value={preferences?.fontFamily ?? "Segoe UI Variable"}
                         onChange={(event) => onPreferences({ fontFamily: event.currentTarget.value })}
                     >
-                        {themeFontOptions(manifests).map((font) => (
+                        {themeFontOptions(manifests, preferences?.disabledPlugins ?? []).map((font) => (
                             <option key={font} value={font}>
                                 {font}
                             </option>

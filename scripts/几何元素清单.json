@@ -1,0 +1,645 @@
+{
+    "版本": 1,
+    "说明": "旧 WebView 基准夹具与原生几何导出的共享元素清单：两侧按同一组键输出同构 JSON，键集合不一致即判失败。",
+    "容差": {
+        "位置DIP": 1,
+        "尺寸DIP": 1,
+        "圆角DIP": 1,
+        "字号PX": 0,
+        "字重": 0,
+        "颜色": 0
+    },
+    "几何口径": {
+        "原点": "格子外框左上角",
+        "单位": "DIP（96 DPI 下的逻辑像素；125% DPI 只影响光栅，不改变 DIP 布局）"
+    },
+    "屏幕": {
+        "music": {
+            "名称": "音乐格",
+            "元素": [
+                {
+                    "键": "frame",
+                    "名称": "格子外框",
+                    "选择器": ".desktop-tile"
+                },
+                {
+                    "键": "frame.header",
+                    "名称": "标题栏",
+                    "选择器": ".desktop-tile-header"
+                },
+                {
+                    "键": "frame.header.title",
+                    "名称": "标题文本",
+                    "选择器": ".desktop-tile-header h2",
+                    "文字": true
+                },
+                {
+                    "键": "frame.header.commands",
+                    "名称": "标题工具列",
+                    "选择器": ".desktop-tile-header__commands"
+                },
+                {
+                    "键": "frame.header.collapse",
+                    "名称": "折叠按钮",
+                    "选择器": ".desktop-tile-header__commands button"
+                },
+                {
+                    "键": "frame.viewport",
+                    "名称": "内容视口",
+                    "选择器": ".desktop-tile-viewport"
+                },
+                {
+                    "键": "music.content",
+                    "名称": "音乐内容盒",
+                    "选择器": ".music-control"
+                },
+                {
+                    "键": "music.artwork",
+                    "名称": "封面",
+                    "选择器": ".music-control__artwork"
+                },
+                {
+                    "键": "music.metadata",
+                    "名称": "信息列",
+                    "选择器": ".music-control__metadata"
+                },
+                {
+                    "键": "music.title",
+                    "名称": "歌曲名称",
+                    "选择器": ".music-control__metadata strong",
+                    "文字": true
+                },
+                {
+                    "键": "music.artist",
+                    "名称": "艺人",
+                    "选择器": ".music-control__metadata > span",
+                    "文字": true
+                },
+                {
+                    "键": "music.source",
+                    "名称": "来源与状态",
+                    "选择器": ".music-control__metadata small",
+                    "文字": true
+                },
+                {
+                    "键": "music.spectrum",
+                    "名称": "频谱条带",
+                    "选择器": ".music-control__spectrum"
+                },
+                {
+                    "键": "music.actions",
+                    "名称": "按钮区",
+                    "选择器": ".music-control__actions"
+                },
+                {
+                    "键": "music.prev",
+                    "名称": "上一曲按钮",
+                    "选择器": ".music-control__actions button:nth-of-type(1)"
+                },
+                {
+                    "键": "music.play",
+                    "名称": "播放暂停按钮",
+                    "选择器": ".music-control__actions button:nth-of-type(2)"
+                },
+                {
+                    "键": "music.next",
+                    "名称": "下一曲按钮",
+                    "选择器": ".music-control__actions button:nth-of-type(3)"
+                }
+            ]
+        },
+        "portal": {
+            "名称": "文件夹门户",
+            "元素": [
+                {
+                    "键": "frame",
+                    "名称": "格子外框",
+                    "选择器": ".desktop-tile"
+                },
+                {
+                    "键": "frame.header",
+                    "名称": "标题栏",
+                    "选择器": ".desktop-tile-header"
+                },
+                {
+                    "键": "frame.header.title",
+                    "名称": "标题文本",
+                    "选择器": ".desktop-tile-header h2",
+                    "文字": true
+                },
+                {
+                    "键": "frame.header.commands",
+                    "名称": "标题工具列",
+                    "选择器": ".desktop-tile-header__commands"
+                },
+                {
+                    "键": "frame.header.collapse",
+                    "名称": "折叠按钮",
+                    "选择器": ".desktop-tile-header__commands button"
+                },
+                {
+                    "键": "frame.viewport",
+                    "名称": "内容视口",
+                    "选择器": ".desktop-tile-viewport"
+                },
+                {
+                    "键": "portal.content",
+                    "名称": "门户内容盒",
+                    "选择器": ".folder-portal"
+                },
+                {
+                    "键": "portal.breadcrumb",
+                    "名称": "面包屑导航",
+                    "选择器": ".folder-portal__breadcrumb"
+                },
+                {
+                    "键": "portal.items",
+                    "名称": "项目列表",
+                    "选择器": ".folder-portal__items"
+                },
+                {
+                    "键": "portal.item",
+                    "名称": "项目行",
+                    "选择器": ".folder-portal__items li",
+                    "多个": true
+                },
+                {
+                    "键": "portal.item.icon",
+                    "名称": "项目图标",
+                    "选择器": ".folder-portal__items li .folder-portal__icon",
+                    "多个": true
+                },
+                {
+                    "键": "portal.item.name",
+                    "名称": "项目名称",
+                    "选择器": ".folder-portal__items li > span:last-child",
+                    "多个": true,
+                    "文字": true
+                },
+                {
+                    "键": "portal.state",
+                    "名称": "空或加载状态",
+                    "选择器": ".folder-portal__state",
+                    "文字": true
+                },
+                {
+                    "键": "portal.hint",
+                    "名称": "溢出提示",
+                    "选择器": ".folder-portal__hint"
+                }
+            ]
+        },
+        "weather": {
+            "名称": "天气格",
+            "元素": [
+                {
+                    "键": "frame",
+                    "名称": "格子外框",
+                    "选择器": ".desktop-tile"
+                },
+                {
+                    "键": "frame.header",
+                    "名称": "标题栏",
+                    "选择器": ".desktop-tile-header"
+                },
+                {
+                    "键": "frame.header.title",
+                    "名称": "标题文本",
+                    "选择器": ".desktop-tile-header h2",
+                    "文字": true
+                },
+                {
+                    "键": "frame.header.commands",
+                    "名称": "标题工具列",
+                    "选择器": ".desktop-tile-header__commands"
+                },
+                {
+                    "键": "frame.header.collapse",
+                    "名称": "折叠按钮",
+                    "选择器": ".desktop-tile-header__commands button"
+                },
+                {
+                    "键": "frame.viewport",
+                    "名称": "内容视口",
+                    "选择器": ".desktop-tile-viewport"
+                },
+                {
+                    "键": "weather.summary",
+                    "名称": "天气内容盒",
+                    "选择器": ".weather-tile__summary"
+                },
+                {
+                    "键": "weather.current",
+                    "名称": "当前天气块",
+                    "选择器": ".weather-tile__current"
+                },
+                {
+                    "键": "weather.current.glyph",
+                    "名称": "当前天气图标",
+                    "选择器": ".weather-tile__current .weather-tile__glyph"
+                },
+                {
+                    "键": "weather.current.temperature",
+                    "名称": "温度",
+                    "选择器": ".weather-tile__current strong",
+                    "文字": true
+                },
+                {
+                    "键": "weather.current.condition",
+                    "名称": "天气描述",
+                    "选择器": ".weather-tile__current-main > span",
+                    "文字": true
+                },
+                {
+                    "键": "weather.current.range",
+                    "名称": "今日温度范围",
+                    "选择器": ".weather-tile__current > small",
+                    "文字": true
+                },
+                {
+                    "键": "weather.hourly",
+                    "名称": "小时预报块",
+                    "选择器": ".weather-tile__hourly-module"
+                },
+                {
+                    "键": "weather.hourly.title",
+                    "名称": "小时预报标题",
+                    "选择器": ".weather-tile__hourly-module h3",
+                    "文字": true
+                },
+                {
+                    "键": "weather.hourly.prev",
+                    "名称": "上一组小时",
+                    "选择器": ".weather-tile__hourly-module button:nth-of-type(1)"
+                },
+                {
+                    "键": "weather.hourly.next",
+                    "名称": "下一组小时",
+                    "选择器": ".weather-tile__hourly-module button:nth-of-type(2)"
+                },
+                {
+                    "键": "weather.hour",
+                    "名称": "小时格",
+                    "选择器": ".weather-tile__hour",
+                    "多个": true
+                },
+                {
+                    "键": "weather.daily",
+                    "名称": "日预报块",
+                    "选择器": ".weather-tile__daily-module"
+                },
+                {
+                    "键": "weather.daily.title",
+                    "名称": "日预报标题",
+                    "选择器": ".weather-tile__daily-module h3",
+                    "文字": true
+                },
+                {
+                    "键": "weather.day",
+                    "名称": "日预报行",
+                    "选择器": ".weather-tile__day",
+                    "多个": true
+                },
+                {
+                    "键": "weather.footer",
+                    "名称": "来源与更新时间",
+                    "选择器": ".weather-tile__footer",
+                    "文字": true
+                }
+            ]
+        },
+        "collect-box": {
+            "名称": "收集箱",
+            "元素": [
+                {
+                    "键": "frame",
+                    "名称": "格子外框",
+                    "选择器": ".desktop-tile"
+                },
+                {
+                    "键": "frame.header",
+                    "名称": "标题栏",
+                    "选择器": ".desktop-tile-header"
+                },
+                {
+                    "键": "frame.header.title",
+                    "名称": "标题文本",
+                    "选择器": ".desktop-tile-header h2",
+                    "文字": true
+                },
+                {
+                    "键": "frame.header.commands",
+                    "名称": "标题工具列",
+                    "选择器": ".desktop-tile-header__commands"
+                },
+                {
+                    "键": "frame.header.collapse",
+                    "名称": "折叠按钮",
+                    "选择器": ".desktop-tile-header__commands button:is([title='折叠格子'], [title='展开格子'])"
+                },
+                {
+                    "键": "frame.viewport",
+                    "名称": "内容视口",
+                    "选择器": ".desktop-tile-viewport"
+                },
+                {
+                    "键": "collect.content",
+                    "名称": "收集箱内容盒",
+                    "选择器": ".official-component__collect"
+                },
+                {
+                    "键": "collect.list",
+                    "名称": "收集项列表",
+                    "选择器": ".official-component__collect [role=\"listbox\"]"
+                },
+                {
+                    "键": "collect.item",
+                    "名称": "收集项",
+                    "选择器": ".collect-box__item",
+                    "多个": true
+                },
+                {
+                    "键": "collect.item.title",
+                    "名称": "条目标题",
+                    "选择器": ".official-component__collect-title",
+                    "多个": true,
+                    "文字": true
+                },
+                {
+                    "键": "collect.item.summary",
+                    "名称": "条目摘要",
+                    "选择器": ".official-component__collect-summary-text",
+                    "多个": true,
+                    "文字": true
+                },
+                {
+                    "键": "collect.item.image",
+                    "名称": "图片槽",
+                    "选择器": ".collect-box__image",
+                    "多个": true
+                },
+                {
+                    "键": "collect.drop-band",
+                    "名称": "投放带",
+                    "选择器": ".collect-box__drop-band"
+                },
+                {
+                    "键": "collect.status",
+                    "名称": "状态栏",
+                    "选择器": ".collect-box__status",
+                    "文字": true
+                },
+                {
+                    "键": "collect.empty",
+                    "名称": "空或读取状态",
+                    "选择器": ".collect-box__empty",
+                    "文字": true
+                }
+            ]
+        },
+        "fence": {
+            "名称": "围栏",
+            "元素": [
+                {
+                    "键": "frame",
+                    "名称": "格子外框",
+                    "选择器": ".desktop-tile"
+                },
+                {
+                    "键": "frame.header",
+                    "名称": "标题栏",
+                    "选择器": ".desktop-tile-header"
+                },
+                {
+                    "键": "frame.header.title",
+                    "名称": "标题文本",
+                    "选择器": ".desktop-tile-header h2",
+                    "文字": true
+                },
+                {
+                    "键": "frame.header.commands",
+                    "名称": "标题工具列",
+                    "选择器": ".desktop-tile-header__commands"
+                },
+                {
+                    "键": "frame.header.collapse",
+                    "名称": "折叠按钮",
+                    "选择器": ".desktop-tile-header__commands button:is([title='折叠围栏'], [title='展开围栏'])"
+                },
+                {
+                    "键": "frame.viewport",
+                    "名称": "内容视口",
+                    "选择器": ".desktop-tile-viewport"
+                },
+                {
+                    "键": "fence.items",
+                    "名称": "成员网格",
+                    "选择器": ".fence__items"
+                },
+                {
+                    "键": "fence.item",
+                    "名称": "成员",
+                    "选择器": ".desktop-item",
+                    "多个": true
+                },
+                {
+                    "键": "fence.item.image",
+                    "名称": "成员图标",
+                    "选择器": ".desktop-item__image",
+                    "多个": true
+                },
+                {
+                    "键": "fence.item.name",
+                    "名称": "成员名称",
+                    "选择器": ".desktop-item__label",
+                    "多个": true,
+                    "文字": true
+                },
+                {
+                    "键": "fence.scrollbar",
+                    "名称": "覆盖滚动条",
+                    "选择器": ".desktop-tile-viewport__scrollbar"
+                },
+                {
+                    "键": "fence.scrollbar.thumb",
+                    "名称": "滚动条滑块",
+                    "选择器": ".desktop-tile-viewport__thumb"
+                }
+            ]
+        }
+    },
+    "矩阵": {
+        "主题": [
+            "dark",
+            "light"
+        ],
+        "DPI": [
+            1,
+            1.25
+        ],
+        "屏幕": {
+            "music": {
+                "尺寸": [
+                    {
+                        "标识": "宽",
+                        "宽": 420,
+                        "高": 200
+                    },
+                    {
+                        "标识": "窄",
+                        "宽": 240,
+                        "高": 200
+                    }
+                ],
+                "状态": [
+                    {
+                        "标识": "播放中",
+                        "说明": "有曲目、播放中、频谱有数据"
+                    },
+                    {
+                        "标识": "暂停",
+                        "说明": "有曲目、已暂停、频谱基线"
+                    },
+                    {
+                        "标识": "无会话",
+                        "说明": "无曲目，信息列保留占位"
+                    }
+                ]
+            },
+            "portal": {
+                "尺寸": [
+                    {
+                        "标识": "宽",
+                        "宽": 480,
+                        "高": 360
+                    },
+                    {
+                        "标识": "窄",
+                        "宽": 260,
+                        "高": 300
+                    }
+                ],
+                "状态": [
+                    {
+                        "标识": "有内容",
+                        "说明": "目录可读，条目超过一屏"
+                    },
+                    {
+                        "标识": "空目录",
+                        "说明": "目录可读但没有条目"
+                    },
+                    {
+                        "标识": "加载中",
+                        "说明": "首次读取未返回，只显示读取状态"
+                    },
+                    {
+                        "标识": "错误",
+                        "说明": "目录不可访问，显示错误与路径"
+                    }
+                ]
+            },
+            "weather": {
+                "尺寸": [
+                    {
+                        "标识": "完整",
+                        "宽": 454,
+                        "高": 372
+                    },
+                    {
+                        "标识": "日预报",
+                        "宽": 224,
+                        "高": 352
+                    },
+                    {
+                        "标识": "小时",
+                        "宽": 404,
+                        "高": 172
+                    },
+                    {
+                        "标识": "摘要",
+                        "宽": 192,
+                        "高": 120
+                    }
+                ],
+                "状态": [
+                    {
+                        "标识": "就绪",
+                        "说明": "当前天气、小时与日预报都有数据"
+                    },
+                    {
+                        "标识": "加载中",
+                        "说明": "有城市但预报尚未返回，各模块显示获取中"
+                    },
+                    {
+                        "标识": "错误",
+                        "说明": "预报读取失败，各模块显示不可用"
+                    }
+                ]
+            },
+            "collect-box": {
+                "尺寸": [
+                    {
+                        "标识": "宽",
+                        "宽": 420,
+                        "高": 360
+                    },
+                    {
+                        "标识": "窄",
+                        "宽": 260,
+                        "高": 300
+                    }
+                ],
+                "状态": [
+                    {
+                        "标识": "展开",
+                        "说明": "展开态，列表有多条文字与图片条目"
+                    },
+                    {
+                        "标识": "折叠",
+                        "说明": "折叠态，只显示标题与首条摘要"
+                    },
+                    {
+                        "标识": "空",
+                        "说明": "展开态且没有任何收集项"
+                    },
+                    {
+                        "标识": "读取错误",
+                        "说明": "读取收集项失败，显示错误与重试"
+                    }
+                ]
+            },
+            "fence": {
+                "尺寸": [
+                    {
+                        "标识": "宽",
+                        "宽": 480,
+                        "高": 360
+                    },
+                    {
+                        "标识": "窄",
+                        "宽": 300,
+                        "高": 260
+                    }
+                ],
+                "状态": [
+                    {
+                        "标识": "展开",
+                        "说明": "展开态，成员超出可视高度"
+                    },
+                    {
+                        "标识": "折叠",
+                        "说明": "折叠态，只保留标题带"
+                    },
+                    {
+                        "标识": "选中",
+                        "说明": "展开态且前两个成员处于选中态"
+                    },
+                    {
+                        "标识": "悬停",
+                        "说明": "展开态且指针停在标题栏，工具列显示"
+                    }
+                ]
+            }
+        }
+    }
+}

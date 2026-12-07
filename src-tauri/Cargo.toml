@@ -19,10 +19,23 @@ path = "src/main.rs"
 name = "desktop-tools-guardian"
 path = "src/bin/guardian.rs"
 
+# 仅由本机开发工作台启动，不随正式构建与默认 CI 目标编译。
+[[bin]]
+name = "ui-workbench"
+path = "src/bin/ui-workbench.rs"
+required-features = ["ui-workbench"]
+
+[[bin]]
+name = "ui-golden-diff"
+path = "src/bin/ui-golden-diff.rs"
+required-features = ["ui-golden"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [features]
+ui-workbench = []
+ui-golden = []
 # Tauri 发布构建启用内嵌资源协议；开发构建继续使用 devUrl。
 custom-protocol = ["tauri/custom-protocol"]
 
@@ -35,7 +48,13 @@ reqwest = { version = "0.13", default-features = false, features = ["blocking", 
 zeroize = "1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 png = "0.17"
+# 原生预览的多格式图像解码（BMP/GIF/JPEG/PNG/WebP）；只启用解码所需特性。
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 pulldown-cmark = { version = "0.13", default-features = false }
+# 布局引擎：只做 flex/grid 盒模型，绘制仍走既有 DrawList。
+taffy = "=0.16.1"
+# 动效编排：关键帧序列与缓动曲线；时间由常驻循环传入，不建线程。
+keyframe = "=1.1.1"
 resvg = { version = "0.45", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -52,11 +71,16 @@ windows = { version = "0.61.3", features = [
   "Win32_System_WinRT",
   "Storage_Streams",
   "Win32_Foundation",
+  "Win32_Devices_Display",
   "Win32_Graphics_Gdi",
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Direct2D",
   "Win32_Graphics_Direct2D_Common",
+  "Win32_Graphics_DirectComposition",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
   "Win32_Graphics_DirectWrite",
+  "Win32_Graphics_Dxgi",
   "Win32_Graphics_Dxgi_Common",
   "Win32_Media_Audio",
   "Win32_Security",
@@ -88,6 +112,8 @@ windows-future = "0.2"
 wry = { version = "0.55.1", default-features = false, features = ["protocol"] }
 cpal = "0.18.2"
 realfft = "3.5.0"
+# 插件渲染树宿主：QuickJS（无 JIT）执行插件模块（ADR-0053 阶段 3）。
+rquickjs = { version = "0.14", default-features = false, features = ["std", "loader"] }
 
 [dev-dependencies]
 windows = { version = "0.61.3", features = ["Win32_System_ProcessStatus"] }

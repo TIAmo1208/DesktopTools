@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-const ROUTER = new URL("../src-tauri/src/commands/router.rs", import.meta.url);
-const MOD = new URL("../src-tauri/src/commands/mod.rs", import.meta.url);
+const ROUTER = new URL("../src-tauri/src/backend/commands/router.rs", import.meta.url);
+const MOD = new URL("../src-tauri/src/backend/commands/mod.rs", import.meta.url);
 const MANIFEST = new URL("./命令路由清单.json", import.meta.url);
 
 /** 从路由表的 match 模式提取命令名；or 模式拆成多条，保持源顺序。 */

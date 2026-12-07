@@ -1,4 +1,4 @@
-import type { ApplicationPreferences } from "../../../contracts/settings.ts";
+import { pluginDisabledByHost, type ApplicationPreferences } from "../../../contracts/settings.ts";
 import { applyThemeSelection } from "./applyThemeSelection.ts";
 
 let failedHref = ""; // 加载失败的地址不再重挂，避免快照反复推送打成循环。
@@ -23,7 +23,7 @@ export const activeThemeScript = (
 ): { id: string; script: string } | undefined => {
     const id = readThemePluginId(preferences); // 空标识表示内置主题。
     if (!id) return undefined;
-    if (preferences?.disabledPlugins.includes(id)) return undefined; // 停用中的主题不执行脚本，与样式表同一判定。
+    if (preferences && pluginDisabledByHost(id, preferences.disabledPlugins)) return undefined; // 停用中的主题不执行脚本，与样式表同一判定。
     const manifest = snapshot?.manifests.find((item) => item.id === id && item.role === "theme"); // 只有主题角色带入口脚本。
     return manifest?.script ? { id: manifest.id, script: manifest.script } : undefined;
 };
@@ -35,12 +35,13 @@ export const resolveTheme = (
 ): { stylesheet: { stylesheet: string; version: string; stylesheetCacheKey: string } | null; reason: "disabled" | "removed" | "unavailable" | null } => {
     const id = readThemePluginId(preferences); // 当前已保存的主题标识。
     if (!id) return { stylesheet: null, reason: null };
-    if (preferences?.disabledPlugins.includes(id)) return { stylesheet: null, reason: "disabled" };
+    if (preferences && pluginDisabledByHost(id, preferences.disabledPlugins)) return { stylesheet: null, reason: "disabled" };
     if (!snapshot) return { stylesheet: null, reason: null };
     const manifest = snapshot.manifests.find((item) => item.id === id); // 未找到与非法清单使用不同提示。
     if (!manifest) return { stylesheet: null, reason: "removed" };
     if (manifest.role === "theme" && manifest.stylesheet)
         return { stylesheet: { stylesheet: manifest.stylesheet, version: manifest.version || "0", stylesheetCacheKey: manifest.stylesheetCacheKey || manifest.version || "0" }, reason: null };
+    if (manifest.role === "theme") return { stylesheet: null, reason: null }; // 纯数据主题：没有样式表也是合法状态。
     return { stylesheet: null, reason: "unavailable" };
 };
 

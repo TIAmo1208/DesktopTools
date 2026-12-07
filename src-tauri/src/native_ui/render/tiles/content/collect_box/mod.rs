@@ -1,0 +1,565 @@
+//! 收集行、预览来源、列表滚动、命中与绘制。
+use super::*;
+
+#[cfg(test)]
+mod tests;
+
+/// 拖动/点击滚动条时的偏移换算：指针相对滑块顶部的抓取偏移 `grab`，结果钳在 `0..max`。
+pub(in crate::native_ui::render) fn collect_scroll_from_pointer(area: Rect, scroll_max: f32, pointer_y: f32, grab: f32) -> f32
+{
+    let total = (area.height + scroll_max).max(1.); // 内容总高 = 内容盒高 + 可滚动范围。
+    let thumb_h = (area.height * area.height / total).max(16.).min(area.height);
+    let travel = (area.height - thumb_h).max(0.);
+    if travel <= 0. || scroll_max <= 0.
+    {
+        return 0.;
+    }
+    let progress = ((pointer_y - area.y - grab) / travel).clamp(0., 1.);
+    progress * scroll_max
+}
+
+/// 收集箱的一行：标题 + 压缩空行后的摘要（最多三行由绘制侧截断）。
+#[derive(Debug)]
+pub(in crate::native_ui::render) struct CollectRow
+{
+    pub(super) title: String,
+    pub(super) summary: String,
+    pub(super) source: CollectSource, // 悬停预览的内容来源（图片或 Markdown）。
+    pub(super) image: Option<crate::native_ui::render::draw::ImageRef>, // 图片条目的列表缩略图：解码首帧后共享像素。
+}
+
+/// 收集箱一行的身份事实：文件名、置顶与类型（排序、筛选与双击打开用）。
+#[derive(Clone, Debug)]
+pub(in crate::native_ui::render) struct CollectMeta
+{
+    pub name: String,
+    /// 置顶优先：旧界面排序先按置顶分组。
+    pub pinned: bool,
+    pub kind: crate::backend::features::collect::CollectKind,
+}
+
+/// 会话内排序：旧界面 `useState("time")`，不持久化。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::native_ui::render) enum CollectSort
+{
+    Time,
+    Name,
+}
+
+/// 一个收集箱实例的视图：排列与筛选来自组件 state（旧界面 `{layout, filters}`），排序只在本会话内。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::native_ui::render) struct CollectView
+{
+    pub sort: CollectSort,
+    /// `separated` = 按类型分离（旧界面 layout）；否则混排。
+    pub separated: bool,
+    /// 文本 / 图片 / 文件映射是否显示（旧界面 filters）。
+    pub filters: [bool; 3],
+}
+
+impl Default for CollectView
+{
+    fn default() -> Self { Self { sort: CollectSort::Time, separated: false, filters: [true; 3] } }
+}
+
+impl CollectView
+{
+    /// 组件 state → 视图：缺字段或类型不对给默认值（旧界面 `readCollectBoxState` 同口径）。
+    pub(in crate::native_ui::render) fn read(state: &serde_json::Value) -> Self
+    {
+        let filter = |name: &str| state.get("filters").and_then(|filters| filters.get(name)).and_then(serde_json::Value::as_bool).unwrap_or(true);
+        Self { sort: CollectSort::Time, separated: state.get("layout").and_then(serde_json::Value::as_str) == Some("separated"), filters: [filter("text"), filter("image"), filter("file")] }
+    }
+}
+
+// 文件名排序入口：Windows 平台自带的比较函数，语义与浏览器 `localeCompare()` 同源（系统默认语言 + 默认选项）。
+// windows crate 未启用 `Win32_Globalization`（启用要改共享 manifest 并重编整棵依赖树），这里只声明这一个入口。
+#[link(name = "kernel32")]
+unsafe extern "system"
+{
+    /// `CompareStringEx(locale = LOCALE_NAME_USER_DEFAULT(空指针), flags = 0, a, len, b, len, …)`。
+    fn CompareStringEx(lplocalename: *const u16, dwcmpflags: u32, lpstring1: *const u16, cchcount1: i32, lpstring2: *const u16, cchcount2: i32, lpversioninformation: *const std::ffi::c_void, lpreserved: *const std::ffi::c_void, lparam: isize) -> i32;
+}
+
+/// 文件名排序：旧界面 `a.name.localeCompare(b.name)`（不传 locale/options）的等价实现。
+/// 浏览器用 ICU、Windows 用 NLS，都按「用户默认语言 + 默认选项」排序，中文因此按拼音而不是码点；
+/// 调用失败时退回不区分大小写的字节序，排序不会因为平台调用失败而乱。
+fn compare_collect_names(left: &str, right: &str) -> std::cmp::Ordering
+{
+    let first: Vec<u16> = left.encode_utf16().collect();
+    let second: Vec<u16> = right.encode_utf16().collect();
+    // cchCount 传实际长度（0 即空串），不是 null 结尾的 -1；空文件名不会越界读。
+    let result = unsafe { CompareStringEx(std::ptr::null(), 0, first.as_ptr(), first.len() as i32, second.as_ptr(), second.len() as i32, std::ptr::null(), std::ptr::null(), 0) };
+    match result
+    {
+        1 => std::cmp::Ordering::Less,
+        2 => std::cmp::Ordering::Equal,
+        3 => std::cmp::Ordering::Greater,
+        _ => left.to_lowercase().cmp(&right.to_lowercase()).then_with(|| left.cmp(right)),
+    }
+}
+
+/// 类型 → 筛选列下标（文本 0、图片 1、文件映射 2）。
+fn collect_kind_index(kind: crate::backend::features::collect::CollectKind) -> usize
+{
+    match kind
+    {
+        crate::backend::features::collect::CollectKind::Text => 0,
+        crate::backend::features::collect::CollectKind::Image => 1,
+        crate::backend::features::collect::CollectKind::File => 2,
+    }
+}
+
+/// 收集项预览来源：图片项给文件路径，其余给 Markdown 正文。
+#[derive(Debug)]
+pub(in crate::native_ui::render) enum CollectSource
+{
+    Markdown(String),
+    Image(std::path::PathBuf),
+}
+
+/// 图片条目的列表缩略图：复用预览的首帧解码（格式白名单、尺寸上限），失败就不画图、不占位。
+fn decode_thumbnail(path: &Path) -> Option<crate::native_ui::render::draw::ImageRef>
+{
+    let frame = crate::native_ui::render::preview::decode_first_frame(path).ok()?;
+    let image = crate::backend::platform::windows::shell_image::ShellImage { width: frame.width as i32, height: frame.height as i32, bgra: frame.bgra, data_url: String::new() };
+    Some(crate::native_ui::render::draw::ImageRef::new(std::sync::Arc::new(image)))
+}
+
+/// 收集项 → 列表行：标题/摘要按类型与可用性取页面口径（文本取首个 Markdown 标题或文件名；图片显示「图片」；
+/// 文件显示路径；失效条目标题带「（不可用）」、摘要写「源路径无法访问」，也不再解码缩略图）。
+pub(super) fn collect_row(item: &crate::backend::features::collect::CollectItem) -> CollectRow
+{
+    let base_title = match item.kind
+    {
+        crate::backend::features::collect::CollectKind::Text => markdown_title(&item.content).unwrap_or_else(|| item.name.trim_end_matches(".md").to_string()),
+        _ => item.display_name.clone(),
+    };
+    let title = if item.available { base_title } else { format!("{base_title}（不可用）") };
+    let summary = if !item.available
+    {
+        "源路径无法访问".to_string()
+    }
+    else
+    {
+        match item.kind
+        {
+            crate::backend::features::collect::CollectKind::Text => compact_summary(&collect_excerpt(&item.content)),
+            crate::backend::features::collect::CollectKind::Image => "图片".to_string(),
+            crate::backend::features::collect::CollectKind::File => item.path.clone().unwrap_or_else(|| item.display_name.clone()),
+        }
+    };
+    CollectRow
+    {
+        title,
+        summary,
+        source: match (item.kind, item.path.as_deref())
+        {
+            (crate::backend::features::collect::CollectKind::Image, Some(path)) => CollectSource::Image(std::path::PathBuf::from(path)),
+            _ => CollectSource::Markdown(item.content.clone()),
+        },
+        image: match (item.kind, item.available, item.path.as_deref())
+        {
+            (crate::backend::features::collect::CollectKind::Image, true, Some(path)) => decode_thumbnail(std::path::Path::new(path)),
+            _ => None,
+        },
+    }
+}
+
+/// 收起态的标题与摘要（页面 `CollectBox` 同口径）：取创建时间最新的一条，与置顶无关；
+/// 文本给首个 Markdown 标题（没有就用文件名）与正文摘要首行，图片给「图片」，文件给「文件映射」。
+/// 摘要为空就是没有第二行，不拿列表行的占位文案（如「源路径无法访问」）冒充摘要。
+pub(in crate::native_ui::render) fn latest_peek(items: &[crate::backend::features::collect::CollectItem]) -> Option<(String, String)>
+{
+    let latest = items.iter().max_by_key(|item| item.created_unix_ms)?;
+    let title = match latest.kind
+    {
+        crate::backend::features::collect::CollectKind::Text => markdown_title(&latest.content).unwrap_or_else(|| latest.name.trim_end_matches(".md").to_string()),
+        _ => latest.display_name.clone(),
+    };
+    let summary = match latest.kind
+    {
+        crate::backend::features::collect::CollectKind::Text => collect_excerpt(&latest.content).lines().next().unwrap_or("").trim().to_string(),
+        crate::backend::features::collect::CollectKind::Image => "图片".to_string(),
+        crate::backend::features::collect::CollectKind::File => "文件映射".to_string(),
+    };
+    Some((title, summary))
+}
+
+/// 文本收集项的首个 Markdown 标题（`# 标题` 到 `###### 标题`），没有就给 None。
+fn markdown_title(content: &str) -> Option<String>
+{
+    content.lines().find_map(|line|
+    {
+        let trimmed = line.trim_start();
+        let hashes = trimmed.chars().take_while(|character| *character == '#').count();
+        (1..=6).contains(&hashes).then(|| trimmed[hashes..].trim()).filter(|title| !title.is_empty()).map(str::to_string)
+    })
+}
+
+/// 收集箱一行的实际高度：旧界面 `.official-component__collect li` 的盒模型——
+/// 边框 1 + 内距 6、标题最小高 20、摘要 13px×1.5 最多三行；有图片时至少容纳图像槽（宽 × 2/3）。
+fn collect_row_height(item: &CollectRow, image_width: f32) -> f32
+{
+    let lines = (item.summary.lines().count().min(3)) as f32;
+    let text = 20. + lines * 13. * 1.5;
+    let image = if item.image.is_some() { image_width * 2. / 3. } else { 0. };
+    text.max(image) + 12. + 2.
+}
+
+/// 收集箱行内容盒：整行扣掉边框 1 与内距 6；返回（标题/摘要左界、内容宽度、标题高度）。
+fn collect_row_content(rect: Rect, image_width: f32) -> (f32, f32, f32)
+{
+    let left = rect.x + 1. + 6.;
+    let width = (rect.width - 2. - 12.).max(0.);
+    (left, width, 20.)
+}
+
+/// Markdown 摊平成纯文本摘要（页面 `collectExcerpt` 同口径）：行内强调/链接只取文字，图片转「[图片：说明]」，
+/// 代码块、列表项与段落之间保留换行；不做渲染，不执行任何脚本。
+fn collect_excerpt(markdown: &str) -> String
+{
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    let mut out = String::new();
+    let mut image_alt = String::new();
+    let mut in_image = false;
+    for event in Parser::new(markdown)
+    {
+        match event
+        {
+            Event::Start(Tag::Image { .. }) => in_image = true,
+            Event::End(TagEnd::Image) =>
+            {
+                in_image = false;
+                out.push_str(&format!("[图片：{}]", image_alt.trim()));
+                image_alt.clear();
+            }
+            Event::Text(text) | Event::Code(text) =>
+            {
+                if in_image
+                {
+                    image_alt.push_str(&text);
+                }
+                else
+                {
+                    out.push_str(&text);
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => out.push('\n'),
+            Event::End(TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::CodeBlock) => out.push('\n'),
+            _ =>
+            {}
+        }
+    }
+    out
+}
+
+/// 收集项摘要：去掉无意义空行与行首缩进，最多保留三行（视觉规范的展开态上限）。
+fn compact_summary(content: &str) -> String
+{
+    content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(3)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 收集箱底部固定两条带（视觉规范：投放带与状态栏各 24 DIP）；返回（列表区、投放带、状态栏）。
+pub(in crate::native_ui::render) fn collect_bands(area: Rect) -> (Rect, Rect, Rect)
+{
+    // 矮于 72 的内容盒不切两条带：页面最小内容视口 164×110 才有这个空间，过矮时先保证列表可见。
+    if area.height < 72.
+    {
+        let empty = Rect::new(area.x, area.bottom(), area.width, 0.);
+        return (area, empty, empty);
+    }
+    let list_h = (area.height - 48.).max(0.);
+    let status = Rect::new(area.x, area.bottom() - 24., area.width, 24.);
+    let drop = Rect::new(area.x, status.y - 24., area.width, 24.);
+    (Rect::new(area.x, area.y, area.width, list_h), drop, status)
+}
+
+impl Content
+{
+    /// 收集箱滚动条几何：轨道（右侧 4 DIP 整列）与滑块；不可滚动时返回 None。
+    pub(in crate::native_ui::render) fn collect_scrollbar(&self, area: Rect, instance: &str) -> Option<(Rect, Rect)>
+    {
+        let scroll_max = self.collect_scroll_max(area, instance);
+        if scroll_max <= 0.
+        {
+            return None;
+        }
+        let total = self.collect_total_height(instance).max(1.);
+        let thumb_h = (area.height * area.height / total).max(16.).min(area.height);
+        let travel = (area.height - thumb_h).max(0.);
+        let progress = (self.collect_scroll(instance) / scroll_max).clamp(0., 1.);
+        Some((Rect::new(area.right() - 4., area.y, 4., area.height), Rect::new(area.right() - 4., area.y + travel * progress, 4., thumb_h)))
+    }
+
+    /// 某实例的可见行源下标：先按该实例的筛选，再按置顶/排序；分离布局再按类型分组（旧界面 `orderCollectViewItems`）。
+    fn collect_order(&self, instance: &str) -> Vec<usize>
+    {
+        let view = self.collect_view(instance);
+        let mut order: Vec<usize> = (0..self.collect.len()).filter(|index| self.collect_meta.get(*index).is_none_or(|meta| view.filters[collect_kind_index(meta.kind)])).collect();
+        if view.sort == CollectSort::Name
+        {
+            // 名称排序：置顶优先，再按系统默认语言的排序（旧界面 `localeCompare`，中文按拼音）；
+            // `sort_by` 稳定，排序相等时保留来源顺序（后端按时间倒序）。
+            order.sort_by(|a, b| {
+                let (left, right) = (&self.collect_meta[*a], &self.collect_meta[*b]);
+                right.pinned.cmp(&left.pinned).then_with(|| compare_collect_names(&left.name, &right.name))
+            });
+        }
+        if view.separated
+        {
+            // 分离：文本 → 图片 → 文件映射，各组内保持当前顺序。
+            let mut grouped = Vec::with_capacity(order.len());
+            for kind in 0..3
+            {
+                grouped.extend(order.iter().copied().filter(|index| self.collect_meta.get(*index).is_some_and(|meta| collect_kind_index(meta.kind) == kind)));
+            }
+            order = grouped;
+        }
+        order
+    }
+
+    /// 某实例的视图状态；未登记给默认值（混排、全部显示、按时间）。
+    pub(in crate::native_ui::render) fn collect_view(&self, instance: &str) -> CollectView { self.collect_views.get(instance).copied().unwrap_or_default() }
+
+    /// 记录某实例的视图状态（排序只在本会话内，筛选/排列由调用方另存到组件 state）。
+    pub(in crate::native_ui::render) fn set_collect_view(&mut self, instance: &str, view: CollectView) { self.collect_views.insert(instance.to_string(), view); }
+
+    /// 某实例当前悬停的行号（不持久化；只影响条目强调表面）。
+    pub(in crate::native_ui::render) fn collect_hover(&self, instance: &str) -> Option<usize> { self.collect_hover_rows.borrow().get(instance).copied() }
+
+    /// 原子保存成功后的快速采纳，只处理现有文本；过大或未知条目交给后台全量读取。
+    pub(in crate::native_ui::render) fn apply_collect_saved(&mut self,name:&str,text:&str)->bool {
+        // ponytail: 输入线程只即时投影小笔记，大正文继续走后台读取。
+        if text.len()>64*1024{return false;}
+        let Some(index)=self.collect_meta.iter().position(|meta|meta.name==name && meta.kind==crate::backend::features::collect::CollectKind::Text) else {return false};
+        let Some(row)=self.collect.get_mut(index) else {return false};
+        if matches!(&row.source,CollectSource::Markdown(current) if current==text){return true;}
+        let excerpt=collect_excerpt(text);
+        row.title=markdown_title(text).unwrap_or_else(||name.trim_end_matches(".md").into());
+        row.summary=compact_summary(&excerpt);row.source=CollectSource::Markdown(text.into());
+        if self.collect_peek_name.as_deref()==Some(name){self.collect_peek=Some((row.title.clone(),excerpt.lines().next().unwrap_or("").trim().into()));}
+        self.bump_kind("collect");true
+    }
+
+    /// 记录某实例悬停的行号；`None` 清掉。
+    pub(in crate::native_ui::render) fn set_collect_hover(&self, instance: &str, row: Option<usize>)
+    {
+        match row
+        {
+            Some(row) => self.collect_hover_rows.borrow_mut().insert(instance.to_string(), row),
+            None => self.collect_hover_rows.borrow_mut().remove(instance),
+        };
+    }
+
+    /// 某实例当前可见的行数（筛选后）。
+    pub(in crate::native_ui::render) fn collect_visible(&self, instance: &str) -> usize { self.collect_order(instance).len() }
+
+    /// 某实例可见内容总高（含间距），用于滚动范围。
+    pub(in crate::native_ui::render) fn collect_total_height(&self, instance: &str) -> f32
+    {
+        let mut height = 0f32;
+        for index in self.collect_order(instance)
+        {
+            height += collect_row_height(&self.collect[index], self.collect_image_width) + 6.;
+        }
+        height
+    }
+
+    /// 可滚动范围：内容高于内容盒时的最大偏移。
+    pub(in crate::native_ui::render) fn collect_scroll_max(&self, area: Rect, instance: &str) -> f32 { (self.collect_total_height(instance) - area.height).max(0.) }
+
+    /// 读取/写入某实例的滚动偏移；到边界钳位。
+    pub(in crate::native_ui::render) fn collect_scroll(&self, instance: &str) -> f32 { self.scrolls.borrow().get(instance).copied().unwrap_or(0.) }
+    pub(in crate::native_ui::render) fn set_collect_scroll(&self, instance: &str, value: f32)
+    {
+        self.scrolls.borrow_mut().insert(instance.to_string(), value.max(0.));
+        self.bump_instance(instance); // 滚动后该块必须重建，不能复用旧行位置。
+    }
+
+
+    /// 收集箱行布局（含滚动）：列表 1px 内距、每条按旧 CSS 的 li 盒、行间距 6；只保留与内容盒相交的行。
+    pub(in crate::native_ui::render) fn collect_layout_for(&self, area: Rect, instance: &str) -> Vec<(usize, Rect)> { self.collect_rows_in(area, instance).into_iter().map(|(i, _, visible)| (i, visible)).collect() }
+
+    /// 文字和缩略图按完整行排版，只有指针命中及视口裁剪取可见片段。
+    fn collect_rows_in(&self, area: Rect, instance: &str) -> Vec<(usize, Rect, Rect)>
+    {
+        let scroll = self.collect_scroll(instance);
+        let mut layout = Vec::new();
+        let mut y = 1f32;
+        for index in self.collect_order(instance)
+        {
+            let height = collect_row_height(&self.collect[index], self.collect_image_width);
+            let top = area.y + y - scroll;
+            let bottom = top + height;
+            if bottom > area.y && top < area.bottom()
+            {
+                let clipped_top = top.max(area.y);
+                let clipped_bottom = bottom.min(area.bottom());
+                let full = Rect::new(area.x + 1., top, (area.width - 2.).max(0.), height);
+                layout.push((index, full, Rect::new(full.x, clipped_top, full.width, clipped_bottom - clipped_top)));
+            }
+            y += height + 6.;
+        }
+        layout
+    }
+
+    /// 指针落在那一条收集项上；不在任何一行的可见范围内给 None。
+    pub(in crate::native_ui::render) fn collect_row_at(&self, area: Rect, instance: &str, point: (f32, f32)) -> Option<usize>
+    {
+        self.collect_layout_for(area, instance).into_iter().find(|(_, rect)| rect.contains(point.0, point.1)).map(|(index, _)| index)
+    }
+
+    /// 最新一条收集项的（标题、摘要首行）：收起态标题轨道用（页面 collapsedTitle / subtitle）。
+    /// 摘要为空表示页面不画第二行（`{subtitle && <p>}`），折叠标题仍按两行块居中。
+    pub(in crate::native_ui::render) fn collect_peek(&self) -> Option<(&str, &str)> { self.collect_peek.as_ref().map(|(title, summary)| (title.as_str(), summary.as_str())) }
+
+    /// 收集箱列表是否已成功读取过：新建按钮的可用条件（旧界面 `toolbar.ready`）。
+    pub(in crate::native_ui::render) fn collect_ready(&self) -> bool { self.collect_ready }
+
+    /// 第 index 条的预览内容。
+    pub(in crate::native_ui::render) fn collect_preview(&self, index: usize) -> Option<&CollectSource> { self.collect.get(index).map(|row| &row.source) }
+
+    /// 第 `index` 行的收集项文件名（与绘制行同序，双击打开编辑窗用）。
+    pub(in crate::native_ui::render) fn collect_name(&self, index: usize) -> Option<&str> { self.collect_meta.get(index).map(|meta| meta.name.as_str()) }
+
+    pub(super) fn draw_collect(&self, list: &mut DrawList, area: Rect, id: &str, color: Color, params: &crate::native_ui::render::ui_params::UiParams)
+    {
+        // 行文字尺寸可按元素覆盖；默认值取自调参定稿（12 / 11），行框与命中几何仍按基础档。
+        let title_size = params.len("official.collect-box.row.title.fontSize", 12., 6., 32.);
+        let detail_size = params.len("official.collect-box.row.detail.fontSize", 11., 6., 32.);
+        let mut row = |label: &str, y: f32, size: f32, weight: u16, align: TextAlign, key: &str| {
+            let h = (area.height - y).min(size * 1.5);
+            if h > 0.
+            {
+                list.push_tagged(key, DrawCommand::Caption { rect: Rect::new(area.x, area.y + y, area.width, h), text: label.into(), size, weight, color, align });
+            }
+        };
+        let mut visible = self.collect_visible(id);
+        if let Some(note) = &self.collect_note
+        {
+            row(note, 0., 13., 400, TextAlign::Start, crate::native_ui::render::geometry_dump::keys::COLLECT_EMPTY);
+        }
+        else if self.collect.is_empty()
+        {
+            row("暂无收集项", 0., 13., 400, TextAlign::Start, crate::native_ui::render::geometry_dump::keys::COLLECT_EMPTY);
+        }
+        else if visible == 0
+        {
+            // 旧界面：有条目但被筛选全部隐藏时给「无匹配收集项」，不伪装成空收集箱。
+            row("无匹配收集项", 0., 13., 400, TextAlign::Start, crate::native_ui::render::geometry_dump::keys::COLLECT_EMPTY);
+        }
+        else
+        {
+            // 展开态：行几何与命中共用 collect_layout，超出列表区的行不画。
+            let (area, drop_band, status) = collect_bands(area);
+            list.note_box(crate::native_ui::render::geometry_dump::keys::COLLECT_LIST, area);
+            if drop_band.height > 0.
+            {
+                list.note_box(crate::native_ui::render::geometry_dump::keys::COLLECT_DROP_BAND, drop_band);
+            }
+            // 分离排列的类型分隔线：旧界面 `li[data-group-start]::before` 的 1px 线，位于该组第一条上方 4 DIP。
+            let separated = self.collect_view(id).separated;
+            let mut previous_kind: Option<usize> = None;
+            list.push(DrawCommand::PushClip { rect: area });
+            for (index, rect, visible_rect) in self.collect_rows_in(area, id)
+            {
+                let kind = self.collect_meta.get(index).map(|meta| collect_kind_index(meta.kind));
+                if separated
+                    && previous_kind.is_some()
+                    && kind != previous_kind
+                    && rect.y - 4. > area.y
+                {
+                    list.push(DrawCommand::FillRoundRect { rect: Rect::new(area.x, rect.y - 4., area.width, 1.), radius: 0., color: color.with_alpha(0.38) });
+                }
+                previous_kind = kind.or(previous_kind);
+                let item = &self.collect[index];
+                // 收集项外框就是这一行的行框（列表区内的可见部分）。
+                list.note_box(crate::native_ui::render::geometry_dump::keys::COLLECT_ITEM, visible_rect);
+                // 悬停条目：旧界面 `li:hover` 换强调表面与焦点边框；原生先用同一文字色低透明度铺底，
+                // 不引主题令牌、不改行几何。
+                if self.collect_hover(id) == Some(index)
+                {
+                    list.push(DrawCommand::FillRoundRect { rect: Rect::new(rect.x + 0.5, rect.y + 0.5, (rect.width - 1.).max(0.), (rect.height - 1.).max(0.)), radius: 2., color: color.with_alpha(0.10) });
+                }
+                let (content_x, _, title_h) = collect_row_content(rect, self.collect_image_width);
+                // 图片条目：左侧图像槽（宽取偏好，高 = 宽 × 2/3，纵向居中），文字右移槽宽 + 间距 10（旧 `gap: 10px`）。
+                let text_x = if let Some(image) = &item.image
+                {
+                    let slot_w = self.collect_image_width.min((rect.width - 2.).max(0.));
+                    let slot_h = (slot_w * 2. / 3.).min((rect.height - 2.).max(0.));
+                    let slot = Rect::new(content_x, rect.y + (rect.height - slot_h) / 2., slot_w, slot_h);
+                    let target = crate::native_ui::render::draw::fit_center((image.width(), image.height()), slot);
+                    if target.width > 0. && target.height > 0.
+                    {
+                        list.push_tagged(crate::native_ui::render::geometry_dump::keys::COLLECT_ITEM_IMAGE, DrawCommand::Image { rect: target, image: image.clone() });
+                    }
+                    content_x + slot_w + 10.
+                }
+                else
+                {
+                    content_x
+                };
+                let text_w = (rect.right() - 7. - text_x).max(0.);
+                let title_y = rect.y + 1. + 6.;
+                if text_w > 0. && title_y < visible_rect.bottom() && title_y + title_h > visible_rect.y
+                {
+                    list.push_tagged(crate::native_ui::render::geometry_dump::keys::COLLECT_ITEM_TITLE, DrawCommand::Caption { rect: Rect::new(text_x, title_y, text_w, title_h), text: item.title.clone(), size: title_size, weight: 400, color, align: TextAlign::Start });
+                }
+                let summary_top = title_y + title_h;
+                if !item.summary.is_empty() && text_w > 0. && visible_rect.bottom() > summary_top && rect.bottom() - 7. > visible_rect.y
+                {
+                    // 摘要沿用正文 13px、行高 1.5、最多三行（旧 `-webkit-line-clamp: 3` 与 `opacity: 0.78`）。
+                    list.push_tagged(crate::native_ui::render::geometry_dump::keys::COLLECT_ITEM_SUMMARY, DrawCommand::Text { rect: Rect::new(text_x, summary_top, text_w, (rect.bottom() - 7. - summary_top).max(0.)), text: item.summary.clone(), size: detail_size, weight: 400, color: color.with_alpha(0.78), align: TextAlign::Start, max_lines: 0 });
+                }
+            }
+            list.push(DrawCommand::PopClip);
+            // 滚动条：只画 4 DIP 覆盖式滑块（页面是系统滚动条，原生先给可滚动提示，不占行宽）。
+            if let Some((_, thumb)) = self.collect_scrollbar(area, id)
+            {
+                let (hover, press) = self.hover_press(id);
+                let alpha = if press.as_deref() == Some("scrollbar") { 0.75 } else if hover.as_deref() == Some("scrollbar") { 0.6 } else { 0.45 };
+                list.push(DrawCommand::FillRoundRect { rect: thumb, radius: 2., color: color.with_alpha(alpha) });
+            }
+            // 状态栏：与页面同一口径（读取失败 / N 项），次要色 70%；矮内容盒没有状态轨道就不画。
+            if status.height > 0.
+            {
+                // 状态栏同旧界面：有筛选时给「显示 可见 / 总数 项」，否则给「N 项」。
+                let status_text = if self.collect_note.is_some()
+                {
+                    "读取失败".to_string()
+                }
+                else if visible < self.collect.len()
+                {
+                    format!("显示 {visible} / {} 项", self.collect.len())
+                }
+                else
+                {
+                    format!("{} 项", self.collect.len())
+                };
+                list.push_tagged(crate::native_ui::render::geometry_dump::keys::COLLECT_STATUS, DrawCommand::Caption { rect: status, text: status_text, size: 13., weight: 400, color: color.with_alpha(0.7), align: TextAlign::Start });
+            }
+        }
+    }
+}
+
+/// 收集箱夹具：与旧 UI 夹具同形（3 条文字、1 条图片、1 条文件映射），
+/// 其中一条摘要足够长以覆盖三行截断；图片用自造纯色像素，不读磁盘。
+pub(super) fn geometry_collect_rows() -> Vec<CollectRow>
+{
+    let preview = crate::native_ui::render::draw::ImageRef::new(std::sync::Arc::new(crate::backend::platform::windows::shell_image::ShellImage { width: 96, height: 64, bgra: vec![0x80; 96 * 64 * 4], data_url: String::new() }));
+    let text = |title: &str, summary: &str| CollectRow { title: title.to_string(), summary: summary.to_string(), source: CollectSource::Markdown(String::new()), image: None };
+    vec![
+        text("会议纪要.md", "讨论了原生还原契约、四件套前置与矩阵覆盖范围\n结论是先把旧 UI 的硬指标固化\n再逐屏对齐"),
+        CollectRow { title: "桌面截图.png".to_string(), summary: "图片条目".to_string(), source: CollectSource::Image(std::path::PathBuf::from("桌面截图.png")), image: Some(preview) },
+        text("资料映射.lnk", ""),
+        text("长文本.md", "一行很长的摘要文本，用来验证收集箱条目的三行省略与行高节奏是否和旧 UI 一致；再补充一些字符让摘要必然溢出。"),
+        text("不可用条目.md", ""),
+    ]
+}

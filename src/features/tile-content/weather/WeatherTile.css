@@ -76,6 +76,11 @@
     width: 28px;
     height: 28px;
 }
+/* 小时行图标与原生一致放大到 1.8 倍；日预报保持 16px。 */
+.weather-tile__hour .weather-tile__glyph {
+    width: 28.8px;
+    height: 28.8px;
+}
 /* 小时预报按设计分页，避免横向滚动隐藏内容。 */
 .weather-tile__hourly-module > header {
     display: flex;

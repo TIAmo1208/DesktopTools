@@ -6,5 +6,78 @@
         "fontFamily": "宋律宋体",
         "fontSize": 14
     },
-    "fonts": [{ "family": "宋律宋体", "file": "fonts/songti.woff2", "weight": 400, "style": "normal" }]
+    "ui": {
+        "fence.color.border": {
+            "light": "#9a6b5042",
+            "dark": "#7fb4c457"
+        },
+        "fence.color.surface": {
+            "light": "#f7f5ef9e",
+            "dark": "#161c239e"
+        },
+        "fence.color.text": {
+            "light": "#26221cff",
+            "dark": "#e8e3d6ff"
+        },
+        "fence.itemTextShadow": {
+            "light": "none",
+            "dark": "default"
+        },
+        "menu.color.border": {
+            "light": "#9a6b5047",
+            "dark": "#7fb4c457"
+        },
+        "menu.color.surface": {
+            "light": "#fbfaf6f5",
+            "dark": "#191f26f5"
+        },
+        "menu.color.text": {
+            "light": "#26221cff",
+            "dark": "#e8e3d6ff"
+        },
+        "menu.color.hover": {
+            "light": "#3a72841f",
+            "dark": "#3a72848c"
+        }
+    },
+    "fonts": [
+        {
+            "family": "宋律宋体",
+            "file": "fonts/songti.woff2",
+            "weight": 400,
+            "style": "normal"
+        }
+    ],
+    "uiTokens": {
+        "light": {
+            "background": "#f7f5ef",
+            "surface": "#fbfaf6",
+            "subtle": "#f0ede4",
+            "border": "#ddd8cb",
+            "text": "#26221c",
+            "muted": "#5c554a",
+            "ready": "#3a7284",
+            "active": "#4e7a5a",
+            "action": "#3a7284",
+            "actionHover": "#2f5f70",
+            "actionText": "#f7f5ef",
+            "error": "#b5453c",
+            "errorSurface": "#f6e8e4"
+        },
+        "dark": {
+            "background": "#10151a",
+            "surface": "#191f26",
+            "subtle": "#1d242b",
+            "border": "#343d46",
+            "text": "#e8e3d6",
+            "muted": "#a8a193",
+            "ready": "#7fb4c4",
+            "active": "#8fbe9a",
+            "action": "#7fb4c4",
+            "actionHover": "#9ccbda",
+            "actionText": "#10151a",
+            "error": "#d07a70",
+            "errorSurface": "#2b1d1c"
+        }
+    }
 }

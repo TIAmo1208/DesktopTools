@@ -6,7 +6,7 @@ import type { ComponentInstanceSnapshot, ComponentManifest, ComponentRuntimeSnap
 import type { DesktopHostMonitor } from "../../contracts/desktopHost";
 import type { WorkspaceCommand, WorkspaceInteractionCommand, WorkspaceSnapshot, WorkspaceFocusTarget } from "../../contracts/workspace";
 import type { TileAppearance } from "../../contracts/tile";
-import type { ApplicationPreferences } from "../../contracts/settings";
+import { pluginDisabledByHost, type ApplicationPreferences } from "../../contracts/settings";
 import { usePreferences } from "../../app/preferences/PreferencesProvider";
 import { ComponentTile, type ComponentTileProps } from "./ComponentTile";
 import { tileRemoveMenuItem } from "../tiles/DesktopTileBase";
@@ -128,7 +128,7 @@ const pluginVisibility = new Map<string, (context: PluginHostContext) => boolean
 const instanceVisible = (componentId: string, context: PluginHostContext) => {
     const listed = pluginVisibility.get(componentId); // 官方组件的显隐开关。
     if (listed) return listed(context);
-    if (componentId.startsWith("plugin.")) return !(context.preferences?.disabledPlugins?.includes(componentId) ?? false); // 名单里的插件不渲染。
+    if (componentId.startsWith("plugin.")) return !pluginDisabledByHost(componentId, context.preferences?.disabledPlugins ?? []); // 名单里的插件不渲染。
     return true;
 };
 

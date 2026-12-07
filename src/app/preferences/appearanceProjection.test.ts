@@ -52,6 +52,53 @@ test("圆角、字体与两组网格写到对应变量", () => {
     assert.equal(variables["--fence-grid-row-gap"], "8px");
 });
 
+test("主题界面令牌按解析后的深浅模式写入变量", () => {
+    const tokens = { light: { background: "#f7f5ef", actionHover: "#2f5f70", errorSurface: "#f6e8e4" }, dark: { background: "#10151a", text: "#e8e3d6" } };
+    const light = resolveAppearance(preferences({ theme: "light" }), true, undefined, tokens);
+    assert.equal(light.variables["--color-background"], "#f7f5ef");
+    assert.equal(light.variables["--color-action-hover"], "#2f5f70");
+    assert.equal(light.variables["--color-error-surface"], "#f6e8e4");
+    assert.equal(light.variables["--color-text"], undefined, "浅色没有声明的键不写");
+    const dark = resolveAppearance(preferences({ theme: "dark" }), false, undefined, tokens);
+    assert.equal(dark.variables["--color-background"], "#10151a");
+    assert.equal(dark.variables["--color-text"], "#e8e3d6");
+    assert.equal(resolveAppearance(preferences(), false, undefined, null).variables["--color-background"], undefined, "没有令牌时不写界面令牌");
+});
+
+test("主题 ui 段投影颜色/字体/半径，并压过 uiTokens 同键", () => {
+    const tokens = { light: { background: "#f7f5ef" } };
+    const ui = { "settings.color.background": { light: "#101010", dark: "#1a1a1a" }, "settings.color.text": "#e8e3d6", "settings.radius.surface": 3, "settings.radius.island": 4, "settings.font.family": "宋律", "settings.font.size": 12, "unknown.key": 1 };
+    const light = resolveAppearance(preferences({ theme: "light" }), true, undefined, tokens, ui);
+    assert.equal(light.variables["--color-background"], "#101010", "ui 段同键压过 uiTokens");
+    assert.equal(light.variables["--color-text"], "#e8e3d6");
+    assert.equal(light.variables["--surface-radius"], "3px");
+    assert.equal(light.variables["--island-radius"], "4px");
+    assert.equal(light.variables["--interface-font-size"], "12px");
+    assert.match(light.variables["--interface-font"], /宋律/);
+    assert.equal(light.variables["unknown.key"], undefined, "未知键不投影");
+    const dark = resolveAppearance(preferences({ theme: "dark" }), true, undefined, null, ui);
+    assert.equal(dark.variables["--color-background"], "#1a1a1a", "浅/深对象按当前模式取值");
+});
+
+test("应用外观前先清掉 13 个界面令牌与主题 ui 变量的内联值，避免换主题残留", () => {
+    const removed: string[] = [];
+    const root = {
+        documentElement: {
+            dataset: {} as Record<string, string>,
+            style: {
+                setProperty: () => undefined,
+                removeProperty: (name: string) => {
+                    removed.push(name);
+                },
+            },
+        },
+    };
+    applyAppearanceToDocument(root, { theme: "light", desktopTheme: "light", variables: {} });
+    assert.equal(removed.length, 17, "清掉 13 个界面令牌与 4 个主题 ui 变量：{removed}");
+    assert.ok(removed.includes("--color-background") && removed.includes("--color-error-surface"));
+    assert.ok(removed.includes("--surface-radius") && removed.includes("--interface-font-size"));
+});
+
 test("把解析结果写到文档根的数据集与样式属性", () => {
     const written: Record<string, string> = {};
     const root = {

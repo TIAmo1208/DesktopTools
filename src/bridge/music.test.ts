@@ -5,7 +5,7 @@ import { runInNewContext } from "node:vm";
 
 /** 执行正式宿主注入脚本，覆盖音乐刷新、故障恢复和退订中的迟到结果。 */
 test("正式音乐订阅更新、故障后相同值恢复、退订不再交付", async () => {
-    const source = readFileSync(new URL("../../src-tauri/src/platform/windows/desktop_host.rs", import.meta.url), "utf8"); // 真实注入脚本来源。
+    const source = readFileSync(new URL("../../src-tauri/src/backend/platform/windows/desktop_host.rs", import.meta.url), "utf8"); // 真实注入脚本来源。
     const script = source.match(/const NATIVE_BRIDGE_SCRIPT: &str = r#"([\s\S]*?)"#;/)?.[1]; // Rust 原始字符串内容。
     assert.ok(script);
     const timers: Array<() => Promise<void>> = []; // 手动推进的轮询任务。
