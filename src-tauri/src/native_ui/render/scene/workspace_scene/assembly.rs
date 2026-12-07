@@ -85,6 +85,7 @@ pub(in crate::native_ui::render) struct BlockKeys
     pub plugins: u64,
     pub weather: std::collections::HashMap<String, u64>,
     pub collect: std::collections::HashMap<String, u64>,
+    pub todo: std::collections::HashMap<String, u64>,
     pub portal: std::collections::HashMap<String, u64>,
 }
 
@@ -99,6 +100,7 @@ impl BlockKeys
             "official.local-clock" => Some(self.clock),
             "official.weather" => self.weather.get(instance).copied(),
             "official.collect-box" => self.collect.get(instance).copied(),
+            "official.todo" => self.todo.get(instance).copied(),
             _ => None,
         }
     }

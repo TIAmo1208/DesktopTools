@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
     addSubtask,
@@ -24,9 +24,12 @@ import {
     draftFromTask,
     fromLocalDateTime,
     isDirty,
+    isPointOutside,
     newDraft,
+    statusText,
     subtaskChanges,
     subtaskInputs,
+    tagText,
     taskInput,
     toLocalDate,
     toLocalTime,
@@ -58,6 +61,7 @@ export const TodoEditor = () => {
     const draftRef = useRef<TaskDraft | undefined>(undefined); // 命令式回调读最新草稿，不依赖渲染期闭包。
     const baselineRef = useRef<TodoTask | undefined>(undefined); // 磁盘上的当前父任务，用于子任务差异与脏判断。
     const titleInput = useRef<HTMLInputElement>(null); // 新建时先聚焦标题。
+    const tagTrigger = useRef<HTMLButtonElement | null>(null); // 最近一次打开标签选择器的按钮，关闭后归还焦点。
     const deleteDialog = useRef<HTMLDialogElement>(null); // 删除父任务的二次确认。
     const discardDialog = useRef<HTMLDialogElement>(null); // 有未保存改动时的关闭确认。
     const [phase, setPhase] = useState<"loading" | "error" | "ready">("loading");
@@ -296,8 +300,24 @@ export const TodoEditor = () => {
     const selectedTags = (target: TagTarget) =>
         target.kind === "task" ? (draft?.tags ?? []) : (draft?.subtasks.find((row) => row.key === target.key)?.tags ?? []);
 
-    /** 标签触发器按钮的文案：已选标签加一个添加入口。 */
-    const tagLabel = (tags: string[]) => [...tags, "＋ 标签"].join(" · ");
+    /** 标签触发器的无障碍名称：先报已选标签，再说明可继续添加。 */
+    const tagButtonName = (tags: string[]) => (tags.length ? `标签：${tagText(tags)}，添加标签` : "添加标签");
+
+    /** 打开标签选择器并记下入口按钮，关闭后把焦点还给它。 */
+    const openTagPicker = (target: TagTarget, trigger: HTMLButtonElement | null) => {
+        tagTrigger.current = trigger;
+        setNotice("");
+        setTagTarget(target);
+    };
+
+    /** 关闭标签选择器：清提示、提交子任务差异并归还原焦点。 */
+    const closeTagPicker = () => {
+        const wasSubtask = tagTarget?.kind === "subtask";
+        setTagTarget(undefined);
+        setNotice("");
+        if (wasSubtask && baselineRef.current) void commitSubtasks();
+        requestAnimationFrame(() => tagTrigger.current?.focus());
+    };
 
     if (phase === "loading") {
         return (
@@ -336,7 +356,7 @@ export const TodoEditor = () => {
                     <span>完成</span>
                 </label>
                 <span className="todo-editor__status" role="status" data-error={failure ? "" : undefined}>
-                    {busy ? "正在保存…" : failure ? "未保存" : "已保存"}
+                    {statusText(isDirty(draft, baseline), busy, Boolean(failure))}
                 </span>
             </header>
 
@@ -384,12 +404,20 @@ export const TodoEditor = () => {
                             type="button"
                             className="todo-editor__tags"
                             aria-labelledby="todo-tags-label"
-                            onClick={() => {
-                                setNotice("");
-                                setTagTarget({ kind: "task" });
-                            }}
+                            aria-label={tagButtonName(draft.tags)}
+                            onClick={(event) => openTagPicker({ kind: "task" }, event.currentTarget)}
                         >
-                            {tagLabel(draft.tags)}
+                            {/* 空标签时是浅色提示文案；有标签时按逗号列出，并在尾部保留常驻添加入口。 */}
+                            {draft.tags.length ? (
+                                <>
+                                    <span className="todo-editor__tag-text">{tagText(draft.tags)}</span>
+                                    <span className="todo-editor__tag-add-hint" aria-hidden="true">
+                                        ＋ 标签
+                                    </span>
+                                </>
+                            ) : (
+                                <span className="todo-editor__tag-placeholder">添加标签</span>
+                            )}
                         </button>
                     </div>
                 </div>
@@ -525,13 +553,20 @@ export const TodoEditor = () => {
                                 <button
                                     type="button"
                                     className="todo-editor__tags"
-                                    aria-label={`子任务标签：${row.tags.join("、") || "无"}，选择标签`}
-                                    onClick={() => {
-                                        setNotice("");
-                                        setTagTarget({ kind: "subtask", key: row.key });
-                                    }}
+                                    aria-label={tagButtonName(row.tags)}
+                                    onClick={(event) => openTagPicker({ kind: "subtask", key: row.key }, event.currentTarget)}
                                 >
-                                    {tagLabel(row.tags)}
+                                    {/* 与父任务同一个呈现规则：有标签时逗号分隔并在尾部保留常驻添加入口。 */}
+                                    {row.tags.length ? (
+                                        <>
+                                            <span className="todo-editor__tag-text">{tagText(row.tags)}</span>
+                                            <span className="todo-editor__tag-add-hint" aria-hidden="true">
+                                                ＋ 标签
+                                            </span>
+                                        </>
+                                    ) : (
+                                        <span className="todo-editor__tag-placeholder">添加标签</span>
+                                    )}
                                 </button>
                                 <button
                                     type="button"
@@ -692,7 +727,16 @@ const TagPicker = ({ title, library, selected, limit, onToggle, onCreate, notice
     };
 
     return (
-        <dialog ref={dialog} className="todo-editor__dialog todo-editor__tag-dialog" aria-label={title} onClose={onClose}>
+        <dialog
+            ref={dialog}
+            className="todo-editor__dialog todo-editor__tag-dialog"
+            aria-label={title}
+            onClose={onClose}
+            // 原生 dialog 的遮罩点击同样命中 dialog 本身，只能按坐标区分：落在内容盒外即视为点遮罩。
+            onPointerDown={(event: ReactPointerEvent<HTMLDialogElement>) => {
+                if (isPointOutside(event.currentTarget.getBoundingClientRect(), event.clientX, event.clientY)) event.currentTarget.close();
+            }}
+        >
             <h2>{title}</h2>
             <p className="todo-editor__dialog-text">最多选择 {limit} 个标签。</p>
             <div className="todo-editor__tag-list">

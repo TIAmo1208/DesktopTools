@@ -335,6 +335,20 @@ impl Content
         hasher.finish()
     }
 
+    /// 待办块指纹：待办类别代次 + 实例交互代次 + 筛选视图 + 失败态 + 滚动偏移；
+    /// 不逐帧哈希整份任务列表，任务变化由类别代次体现。
+    pub(super) fn todo_key(&self, instance: &str) -> u64
+    {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.epoch("todo").hash(&mut hasher);
+        self.instance_epoch(instance).hash(&mut hasher);
+        format!("{:?}", self.todo_views.get(instance)).hash(&mut hasher);
+        self.todo_note.hash(&mut hasher);
+        self.todo_scroll(instance).to_bits().hash(&mut hasher);
+        hasher.finish()
+    }
+
     /// 门户块指纹：门户类别代次 + 实例交互代次 + 会话内部代数（导航/滚动/选中/视图）。
     pub(super) fn portal_key(&self, instance: &str) -> u64
     {
@@ -383,6 +397,14 @@ impl Content
             // 采纳时复核实例根/当前目录：读取期间换绑或导航过的，保留较新的本地会话；
             // 其余用新读到的目录内容替换并保留滚动、选中、悬停与视图。
             self.portals.adopt_refreshed(std::mem::take(&mut partial.portals));
+        }
+        if kinds & RELOAD_TODO != 0
+        {
+            // 待办任务与视图整份采纳；视图（筛选）随场景一起重读，滚动是会话态不覆盖。
+            self.bump_kind("todo");
+            self.todo_tasks = std::mem::take(&mut partial.todo_tasks);
+            self.todo_views = std::mem::take(&mut partial.todo_views);
+            self.todo_note = partial.todo_note.take();
         }
     }
 

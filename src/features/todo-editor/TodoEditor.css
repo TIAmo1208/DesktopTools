@@ -297,9 +297,17 @@ html[data-todo-editor="true"] #root {
     font-size: 12px;
 }
 
+/* 行内日期时间控件要让日期与时刻都完整可见，不被网格列裁掉。 */
 .todo-editor__row .todo-editor__datetime > input {
     height: 32px;
     font-size: 12px;
+    min-width: 0;
+    padding-inline: 4px;
+}
+
+/* 行内时间列按内容撑开到完整宽度，不参与均分压缩。 */
+.todo-editor__row > .todo-editor__datetime {
+    min-width: max-content;
 }
 
 /* 已完成子任务划线，但不隐藏。 */

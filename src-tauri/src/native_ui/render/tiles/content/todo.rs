@@ -459,4 +459,29 @@ mod tests
         assert_eq!(status_text(&TodoStatus::Overdue { minutes: 90 }), "逾期 1 小时");
         assert_eq!(status_text(&TodoStatus::Completed { hhmm: String::new() }), "已完成");
     }
+
+    #[test]
+    fn merge_adopts_todo_content_and_bumps_block_key()
+    {
+        // 回归：后台重读的待办若不被 merge 采纳，界面就会始终停在旧数据（新建任务不显示）。
+        let mut live = Content::default();
+        let mut fresh = Content::default();
+        fresh.todo_tasks = vec![TodoTask { id: "t1".into(), title: "新建".into(), content: String::new(), severity: TodoSeverity::Medium, tags: Vec::new(), subtasks: Vec::new(), due_at: None, remind_at: None, completed_at: None, created_at: 1, updated_at: 1 }];
+        let before = live.todo_key("inst");
+        live.merge_kinds(&mut fresh, super::RELOAD_TODO);
+        assert_eq!(live.todo_tasks.len(), 1, "重读到的任务必须被采纳");
+        assert_ne!(live.todo_key("inst"), before, "采纳后块指纹必须变化，否则块不会重建");
+    }
+
+    #[test]
+    fn todo_key_reacts_to_filter_and_scroll()
+    {
+        let mut content = Content::default();
+        let base = content.todo_key("inst");
+        content.todo_views.insert("inst".into(), TodoView { filter: TodoFilter::Today });
+        assert_ne!(content.todo_key("inst"), base, "换筛选必须重建");
+        let filtered = content.todo_key("inst");
+        content.set_todo_scroll("inst", 48.);
+        assert_ne!(content.todo_key("inst"), filtered, "滚动必须重建");
+    }
 }

@@ -3762,6 +3762,7 @@ fn block_keys(shared: &Shared, content: Option<&crate::native_ui::render::conten
             {
                 "official.weather" => { keys.weather.insert(component.instance_id.clone(), content.weather_key(&component.instance_id) ^ opacity); }
                 "official.collect-box" => { keys.collect.insert(component.instance_id.clone(), content.collect_key(&component.instance_id) ^ opacity); }
+                "official.todo" => { keys.todo.insert(component.instance_id.clone(), content.todo_key(&component.instance_id) ^ opacity); }
                 _ => {}
             }
         }

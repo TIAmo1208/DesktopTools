@@ -178,6 +178,20 @@ export const subtaskChanges = (baseline: TodoSubtask[], draft: SubtaskDraft[]): 
     return { remove, add, update, toggle };
 };
 
+/** 标签正文：分隔符只插在标签之间，最后一项不加。 */
+export const tagText = (tags: string[], separator = "，"): string => tags.join(separator);
+
+/** 编辑窗右上角状态文案：进行中优先，其次失败，再按未保存与已保存呈现。 */
+export const statusText = (dirty: boolean, busy: boolean, failed: boolean): string => {
+    if (busy) return "正在保存…";
+    if (failed) return "保存失败";
+    return dirty ? "未保存" : "已保存";
+};
+
+/** 指针是否落在矩形之外；原生 dialog 的遮罩点击同样命中 dialog 本身，只能按坐标判定。 */
+export const isPointOutside = (rect: { left: number; top: number; right: number; bottom: number }, x: number, y: number): boolean =>
+    x < rect.left || x > rect.right || y < rect.top || y > rect.bottom;
+
 /** 草稿是否还有未落盘的改动；子任务随时保存，靠差异判断而不是编辑痕迹。 */
 export const isDirty = (draft: TaskDraft, baseline: TodoTask | undefined): boolean => {
     if (!baseline) {

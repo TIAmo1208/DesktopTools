@@ -8,9 +8,12 @@ import {
     draftFromTask,
     fromLocalDateTime,
     isDirty,
+    isPointOutside,
     newDraft,
+    statusText,
     subtaskChanges,
     subtaskInputs,
+    tagText,
     taskInput,
     toLocalDate,
     toLocalTime,
@@ -171,4 +174,30 @@ test("未保存判断：打开未改动的任务不算脏，子任务差异与�
     const blank = newDraft({ defaultRemindMinutes: 60, defaultSeverity: "medium", collapsedCount: 3 });
     assert.equal(isDirty(blank, undefined), false);
     assert.equal(isDirty({ ...blank, title: "草稿" }, undefined), true);
+});
+
+test("tag text keeps separator between items only", () => {
+    // 最后一个标签后不加分隔符，空列表给空串。
+    assert.equal(tagText([]), "");
+    assert.equal(tagText(["工作"]), "工作");
+    assert.equal(tagText(["工作", "客户"]), "工作，客户");
+    assert.equal(tagText(["工作", "客户"], ", "), "工作, 客户");
+});
+
+test("status text follows dirty and save state", () => {
+    // 进行中优先于失败与脏态，其次失败，再按未保存/已保存。
+    assert.equal(statusText(true, true, false), "正在保存…");
+    assert.equal(statusText(true, false, true), "保存失败");
+    assert.equal(statusText(true, false, false), "未保存");
+    assert.equal(statusText(false, false, false), "已保存");
+});
+
+test("point outside uses the dialog content box", () => {
+    // 内容盒内外的判定：边界上的点仍算盒内，盒外才算点遮罩。
+    const rect = { left: 100, top: 100, right: 300, bottom: 200 };
+    assert.equal(isPointOutside(rect, 150, 150), false);
+    assert.equal(isPointOutside(rect, 100, 100), false);
+    assert.equal(isPointOutside(rect, 300, 200), false);
+    assert.equal(isPointOutside(rect, 99, 150), true);
+    assert.equal(isPointOutside(rect, 150, 201), true);
 });
