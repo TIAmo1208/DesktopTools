@@ -605,6 +605,307 @@ pub fn parse_hex_color(value: &str, fallback: Color) -> Color
     Color::rgba(channel(0..2), channel(2..4), channel(4..6), 0xFF)
 }
 
+/// 悬停身份：命中条目本身是**容器**身份（围栏 / 组件 / 门户），单项身份在 `hit.region` 里。
+///
+/// 围栏成员取 `Member(id)`；顶层未归类桌面项没有 member，取容器自身的 `id`。
+/// 容器的悬停（`autoExpand`、标题热区）与单项悬停是两件事，不能合并。
+pub fn hover_identity(hit: &Hit) -> Option<String>
+{
+    match &hit.region
+    {
+        HitRegion::Member(id) => Some(id.clone()),
+        _ if hit.kind == TargetKind::Item => Some(hit.id.clone()),
+        _ => None,
+    }
+}
+
+/// 预览覆盖区归预览：命中恰好是预览的宿主格子时保留，其余位置一律抑制。
+///
+/// 预览是独立窗口，主窗口收不到它覆盖区域的移动消息；不抑制会让被盖住的格子
+/// 与桌面项目继续收到悬停和标题拖拽。
+pub fn preview_suppresses(covered: bool, hit_id: Option<&str>, preview_owner: Option<&str>) -> bool { covered && hit_id != preview_owner }
+
+/// 指针下最上层拥有显示矩形的条目下标（`entries` 按绘制顺序低 → 高）。
+///
+/// 更低层条目被上层显示区盖住后不能再接管手势；同层按绘制顺序取最后一条。
+pub fn display_owner(entries: &[&HitEntry], point: (f32, f32)) -> Option<usize> { entries.iter().rposition(|entry| entry.visible().is_some_and(|rect| rect.contains(point.0, point.1))) }
+
+/// 旧页面缩放手柄几何（`DesktopTileBase.css`）：角 12×12、向矩形外探 5 DIP。
+const TILE_RESIZE_HANDLE: f32 = 12.0;
+/// 角手柄向矩形外探出的距离（外侧 5、内侧 7）。
+const TILE_RESIZE_HANDLE_OUTSIDE: f32 = 5.0;
+/// 边手柄厚度：8 厚、以边界为中心（外 4 / 内 4）。
+const TILE_RESIZE_BAND: f32 = 8.0;
+/// 边手柄向矩形外探出的距离。
+const TILE_RESIZE_BAND_OUTSIDE: f32 = 4.0;
+/// 边手柄两端内缩，把角的位置留给角手柄（角优先）。
+const TILE_RESIZE_BAND_INSET: f32 = 8.0;
+
+/// 格子拖拽/缩放的方向：移动，或按边缘组合缩放（旧页面八向手柄）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileGestureKind
+{
+    Move,
+    Resize { north: bool, east: bool, south: bool, west: bool },
+}
+
+/// 指针落在格子的哪种手势区：先看八块缩放手柄，再看标题带（移动）。
+/// 控件优先规则由调用方保证（有按下的控件时不登记手势）。
+///
+/// 几何照旧页面 `DesktopTileBase.css` 的八块手柄逐块复刻——包括**向矩形外探出的部分**：
+/// 边带 8 厚（外 4 / 内 4，两端各内缩 8 让角独占），角 12×12（外 5 / 内 7），角优先。
+/// 所以调用方不能用「点必须在矩形内」当前提，外侧带是真实的抓边手感。
+pub fn tile_gesture_zone(rect: Rect, header: f32, collapsed: bool, point: (f32, f32)) -> Option<TileGestureKind>
+{
+    if rect.width <= 0.
+    {
+        return None;
+    }
+    let (left, top, right, bottom) = (rect.x, rect.y, rect.right(), rect.bottom());
+    let inside = |x: f32, y: f32, width: f32, height: f32| point.0 >= x && point.0 < x + width && point.1 >= y && point.1 < y + height;
+    // 折叠态整块就是标题带：不能缩放，但可以移动（旧页面只挡 `direction && collapsed`）。
+    if collapsed
+    {
+        return inside(left, top, rect.width, rect.height).then_some(TileGestureKind::Move);
+    }
+    let (nw, ne) = (inside(left - TILE_RESIZE_HANDLE_OUTSIDE, top - TILE_RESIZE_HANDLE_OUTSIDE, TILE_RESIZE_HANDLE, TILE_RESIZE_HANDLE), inside(right + TILE_RESIZE_HANDLE_OUTSIDE - TILE_RESIZE_HANDLE, top - TILE_RESIZE_HANDLE_OUTSIDE, TILE_RESIZE_HANDLE, TILE_RESIZE_HANDLE));
+    let (sw, se) = (inside(left - TILE_RESIZE_HANDLE_OUTSIDE, bottom + TILE_RESIZE_HANDLE_OUTSIDE - TILE_RESIZE_HANDLE, TILE_RESIZE_HANDLE, TILE_RESIZE_HANDLE), inside(right + TILE_RESIZE_HANDLE_OUTSIDE - TILE_RESIZE_HANDLE, bottom + TILE_RESIZE_HANDLE_OUTSIDE - TILE_RESIZE_HANDLE, TILE_RESIZE_HANDLE, TILE_RESIZE_HANDLE));
+    let span = (right - left - TILE_RESIZE_BAND_INSET * 2.).max(0.);
+    let (north_band, south_band) = (inside(left + TILE_RESIZE_BAND_INSET, top - TILE_RESIZE_BAND_OUTSIDE, span, TILE_RESIZE_BAND), inside(left + TILE_RESIZE_BAND_INSET, bottom + TILE_RESIZE_BAND_OUTSIDE - TILE_RESIZE_BAND, span, TILE_RESIZE_BAND));
+    let side_span = (bottom - top - TILE_RESIZE_BAND_INSET * 2.).max(0.);
+    let (west_band, east_band) = (inside(left - TILE_RESIZE_BAND_OUTSIDE, top + TILE_RESIZE_BAND_INSET, TILE_RESIZE_BAND, side_span), inside(right + TILE_RESIZE_BAND_OUTSIDE - TILE_RESIZE_BAND, top + TILE_RESIZE_BAND_INSET, TILE_RESIZE_BAND, side_span));
+    if nw || ne || sw || se || north_band || south_band || west_band || east_band
+    {
+        return Some(TileGestureKind::Resize { north: nw || ne || north_band, east: ne || se || east_band, south: sw || se || south_band, west: nw || sw || west_band });
+    }
+    // 标题带：旧页面 `onHeaderPointerDown` 的移动入口；悬浮标题不画标题条，但仍可按住顶部移动。
+    (point.0 >= left && point.0 < right && point.1 >= top && point.1 < top + header.max(28.0)).then_some(TileGestureKind::Move)
+}
+
+/// 围栏标题工具列（三枚按钮所在的条带）不属于移动/缩放手势区。
+pub fn fence_commands_contain(kind: TargetKind, rect: Rect, point: (f32, f32)) -> bool { kind == TargetKind::Fence && super::workspace_scene::fence_commands_rect(rect).contains(point.0, point.1) }
+
+/// 候选条目被更高层的显示区盖住时不能再接手势：展开的格子压住下层标题带，下层不能拖。
+pub fn blocked_by_higher_display(owner: Option<usize>, index: usize) -> bool { owner.is_some_and(|owner| owner > index) }
+
+/// 命中图里的手势候选（纯函数，按下、hover、光标与单测共用同一判定）：
+/// 控件优先且调用方已排除；按绘制顺序从高到低取八块手柄或标题带。
+pub fn gesture_at(entries: &[&HitEntry], point: (f32, f32), collapsed: impl Fn(&str) -> Option<bool>) -> Option<(usize, TileGestureKind)>
+{
+    // 指针下最上层拥有显示矩形的条目（含桌面项目与背景）：更低层的标题带不能再抢事件。
+    let owner = display_owner(entries, point);
+    for (index, entry) in entries.iter().enumerate().rev()
+    {
+        if !matches!(entry.kind, TargetKind::Component | TargetKind::Portal | TargetKind::Fence)
+        {
+            continue;
+        }
+        let Some(rect) = entry.visible() else { continue };
+        // 围栏标题右侧工具列是按钮区：悬停还原箭头，按下不登记移动/缩放命中。
+        // 条带几何与绘制、按钮命中共用 `fence_commands_rect`，不另算一套近似。
+        if fence_commands_contain(entry.kind, rect, point)
+        {
+            return None;
+        }
+        // 折叠态取自模型与外壳事实，不用高度猜：收集箱折叠 56 DIP 会被高度阈值漏判。
+        let folded = collapsed(&entry.id).unwrap_or(false);
+        let header = if folded { rect.height } else { 28.0 };
+        let Some(kind) = tile_gesture_zone(rect, header, folded, point) else { continue };
+        // 遮挡只挡标题移动（上层显示区真的压在标题上）；手柄带向矩形外探出，是被盖住后仍要能抓边的交互冗余。
+        if blocked_by_higher_display(owner, index) && kind == TileGestureKind::Move
+        {
+            continue;
+        }
+        return Some((index, kind));
+    }
+    None
+}
+
+/// 打开目标：桌面项目本体或围栏成员（成员 id 就是稳定引用）；其它命中不开。
+pub fn open_reference(hit: &Hit) -> Option<&str>
+{
+    match (&hit.kind, &hit.region)
+    {
+        (TargetKind::Item, _) => Some(hit.id.as_str()),
+        (_, HitRegion::Member(member)) => Some(member.as_str()),
+        _ => None,
+    }
+}
+
+/// 按下时冻结；源顺序和源屏工作区 DIP 原点同行，此后不再从重排/滚动后的场景补取。
+pub struct ItemPress
+{
+    pub origin: (f32, f32),
+    pub items: Vec<String>,
+    pub grab: crate::contracts::WorkspacePoint,
+    pub positions: Option<Vec<crate::contracts::WorkspacePoint>>,
+    pub collapse_on_release: bool,
+}
+
+/// 选择与按下：返回选择是否变化，以及需要拖动的冻结快照。
+pub fn select_and_press(hits: &HitScene, selection: &mut Selection, hit: Option<&Hit>, origin: (f32, f32), additive: bool, range: bool) -> (bool, Option<ItemPress>)
+{
+    use crate::contracts::WorkspacePoint;
+    let anchor = hit.and_then(open_reference);
+    // 按在已选组内时，等确认是点击才缩为单选，否则普通无修饰键组拖永远只剩锚点。
+    let collapse_on_release = !additive && !range && selection.len() > 1 && anchor.is_some_and(|id| selection.contains(id));
+    let changed = !collapse_on_release && selection.click(hits, hit, additive, range);
+    let Some(anchor) = anchor else { return (changed, None) };
+    let mut items = vec![anchor.to_string()];
+    if selection.contains(anchor) { items.extend(selection.ids().iter().filter(|id| id.as_str() != anchor).cloned()); }
+    let mut frames = std::collections::HashMap::new();
+    for entry in hits.entries() {
+        if entry.kind == TargetKind::Item { frames.insert(entry.id.as_str(), entry.rect); }
+        // 部分可见的成员以完整显示框覆盖裁剪框；不可见/其它屏的成员没有可猜的原点。
+        for (id, rect) in entry.members.iter().chain(&entry.clipped_member_frames) { frames.insert(id.as_str(), *rect); }
+    }
+    let Some(rect) = frames.get(anchor) else { return (changed, None) };
+    let grab = WorkspacePoint { left: f64::from(origin.0 - rect.x), top: f64::from(origin.1 - rect.y) };
+    let positions = items.iter().map(|id| frames.get(id.as_str()).map(|r| WorkspacePoint { left: f64::from(r.x), top: f64::from(r.y) })).collect();
+    (changed, Some(ItemPress { origin, items, grab, positions, collapse_on_release }))
+}
+
+/// 桌面指针形状；与 `IDC_*` 一一对应，避免在状态里存原始资源句柄。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesktopCursor
+{
+    /// 普通箭头。
+    Arrow,
+    /// 可移动（旧页面标题带 `cursor: move`）。
+    SizeAll,
+    /// 上下缩放。
+    SizeNs,
+    /// 左右缩放。
+    SizeEw,
+    /// 西北—东南缩放。
+    SizeNwse,
+    /// 东北—西南缩放。
+    SizeNesw,
+}
+
+/// 手势区 → 指针形状：八向按旧页面 CSS 分派，没有手势时回普通箭头（离开/取消自动恢复）。
+pub fn cursor_for(zone: Option<TileGestureKind>) -> DesktopCursor
+{
+    match zone
+    {
+        Some(TileGestureKind::Move) => DesktopCursor::SizeAll,
+        Some(TileGestureKind::Resize { north, east, south, west }) => match (north || south, east || west)
+        {
+            (true, false) => DesktopCursor::SizeNs,
+            (false, true) => DesktopCursor::SizeEw,
+            // 旧页面 nw/se 用 nwse-resize，ne/sw 用 nesw-resize。
+            (true, true) => if (north && west) || (south && east) { DesktopCursor::SizeNwse } else { DesktopCursor::SizeNesw },
+            (false, false) => DesktopCursor::Arrow,
+        },
+        None => DesktopCursor::Arrow,
+    }
+}
+
+/// 吸附距离，与旧 `snapTileEdges` 的 `threshold = 8` 一致。
+const TILE_SNAP_DISTANCE: f64 = 8.0;
+
+
+/// 把手势位移换成实际边界：移动钳进工作区并按 8 DIP 吸附工作区与其他格子边缘；
+/// 缩放保持对侧边固定、不小于 `minimum`、边缘不越出工作区。
+///
+/// `minimum` 由调用方按种类给（围栏取视口下限，组件取公共底线/清单类型级/呈现级三者的最大），
+/// 这里不再自己拼公共常量，避免两套下限又被合成一个。
+pub fn tile_gesture_bounds(start: crate::contracts::WorkspaceRect, origin: (f32, f32), point: (f32, f32), kind: TileGestureKind, targets: &[crate::contracts::WorkspaceRect], work: (f32, f32), snap: bool, minimum: (f64, f64)) -> crate::contracts::WorkspaceRect
+{
+    let (dx, dy) = (f64::from(point.0 - origin.0), f64::from(point.1 - origin.1));
+    let (work_width, work_height) = (f64::from(work.0), f64::from(work.1));
+    match kind
+    {
+        TileGestureKind::Move =>
+        {
+            let mut rect = crate::contracts::WorkspaceRect { left: start.left + dx, top: start.top + dy, ..start };
+            let mut xs = vec![0.0, work_width];
+            let mut ys = vec![0.0, work_height];
+            for target in targets
+            {
+                xs.push(target.left);
+                xs.push(target.left + target.width);
+                ys.push(target.top);
+                ys.push(target.top + target.height);
+            }
+            // 吸附偏好关闭时完全不吸附（旧页面 `options.snap` 直接跳过 `snapTileEdges`）；
+            // 工作区钳制照旧，它属于边界合法性而不是吸附。
+            if snap
+            {
+                let nearest = |value: f64, candidates: &[f64]| candidates.iter().copied().filter(|candidate| (candidate - value).abs() <= TILE_SNAP_DISTANCE).min_by(|a, b| (a - value).abs().total_cmp(&(b - value).abs()));
+                match (nearest(rect.left, &xs), nearest(rect.left + rect.width, &xs))
+                {
+                    (Some(left), Some(right)) => rect.left = if (left - rect.left).abs() <= (right - rect.left - rect.width).abs() { left } else { right - rect.width },
+                    (Some(left), None) => rect.left = left,
+                    (None, Some(right)) => rect.left = right - rect.width,
+                    (None, None) => {}
+                }
+                match (nearest(rect.top, &ys), nearest(rect.top + rect.height, &ys))
+                {
+                    (Some(top), Some(bottom)) => rect.top = if (top - rect.top).abs() <= (bottom - rect.top - rect.height).abs() { top } else { bottom - rect.height },
+                    (Some(top), None) => rect.top = top,
+                    (None, Some(bottom)) => rect.top = bottom - rect.height,
+                    (None, None) => {}
+                }
+            }
+            rect.left = rect.left.clamp(0.0, (work_width - rect.width).max(0.0));
+            rect.top = rect.top.clamp(0.0, (work_height - rect.height).max(0.0));
+            rect
+        }
+        TileGestureKind::Resize { north, east, south, west } =>
+        {
+            let mut left = if west { start.left + dx } else { start.left };
+            let mut top = if north { start.top + dy } else { start.top };
+            let mut right = if east { start.left + start.width + dx } else { start.left + start.width };
+            let mut bottom = if south { start.top + start.height + dy } else { start.top + start.height };
+            left = left.max(0.0);
+            top = top.max(0.0);
+            right = right.min(work_width);
+            bottom = bottom.min(work_height);
+            if right - left < minimum.0
+            {
+                if west { left = right - minimum.0; } else { right = left + minimum.0; }
+            }
+            if bottom - top < minimum.1
+            {
+                if north { top = bottom - minimum.1; } else { bottom = top + minimum.1; }
+            }
+            // 缩放吸附（旧页面 `snapTileEdges` 的 `edges` 分支）：只吸正在动的那条边，对侧边永不移动。
+            if snap
+            {
+                let mut xs = vec![0.0, work_width];
+                let mut ys = vec![0.0, work_height];
+                for target in targets
+                {
+                    xs.push(target.left);
+                    xs.push(target.left + target.width);
+                    ys.push(target.top);
+                    ys.push(target.top + target.height);
+                }
+                let nearest = |value: f64, candidates: &[f64]| candidates.iter().copied().filter(|candidate| (candidate - value).abs() <= TILE_SNAP_DISTANCE).min_by(|a, b| (a - value).abs().total_cmp(&(b - value).abs()));
+                if west && let Some(snapped) = nearest(left, &xs)
+                {
+                    left = snapped.min(right - minimum.0);
+                }
+                if east && let Some(snapped) = nearest(right, &xs)
+                {
+                    right = snapped.max(left + minimum.0);
+                }
+                if north && let Some(snapped) = nearest(top, &ys)
+                {
+                    top = snapped.min(bottom - minimum.1);
+                }
+                if south && let Some(snapped) = nearest(bottom, &ys)
+                {
+                    bottom = snapped.max(top + minimum.1);
+                }
+            }
+            crate::contracts::WorkspaceRect { left, top, width: (right - left).max(0.0), height: (bottom - top).max(0.0) }
+        }
+    }
+}
+
+
 #[cfg(test)]
 mod tests
 {
@@ -1674,5 +1975,124 @@ impl Confirmed
     fn verifiable(&self) -> bool
     {
         self.verifiable && !self.topology.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod input_decision_tests
+{
+    use super::*;
+
+    /// 造一条命中：容器身份 + 命中区域。
+    fn hit(id: &str, kind: TargetKind, region: HitRegion) -> Hit { Hit { id: id.to_string(), kind, region, entry: 0 } }
+
+    /// 围栏成员取成员身份；未归类桌面项取自身；容器标题不参与单项悬停。
+    #[test]
+    fn hover_identity_prefers_member_then_item()
+    {
+        assert_eq!(hover_identity(&hit("fence.a", TargetKind::Fence, HitRegion::Member("item.1".into()))), Some("item.1".to_string()));
+        assert_eq!(hover_identity(&hit("item.9", TargetKind::Item, HitRegion::Content)), Some("item.9".to_string()));
+        assert_eq!(hover_identity(&hit("fence.a", TargetKind::Fence, HitRegion::Header)), None);
+        assert_eq!(hover_identity(&hit("portal.b", TargetKind::Portal, HitRegion::Background)), None);
+    }
+
+    /// 预览覆盖区只放过预览自己的宿主格子。
+    #[test]
+    fn preview_owner_keeps_only_its_own_target()
+    {
+        assert!(!preview_suppresses(true, Some("tile.a"), Some("tile.a")), "预览宿主格子自身保留悬停");
+        assert!(preview_suppresses(true, Some("tile.b"), Some("tile.a")), "被盖住的其它格子不再接收悬停");
+        assert!(preview_suppresses(true, None, Some("tile.a")), "覆盖区内的空白同样抑制");
+        assert!(!preview_suppresses(false, Some("tile.b"), Some("tile.a")), "没有预览时不抑制");
+        assert!(!preview_suppresses(false, None, None), "没有预览也没有命中");
+    }
+
+    /// 造一条可命中的条目：矩形即可见范围。
+    fn tile(id: &str, x: f32, y: f32, size: f32) -> HitEntry { HitEntry::new(id, TargetKind::Fence, Rect::new(x, y, size, size), 0., Vec::new(), 50, 0, None) }
+
+    /// 显示归属取绘制顺序里最后一层覆盖该点的条目；右、下边是开区间。
+    #[test]
+    fn display_owner_picks_topmost_covering_entry()
+    {
+        let lower = tile("lower", 0.0, 0.0, 100.0);
+        let upper = tile("upper", 50.0, 50.0, 100.0);
+        let entries = [&lower, &upper];
+        assert_eq!(display_owner(&entries, (75.0, 75.0)), Some(1), "重叠处取后画的");
+        assert_eq!(display_owner(&entries, (10.0, 10.0)), Some(0), "只被下层覆盖");
+        assert_eq!(display_owner(&entries, (100.0, 10.0)), None, "右边界开区间且超出上层");
+        assert_eq!(display_owner(&entries, (149.0, 149.0)), Some(1), "上层内部");
+    }
+
+    /// 被裁剪到不可见的条目不能成为显示归属。
+    #[test]
+    fn display_owner_skips_clipped_entries()
+    {
+        let clipped = HitEntry::new("clipped", TargetKind::Fence, Rect::new(0.0, 0.0, 100.0, 100.0), 0., Vec::new(), 50, 0, Some(Rect::new(0.0, 0.0, 10.0, 10.0)));
+        let entries = [&clipped];
+        assert_eq!(display_owner(&entries, (50.0, 50.0)), None, "可见范围之外不接管");
+        assert_eq!(display_owner(&entries, (5.0, 5.0)), Some(0), "可见范围内仍是归属");
+    }
+
+    /// 手势区：先看边缘与角（缩放，边内 4 / 角内 7 DIP），再看标题带（移动），折叠态与内容区都不进入。
+    #[test]
+    fn tile_gesture_zone_prefers_edges_then_header()
+    {
+        let rect = Rect::new(0.0, 0.0, 200.0, 150.0);
+        assert_eq!(tile_gesture_zone(rect, 28.0, false, (0.5, 60.0)), Some(TileGestureKind::Resize { north: false, east: false, south: false, west: true }), "左边缘缩放");
+        assert_eq!(tile_gesture_zone(rect, 28.0, false, (196.0, 148.0)), Some(TileGestureKind::Resize { north: false, east: true, south: true, west: false }), "右下角双向缩放");
+        assert_eq!(tile_gesture_zone(rect, 28.0, false, (100.0, 20.0)), Some(TileGestureKind::Move), "标题带里按住移动");
+        assert_eq!(tile_gesture_zone(rect, 28.0, false, (100.0, 80.0)), None, "内容区不进入手势");
+        assert_eq!(tile_gesture_zone(Rect::new(0.0, 0.0, 200.0, 20.0), 20.0, true, (100.0, 10.0)), Some(TileGestureKind::Move), "折叠态不缩放但整块可移动");
+        // 命中带形状对齐旧页面手柄：边内 4 DIP、角内 7 DIP，角优先。
+        assert_eq!(tile_gesture_zone(rect, 28.0, false, (196.0, 60.0)), Some(TileGestureKind::Resize { north: false, east: true, south: false, west: false }), "右侧 4 DIP 内是边手柄");
+        assert_eq!(tile_gesture_zone(rect, 28.0, false, (195.0, 60.0)), None, "右侧 5 DIP 处旧页面是内容，不能抓边");
+        assert_eq!(tile_gesture_zone(rect, 28.0, false, (193.0, 143.0)), Some(TileGestureKind::Resize { north: false, east: true, south: true, west: false }), "右下角内侧 7 DIP 仍是角手柄");
+        // 外侧带是验收项：旧页面手柄向矩形外探 4（边）/ 5（角）。
+        let tile = Rect::new(100.0, 100.0, 200.0, 150.0);
+        assert_eq!(tile_gesture_zone(tile, 28.0, false, (303.0, 175.0)), Some(TileGestureKind::Resize { north: false, east: true, south: false, west: false }), "右边外侧 3 DIP 可抓");
+        assert_eq!(tile_gesture_zone(tile, 28.0, false, (306.0, 175.0)), None, "右边外侧 6 DIP 已超出边带");
+        assert_eq!(tile_gesture_zone(tile, 28.0, false, (200.0, 96.0)), Some(TileGestureKind::Resize { north: true, east: false, south: false, west: false }), "上边外侧 4 DIP 可抓");
+        assert_eq!(tile_gesture_zone(tile, 28.0, false, (304.0, 254.0)), Some(TileGestureKind::Resize { north: false, east: true, south: true, west: false }), "右下角外侧 4 DIP 仍是双向角");
+        assert_eq!(tile_gesture_zone(tile, 28.0, false, (306.0, 256.0)), None, "角外侧超过 5 DIP 就不抓");
+    }
+
+    /// 手势候选按绘制顺序从高到低；标题带被上层显示区盖住后不再接移动，手柄带不受遮挡。
+    #[test]
+    fn gesture_at_skips_covered_header_but_keeps_outer_handle()
+    {
+        let fence = HitEntry::new("fence.a", TargetKind::Fence, Rect::new(0.0, 0.0, 200.0, 150.0), 28.0, Vec::new(), 50, 0, None);
+        let item = HitEntry::new("item.x", TargetKind::Item, Rect::new(0.0, 0.0, 100.0, 30.0), 0.0, Vec::new(), 50, 1, None);
+        let entries = [&fence, &item];
+        assert_eq!(gesture_at(&entries, (50.0, 20.0), |_| Some(false)), None, "标题带被上层桌面项目盖住后不接移动");
+        assert_eq!(gesture_at(&entries, (50.0, 100.0), |_| Some(false)), None, "内容区不进入手势");
+        assert_eq!(gesture_at(&entries, (0.5, 60.0), |_| Some(false)), Some((0, TileGestureKind::Resize { north: false, east: false, south: false, west: true })), "外侧手柄带在遮挡之外仍可抓边");
+    }
+
+    /// 指针形状与手势区一一对应：八向按旧页面 CSS 分派，没有手势时回普通箭头。
+    #[test]
+    fn cursor_follows_the_same_zone_as_the_hit_band()
+    {
+        assert_eq!(cursor_for(None), DesktopCursor::Arrow, "没有手势就是普通指针");
+        assert_eq!(cursor_for(Some(TileGestureKind::Move)), DesktopCursor::SizeAll, "标题带可移动");
+        assert_eq!(cursor_for(Some(TileGestureKind::Resize { north: true, east: false, south: false, west: false })), DesktopCursor::SizeNs);
+        assert_eq!(cursor_for(Some(TileGestureKind::Resize { north: false, east: false, south: true, west: false })), DesktopCursor::SizeNs);
+        assert_eq!(cursor_for(Some(TileGestureKind::Resize { north: false, east: true, south: false, west: false })), DesktopCursor::SizeEw);
+        assert_eq!(cursor_for(Some(TileGestureKind::Resize { north: false, east: false, south: false, west: true })), DesktopCursor::SizeEw);
+        // 旧页面 nw/se 是 nwse-resize，ne/sw 是 nesw-resize。
+        assert_eq!(cursor_for(Some(TileGestureKind::Resize { north: true, east: false, south: false, west: true })), DesktopCursor::SizeNwse);
+        assert_eq!(cursor_for(Some(TileGestureKind::Resize { north: false, east: true, south: true, west: false })), DesktopCursor::SizeNwse);
+        assert_eq!(cursor_for(Some(TileGestureKind::Resize { north: true, east: true, south: false, west: false })), DesktopCursor::SizeNesw);
+        assert_eq!(cursor_for(Some(TileGestureKind::Resize { north: false, east: false, south: true, west: true })), DesktopCursor::SizeNesw);
+    }
+
+    /// 打开目标只认桌面项目本体与围栏成员；标题轨道与格子内容不开项目。
+    #[test]
+    fn open_reference_targets_items_and_members_only()
+    {
+        let hit = |kind, region| Hit { id: "pidl:abc".into(), kind, region, entry: 0 };
+        assert_eq!(open_reference(&hit(TargetKind::Item, HitRegion::Content)), Some("pidl:abc"));
+        assert_eq!(open_reference(&hit(TargetKind::Fence, HitRegion::Member("pidl:member".into()))), Some("pidl:member"));
+        assert_eq!(open_reference(&hit(TargetKind::Fence, HitRegion::Header)), None, "标题轨道不开项目");
+        assert_eq!(open_reference(&hit(TargetKind::Component, HitRegion::Content)), None, "格子内容不开项目");
     }
 }
