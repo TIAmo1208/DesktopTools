@@ -205,6 +205,20 @@ pub(crate) fn install_session_notifications(hwnd: HWND) -> Result<(), String>
     Ok(())
 }
 
+/// `WTSINFOEX` 的 `SessionFlags` 到锁定状态。
+///
+/// `wtsapi32.h` 的枚举常量方向与直觉相反，MSDN 在 `WTS_SESSIONSTATE` 处注明「0 是 LOCK、1 是 UNLOCK」。
+/// 实机两点实测一致：锁屏期间为 0，解锁操作时为 1。写反会让空闲刷新在锁屏时继续重绘。
+fn locked_from_session_flags(flags: i32) -> Option<bool>
+{
+    match flags
+    {
+        0 => Some(true),
+        1 => Some(false),
+        _ => None,
+    }
+}
+
 /// 精确查询会话锁定状态，不读取输入桌面名称或通知适宜状态。
 fn query_locked() -> Option<bool>
 {
@@ -220,12 +234,7 @@ fn query_locked() -> Option<bool>
             let info = &*buffer.0.cast::<WTSINFOEXW>(); // 已验证长度。
             if info.Level == 1
             {
-                match info.Data.WTSInfoExLevel1.SessionFlags
-                {
-                    0 => Some(true),
-                    1 => Some(false),
-                    _ => None,
-                }
+                locked_from_session_flags(info.Data.WTSInfoExLevel1.SessionFlags)
             }
             else
             {
