@@ -119,7 +119,7 @@ pub fn run_menu() -> Result<MenuReport>
 
     // ② 打开菜单（锚点是右键的那一点，与生产路径一致），记录打开前后的前台窗口。
     let anchor = (tiles[1].1.x + 10.0, tiles[1].1.y + 10.0);
-    let mut window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, colors, &mut painter, &mut devices, work_px, dpi)?;
+    let window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, colors, &mut painter, &mut devices, work_px, dpi)?;
     events.push(format!("menu opened at ({:.0},{:.0}) {:.0}x{:.0}", window.state().layout.rect.x, window.state().layout.rect.y, window.state().layout.rect.width, window.state().layout.rect.height));
     let (ex_style, window_style) = window_styles(window.hwnd);
     let foreground_while_open = unsafe { GetForegroundWindow() }.0 as i64;
@@ -157,7 +157,7 @@ pub fn run_menu() -> Result<MenuReport>
     let _ = window.close();
 
     // ④ 鼠标悬停 + 点击触发。
-    let mut window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, colors, &mut painter, &mut devices, work_px, dpi)?;
+    let window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, colors, &mut painter, &mut devices, work_px, dpi)?;
     let row = window.state().layout.rows[2].rect;
     let scale = dpi.scale();
     let lparam = (((((row.y + row.height / 2.0) * scale) as i32) << 16) | (((row.x + 30.0) * scale) as i32 & 0xFFFF)) as isize;
@@ -177,7 +177,7 @@ pub fn run_menu() -> Result<MenuReport>
     let _ = window.close();
 
     // ⑤ Esc 关闭 + 失活关闭。
-    let mut window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, colors, &mut painter, &mut devices, work_px, dpi)?;
+    let window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, colors, &mut painter, &mut devices, work_px, dpi)?;
     unsafe {
         let _ = PostMessageW(Some(window.hwnd), WM_KEYDOWN, WPARAM(0x1B), LPARAM(0));
     }
@@ -185,7 +185,7 @@ pub fn run_menu() -> Result<MenuReport>
     events.extend(window.take_events());
     events.extend(window.owner_events());
     let _ = window.close();
-    let mut window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, colors, &mut painter, &mut devices, work_px, dpi)?;
+    let window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, colors, &mut painter, &mut devices, work_px, dpi)?;
     unsafe {
         let _ = PostMessageW(Some(window.hwnd), WM_ACTIVATE, WPARAM(0), LPARAM(0));
     }
@@ -195,7 +195,7 @@ pub fn run_menu() -> Result<MenuReport>
     let _ = window.close();
 
     // ⑤-1 owner 收到菜单矩形外的合成点击 → 关闭（真正的「外部点击」入口）。
-    let mut window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, colors, &mut painter, &mut devices, work_px, dpi)?;
+    let window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, colors, &mut painter, &mut devices, work_px, dpi)?;
     let outside_x = (window.state().layout.rect.x * scale) as i32 + work_px.left - 200;
     let outside_y = (window.state().layout.rect.y * scale) as i32 + work_px.top - 100;
     let owner_param = (((outside_y as i16 as i32) << 16) | (outside_x as i16 as i32 & 0xFFFF)) as isize;
@@ -208,7 +208,7 @@ pub fn run_menu() -> Result<MenuReport>
     let _ = window.close();
 
     // ⑤-2 owner 自身失焦 → 关闭。
-    let mut window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, colors, &mut painter, &mut devices, work_px, dpi)?;
+    let window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, colors, &mut painter, &mut devices, work_px, dpi)?;
     unsafe {
         let _ = PostMessageW(Some(window.owner), WM_KILLFOCUS, WPARAM(0), LPARAM(0));
     }
@@ -218,7 +218,7 @@ pub fn run_menu() -> Result<MenuReport>
     let _ = window.close();
 
     // ⑤-3 非零原点：把 owner 挪到 (700,0)，用两个客户区点证明先 ClientToScreen 再比较。
-    let mut window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, colors, &mut painter, &mut devices, work_px, dpi)?;
+    let window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, colors, &mut painter, &mut devices, work_px, dpi)?;
     unsafe {
         let _ = SetWindowPos(window.owner, None, 700, 0, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
@@ -242,7 +242,7 @@ pub fn run_menu() -> Result<MenuReport>
     let _ = window.close();
 
     // ⑥ 点击落在菜单窗口内、但不在任何条目上：走「菜单内非条目区点击」的关闭分支。
-    let mut window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, colors, &mut painter, &mut devices, work_px, dpi)?;
+    let window = MenuWindow::open(open_state(&menu_entries(), anchor, &style, work)?, style, colors, &mut painter, &mut devices, work_px, dpi)?;
     let lparam = ((((window.state().layout.rect.height - 1.0) * scale) as i32) << 16 | 20) as isize;
     unsafe {
         let _ = PostMessageW(Some(window.hwnd), WM_LBUTTONDOWN, WPARAM(0), LPARAM(lparam));

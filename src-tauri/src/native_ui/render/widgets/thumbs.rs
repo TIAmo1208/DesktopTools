@@ -470,7 +470,7 @@ mod tests
         }
         let png = format!("data:image/png;base64,{}", STANDARD.encode(bytes));
         let item = |reference: &str, image: Option<&str>| crate::contracts::DesktopItem { stable_reference: reference.to_string(), display_name: format!("显示名 {reference}"), system_image: image.map(str::to_string), availability: crate::contracts::DesktopItemAvailability::Available };
-        let (facts, folders) = prepare_facts(&[item("C:\\Users\\me\\Desktop\\a.txt", None)]);
+        let (facts, _folders) = prepare_facts(&[item("C:\\Users\\me\\Desktop\\a.txt", None)]);
         assert_eq!(facts.len(), 1);
         assert!(facts["C:\\Users\\me\\Desktop\\a.txt"].icon.is_none(), "枚举没给图标时先按无图标处理");
         // 启动后新增 .pdf：新的枚举事实带着真正图标进来（后台准备，泵线程只替换）。

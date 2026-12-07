@@ -324,7 +324,7 @@ fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str
             .filter(|_| live_bounds.is_none());
         if let (Some(state), Some(key)) = (cache.as_deref_mut(), block_key)
         {
-            if let Some((cached_key, block)) = state.blocks.get(&c.instance_id).filter(|(cached, _)| *cached == key)
+            if let Some((_cached_key, block)) = state.blocks.get(&c.instance_id).filter(|(cached, _)| *cached == key)
             {
                 let block = block.clone();
                 state.reused += 1;
@@ -462,7 +462,7 @@ fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str
         let live_bounds = live.filter(|(live_id, _)| *live_id == portal.id).map(|(_, bounds)| bounds);
         let portal_key = keys.and_then(|keys| keys.portal.get(&portal.id).copied()).filter(|_| live_bounds.is_none());
         if let (Some(state), Some(key)) = (cache.as_deref_mut(), portal_key)
-            && let Some((cached_key, block)) = state.blocks.get(&portal.id).filter(|(cached, _)| *cached == key)
+            && let Some((_cached_key, block)) = state.blocks.get(&portal.id).filter(|(cached, _)| *cached == key)
         {
             let block = block.clone();
             state.reused += 1;

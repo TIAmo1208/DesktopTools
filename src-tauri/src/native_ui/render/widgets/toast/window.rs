@@ -1,7 +1,7 @@
 //! 原生消息表面：分层窗口、Direct2D 绘制与指针输入。消息队列与权威状态在 backend。
 
 use super::surface::Surface;
-use crate::backend::features::notifications::{Appearance, Frame, ToastManager};
+use crate::backend::features::notifications::{Frame, ToastManager};
 use std::{cell::RefCell, time::Instant};
 use windows::{
     Win32::{

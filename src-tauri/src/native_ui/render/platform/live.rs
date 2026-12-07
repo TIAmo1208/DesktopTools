@@ -247,7 +247,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
     let plugins = std::cell::RefCell::new(if fixture { PluginStage::empty() } else { PluginStage::load(&s, &p, None) });
     // 内置内容：自包含模式不读盘；持久模式读真实收集箱/天气，绘制与悬停预览共用。
     let content = if fixture { None } else { super::workspace_scene::config_dir().ok().map(|directory| Content::read(&directory, &s, &p)) };
-    let mut scene = Scene { s, p, id: if fixture { "fixture".into() } else { m.id.clone() }, desktop: if fixture { HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, w, h), dpi) } else { desktop }, crop, content, plugins };
+    let scene = Scene { s, p, id: if fixture { "fixture".into() } else { m.id.clone() }, desktop: if fixture { HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, w, h), dpi) } else { desktop }, crop, content, plugins };
     let mut focus = FocusState::default();
     let work_dip = Rect::new(0., 0., dpi.px_to_dip(work.width()), dpi.px_to_dip(work.height())); // 全工作区 DIP，用于预览定位。
     // 收集箱内容：行布局与悬停预览都读这一份（不重复读盘）。

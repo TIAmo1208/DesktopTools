@@ -3178,7 +3178,7 @@ mod tests
             let (pixels_w, pixels_h, pixels) = crate::native_ui::render::geometry_dump::ui_fixture::fixture_raster::render_rgba(&list, dpi, width, height, true).expect("WARP 离屏渲染");
             (started.elapsed(), pixels_w, pixels_h, pixels, list, frame.clone())
         };
-        let max_alpha_in = |pixels: &[u8], pixels_w: u32, x0: f32, y0: f32, x1: f32, y1: f32| {
+        let _max_alpha_in = |pixels: &[u8], pixels_w: u32, x0: f32, y0: f32, x1: f32, y1: f32| {
             let (x0, y0) = (x0.round() as u32, y0.round() as u32);
             let (x1, y1) = (x1.round() as u32, y1.round() as u32);
             let mut max = 0u8;
@@ -3216,7 +3216,7 @@ mod tests
             }
             max
         };
-        let (_, pixels_w, pixels_h, delay, _, delay_frame) = render(1);
+        let (_, pixels_w, _pixels_h, delay, _, delay_frame) = render(1);
         assert_eq!(outside_current(&delay, pixels_w, &delay_frame.geometry), 0, "延迟段后续卡不得有任何像素（当前卡未覆盖的部分）");
         let (cost, pixels_w, _, mid, list, mid_frame) = render(5);
         let reveal = super::super::island_motion::reveal_at(340. * 5. / 11., 100.);

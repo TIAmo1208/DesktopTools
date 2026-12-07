@@ -1,4 +1,5 @@
 use super::*;
+use crate::native_ui::render::draw::Color;
 
 /// 测试用内置菜单颜色（不读主题数据）。
 fn menu_colors() -> super::super::theme::MenuColors { super::super::theme::MenuColors::builtin(true, super::super::input::focus_border_color("#2563EB")) }

@@ -39,7 +39,7 @@ struct HourDrag
 }
 
 /// 小时条按下时抓取偏移：按在滑块上保持原抓取点，按在轨道上让滑块居中。
-fn hour_grab(track: Rect, thumb: Rect, x: f32) -> f32
+fn hour_grab(_track: Rect, thumb: Rect, x: f32) -> f32
 {
     if x >= thumb.x && x < thumb.right() { x - thumb.x } else { thumb.width / 2. }
 }

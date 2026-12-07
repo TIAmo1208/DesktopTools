@@ -19,7 +19,7 @@ use crate::contracts::FolderPortalInstance;
 
 #[path = "diagnostics.rs"]
 mod diagnostics;
-pub use diagnostics::{run_portal, PortalCase, PortalReport};
+pub use diagnostics::run_portal;
 #[cfg(test)]
 #[path = "session_tests.rs"]
 mod tests;

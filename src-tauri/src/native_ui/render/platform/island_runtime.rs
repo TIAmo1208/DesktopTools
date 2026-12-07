@@ -42,7 +42,7 @@ use crate::{
 };
 
 use super::island::{ProductionBody as Body, ProductionHover as Hover, ProductionMessageRow as MessageRow, ProductionMusic as Music};
-use super::island_sources::{self, CardBody, IslandAction, IslandProjection, SourceEvent};
+use super::island_sources::{self, CardBody, IslandProjection, SourceEvent};
 
 #[derive(Debug)]
 enum Signal

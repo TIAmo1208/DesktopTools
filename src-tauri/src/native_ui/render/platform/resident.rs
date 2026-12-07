@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use crate::contracts::settings::ApplicationPreferences;
 use crate::contracts::WorkspaceSnapshot;
-use crate::backend::platform::windows::{ShellDesktopState, desktop_items_setting_visible, desktop_items_visible, discover_shell_desktop, redraw_shell_desktop, set_desktop_items_visible};
+use crate::backend::platform::windows::{ShellDesktopState, desktop_items_setting_visible, desktop_items_visible, redraw_shell_desktop, set_desktop_items_visible};
 use crate::backend::app::recovery::GuardianProcess;
 use windows::{
     Win32::{
@@ -41,7 +41,7 @@ use super::{
     content::{CollectSort, CollectSource, CollectView, Content, collect_bands, collect_scroll_from_pointer, weather_bar_fraction, weather_bar_grab},
     geometry::{DpiScale, HostGeometry, PixelRect},
     host::{Devices, SurfaceHost},
-    input::{DesktopCursor, FocusAction, FocusState, Hit, HitRegion, HitScene, ItemPress, Selection, TargetKind, TileGestureKind, cursor_for, display_owner, gesture_at, hover_identity, open_reference, preview_suppresses, select_and_press, tile_gesture_bounds},
+    input::{DesktopCursor, FocusAction, FocusState, Hit, HitRegion, HitScene, ItemPress, Selection, TargetKind, TileGestureKind, cursor_for, gesture_at, hover_identity, open_reference, preview_suppresses, select_and_press, tile_gesture_bounds},
     menu::{MenuEntry, MenuEvent, MenuState, MenuStyle},
     menu_popup::MenuPopup,
     rename_edit::{RENAME_BLUR, RENAME_CANCEL, RENAME_COMMIT, RenameColors, RenameEdit, color_ref, rename_pixels},
@@ -3927,7 +3927,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         return Err(Error::new(windows::Win32::Foundation::E_FAIL, "没有可聚焦对象；不接管空桌面"));
     }
     // 首帧门禁：同一代场景与命中图上每屏各画一帧，全部成功才提交接管；失败由守卫回滚，不隐藏图标。
-    for (index, screen) in screens.iter_mut().enumerate()
+    for (_index, screen) in screens.iter_mut().enumerate()
     {
         paint_screen(&shared, screen, &mut painter, &devices, thumbs.as_ref())?;
         shared.paints += 1;
@@ -4474,7 +4474,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         }
                     }
                     // 框选：按住左键拖动超过 4 DIP 才显示选区。
-                    if let Some((start, current, container)) = screen.marquee.clone()
+                    if let Some((start, _current, container)) = screen.marquee.clone()
                     {
                         if (x - start.0).abs() >= 4.0 || (y - start.1).abs() >= 4.0
                         {
@@ -5905,6 +5905,7 @@ fn menu_route(kind: Option<TargetKind>) -> MenuRoute
 #[cfg(test)]
 mod tests
 {
+    use crate::native_ui::render::input::display_owner;
     use super::*;
     use super::super::input::{blocked_by_higher_display, fence_commands_contain};
 

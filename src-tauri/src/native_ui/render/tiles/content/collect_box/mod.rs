@@ -208,7 +208,7 @@ fn collect_row_height(item: &CollectRow, image_width: f32) -> f32
 }
 
 /// 收集箱行内容盒：整行扣掉边框 1 与内距 6；返回（标题/摘要左界、内容宽度、标题高度）。
-fn collect_row_content(rect: Rect, image_width: f32) -> (f32, f32, f32)
+fn collect_row_content(rect: Rect, _image_width: f32) -> (f32, f32, f32)
 {
     let left = rect.x + 1. + 6.;
     let width = (rect.width - 2. - 12.).max(0.);
@@ -441,7 +441,7 @@ impl Content
                 list.push_tagged(key, DrawCommand::Caption { rect: Rect::new(area.x, area.y + y, area.width, h), text: label.into(), size, weight, color, align });
             }
         };
-        let mut visible = self.collect_visible(id);
+        let visible = self.collect_visible(id);
         if let Some(note) = &self.collect_note
         {
             row(note, 0., 13., 400, TextAlign::Start, crate::native_ui::render::geometry_dump::keys::COLLECT_EMPTY);

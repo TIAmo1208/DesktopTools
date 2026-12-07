@@ -347,7 +347,7 @@ impl Painter
                     {
                         continue;
                     }
-                    let (layout, height) = self.cached_layout(text, *size, *weight, *align, rect.width, rect.height, *max_lines, false)?;
+                    let (_layout, height) = self.cached_layout(text, *size, *weight, *align, rect.width, rect.height, *max_lines, false)?;
                     let format = self.format(*size, *weight, *align)?;
                     let utf16: Vec<u16> = text.encode_utf16().collect();
                     let brush = self.brush(target, *color)?;

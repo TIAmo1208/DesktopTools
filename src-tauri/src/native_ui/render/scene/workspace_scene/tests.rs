@@ -1,4 +1,5 @@
 use super::super::geometry::{DpiScale, PixelRect};
+use super::assembly::draw_with_focus_and_plugins;
 use super::*;
 
 /// 围栏外框下限：内容视口 164×110 + 每侧 1 DIP 边框与留白（+4），固定标题再 +28。
@@ -96,7 +97,7 @@ fn hover_title_takes_the_raw_header_track_not_the_button_preference()
         {
             let scene = header_scene(target, "hover", button_mode);
             let mut content = super::super::content::Content::default();
-            let mut title_at = |content: &super::super::content::Content, track: f32, phase: &str| {
+            let title_at = |content: &super::super::content::Content, track: f32, phase: &str| {
                 let blocks = scene_blocks(&scene, &p, "A", g, Some(content), None, None, None);
                 let block = blocks.iter().find(|block| block.id == id).unwrap_or_else(|| panic!("{target}/{button_mode} 应有块 {id}"));
                 // 终态 1 不建层（固定标题的像素基线依赖这一点），中间帧才有一层。

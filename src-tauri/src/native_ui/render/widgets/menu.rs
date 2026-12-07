@@ -12,20 +12,19 @@ use std::sync::OnceLock;
 
 use windows::{
     Win32::{
-        Foundation::{E_FAIL, ERROR_SUCCESS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Foundation::{E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::ValidateRect,
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             HiDpi::*,
             WindowsAndMessaging::*,
-            Input::KeyboardAndMouse::*,
         },
     },
     core::{w, Error, HSTRING, Result, PCWSTR},
 };
 
 use super::{
-    draw::{Color, DrawCommand, DrawList, Rect, TextAlign},
+    draw::{DrawCommand, DrawList, Rect, TextAlign},
     geometry::{DpiScale, HostGeometry, PixelRect},
     host::{ComApartment, Devices, SurfaceHost},
     painter::Painter,

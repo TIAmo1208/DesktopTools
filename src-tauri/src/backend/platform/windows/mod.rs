@@ -44,7 +44,7 @@ pub(crate) fn drag_test_lock() -> std::sync::MutexGuard<'static, ()>
 }
 
 pub(crate) use desktop_host::NativeCommandHandler;
-pub use desktop_host::{monitor_stable_id, monitor_stable_ids, normalize_device_interface, stable_monitor_id, NativeDesktopHost, ShellDesktopState, apply_host_hit_regions, create_desktop_hosts, desktop_item_monitor_assignments, desktop_items_setting_visible, desktop_items_visible, destroy_desktop_hosts, discover_shell_desktop, enumerate_desktop_monitors, load_desktop_hosts, page_load_finished_at, probe_host_pixels, reconcile_desktop_hosts, redraw_shell_desktop, reload_desktop_host, set_desktop_items_visible, set_host_visible, suspend_host_hit_regions};
+pub use desktop_host::{monitor_stable_id, monitor_stable_ids, NativeDesktopHost, ShellDesktopState, apply_host_hit_regions, create_desktop_hosts, desktop_item_monitor_assignments, desktop_items_setting_visible, desktop_items_visible, destroy_desktop_hosts, discover_shell_desktop, enumerate_desktop_monitors, load_desktop_hosts, page_load_finished_at, probe_host_pixels, reconcile_desktop_hosts, redraw_shell_desktop, reload_desktop_host, set_desktop_items_visible, set_host_visible, suspend_host_hit_regions};
 
 pub use desktop_host::relay_workspace_drag;
 #[cfg(test)]

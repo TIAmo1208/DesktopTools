@@ -4,7 +4,7 @@ use crate::{
     contracts::{WorkspaceSnapshot, settings::ApplicationPreferences},
     backend::platform::windows::{audio, music},
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::Engine;
 use serde_json::Value;
 use std::{
     sync::{
@@ -379,6 +379,7 @@ impl Drop for MusicRuntime
 #[cfg(test)]
 mod tests
 {
+    use base64::{Engine, engine::general_purpose::STANDARD};
     use super::*;
     /// 软件链：共享缓存回读 → 内容/能力 → 布局命中 → 动作解释；不连接或改变真实播放器。
     #[test]

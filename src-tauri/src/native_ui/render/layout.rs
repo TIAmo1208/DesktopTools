@@ -6,7 +6,7 @@
 //!   文本行高换算后传入（文本宽度仍走 `caption_width` 这类测量函数，本模块只管排布）；
 //! - 输出按子项顺序排列，调用方直接喂给绘制与几何导出，避免第二套布局公式。
 
-use taffy::prelude::{AvailableSpace, Dimension, Display, FlexDirection, LengthPercentage, Size, Style, TaffyAuto, TaffyTree, length};
+use taffy::prelude::{AvailableSpace, Dimension, Display, FlexDirection, Size, Style, TaffyAuto, TaffyTree, length};
 
 use crate::native_ui::render::draw::Rect;
 use crate::native_ui::render::spec::{AlignItems, Edges};

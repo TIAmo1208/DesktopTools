@@ -181,7 +181,7 @@ mod tests
     {
         use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, IsWindow};
         let _apartment = super::super::host::ComApartment::enter().expect("需要 COM 线程");
-        let mut devices = Devices::new().expect("设备");
+        let devices = Devices::new().expect("设备");
         let mut painter = Painter::new().expect("画笔");
         let style = super::super::menu::MenuStyle::default();
         let work = Rect::new(0.0, 0.0, 1920.0, 1080.0);

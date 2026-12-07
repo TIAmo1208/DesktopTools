@@ -114,7 +114,7 @@ fn external_drop_on_blank_desktop_places_new_item_at_pointer()
     std::fs::create_dir(&root).unwrap();
     let path = root.join("workspace.json");
     let monitors = [DesktopHostMonitor { id: "screen".into(), name: "screen".into(), primary: true, x: 0, y: 0, width: 1200, height: 800, work_x: 0, work_y: 0, work_width: 1200, work_height: 800, scale_factor: 1.0, dpi: 96 }];
-    let mut state = super::super::WorkspaceState::load_with_components(path.clone(), &[], &[]).unwrap();
+    let state = super::super::WorkspaceState::load_with_components(path.clone(), &[], &[]).unwrap();
     state.reconcile_host_monitors(&monitors, &[], &[], &[]).unwrap();
     let snapshot = state.snapshot().unwrap();
     // 空白桌面目标：没有围栏、没有门户，位置就是释放时的指针。

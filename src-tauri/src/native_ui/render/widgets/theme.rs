@@ -8,7 +8,7 @@
 use std::sync::Mutex;
 
 use crate::contracts::settings::{ApplicationPreferences, ApplicationTheme};
-use crate::contracts::{FenceItemTextShadow, FenceTokens, ThemeFenceTokens};
+use crate::contracts::{FenceItemTextShadow, FenceTokens};
 use crate::native_ui::render::draw::Color;
 use crate::native_ui::render_tree::{ThemeToken, TokenPalette};
 
@@ -83,7 +83,7 @@ pub(super) fn resolve(p: &ApplicationPreferences) -> NativeTheme
     static CACHE: Mutex<Option<(String, NativeTheme, Option<(std::path::PathBuf, (u64, u64))>)>> = Mutex::new(None);
     {
         let cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some((cached_key, theme, source)) = cache.as_ref().filter(|(cached_key, _, _)| *cached_key == key)
+        if let Some((_cached_key, theme, source)) = cache.as_ref().filter(|(cached_key, _, _)| *cached_key == key)
         {
             // 主题文件修改后指纹变化，下一次解析重读，不必重启；文件缺失时沿用上次结果。
             let fresh = source.as_ref().is_none_or(|(folder, stamp)| theme_stamp(folder) == Some(*stamp));
@@ -281,6 +281,7 @@ fn active_theme_tokens(p: &ApplicationPreferences) -> Option<(crate::backend::fe
 #[cfg(test)]
 mod tests
 {
+    use crate::contracts::ThemeFenceTokens;
     use super::*;
 
     /// 主题 `ui` 只收数值；颜色等其它类型留给后续阶段，当前忽略。

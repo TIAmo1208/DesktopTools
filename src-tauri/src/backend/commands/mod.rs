@@ -68,7 +68,6 @@ pub(crate) fn primary_monitor_id(runtime: &DesktopHostRuntime) -> Result<String,
 #[tauri::command]
 pub fn create_collect_box(app: tauri::AppHandle) -> Result<(), String>
 {
-    use tauri::Manager;
     let runtime = host_runtime(&app)?;
     let monitor_id = primary_monitor_id(&runtime)?;
     execute_create_collect_box(&app, monitor_id)

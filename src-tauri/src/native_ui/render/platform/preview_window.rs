@@ -369,7 +369,7 @@ pub fn run_preview(image: bool) -> Result<serde_json::Value>
         Err(_) => crate::contracts::settings::ApplicationPreferences::default(),
     };
     let palette = super::theme::resolve(&preferences).palette;
-    let mut devices = Devices::new()?;
+    let devices = Devices::new()?;
     let mut painter = Painter::new()?;
     let content = if image
     {

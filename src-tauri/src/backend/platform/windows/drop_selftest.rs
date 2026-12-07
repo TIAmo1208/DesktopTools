@@ -5,9 +5,8 @@
 use tauri::Manager;
 use windows::Win32::Foundation::POINTL;
 use windows::Win32::System::Com::IDataObject;
-use windows::Win32::System::Ole::{DROPEFFECT, DROPEFFECT_NONE, OleInitialize};
+use windows::Win32::System::Ole::{DROPEFFECT, OleInitialize};
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
-use windows::Win32::UI::Shell::{SHCreateDataObject, SHParseDisplayName};
 use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, HWND_MESSAGE, WINDOW_EX_STYLE};
 use windows::core::{HSTRING, w};
 
