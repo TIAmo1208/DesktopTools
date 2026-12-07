@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
+import { prefsGet, prefsSet, tagAdd, tagList, tagRemove } from "../../../bridge/todo";
+import type { TodoPrefs } from "../../../contracts/todo";
 import { WeatherSettings } from "../weather/WeatherSettings";
 import { listAudioOutputDevices, listenAudioDeviceChanges, setAudioDeviceWatch } from "../../../bridge/audio";
 import type { AudioOutputDevice } from "../../../contracts/audio";
@@ -63,6 +65,51 @@ export const FeatureSettings = ({
     leaveGuard: RefObject<((action: () => void) => void) | undefined>; // 天气草稿离开保护。
 }) => {
     const [detail, setDetail] = useState<"clock" | "music" | "collect" | "todo" | "folder" | "debug" | "weather">(); // 当前二级菜单。
+    const [todoPrefs, setTodoPrefs] = useState<TodoPrefs>(); // 待办偏好，进入待办页时读取。
+    const [todoTags, setTodoTags] = useState<string[]>([]); // 待办标签库。
+    const [remindMinutes, setRemindMinutes] = useState("60"); // 默认提醒分钟的输入草稿。
+    useEffect(() => {
+        if (detail !== "todo") return;
+        let active = true; // 离开面板后忽略迟到结果。
+        void Promise.all([prefsGet(), tagList()])
+            .then(([prefs, tags]) => {
+                if (!active) return;
+                setTodoPrefs(prefs);
+                setTodoTags(tags);
+                setRemindMinutes(String(prefs.defaultRemindMinutes));
+            })
+            .catch(() => undefined);
+        return () => {
+            active = false;
+        };
+    }, [detail]);
+    /** 提交部分待办偏好并回填。 */
+    const saveTodoPrefs = async (patch: Partial<TodoPrefs>) => {
+        try {
+            setTodoPrefs(await prefsSet(patch));
+        } catch {
+            // 失败保留当前显示，由再次操作重试；不弹窗打断设置流程。
+        }
+    };
+    /** 新建标签：沿用编辑窗同一份标签库。 */
+    const addTodoTag = async () => {
+        const tag = window.prompt("新标签名称")?.trim();
+        if (!tag) return;
+        try {
+            setTodoTags(await tagAdd(tag));
+        } catch {
+            // 重名或超限由后端拒绝，保持原列表。
+        }
+    };
+    /** 删除标签：后端同时移除父任务与子任务上的引用。 */
+    const removeTodoTag = async (tag: string) => {
+        if (!window.confirm(`删除标签「${tag}」？父任务与子任务上的该标签也会一并移除。`)) return;
+        try {
+            setTodoTags(await tagRemove(tag));
+        } catch {
+            // 失败保持原列表。
+        }
+    };
     const [audioDevices, setAudioDevices] = useState<AudioOutputDevice[]>([]); // 进入音乐面板时读取的输出设备。
     const [weatherStatus, setWeatherStatus] = useState<string>(); // 天气页交给统一页头的来源摘要。
     const [weatherBusy, setWeatherBusy] = useState(false); // 天气页是否有正在进行中的动作。
@@ -379,6 +426,77 @@ export const FeatureSettings = ({
                             onClick={() => void onCreateCollectBox()}
                             data-button="ghost"
                         >
+                            添加
+                        </button>
+                    </div>
+                </div>
+            ) : detail === "todo" ? (
+                <div className="settings__rows">
+                    <p className="feature-settings__hint">新建任务时使用这两个默认值；已建任务不受影响。</p>
+                    <label className="feature-settings__row">
+                        <span>默认等级</span>
+                        <select value={todoPrefs?.defaultSeverity ?? "medium"} disabled={unavailable} onChange={(event) => void saveTodoPrefs({ defaultSeverity: event.currentTarget.value as "high" | "medium" | "low" })}>
+                            <option value="high">高</option>
+                            <option value="medium">中</option>
+                            <option value="low">低</option>
+                        </select>
+                    </label>
+                    <label className="feature-settings__row">
+                        <span>默认提醒（分钟）</span>
+                        <input
+                            type="number"
+                            min={0}
+                            max={10080}
+                            step={1}
+                            disabled={unavailable}
+                            value={remindMinutes}
+                            onChange={(event) => setRemindMinutes(event.currentTarget.value)}
+                            onKeyDown={(event) => {
+                                if (event.key === "Enter") event.currentTarget.blur();
+                            }}
+                            onBlur={() => {
+                                // 失焦或 Enter 提交整数；非法输入恢复已保存值。
+                                const value = Number(remindMinutes);
+                                if (Number.isInteger(value) && value >= 0 && value <= 10080) void saveTodoPrefs({ defaultRemindMinutes: value });
+                                else setRemindMinutes(String(todoPrefs?.defaultRemindMinutes ?? 60));
+                            }}
+                        />
+                    </label>
+                    <label className="feature-settings__row">
+                        <span>收起时显示条数</span>
+                        <select value={todoPrefs?.collapsedCount ?? 3} disabled={unavailable} onChange={(event) => void saveTodoPrefs({ collapsedCount: Number(event.currentTarget.value) as 3 | 5 | 10 })}>
+                            <option value={3}>3</option>
+                            <option value={5}>5</option>
+                            <option value={10}>10</option>
+                        </select>
+                    </label>
+                    <div className="feature-settings__row">
+                        <span className="feature-settings__row-title">
+                            标签库
+                            <small>删除标签会同时移除父任务与子任务上的该标签引用。</small>
+                        </span>
+                        <button className="feature-settings__action" type="button" disabled={unavailable} onClick={() => void addTodoTag()} data-button="ghost">
+                            新建标签
+                        </button>
+                    </div>
+                    {todoTags.length > 0 && (
+                        <div className="feature-settings__row">
+                            <span>已保存标签</span>
+                            <span className="feature-settings__tag-list">
+                                {todoTags.map((tag) => (
+                                    <button key={tag} className="feature-settings__action" type="button" disabled={unavailable} onClick={() => void removeTodoTag(tag)} data-button="ghost">
+                                        {tag} ×
+                                    </button>
+                                ))}
+                            </span>
+                        </div>
+                    )}
+                    <div className="feature-settings__row feature-settings__folder-action">
+                        <span className="feature-settings__row-title">
+                            添加待办
+                            <small>在桌面创建新的待办格子。</small>
+                        </span>
+                        <button className="feature-settings__action" type="button" disabled={unavailable} onClick={() => void onCreateTile("official.todo")} data-button="ghost">
                             添加
                         </button>
                     </div>
