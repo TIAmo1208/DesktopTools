@@ -203,6 +203,9 @@ impl PartialEq for ImageRef
     fn eq(&self, other: &Self) -> bool { self.identity() == other.identity() }
 }
 
+// 同一份像素的相等关系是自反、对称与传递的，因此可以参与需要 `Eq` 的内容结构比较。
+impl Eq for ImageRef {}
+
 impl std::fmt::Debug for ImageRef
 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "ImageRef({}x{})", self.width(), self.height()) }

@@ -1,5 +1,5 @@
 //! 常驻音乐适配：复用媒体缓存与频谱采集者，输入线程只消费已完成的结果。
-use super::super::{content::Content, draw::ImageRef, music_tile::MusicView, preview};
+use super::super::{content::Content, music_tile::{self, MusicView}};
 use crate::{
     contracts::{WorkspaceSnapshot, settings::ApplicationPreferences},
     backend::platform::windows::{audio, music},
@@ -50,11 +50,10 @@ struct Facts
 fn project(snapshot: &Value, details: &Value, lyrics: bool) -> Facts
 {
     let media = &snapshot["media"];
-    let field = |key: &str| media[key].as_str().unwrap_or_default().to_string();
-    let session = field("sessionId");
-    let mut facts = Facts { view: MusicView { has_session: !session.is_empty(), title: field("title"), artist: field("artist"), source: field("source"), playback: field("playback"), enabled: ["canPrevious", "canPlayPause", "canNext"].map(|key| media[key].as_bool().unwrap_or(false)), ..Default::default() }, session, ..Default::default() };
+    let (session, view) = music_tile::view_from_snapshot(media);
+    let mut facts = Facts { view, session, ..Default::default() };
     let timeline = &details["timeline"];
-    if !facts.view.has_session || !["sessionId", "title", "artist"].iter().all(|key| timeline[*key] == media[*key])
+    if !facts.view.has_session || !music_tile::timeline_matches_track(media, timeline)
     {
         return facts;
     }
@@ -73,19 +72,6 @@ fn project(snapshot: &Value, details: &Value, lyrics: bool) -> Facts
         }
     }
     facts
-}
-
-/// 只接受媒体模块已经限长的 data URL，不对 URI 发请求。解码与缩略图复用相同的限制。
-fn decode_art(url: &str) -> Option<ImageRef>
-{
-    let (_, data) = url.strip_prefix("data:image/")?.split_once(";base64,")?;
-    if data.len() > (2 * 1024 * 1024usize).div_ceil(3) * 4
-    {
-        return None;
-    }
-    let bytes = STANDARD.decode(data).ok()?;
-    let frame = preview::decode_reader(image::ImageReader::new(std::io::Cursor::new(bytes))).ok()?;
-    Some(ImageRef::new(Arc::new(crate::backend::platform::windows::shell_image::ShellImage { width: frame.width as i32, height: frame.height as i32, bgra: frame.bgra, data_url: String::new() })))
 }
 
 /// 只认当前会话、当前能力和与回读状态匹配的动作；不能用按下时的旧状态重放。
@@ -245,7 +231,7 @@ impl MusicRuntime
                 let url = snapshot["media"]["artworkUrl"].as_str().unwrap_or("");
                 if url != last_url
                 {
-                    art = decode_art(url);
+                    art = music_tile::decode_artwork(url);
                     last_url = url.to_string();
                 }
                 facts.view.artwork = art.clone();
@@ -437,12 +423,12 @@ mod tests
         let rgba = image::RgbaImage::from_pixel(2, 1, image::Rgba([255, 0, 0, 128]));
         image::DynamicImage::ImageRgba8(rgba).write_to(&mut encoded, image::ImageFormat::Png).unwrap();
         let url = format!("data:image/png;base64,{}", STANDARD.encode(encoded.into_inner()));
-        let image = decode_art(&url).expect("受限解码的真实 PNG 数据");
+        let image = music_tile::decode_artwork(&url).expect("受限解码的真实 PNG 数据");
         assert_eq!((image.width(), image.height()), (2, 1));
         assert_eq!(image.pixels(), &[0, 0, 128, 128, 0, 0, 128, 128]);
-        assert!(decode_art("").is_none());
-        assert!(decode_art("data:image/png;base64,AAAA").is_none());
-        assert!(decode_art("https://example.invalid/cover.png").is_none());
+        assert!(music_tile::decode_artwork("").is_none());
+        assert!(music_tile::decode_artwork("data:image/png;base64,AAAA").is_none());
+        assert!(music_tile::decode_artwork("https://example.invalid/cover.png").is_none());
         let empty = project(&serde_json::json!({"media":null}), &serde_json::json!({"timeline":null,"lyrics":[]}), true);
         assert!(!empty.view.has_session);
         assert_eq!(empty.view.enabled, [false; 3]);

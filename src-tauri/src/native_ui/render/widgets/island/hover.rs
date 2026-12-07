@@ -58,7 +58,8 @@ impl Hover
         let present = island_content::present_kinds(&self.input);
         self.anchors = island_content::ordered_anchors(&present, &self.input.order);
         self.selected = previous.and_then(|a| self.anchors.iter().position(|e| *e == a)).or_else(|| (!self.anchors.is_empty()).then_some(0));
-        let capsule = Capsule::new(content, vertical, &mut measure)?;
+        let mut capsule = Capsule::new(content, vertical, &mut measure)?;
+        capsule.artwork = self.input.music.anchor_artwork.clone();
         let mut natural = ((self.anchors.len() + usize::from(self.receiving.is_some())).max(1) as f32 * STEP - 4.).min(MAX - 2. * PAD);
         for a in &self.anchors
         {
@@ -246,17 +247,21 @@ impl Hover
                 list.push(DrawCommand::FillRoundRect { rect: cell, radius: 14., color: border });
                 list.push(DrawCommand::StrokeRoundRect { rect: cell, radius: 14., width: 1., color: text });
             }
-            image(
-                list,
-                inset(cell, if selected { 6. } else { 4. }),
-                match a
+            let glyph = match a
+            {
+                AnchorKind::Music => MUSIC,
+                AnchorKind::Messages => BELL,
+                AnchorKind::Plugin(_) => PLUGIN,
+            };
+            // 有封面时锚点圆里放封面（内接正方形，四角落在圆内），没有才回落音符图标。
+            match (a, self.input.music.anchor_artwork.as_ref())
+            {
+                (AnchorKind::Music, Some(cover)) =>
                 {
-                    AnchorKind::Music => MUSIC,
-                    AnchorKind::Messages => BELL,
-                    AnchorKind::Plugin(_) => PLUGIN,
-                },
-                text,
-            );
+                    list.push(DrawCommand::Image { rect: cell, image: cover.clone() });
+                }
+                _ => image(list, inset(cell, if selected { 6. } else { 4. }), glyph, text),
+            }
         }
         let d = Rect::new(r.x + PAD, r.y + self.detail_y(), r.width - 2. * PAD, self.height() - self.detail_y() - PAD);
         let label = |l: &mut DrawList, r: Rect, s: &str, size| capsule::caption(l, r, s.into(), size, text, TextAlign::Start);
@@ -272,8 +277,20 @@ impl Hover
             Some(AnchorKind::Music) =>
             {
                 let art = Rect::new(d.x, d.y, 48., 48.);
-                list.push(DrawCommand::FillRoundRect { rect: art, radius: 16., color: border });
-                image(list, inset(art, 14.), MUSIC, text);
+                match self.input.music.artwork.as_ref()
+                {
+                    Some(cover) =>
+                    {
+                        list.push(DrawCommand::PushClip { rect: art });
+                        list.push(DrawCommand::Image { rect: art, image: cover.clone() });
+                        list.push(DrawCommand::PopClip);
+                    }
+                    None =>
+                    {
+                        list.push(DrawCommand::FillRoundRect { rect: art, radius: 16., color: border });
+                        image(list, inset(art, 14.), MUSIC, text);
+                    }
+                }
                 let width = (d.width - 48. - 16. - 3. * BUTTON).max(0.);
                 for (i, (s, size)) in [(self.input.music.title.as_deref().unwrap_or("音乐"), 13.), (&self.artist, 12.), (&self.app, 11.)].into_iter().enumerate()
                 {

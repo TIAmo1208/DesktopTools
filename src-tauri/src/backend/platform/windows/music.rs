@@ -77,6 +77,17 @@ pub fn request_convergence()
 
 // 保留 COM 会话对象并分配代次，避免同一应用的不同会话被视作同一目标。
 static CURRENT_SESSION: Mutex<(u64, Option<Session>)> = Mutex::new((0, None));
+/// 读取线程内缓存的当前会话属性：身份、属性版本、标题、艺人、封面。
+type CachedProperties = (String, u64, String, String, Option<String>);
+thread_local! { static PROPERTIES: std::cell::RefCell<Option<CachedProperties>> = const { std::cell::RefCell::new(None) }; }
+
+/// 丢弃会话与属性缓存。播放器退出后会话对象仍然存在，缓存分支会绕开那个已经失败的 RPC，
+/// 把旧曲目一直复活成「有会话」，所以读取失败时必须清掉。
+fn forget_session_cache()
+{
+    PROPERTIES.with(|cache| *cache.borrow_mut() = None);
+    CURRENT_SESSION.lock().unwrap_or_else(|error| error.into_inner()).1 = None;
+}
 static ACTION_BUSY: AtomicBool = AtomicBool::new(false); // 两个 transport 共用的单次命令门闩。
 static SESSION_MANAGER: OnceLock<SessionManager> = OnceLock::new(); // 会话身份仅在同一个管理器内稳定。
 
@@ -376,7 +387,19 @@ fn project_timeline(playing: bool, position_ticks: i64, end_ticks: i64, updated_
 }
 
 /// 在已经初始化 WinRT 的工作线程读取当前媒体；无会话与 API 故障分别返回。
+///
+/// 失败时先丢缓存再上报：下一轮会重新走真实 RPC，不会从缓存里复活已经退出的会话。
 pub fn read_current_session(force_properties: bool) -> windows::core::Result<Option<MusicSnapshot>>
+{
+    let result = read_current_session_inner(force_properties);
+    if result.is_err()
+    {
+        forget_session_cache();
+    }
+    result
+}
+
+fn read_current_session_inner(force_properties: bool) -> windows::core::Result<Option<MusicSnapshot>>
 {
     let deadline = Instant::now() + Duration::from_secs(4); // 为外层五秒返回期限预留调度空间。
     let manager = session_manager(deadline)?; // 与动作共用同一个管理器。
@@ -399,8 +422,6 @@ pub fn read_current_session(force_properties: bool) -> windows::core::Result<Opt
         }
         current.0.to_string()
     }; // 会话对象变化时更新代次，不使用来源名称识别实例。
-    type CachedProperties = (String, u64, String, String, Option<String>); // 当前会话身份、属性版本、标题、艺人与封面。
-    thread_local! { static PROPERTIES: std::cell::RefCell<Option<CachedProperties>> = const { std::cell::RefCell::new(None) }; } // 读取线程只缓存当前会话属性。
     let revision = MEDIA_REVISION.load(Ordering::Relaxed); // 读取开始前的属性版本。
     let previous = PROPERTIES.with(|cache| cache.borrow().clone()); // 强制核对后可复用相同曲目的封面。
     let cached = previous.clone().filter(|value| !force_properties && value.0 == session_id && value.1 == revision); // 播放状态变化复用封面。

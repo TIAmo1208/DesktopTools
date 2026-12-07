@@ -363,7 +363,7 @@ pub(super) fn build_config(projection: &IslandProjection, local_messages: &super
     let (plugin_ids, plugins) = island_sources::plugin_anchors(projection, local_messages).into_iter().filter(|plugin| crate::contracts::settings::island_plugin_anchor_visible(p, &plugin.component_id)).map(|plugin| (plugin.component_id, plugin.text)).unzip();
     let mut input = CapsuleInput {
         clock: format!("{:02}:{:02}", chrono::Local::now().hour(), chrono::Local::now().minute()),
-        music: MusicInput { session: music_visible && projection.music.view.has_session, playing: projection.music.view.playback == "playing", lyric, title: (!projection.music.view.title.is_empty()).then(|| projection.music.view.title.clone()) },
+        music: MusicInput { session: music_visible && projection.music.view.has_session, playing: projection.music.view.playback == "playing", lyric, title: (!projection.music.view.title.is_empty()).then(|| projection.music.view.title.clone()), artwork: projection.music.view.artwork.clone(), anchor_artwork: projection.music.anchor_artwork.clone() },
         messages: if message_visible
         {
             island_sources::message_input(&projection.messages, plugin_notices, now_millis(), reading)

@@ -60,6 +60,8 @@ struct Relay
 pub struct Capsule
 {
     content: CapsuleContent,
+    /// 当前曲目封面；音乐锚点有封面时用它替换音符图标。
+    pub(super) artwork: Option<ImageRef>,
     owner: Option<usize>,
     label: String,
     count: Option<String>,
@@ -132,7 +134,7 @@ impl Capsule
             measure(&label, size)?.ceil().min(260.0)
         };
         let natural = if content.main.source != MainLineSource::Music { text_extent } else if vertical { label.chars().count() as f32 * size } else { measure(&label, size)?.ceil() };
-        let mut capsule = Self { content, owner, label, count, size, vertical, text_extent, count_extent, length: 0., natural, offset: 0., sampled_at: 0, advancing: false, timeline: None, outgoing: None, phase: 1., insert: None, relay: None, old_text: None, new_text: None };
+        let mut capsule = Self { content, artwork: None, owner, label, count, size, vertical, text_extent, count_extent, length: 0., natural, offset: 0., sampled_at: 0, advancing: false, timeline: None, outgoing: None, phase: 1., insert: None, relay: None, old_text: None, new_text: None };
         capsule.refresh_length();
         Ok(capsule)
     }
@@ -331,13 +333,25 @@ impl Capsule
                     Some(AnchorKind::Music) =>
                     {
                         list.push(DrawCommand::FillRoundRect { rect: r, radius: DOT / 2.0, color: border });
-                        include_str!("../../../../../../resources/island-music-note.svg")
+                        match self.artwork.as_ref()
+                        {
+                            // 蒙版已经按圆裁好，直接铺满 28 DIP 锚点圆。
+                            Some(image) =>
+                            {
+                                list.push(DrawCommand::Image { rect: r, image: image.clone() });
+                                ""
+                            }
+                            None => include_str!("../../../../../../resources/island-music-note.svg"),
+                        }
                     }
                     Some(AnchorKind::Messages) => include_str!("../../../../../../resources/bell.svg"),
                     Some(AnchorKind::Plugin(_)) => include_str!("../../../../../../resources/settings-plugin.svg"),
                     None => CLOCK,
                 };
-                list.push(DrawCommand::Image { rect: Rect::new(r.x + 4.0, r.y + 4.0, ICON, ICON), image: icon(svg, text, scale) });
+                if !svg.is_empty()
+                {
+                    list.push(DrawCommand::Image { rect: Rect::new(r.x + 4.0, r.y + 4.0, ICON, ICON), image: icon(svg, text, scale) });
+                }
                 list.push(DrawCommand::PopOpacity);
             }
             start += DOT;

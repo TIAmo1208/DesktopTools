@@ -174,6 +174,8 @@ pub(crate) struct MusicProjection
     pub can_seek: bool,
     pub seek_min_ms: Option<u64>,
     pub seek_max_ms: Option<u64>,
+    /// 锚点圆专用的圆形封面；方形封面临时不可直接圆裁，所以按 URL 单独烘一份带蒙版的位图。
+    pub anchor_artwork: Option<crate::native_ui::render::draw::ImageRef>,
 }
 
 /// 浮岛回传的动作端口。执行前仍由既有业务模块按当前事实复核身份与能力。
@@ -328,10 +330,9 @@ pub(super) fn project_music() -> MusicProjection
 {
     let snapshot = crate::backend::platform::windows::music::snapshot().unwrap_or_default();
     let media = &snapshot["media"];
-    let field = |key: &str| media[key].as_str().unwrap_or_default().to_string();
-    let session_id = field("sessionId");
+    let (session_id, view) = crate::native_ui::render::music_tile::view_from_snapshot(media);
     let mut result = MusicProjection {
-        view: MusicView { has_session: !session_id.is_empty(), title: field("title"), artist: field("artist"), source: field("source"), playback: field("playback"), enabled: ["canPrevious", "canPlayPause", "canNext"].map(|key| media[key].as_bool().unwrap_or(false)), bins: crate::backend::platform::windows::audio::spectrum_snapshot(), ..Default::default() },
+        view: MusicView { bins: crate::backend::platform::windows::audio::spectrum_snapshot(), ..view },
         session_id,
         can_seek: media["canSeek"].as_bool().unwrap_or(false),
         seek_min_ms: finite_ms(&media["seekMinMs"]),
@@ -340,7 +341,7 @@ pub(super) fn project_music() -> MusicProjection
     };
     let details = crate::backend::platform::windows::music::details::snapshot();
     let timeline = &details["timeline"];
-    let same_track = result.view.has_session && ["sessionId", "title", "artist"].iter().all(|key| timeline[*key] == media[*key]);
+    let same_track = result.view.has_session && crate::native_ui::render::music_tile::timeline_matches_track(media, timeline);
     if same_track
     {
         result.position_ms = finite_ms(&timeline["positionMs"]);
@@ -362,7 +363,41 @@ pub(super) fn project_music() -> MusicProjection
             }
         }
     }
+    result.view.artwork = cover_art(media["artworkUrl"].as_str().unwrap_or_default());
+    result.anchor_artwork = anchor_art(media["artworkUrl"].as_str().unwrap_or_default());
     result
+}
+
+/// 封面按 URL 缓存：同一张只解码一次，切歌才重新解码；解码入口与桌面音乐格子共用。
+///
+/// 此前投影从不给 `artwork` 赋值，浮岛音乐卡因此永远走占位块，而桌面格子有封面。
+fn cover_art(url: &str) -> Option<crate::native_ui::render::draw::ImageRef>
+{
+    static CACHE: std::sync::Mutex<Option<(String, Option<crate::native_ui::render::draw::ImageRef>)>> = std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((cached, image)) = cache.as_ref()
+        && cached == url
+    {
+        return image.clone();
+    }
+    let image = (!url.is_empty()).then(|| crate::native_ui::render::music_tile::decode_artwork(url)).flatten();
+    *cache = Some((url.to_string(), image.clone()));
+    image
+}
+
+/// 锚点圆用的圆形封面：按 URL 缓存，切歌才重新做一次蒙版。
+fn anchor_art(url: &str) -> Option<crate::native_ui::render::draw::ImageRef>
+{
+    static CACHE: std::sync::Mutex<Option<(String, Option<crate::native_ui::render::draw::ImageRef>)>> = std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((cached, image)) = cache.as_ref()
+        && cached == url
+    {
+        return image.clone();
+    }
+    let image = (!url.is_empty()).then(|| crate::native_ui::render::music_tile::decode_artwork_circle(url)).flatten();
+    *cache = Some((url.to_string(), image.clone()));
+    image
 }
 
 fn finite_ms(value: &Value) -> Option<u64>

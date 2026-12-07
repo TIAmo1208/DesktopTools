@@ -241,3 +241,46 @@ fn spectrum_uses_peak_not_index_and_baseline_is_centered()
     let silent = MusicView { bins: vec![0; 4], ..v };
     assert_eq!(fills(&silent), [Rect::new(278.0, 115.0, 24.0, 1.0)]);
 }
+
+/// 曲目身份与视图字段解析只有一处：桌面格子与浮岛不再各写一遍。
+#[test]
+fn snapshot_projection_shares_track_identity()
+{
+    let media = serde_json::json!({"sessionId": "3", "title": "晴天", "artist": "周杰伦", "source": "cloudmusic.exe", "playback": "playing", "canPlayPause": true});
+    let (session, view) = super::view_from_snapshot(&media);
+    assert_eq!(session, "3");
+    assert!(view.has_session);
+    assert_eq!(view.title, "晴天");
+    assert_eq!(view.playback, "playing");
+    assert!(view.enabled[1], "canPlayPause 映射到第二个能力位");
+    let timeline = serde_json::json!({"sessionId": "3", "title": "晴天", "artist": "周杰伦", "positionMs": 1000.0});
+    assert!(super::timeline_matches_track(&media, &timeline));
+    let other = serde_json::json!({"sessionId": "3", "title": "七里香", "artist": "周杰伦"});
+    assert!(!super::timeline_matches_track(&media, &other), "标题不同不是同一首");
+    assert!(!super::view_from_snapshot(&serde_json::Value::Null).1.has_session, "无会话时不留半份事实");
+}
+
+/// 圆形封面蒙版：圆外四角清零、圆内保持原值，预乘 Alpha 同步乘算。
+#[test]
+fn circle_mask_clears_corners_and_keeps_centre()
+{
+    let image = ImageRef::new(std::sync::Arc::new(crate::backend::platform::windows::shell_image::ShellImage { width: 16, height: 16, bgra: vec![200u8; 16 * 16 * 4], data_url: String::new() }));
+    let masked = super::circle_mask(&image);
+    let pixel = |x: usize, y: usize| masked.bgra[(y * 16 + x) * 4 + 3];
+    assert_eq!(pixel(0, 0), 0, "圆外四角必须完全透明");
+    assert_eq!(pixel(15, 15), 0);
+    assert_eq!(pixel(8, 8), 200, "圆心保持原值");
+    assert!(pixel(2, 2) < 200, "边缘按覆盖率衰减");
+}
+
+/// 大封面先降采样到锚点像素尺寸再羽化：边缘必须有中间透明度，否则缩到 28 DIP 就是硬边。
+#[test]
+fn large_cover_downsamples_before_masking()
+{
+    let image = ImageRef::new(std::sync::Arc::new(crate::backend::platform::windows::shell_image::ShellImage { width: 256, height: 256, bgra: vec![255u8; 256 * 256 * 4], data_url: String::new() }));
+    let masked = super::circle_mask(&image);
+    assert_eq!((masked.width, masked.height), (64, 64), "蒙版尺寸收敛到锚点像素边长");
+    let alphas: Vec<u8> = masked.bgra.chunks(4).map(|pixel| pixel[3]).collect();
+    assert_eq!(alphas[0], 0, "四角仍然全透明");
+    assert!(alphas.iter().any(|alpha| *alpha > 0 && *alpha < 255), "边缘需要中间透明度，否则是硬边");
+}
