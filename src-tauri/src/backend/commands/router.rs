@@ -12,7 +12,7 @@ use crate::backend::platform::shell::DesktopItemState;
 use crate::backend::features::workspace::WorkspaceState;
 
 use super::{STARTED_EVENT_SENT, add_weather_city, command_argument, create_collect_box, create_tile_to_desktop, enable_feature, open_settings_window, remove_weather_city, serialize_error, serialize_result};
-use super::{audio, collect, component, desktop_host, desktop_item, folder_portal, island, loopback, music, notifications, plugin, weather, workspace};
+use super::{audio, collect, component, desktop_host, desktop_item, folder_portal, island, loopback, music, notifications, plugin, plugin_settings, weather, workspace};
 
 /// island 领域命令。
 #[allow(unused_variables)]
@@ -714,9 +714,7 @@ pub(crate) fn route_plugin_settings(command: &str, app: &AppHandle, runtime: &De
         "get_plugin_settings" => Some((|| -> Result<Value, Value> {
             let plugin_id: String = command_argument(&arguments, "pluginId", "插件标识无效").map_err(serialize_error)?; // 逐屏载荷用 camelCase。
             let directory = app.state::<crate::preferences::SettingsState>().directory().map_err(|message| serialize_error(DesktopHostError::invalid_readiness(message)))?; // 与设置窗口同一份配置目录。
-            let manifests = app.state::<crate::backend::features::component_runtime::ComponentRuntimeState>().snapshot(&[]).map_err(|error| serialize_error(DesktopHostError::invalid_readiness(error.message)))?.manifests; // 作者取自当前清单。
-            let author = crate::preferences::plugin_settings_author(&manifests, &plugin_id).map_err(|message| serialize_error(DesktopHostError::invalid_readiness(message)))?;
-            crate::preferences::read_plugin_settings(&directory, &author, &plugin_id).map_err(|message| serialize_error(DesktopHostError::invalid_readiness(message))).and_then(serialize_result)
+            plugin_settings::execute_get_plugin_settings(app, &directory, &plugin_id).map_err(|message| serialize_error(DesktopHostError::invalid_readiness(message))).and_then(serialize_result)
         })()),
         _ => None,
     }

@@ -83,7 +83,9 @@ fn native_host_can_read_plugin_settings()
     let table = include_str!("router.rs"); // 逐屏命令分发表。
     assert!(table.contains(r#""get_plugin_settings" =>"#), "原生通道必须登记读取插件设置");
     assert!(table.contains(r#"command_argument(&arguments, "pluginId""#), "逐屏参数名是 pluginId");
-    assert!(table.contains("read_plugin_settings"), "必须走与设置窗口相同的读取");
+    // 两种 transport 共用一处读取：路由表只解码与转调，真正的读取留在领域函数里。
+    assert!(table.contains("plugin_settings::execute_get_plugin_settings"), "逐屏通道必须复用设置窗口同一份读取实现");
+    assert!(include_str!("plugin_settings.rs").contains("read_plugin_settings"), "读取实现只能有一处");
     assert!(!table.contains(r#""save_plugin_settings" =>"#), "桌面格子不写插件设置");
 }
 

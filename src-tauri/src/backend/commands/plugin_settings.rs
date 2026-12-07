@@ -5,11 +5,19 @@ use crate::contracts::ComponentManifest;
 use crate::preferences::SettingsState;
 
 /// 读取一个插件的设置；没有文件或内容损坏时返回空，不改写磁盘。清单缺失不猜键。
+///
+/// 两种 transport 共用这一处：作者取自当前清单，配置目录由调用方按各自入口解析。
+pub(crate) fn execute_get_plugin_settings(app: &AppHandle, directory: &std::path::Path, plugin_id: &str) -> Result<Option<serde_json::Value>, String>
+{
+    let author = plugin_author(app, plugin_id)?; // 键里的作者来自当前清单。
+    crate::preferences::read_plugin_settings(directory, &author, plugin_id)
+}
+
+/// Tauri transport 入口：只解析状态与参数，业务由 [`execute_get_plugin_settings`] 表达。
 #[tauri::command]
 pub fn get_plugin_settings(app: AppHandle, state: State<'_, SettingsState>, plugin_id: String) -> Result<Option<serde_json::Value>, String>
 {
-    let author = plugin_author(&app, &plugin_id)?; // 键里的作者来自当前清单。
-    crate::preferences::read_plugin_settings(&state.directory()?, &author, &plugin_id)
+    execute_get_plugin_settings(&app, &state.directory()?, &plugin_id)
 }
 
 fn plugin_author(app: &AppHandle, plugin_id: &str) -> Result<String, String>
