@@ -91,6 +91,35 @@ impl Painter
         Ok(Self { #[cfg(test)] layout_requests: 0, write, family, formats: HashMap::new(), brushes: HashMap::new(), bitmap_use: 0, bitmaps: HashMap::new(), layers: Vec::new(), layouts: HashMap::new(), tabular: None })
     }
 
+    /// 切换界面字体族：重新解析族名并丢弃依赖字体的格式与排版缓存；族名相同返回 `false`。
+    ///
+    /// 浮岛只有一个绘制器、各窗口持有它的裸指针，因此换字体必须原地切换而不是换一个绘制器。
+    pub fn set_family(&mut self, family: &str) -> Result<bool>
+    {
+        let family = match Some(family.trim()).filter(|family| !family.is_empty())
+        {
+            Some(family) if family_exists(&self.write, family) => family.to_string(),
+            Some(family) =>
+            {
+                if !FONT_FALLBACK_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    crate::log_warn!("原生绘制：偏好字体不在系统字体里，退回系统界面字体（主题自带字体只作用于页面路径），偏好字体={family}");
+                }
+                resolve_ui_family(&self.write)?
+            }
+            None => resolve_ui_family(&self.write)?,
+        };
+        if family == self.family
+        {
+            return Ok(false);
+        }
+        self.family = family;
+        self.formats.clear();
+        self.layouts.clear();
+        self.tabular = None;
+        Ok(true)
+    }
+
     /// 测量一段文本在给定宽度下按当前字体排版的自然高度（预览排版用；不改变绘制状态）。
     pub fn measure(&mut self, text: &str, size: f32, weight: u16, width: f32) -> Result<f32>
     {
@@ -693,5 +722,23 @@ mod text_tests
         assert_eq!(round_tenth(12.06), 12.1);
         assert_eq!(round_tenth(13.0), 13.0);
         assert_eq!(round_tenth(0.04), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod family_tests
+{
+    use super::*;
+
+    /// 切换字体族：同族不重设，未知族退回系统字体而不是硬用未知名字。
+    #[test]
+    fn set_family_switches_and_falls_back() -> Result<()>
+    {
+        let _apartment = crate::native_ui::render::host::ComApartment::enter()?;
+        let mut painter = Painter::with_family(Some("SimSun"))?;
+        assert!(!painter.set_family("SimSun")?, "同族不应重设");
+        assert!(painter.set_family("绝不存在字族")?, "未知族应退回系统字体");
+        assert_ne!(painter.family(), "绝不存在字族");
+        Ok(())
     }
 }

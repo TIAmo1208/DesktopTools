@@ -586,6 +586,8 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
 {
     let (mut devices, mut painter) = graphics()?;
     let mut projection = island_sources::project(&app)?;
+    // 浮岛只创建一次绘制器，启动时必须显式套用偏好字体，否则一直用系统界面字体。
+    painter.set_family(&projection.preferences.font_family).map_err(|error| format!("浮岛绘制器字体初始化失败：{error}"))?;
     let mut pending_cards = std::collections::BTreeSet::new();
     let mut card_reading = false;
     /// 已由权威天气事件采纳的绑定：同绑定的在途磁盘读返回后不得覆盖它。
@@ -708,6 +710,12 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
                     weather_epoch.invalidate();pending_cards.insert("official.weather");
                 }
                 let previous = std::mem::replace(&mut projection.preferences, p);
+                // 字体在偏好里而不是主题里：换字要原地切换绘制器并重绘，否则浮岛一直用启动时的字体。
+                if previous.font_family != projection.preferences.font_family
+                    && let Err(error) = painter.set_family(&projection.preferences.font_family)
+                {
+                    crate::log_warn!("浮岛绘制器切换字体失败：{error}");
+                }
                 refresh_card_folds(&mut projection, &previous, &mut session_folds);
                 refresh = true;
             }
