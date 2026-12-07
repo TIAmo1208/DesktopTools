@@ -144,6 +144,7 @@ export interface ApplicationPreferences {
     collectAutoSaveOnExit: boolean; // 编辑窗退出时自动保存。
     collectImageImportMode: "copy" | "move" | "link"; // 图片收入方式。
     collectImagePreviewWidth: number; // 列表图片宽度，单位 DIP。
+    todoEnabled: boolean; // 待办格子显隐。
     musicShowSource: boolean; // 音乐格子显示媒体来源。
     musicLyricsEnabled: boolean; // 音乐格子显示歌词。
     musicSpectrumEnabled: boolean; // 音乐格子显示实时频谱。
@@ -224,6 +225,7 @@ export const parsePreferences = (value: unknown): ApplicationPreferences => {
         weatherEnabled: false,
         musicEnabled: false,
         collectEnabled: true,
+        todoEnabled: true,
         collectAutoSaveOnExit: false,
         musicShowSource: true,
         musicLyricsEnabled: true,

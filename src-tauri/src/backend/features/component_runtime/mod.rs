@@ -22,6 +22,7 @@ const LOCAL_CLOCK_MANIFEST: &str = include_str!("../../../../components/official
 const MUSIC_MANIFEST: &str = include_str!("../../../../components/official.music-control.json");
 const COLLECT_MANIFEST: &str = include_str!("../../../../components/official.collect-box.json");
 const WEATHER_MANIFEST: &str = include_str!("../../../../components/official.weather.json");
+const TODO_MANIFEST: &str = include_str!("../../../../components/official.todo.json");
 
 static TIME_CONSUMERS: LazyLock<(Mutex<HashMap<u64, String>>, Condvar)> = LazyLock::new(|| (Mutex::new(HashMap::new()), Condvar::new())); // 独立订阅身份映射到原生宿主。
 static NEXT_TIME_SUBSCRIPTION: AtomicU64 = AtomicU64::new(1); // 重载后的身份不复用。
@@ -59,7 +60,7 @@ impl ComponentRuntimeState
     /// 加载官方与插件目录清单，单个失败只形成隔离错误。
     pub fn new(plugin_directory: &std::path::Path) -> Self
     {
-        let mut sources = vec![("official.local-clock".to_string(), LOCAL_CLOCK_MANIFEST.to_string()), ("official.music-control".to_string(), MUSIC_MANIFEST.to_string()), ("official.collect-box".to_string(), COLLECT_MANIFEST.to_string()), ("official.weather".to_string(), WEATHER_MANIFEST.to_string())]; // 官方先插入，重复身份不会覆盖。
+        let mut sources = vec![("official.local-clock".to_string(), LOCAL_CLOCK_MANIFEST.to_string()), ("official.music-control".to_string(), MUSIC_MANIFEST.to_string()), ("official.collect-box".to_string(), COLLECT_MANIFEST.to_string()), ("official.weather".to_string(), WEATHER_MANIFEST.to_string()), ("official.todo".to_string(), TODO_MANIFEST.to_string())]; // 官方先插入，重复身份不会覆盖；待办不进入默认实例，由用户开启功能后再创建。
         let mut failures = Vec::new(); // 目录和单个文件错误不阻塞其余清单。
         if cfg!(debug_assertions)
         {
@@ -999,9 +1000,9 @@ fn validate_fence_tokens(tokens: &crate::contracts::ThemeFenceTokens) -> Result<
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ThemeTokenData
 {
-    pub fence: crate::contracts::ThemeFenceTokens, // 桌面围栏令牌。
-    pub menu: crate::contracts::ThemeMenuTokens,   // 自绘菜单令牌。
-    pub decoration: Option<crate::contracts::ThemeDecoration>, // 原生装饰参数（十类），缺省不装饰。
+    pub fence: crate::contracts::ThemeFenceTokens,                 // 桌面围栏令牌。
+    pub menu: crate::contracts::ThemeMenuTokens,                   // 自绘菜单令牌。
+    pub decoration: Option<crate::contracts::ThemeDecoration>,     // 原生装饰参数（十类），缺省不装饰。
     pub ui: std::collections::BTreeMap<String, serde_json::Value>, // UI 参数（扁平键 → 原始值），类型与范围由渲染侧逐键校验。
 }
 
@@ -1029,8 +1030,7 @@ fn validate_menu_tokens(tokens: &crate::contracts::ThemeMenuTokens) -> Result<()
 /// 校验十类装饰参数：颜色 6/8 位十六进制、枚举有限、数值在区间内；任一非法让整份主题注册失败。
 fn validate_decoration(decoration: &crate::contracts::ThemeDecoration) -> Result<(), String>
 {
-    let color = |name: &str, value: &Option<String>| -> Result<(), String>
-    {
+    let color = |name: &str, value: &Option<String>| -> Result<(), String> {
         if let Some(value) = value.as_deref().filter(|value| !is_theme_rgba(value))
         {
             return Err(format!("主题装饰 {name} 颜色无效：{value}"));
@@ -1149,8 +1149,10 @@ fn validate_theme_ui_shape(value: &serde_json::Value) -> Result<(), String>
         let scalar = |value: &serde_json::Value| value.is_number() || value.is_string() || value.is_boolean();
         match value
         {
-            serde_json::Value::Number(_) | serde_json::Value::String(_) | serde_json::Value::Bool(_) => {}
-            serde_json::Value::Object(modes) if !modes.is_empty() && modes.keys().all(|mode| mode == "light" || mode == "dark") && modes.values().all(scalar) => {}
+            serde_json::Value::Number(_) | serde_json::Value::String(_) | serde_json::Value::Bool(_) =>
+            {}
+            serde_json::Value::Object(modes) if !modes.is_empty() && modes.keys().all(|mode| mode == "light" || mode == "dark") && modes.values().all(scalar) =>
+            {}
             _ => return Err(format!("主题 ui 键 {key} 只接受数值、字符串、布尔或浅/深对象")),
         }
     }
@@ -1174,16 +1176,7 @@ fn tokens_from_ui(ui: &serde_json::Map<String, serde_json::Value>) -> Result<(cr
     for mode in ["light", "dark"]
     {
         let mut set = serde_json::Map::new();
-        for (field, key) in [
-            ("border", "fence.color.border"),
-            ("surface", "fence.color.surface"),
-            ("text", "fence.color.text"),
-            ("active", "fence.color.active"),
-            ("warning", "fence.color.warning"),
-            ("error", "fence.color.error"),
-            ("muted", "fence.color.muted"),
-            ("itemTextShadow", "fence.itemTextShadow"),
-        ]
+        for (field, key) in [("border", "fence.color.border"), ("surface", "fence.color.surface"), ("text", "fence.color.text"), ("active", "fence.color.active"), ("warning", "fence.color.warning"), ("error", "fence.color.error"), ("muted", "fence.color.muted"), ("itemTextShadow", "fence.itemTextShadow")]
         {
             if let Some(value) = ui_mode(ui, key, mode)
             {
@@ -1600,8 +1593,9 @@ fn validate_manifest(manifest: &ComponentManifest) -> Result<(), ComponentRuntim
     let debug_manifest = cfg!(debug_assertions) && manifest.id == "official.debug-test" && manifest.entry == "official:debug-test"; // 仅 Debug 可注册测试入口。
     let collect_manifest = manifest.id == "official.collect-box" && manifest.entry == "official:collect-box";
     let weather_manifest = manifest.id == "official.weather" && manifest.entry == "official:weather";
+    let todo_manifest = manifest.id == "official.todo" && manifest.entry == "official:todo"; // 待办是官方功能，入口与身份成对。
     let plugin_slot = manifest.id.starts_with("plugin.") && manifest.entry == PLUGIN_SLOT_ENTRY; // 插件只能进入宿主槽，不能选择 URL 或官方入口。
-    if !clock_manifest && !music_manifest && !debug_manifest && !collect_manifest && !weather_manifest && !plugin_slot
+    if !clock_manifest && !music_manifest && !debug_manifest && !collect_manifest && !weather_manifest && !todo_manifest && !plugin_slot
     {
         return Err(ComponentRuntimeError::invalid_manifest("插件前端入口不受支持"));
     }
@@ -1609,7 +1603,7 @@ fn validate_manifest(manifest: &ComponentManifest) -> Result<(), ComponentRuntim
     {
         return Err(ComponentRuntimeError::invalid_manifest("插件持久化版本无效"));
     }
-    if (debug_manifest || collect_manifest || weather_manifest) && manifest.required_capabilities.is_empty()
+    if (debug_manifest || collect_manifest || weather_manifest || todo_manifest) && manifest.required_capabilities.is_empty()
     {
         return Ok(());
     }

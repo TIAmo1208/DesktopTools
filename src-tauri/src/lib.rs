@@ -157,7 +157,41 @@ pub fn run()
             commands::collect::set_collect_item_pinned,
             commands::collect::delete_collect_item,
             commands::collect::restore_collect_item,
+            commands::todo::todo_get_snapshot,
+            commands::todo::todo_create,
+            commands::todo::todo_update,
+            commands::todo::todo_remove,
+            commands::todo::todo_complete,
+            commands::todo::todo_uncomplete,
+            commands::todo::todo_subtask_add,
+            commands::todo::todo_subtask_update,
+            commands::todo::todo_subtask_remove,
+            commands::todo::todo_subtask_toggle,
+            commands::todo::todo_clear_completed,
+            commands::todo::todo_tag_list,
+            commands::todo::todo_tag_add,
+            commands::todo::todo_tag_remove,
+            commands::todo::todo_prefs_get,
+            commands::todo::todo_prefs_set,
+            commands::todo::todo_open_editor,
             commands::create_collect_box,
+            commands::todo::todo_get_snapshot,
+            commands::todo::todo_create,
+            commands::todo::todo_update,
+            commands::todo::todo_remove,
+            commands::todo::todo_complete,
+            commands::todo::todo_uncomplete,
+            commands::todo::todo_subtask_add,
+            commands::todo::todo_subtask_update,
+            commands::todo::todo_subtask_remove,
+            commands::todo::todo_subtask_toggle,
+            commands::todo::todo_clear_completed,
+            commands::todo::todo_tag_list,
+            commands::todo::todo_tag_add,
+            commands::todo::todo_tag_remove,
+            commands::todo::todo_prefs_get,
+            commands::todo::todo_prefs_set,
+            commands::todo::todo_open_editor,
             commands::create_tile_to_desktop,
             commands::enable_feature,
             open_settings_window,
@@ -324,7 +358,10 @@ pub fn run()
             {
                 runtime.cleanup();
             }
-            if let Some(island) = app.try_state::<Arc<crate::native_ui::render::NativeIslandRuntime>>() { island.shutdown(); }
+            if let Some(island) = app.try_state::<Arc<crate::native_ui::render::NativeIslandRuntime>>()
+            {
+                island.shutdown();
+            }
             if let Some(toast) = app.try_state::<Arc<ToastManager>>()
             {
                 toast.inner().cleanup();
@@ -342,7 +379,10 @@ pub fn run()
             {
                 runtime.cleanup();
             }
-            if let Some(island) = app.try_state::<Arc<crate::native_ui::render::NativeIslandRuntime>>() { island.shutdown(); }
+            if let Some(island) = app.try_state::<Arc<crate::native_ui::render::NativeIslandRuntime>>()
+            {
+                island.shutdown();
+            }
             if let Some(toast) = app.try_state::<Arc<ToastManager>>()
             {
                 toast.inner().cleanup();

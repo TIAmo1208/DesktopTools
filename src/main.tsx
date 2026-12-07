@@ -11,6 +11,8 @@ import "./styles/bootSplash.css";
 const CollectEditor = lazy(() => import("./features/tile-content/collect-box/CollectEditor").then((module) => ({ default: module.CollectEditor })));
 // 置顶弹层只在独立弹层窗加载，桌面宿主与设置窗都不装配它。
 const PopupLayerPage = lazy(() => import("./features/popup-layer/PopupLayerPage").then((module) => ({ default: module.PopupLayerPage })));
+// 待办编辑窗只在按需窗口加载，桌面宿主与设置窗都不承担它。
+const TodoEditor = lazy(() => import("./features/todo-editor/TodoEditor").then((module) => ({ default: module.TodoEditor })));
 
 // React 应用挂载节点。
 const rootElement = document.getElementById("root");
@@ -20,9 +22,11 @@ const query = new URLSearchParams(window.location.search);
 const isDesktopHost = query.get("desktop-host") === "1";
 const isCollectEditor = query.get("collect-editor") === "1";
 const isPopupLayer = query.get("popup-layer") === "1"; // 置顶弹层窗口：菜单、确认与天气弹窗。
+const isTodoEditor = query.get("todo-editor") === "1"; // 待办编辑按需窗口。
 document.documentElement.dataset.desktopHost = String(isDesktopHost);
 document.documentElement.dataset.collectEditor = String(isCollectEditor);
 document.documentElement.dataset.popupLayer = String(isPopupLayer);
+document.documentElement.dataset.todoEditor = String(isTodoEditor);
 document.documentElement.dataset.theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 document.documentElement.dataset.desktopTheme = document.documentElement.dataset.theme;
 
@@ -104,6 +108,10 @@ createRoot(rootElement).render(
             ) : isCollectEditor ? (
                 <Suspense fallback={<p>正在加载编辑器…</p>}>
                     <CollectEditor />
+                </Suspense>
+            ) : isTodoEditor ? (
+                <Suspense fallback={<p>正在加载待办…</p>}>
+                    <TodoEditor />
                 </Suspense>
             ) : (
                 <SettingsPage />

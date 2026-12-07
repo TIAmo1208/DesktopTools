@@ -1,0 +1,1 @@
+{"id": "official.todo", "name": "待办", "description": "管理任务与子任务，按到期与提醒时间在桌面列表和浮岛卡中呈现。", "entry": "official:todo", "requiredCapabilities": [], "creatable": true, "removable": true, "island": true, "persistenceVersion": 1}

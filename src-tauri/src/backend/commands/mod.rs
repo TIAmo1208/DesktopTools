@@ -16,6 +16,7 @@ pub mod plugin_settings;
 pub mod settings;
 pub use plugin_settings::{apply_plugin_install, apply_plugin_installs, cancel_plugin_install, choose_plugin_directory, create_plugin_component, get_plugin_settings, open_plugin_directory, open_plugin_repository, prepare_plugin_install_from_archive, prepare_plugin_install_from_folder, resolved_plugin_directory, save_plugin_settings, uninstall_plugin};
 mod router;
+pub mod todo;
 pub mod weather;
 pub(crate) mod workspace;
 pub(crate) mod workspace_menu;
@@ -398,6 +399,7 @@ pub(crate) fn dispatch_native_command(app: &AppHandle, runtime: &DesktopHostRunt
         .or_else(|| router::route_desktop_host(command, app, runtime, &arguments))
         .or_else(|| router::route_workspace(command, app, runtime, &arguments))
         .or_else(|| router::route_plugin_settings(command, app, runtime, &arguments))
+        .or_else(|| router::route_todo(command, app, runtime, &arguments))
         .or_else(|| router::route_tiles(command, app, runtime, &arguments))
         .or_else(|| router::route_app(command, app, runtime, &arguments))
         .unwrap_or_else(|| Err(serialize_error(DesktopHostError::invalid_readiness(format!("正式宿主命令无效: {command}")))));

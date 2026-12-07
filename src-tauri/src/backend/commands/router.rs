@@ -12,7 +12,7 @@ use crate::backend::platform::shell::DesktopItemState;
 use crate::backend::features::workspace::WorkspaceState;
 
 use super::{STARTED_EVENT_SENT, add_weather_city, command_argument, create_collect_box, create_tile_to_desktop, enable_feature, open_settings_window, remove_weather_city, serialize_error, serialize_result};
-use super::{audio, collect, component, desktop_host, desktop_item, folder_portal, island, loopback, music, notifications, plugin, weather, workspace};
+use super::{audio, collect, component, desktop_host, desktop_item, folder_portal, island, loopback, music, notifications, plugin, todo, weather, workspace};
 
 /// island 领域命令。
 #[allow(unused_variables)]
@@ -717,6 +717,80 @@ pub(crate) fn route_plugin_settings(command: &str, app: &AppHandle, runtime: &De
             let manifests = app.state::<crate::backend::features::component_runtime::ComponentRuntimeState>().snapshot(&[]).map_err(|error| serialize_error(DesktopHostError::invalid_readiness(error.message)))?.manifests; // 作者取自当前清单。
             let author = crate::preferences::plugin_settings_author(&manifests, &plugin_id).map_err(|message| serialize_error(DesktopHostError::invalid_readiness(message)))?;
             crate::preferences::read_plugin_settings(&directory, &author, &plugin_id).map_err(|message| serialize_error(DesktopHostError::invalid_readiness(message))).and_then(serialize_result)
+        })()),
+        _ => None,
+    }
+}
+
+/// 待办领域命令：全部走 `execute_todo_*`，与 Tauri 通道共用同一份执行。
+#[allow(unused_variables)]
+pub(crate) fn route_todo(command: &str, app: &AppHandle, runtime: &DesktopHostRuntime, arguments: &Value) -> Option<Result<Value, Value>>
+{
+    match command
+    {
+        "todo_get_snapshot" => Some(todo::execute_todo_get_snapshot(app).map_err(serialize_error).and_then(serialize_result)),
+        "todo_create" => Some((|| -> Result<Value, Value> {
+            let request: crate::backend::features::todo::TodoCreateRequest = serde_json::from_value(arguments.clone()).map_err(|error| serialize_error(DesktopHostError::invalid_readiness(format!("待办参数无效: {error}"))))?;
+            todo::execute_todo_create(app, request).map_err(serialize_error).and_then(serialize_result)
+        })()),
+        "todo_update" => Some((|| -> Result<Value, Value> {
+            // Tauri 通道把补丁包在 request 里（才能区分「缺席」与「null」），transport 通道用扁平参数；两种形状都接。
+            let patch = arguments.get("request").cloned().unwrap_or_else(|| arguments.clone());
+            let request: crate::backend::features::todo::TodoUpdateRequest = serde_json::from_value(patch).map_err(|error| serialize_error(DesktopHostError::invalid_readiness(format!("待办参数无效: {error}"))))?;
+            todo::execute_todo_update(app, request).map_err(serialize_error).and_then(serialize_result)
+        })()),
+        "todo_remove" => Some((|| -> Result<Value, Value> {
+            let task_id: String = command_argument(arguments, "taskId", "待办任务标识无效").map_err(serialize_error)?;
+            todo::execute_todo_remove(app, &task_id).map_err(serialize_error).and_then(serialize_result)
+        })()),
+        "todo_complete" => Some((|| -> Result<Value, Value> {
+            let task_id: String = command_argument(arguments, "taskId", "待办任务标识无效").map_err(serialize_error)?;
+            todo::execute_todo_set_completed(app, &task_id, true).map_err(serialize_error).and_then(serialize_result)
+        })()),
+        "todo_uncomplete" => Some((|| -> Result<Value, Value> {
+            let task_id: String = command_argument(arguments, "taskId", "待办任务标识无效").map_err(serialize_error)?;
+            todo::execute_todo_set_completed(app, &task_id, false).map_err(serialize_error).and_then(serialize_result)
+        })()),
+        "todo_subtask_add" => Some((|| -> Result<Value, Value> {
+            let task_id: String = command_argument(arguments, "taskId", "待办任务标识无效").map_err(serialize_error)?;
+            let input: crate::backend::features::todo::TodoSubtaskInput = serde_json::from_value(arguments.clone()).map_err(|error| serialize_error(DesktopHostError::invalid_readiness(format!("子任务参数无效: {error}"))))?; // 扁平参数直接落入子任务输入结构。
+            todo::execute_todo_subtask_add(app, &task_id, input).map_err(serialize_error).and_then(serialize_result)
+        })()),
+        "todo_subtask_update" => Some((|| -> Result<Value, Value> {
+            // 与 todo_update 同口径：request 包装与扁平参数都接受。
+            let patch = arguments.get("request").cloned().unwrap_or_else(|| arguments.clone());
+            let request: crate::backend::features::todo::TodoSubtaskUpdateRequest = serde_json::from_value(patch).map_err(|error| serialize_error(DesktopHostError::invalid_readiness(format!("子任务参数无效: {error}"))))?;
+            todo::execute_todo_subtask_update(app, request).map_err(serialize_error).and_then(serialize_result)
+        })()),
+        "todo_subtask_remove" => Some((|| -> Result<Value, Value> {
+            let task_id: String = command_argument(arguments, "taskId", "待办任务标识无效").map_err(serialize_error)?;
+            let subtask_id: String = command_argument(arguments, "subtaskId", "子任务标识无效").map_err(serialize_error)?;
+            todo::execute_todo_subtask_remove(app, &task_id, &subtask_id).map_err(serialize_error).and_then(serialize_result)
+        })()),
+        "todo_subtask_toggle" => Some((|| -> Result<Value, Value> {
+            let task_id: String = command_argument(arguments, "taskId", "待办任务标识无效").map_err(serialize_error)?;
+            let subtask_id: String = command_argument(arguments, "subtaskId", "子任务标识无效").map_err(serialize_error)?;
+            let done: bool = command_argument(arguments, "done", "子任务完成态无效").map_err(serialize_error)?;
+            todo::execute_todo_subtask_toggle(app, &task_id, &subtask_id, done).map_err(serialize_error).and_then(serialize_result)
+        })()),
+        "todo_clear_completed" => Some(todo::execute_todo_clear_completed(app).map_err(serialize_error).and_then(serialize_result)),
+        "todo_tag_list" => Some(todo::execute_todo_tag_list(app).map_err(serialize_error).and_then(serialize_result)),
+        "todo_tag_add" => Some((|| -> Result<Value, Value> {
+            let tag: String = command_argument(arguments, "tag", "标签无效").map_err(serialize_error)?;
+            todo::execute_todo_tag_add(app, &tag).map_err(serialize_error).and_then(serialize_result)
+        })()),
+        "todo_tag_remove" => Some((|| -> Result<Value, Value> {
+            let tag: String = command_argument(arguments, "tag", "标签无效").map_err(serialize_error)?;
+            todo::execute_todo_tag_remove(app, &tag).map_err(serialize_error).and_then(serialize_result)
+        })()),
+        "todo_prefs_get" => Some(todo::execute_todo_prefs_get(app).map_err(serialize_error).and_then(serialize_result)),
+        "todo_prefs_set" => Some((|| -> Result<Value, Value> {
+            let patch: crate::backend::features::todo::TodoPrefsPatch = serde_json::from_value(arguments.get("prefs").cloned().unwrap_or_else(|| arguments.clone())).map_err(|error| serialize_error(DesktopHostError::invalid_readiness(format!("待办偏好参数无效: {error}"))))?;
+            todo::execute_todo_prefs_set(app, patch).map_err(serialize_error).and_then(serialize_result)
+        })()),
+        "todo_open_editor" => Some((|| -> Result<Value, Value> {
+            let task_id: Option<String> = arguments.get("taskId").cloned().map(serde_json::from_value).transpose().map_err(|error| serialize_error(DesktopHostError::invalid_readiness(format!("待办任务标识无效: {error}"))))?;
+            todo::execute_todo_open_editor(task_id).map_err(serialize_error).and_then(serialize_result)
         })()),
         _ => None,
     }

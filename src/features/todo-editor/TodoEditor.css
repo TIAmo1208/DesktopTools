@@ -1,0 +1,546 @@
+/* 编辑窗填满内容区，窗口内距 24px 是本表单的视觉基线。 */
+.todo-editor {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    min-width: 0;
+    padding: 24px;
+    gap: 8px;
+    overflow: hidden;
+    color: var(--color-text);
+    background: var(--color-surface);
+    font-family: var(--interface-font);
+    font-size: 13px;
+}
+
+/* 按需窗口占满视口，不出现外层滚动条。 */
+html[data-todo-editor="true"] body {
+    overflow: hidden;
+}
+
+html[data-todo-editor="true"] #root {
+    position: absolute;
+    inset: 0;
+}
+
+/* 读取中与读取失败只有一列内容。 */
+.todo-editor--status {
+    align-items: flex-start;
+    justify-content: center;
+    gap: 12px;
+    color: var(--color-muted);
+}
+
+/* 页头承载标题、完成勾选与保存状态。 */
+.todo-editor__header {
+    display: flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: 16px;
+    min-width: 0;
+}
+
+/* 窗口标题沿用 18px 层级。 */
+.todo-editor__title {
+    flex: 1;
+    min-width: 0;
+    margin: 0;
+    font-size: 18px;
+    font-weight: 600;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+
+/* 完成勾选与文字同一行。 */
+.todo-editor__completion {
+    display: flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: 8px;
+}
+
+/* 勾选框与行高对齐。 */
+.todo-editor__completion input {
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    accent-color: var(--color-focus);
+}
+
+/* 状态文字保持单行、不挤压标题。 */
+.todo-editor__status {
+    flex: 0 0 auto;
+    color: var(--color-muted);
+    font-size: 12px;
+    white-space: nowrap;
+}
+
+/* 保存失败除文字外使用错误色。 */
+.todo-editor__status[data-error] {
+    color: var(--color-error);
+}
+
+/* 表单主体独立滚动，页头与页脚固定。 */
+.todo-editor__body {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-height: 0;
+    gap: 8px;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--color-border) transparent;
+}
+
+/* 字段标签 12px，与输入之间 8px。 */
+.todo-editor__field {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    gap: 8px;
+}
+
+.todo-editor__field > label,
+.todo-editor__label {
+    color: var(--color-muted);
+    font-size: 12px;
+}
+
+/* 输入高 35px 与 6px 圆角是本表单基线。 */
+.todo-editor input:not([type="checkbox"]),
+.todo-editor select,
+.todo-editor textarea {
+    min-width: 0;
+    height: 35px;
+    padding: 0 10px;
+    border: 1px solid var(--color-border);
+    border-radius: var(--surface-radius);
+    color: var(--color-text);
+    background: var(--color-surface);
+    font: inherit;
+}
+
+/* 多行内容按行高自然增长，但高度固定可滚动。 */
+.todo-editor textarea {
+    height: 92px;
+    padding: 8px 10px;
+    line-height: 1.5;
+    resize: vertical;
+}
+
+/* 原生日期与时间控件共享同一高度轨道。 */
+.todo-editor input[type="date"],
+.todo-editor input[type="time"] {
+    padding: 0 8px;
+}
+
+/* 焦点只换边框色，不改变布局。 */
+.todo-editor input:focus,
+.todo-editor select:focus,
+.todo-editor textarea:focus,
+.todo-editor button:focus-visible {
+    outline: none;
+    border-color: var(--color-focus);
+}
+
+.todo-editor button:focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
+}
+
+/* 等级与标签、到期与提醒成对并排，宽度不足时上下堆叠。 */
+.todo-editor__pair {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+}
+
+/* 日期与时间相邻，间隔 8px。 */
+.todo-editor__datetime {
+    display: flex;
+    gap: 8px;
+    min-width: 0;
+}
+
+.todo-editor__datetime > input {
+    flex: 1;
+    width: 0;
+}
+
+/* 等级用文字分段选项，不用等级色点。 */
+.todo-editor__segments {
+    display: inline-flex;
+    height: 35px;
+    padding: 2px;
+    gap: 2px;
+    border: 1px solid var(--color-border);
+    border-radius: var(--surface-radius);
+    background: var(--color-background);
+}
+
+.todo-editor__segments button {
+    min-width: 48px;
+    padding: 0 16px;
+    border: 0;
+    border-radius: 4px;
+    color: var(--color-muted);
+    background: transparent;
+    font: inherit;
+    cursor: pointer;
+}
+
+/* 选中段使用表面色与正文色，保持高度不变。 */
+.todo-editor__segments button[aria-pressed="true"] {
+    color: var(--color-text);
+    background: var(--color-surface);
+    box-shadow: 0 1px 2px rgb(0 0 0 / 12%);
+}
+
+/* 悬停未选中段只换底色。 */
+@media (hover: hover) and (pointer: fine) {
+    .todo-editor__segments button:hover[aria-pressed="false"] {
+        color: var(--color-text);
+        background: var(--color-subtle);
+    }
+}
+
+/* 标签触发器与输入同高，长列表单行省略。 */
+.todo-editor__tags {
+    min-width: 0;
+    height: 35px;
+    padding: 0 10px;
+    overflow: hidden;
+    border: 1px solid var(--color-border);
+    border-radius: var(--surface-radius);
+    color: var(--color-text);
+    background: var(--color-surface);
+    font: inherit;
+    text-align: left;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    cursor: pointer;
+}
+
+@media (hover: hover) and (pointer: fine) {
+    .todo-editor__tags:hover {
+        background: var(--color-subtle);
+    }
+}
+
+/* 子任务区与父任务字段间隔一档。 */
+.todo-editor__subtasks {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 8px;
+}
+
+/* 小标题与进度同一行。 */
+.todo-editor__subhead {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+}
+
+.todo-editor__subhead h2 {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+.todo-editor__progress {
+    margin-left: auto;
+    color: var(--color-muted);
+    font-size: 12px;
+}
+
+/* 宽窗子任务表头：完成 / 优先级 / 标题 / 到期时间 / 标签 / 行内操作。 */
+.todo-editor__columns,
+.todo-editor__row {
+    display: grid;
+    grid-template-columns: 32px 76px minmax(0, 1fr) 200px 140px 28px;
+    align-items: center;
+    gap: 8px;
+}
+
+/* 表头是纯视觉提示，不进无障碍树。 */
+.todo-editor__columns {
+    color: var(--color-muted);
+    font-size: 12px;
+}
+
+/* 行分隔线高 1px，不额外加外边距。 */
+.todo-editor__rows {
+    display: flex;
+    flex-direction: column;
+    border-top: 1px solid var(--color-border);
+}
+
+.todo-editor__row {
+    padding: 8px 0;
+    border-bottom: 1px solid var(--color-border);
+}
+
+/* 行内勾选框与其他控件垂直居中。 */
+.todo-editor__row input[type="checkbox"] {
+    width: 16px;
+    height: 16px;
+    margin: 0 auto;
+    accent-color: var(--color-focus);
+}
+
+/* 行内控件比父字段更紧凑，仍保持可点高度。 */
+.todo-editor__row select,
+.todo-editor__row .todo-editor__tags {
+    height: 32px;
+    font-size: 12px;
+}
+
+.todo-editor__row .todo-editor__datetime > input {
+    height: 32px;
+    font-size: 12px;
+}
+
+/* 已完成子任务划线，但不隐藏。 */
+.todo-editor__row[data-done] input[aria-label^="子任务标题"] {
+    color: var(--color-muted);
+    text-decoration: line-through;
+}
+
+/* 行内删除是 28px 命中区的图标命令。 */
+.todo-editor__row-remove {
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 0;
+    border-radius: 4px;
+    color: var(--color-muted);
+    background: transparent;
+    font-size: 16px;
+    line-height: 1;
+    cursor: pointer;
+}
+
+@media (hover: hover) and (pointer: fine) {
+    .todo-editor__row-remove:hover {
+        color: var(--color-error);
+        background: var(--color-error-surface);
+    }
+}
+
+/* 添加子任务与主命令同为 38px 最小高。 */
+.todo-editor__add-subtask {
+    align-self: flex-start;
+    min-height: 38px;
+    padding: 0 12px;
+    border: 1px solid var(--color-border);
+    border-radius: var(--surface-radius);
+    color: var(--color-text);
+    background: var(--color-subtle);
+    font: inherit;
+    cursor: pointer;
+}
+
+@media (hover: hover) and (pointer: fine) {
+    .todo-editor__add-subtask:hover {
+        background: var(--color-background);
+    }
+}
+
+/* 页脚固定：删除在左，保存贴右。 */
+.todo-editor__footer {
+    display: flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--color-border);
+}
+
+.todo-editor__spacer {
+    flex: 1;
+}
+
+/* 页脚命令沿用 38px 基线。 */
+.todo-editor__footer button,
+.todo-editor__dialog button {
+    min-height: 38px;
+    min-width: 88px;
+    padding: 0 12px;
+    border: 1px solid var(--color-border);
+    border-radius: var(--surface-radius);
+    color: var(--color-text);
+    background: var(--color-surface);
+    font: inherit;
+    cursor: pointer;
+}
+
+.todo-editor__footer button[data-button="danger"],
+.todo-editor__dialog button[data-button="danger"] {
+    border-color: var(--color-error);
+    color: var(--color-error);
+    background: transparent;
+}
+
+@media (hover: hover) and (pointer: fine) {
+    .todo-editor__footer button:hover:not(:disabled),
+    .todo-editor__dialog button:hover:not(:disabled) {
+        background: var(--color-subtle);
+    }
+}
+
+.todo-editor__footer button:disabled {
+    color: var(--color-muted);
+    background: var(--color-subtle);
+    cursor: default;
+}
+
+/* 就地错误与提示各自成块，不挤动字段。 */
+.todo-editor__failure {
+    margin: 0;
+    padding: 12px;
+    border: 1px solid var(--color-error);
+    border-radius: 4px;
+    color: var(--color-error);
+    background: var(--color-error-surface);
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+}
+
+.todo-editor__notice {
+    margin: 0;
+    color: var(--color-muted);
+    font-size: 12px;
+}
+
+/* 原生 dialog 管理焦点，窄窗缩到可用宽度。 */
+.todo-editor__dialog {
+    width: min(468px, calc(100vw - 32px));
+    max-height: calc(100vh - 32px);
+    padding: 16px 24px;
+    border: 1px solid var(--color-border);
+    border-radius: var(--surface-radius);
+    color: var(--color-text);
+    background: var(--color-surface);
+    overflow: auto;
+}
+
+.todo-editor__dialog::backdrop {
+    background: rgb(0 0 0 / 20%);
+}
+
+.todo-editor__dialog h2 {
+    margin: 0 0 12px;
+    font-size: 18px;
+    font-weight: 600;
+}
+
+.todo-editor__dialog-text {
+    margin: 0 0 16px;
+    color: var(--color-muted);
+    font-size: 12px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+}
+
+/* 取消在前，确认在末。 */
+.todo-editor__actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 8px;
+}
+
+/* 标签选择：可换行的选项列表。 */
+.todo-editor__tag-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    max-height: 240px;
+    overflow-y: auto;
+    scrollbar-width: thin;
+}
+
+.todo-editor__tag-list button {
+    min-width: 0;
+    padding: 0 10px;
+    border: 1px solid var(--color-border);
+    border-radius: var(--surface-radius);
+    color: var(--color-text);
+    background: var(--color-surface);
+    font: inherit;
+    cursor: pointer;
+}
+
+/* 已选标签用强调色描边与浅底表达状态。 */
+.todo-editor__tag-list button[aria-pressed="true"] {
+    border-color: var(--color-focus);
+    background: var(--color-subtle);
+}
+
+/* 新建标签：输入占余宽。 */
+.todo-editor__tag-add {
+    display: flex;
+    gap: 8px;
+    margin-top: 12px;
+}
+
+.todo-editor__tag-add input {
+    flex: 1;
+    width: 0;
+}
+
+.todo-editor__tag-dialog .todo-editor__notice {
+    margin-top: 8px;
+}
+
+/* 窗口宽度不足时：并排字段上下堆叠，子任务按两行显示。 */
+@media (max-width: 720px) {
+    .todo-editor {
+        padding: 16px;
+    }
+
+    .todo-editor__pair {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    /* 表头在窄窗没有意义，隐藏后行自己带两行结构。 */
+    .todo-editor__columns {
+        display: none;
+    }
+
+    .todo-editor__row {
+        grid-template-columns: 32px 76px minmax(0, 1fr) 28px;
+        grid-template-areas:
+            "done level title remove"
+            "due due tags tags";
+        row-gap: 8px;
+    }
+
+    .todo-editor__row > input[type="checkbox"] {
+        grid-area: done;
+    }
+
+    .todo-editor__row > select {
+        grid-area: level;
+    }
+
+    .todo-editor__row > input[aria-label="子任务标题"] {
+        grid-area: title;
+    }
+
+    .todo-editor__row > .todo-editor__datetime {
+        grid-area: due;
+    }
+
+    .todo-editor__row > .todo-editor__tags {
+        grid-area: tags;
+    }
+
+    .todo-editor__row > .todo-editor__row-remove {
+        grid-area: remove;
+    }
+}

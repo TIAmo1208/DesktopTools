@@ -255,6 +255,7 @@ pub(super) fn component_view(p: &ApplicationPreferences, component_id: &str) -> 
         "official.music-control" => ("音乐控制".to_string(), p.music_enabled),
         "official.weather" => ("天气".to_string(), p.weather_enabled),
         "official.collect-box" => ("收集箱".to_string(), p.collect_enabled),
+        "official.todo" => ("待办".to_string(), p.todo_enabled),
         "official.debug-test" => ("测试".to_string(), cfg!(debug_assertions) && p.debug_enabled),
         other => (other.to_string(), !p.disabled_plugins.iter().any(|v| v == other)),
     })

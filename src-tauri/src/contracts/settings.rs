@@ -100,6 +100,7 @@ pub struct ApplicationPreferences
     pub collect_auto_save_on_exit: bool,       // 编辑窗退出时自动保存。
     pub collect_image_import_mode: String,     // 图片收入方式：copy、move 或 link。
     pub collect_image_preview_width: u16,      // 列表图片宽度，单位 DIP。
+    pub todo_enabled: bool,                    // 待办格子显隐，默认 true。
     pub music_show_source: bool,               // 音乐控制显示媒体来源。
     pub music_lyrics_enabled: bool,            // 音乐控制显示歌词，默认开启。
     pub music_spectrum_enabled: bool,          // 音乐控制显示实时频谱，默认关闭。
@@ -122,7 +123,7 @@ pub struct ApplicationPreferences
     pub island_edge: String,                   // 岛贴边方向，空字符串按顶部处理，偏移为 0 时居中。
     pub island_offset: f64,                    // 沿贴边方向的偏移，单位 DIP。
     #[serde(default = "default_true")]
-    pub island_hide_on_screenshot: bool,       // 发布版截图时隐藏岛。
+    pub island_hide_on_screenshot: bool, // 发布版截图时隐藏岛。
     pub island_hide_on_fullscreen: bool,       // 前台全屏时隐藏岛。
     #[serde(default, deserialize_with = "deserialize_island_anchor_visible")]
     pub island_anchor_visible: std::collections::BTreeMap<String, bool>, // 逐功能「上浮岛显示」开关：键只允许 music、message、plugin，缺字段按空映射，前端逐项默认显示。
@@ -191,6 +192,7 @@ impl Default for ApplicationPreferences
             collect_auto_save_on_exit: false,
             collect_image_import_mode: "copy".to_string(),
             collect_image_preview_width: 78,
+            todo_enabled: true,
             music_show_source: true,
             music_lyrics_enabled: true,
             music_spectrum_enabled: false,
@@ -886,7 +888,8 @@ mod music_tests
 
     /// 动画控制缺失时跟随系统，两个开关值分别通过序列化保留。
     #[test]
-    fn animation_preference_roundtrip()    {
+    fn animation_preference_roundtrip()
+    {
         let defaults: ApplicationPreferences = serde_json::from_str("{}").unwrap(); // 默认开启装饰动画。
         assert!(defaults.follow_system_reduced_motion);
         assert!(defaults.interface_animations);
