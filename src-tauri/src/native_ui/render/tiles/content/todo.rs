@@ -5,7 +5,7 @@ use crate::backend::features::todo::{TodoSeverity, TodoTask};
 
 /// 待办列表行的命中区：勾选与正文是两个独立命中面，互不串扰。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::native_ui::render) enum TodoHitZone
+pub enum TodoHitZone
 {
     Checkbox,
     Body,
@@ -135,7 +135,7 @@ pub(in crate::native_ui::render) fn scroll_from_pointer(area: Rect, scroll_max: 
 
 /// 待办格子视图：筛选与「显示已完成」来自组件 state，滚动只在会话内。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::native_ui::render) struct TodoView
+pub struct TodoView
 {
     pub filter: TodoFilter,
 }
@@ -146,7 +146,7 @@ impl Default for TodoView
 }
 
 /// 从组件状态解析视图；非法或缺失字段回落「全部」。
-pub(in crate::native_ui::render) fn view_from_state(state: &Value) -> TodoView
+pub fn view_from_state(state: &Value) -> TodoView
 {
     let filter = match state.get("filter").and_then(Value::as_str)
     {
@@ -365,6 +365,39 @@ impl Content
             list.push(DrawCommand::FillRoundRect { rect: thumb, radius: 2., color: color.with_alpha(alpha) });
         }
     }
+}
+
+/// 待办浮岛卡的一行：只读快照，浮岛不持有任务事实。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TodoIslandRow
+{
+    pub task_id: String,           // 父任务标识（勾选与开窗的稳定身份）。
+    pub subtask_id: Option<String>, // 子任务行标识，父行为 None。
+    pub depth: u8,                 // 0 父任务，1 子任务。
+    pub title: String,             // 行标题。
+    pub done: bool,                // 完成态。
+    pub status: String,            // 已算好的状态文案。
+}
+
+/// 浮岛卡的待办投影：收起时只取前 `limit` 条父任务及它们的子任务。
+pub fn island_rows(tasks: &[TodoTask], now: i64, collapsed: bool, limit: usize) -> Vec<TodoIslandRow>
+{
+    let all = model::rows(tasks, TodoFilter::All, now);
+    let mut out = Vec::new(); // 按列表顺序展开的父/子行。
+    let mut parents = 0usize; // 已放入的父任务数，收起时用于截断。
+    for row in all
+    {
+        if row.depth == 0
+        {
+            if collapsed && parents >= limit
+            {
+                break;
+            }
+            parents += 1;
+        }
+        out.push(TodoIslandRow { task_id: row.task_id, subtask_id: row.subtask_id, depth: row.depth, title: row.title, done: row.done, status: status_text(&row.status) });
+    }
+    out
 }
 
 #[cfg(test)]

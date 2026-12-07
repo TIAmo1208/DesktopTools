@@ -401,6 +401,7 @@ pub(super) fn build_config(projection: &IslandProjection, local_messages: &super
             CardBody::Music => Body::Music(Music::projected(&projection.music)),
             CardBody::Weather(value) => Body::weather(&value, chrono::Utc::now()),
             CardBody::Collect { items, collapsed_count } => Body::Collect { items: items.clone(), limit: *collapsed_count },
+            CardBody::Todo { rows, collapsed_count } => Body::Todo { rows: rows.clone(), limit: *collapsed_count },
             CardBody::Messages => Body::Messages(rows.clone()),
             CardBody::Plugin(plugin) => Body::Plugin(if plugin.summary.is_empty() { plugin.name.clone() } else { plugin.summary.clone() }),
         };
@@ -745,6 +746,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
                         let body=match &mut data {
                             CardBody::Weather(value)=>Some(Body::weather(value,chrono::Utc::now())),
                             CardBody::Collect { items,collapsed_count }=>{*collapsed_count=(p.island_collect_collapsed_count as usize).clamp(1,10); Some(Body::Collect {items:items.clone(),limit:*collapsed_count})},
+                            CardBody::Todo { rows,collapsed_count }=>{*collapsed_count=(p.island_collect_collapsed_count as usize).clamp(1,10); Some(Body::Todo {rows:rows.clone(),limit:*collapsed_count})},
                             _=>None,
                         };card.body=data;
                         if let (Some(surface),Some(body))=(&surface,body) && let Err(error)=surface.window.replace_card_body(id,body) { if device_lost(&error){recovery=Some(error);}else{crate::log_warn!("浮岛卡片更新失败：{error}");} }
@@ -864,6 +866,9 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
             std::thread::spawn(move||{
                 let read=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| if id=="official.weather" {
                     Ok(CardBody::Weather(island_sources::project_weather(&app,&p).unwrap_or_else(||serde_json::json!({}))))
+                } else if id=="official.todo" {
+                    // 待办卡按需重读任务事实；失败只记日志，不伪造行。
+                    island_sources::project_todo(&app,&p).map(|rows| CardBody::Todo{rows,collapsed_count:p.island_collect_collapsed_count as usize})
                 } else {island_sources::project_collect(&app,p.island_collect_collapsed_count as usize).map(|(items,collapsed_count)| CardBody::Collect{items,collapsed_count})})).unwrap_or_else(|_|Err("卡片读取中断".into()));
                 let _=sender.send(Signal::CardLoaded(id,(p.island_weather_source,p.island_weather_city_id),started,read));
             });

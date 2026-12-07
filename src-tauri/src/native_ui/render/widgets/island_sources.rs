@@ -115,6 +115,12 @@ pub(crate) enum CardBody
         items: Vec<(CollectItem, Option<ImageRef>)>,
         collapsed_count: usize,
     },
+    /// 待办：只读父/子任务行与状态文案，不改任务事实。
+    Todo
+    {
+        rows: Vec<crate::native_ui::render::content::TodoIslandRow>,
+        collapsed_count: usize,
+    },
     Messages,
     Plugin(PluginSummary),
 }
@@ -214,6 +220,8 @@ pub(crate) fn project(app: &AppHandle) -> Result<IslandProjection, String>
     let music = project_music();
     let collect = preferences.island_card_order.iter().any(|id| id == "official.collect-box").then(|| project_collect(app, preferences.island_collect_collapsed_count as usize)).transpose()?;
     let weather = preferences.island_card_order.iter().any(|id| id == "official.weather").then(|| project_weather(app, &preferences).unwrap_or_else(|| serde_json::json!({})));
+    // 待办只在该卡进岛时读取；读取失败按无内容处理，不伪造行。
+    let todo = preferences.island_card_order.iter().any(|id| id == "official.todo").then(|| project_todo(app, &preferences)).transpose()?;
 
     let mut manifests = runtime.manifests.into_iter().map(|manifest| (manifest.id.clone(), manifest)).collect::<std::collections::HashMap<_, _>>();
     let registrations = runtime.instances.into_iter().map(|registration| (registration.instance_id.clone(), registration)).collect::<std::collections::HashMap<_, _>>();
@@ -231,6 +239,7 @@ pub(crate) fn project(app: &AppHandle) -> Result<IslandProjection, String>
             "official.music-control" => Some(CardBody::Music),
             "official.weather" => weather.clone().map(CardBody::Weather),
             "official.collect-box" => collect.clone().map(|(items, collapsed_count)| CardBody::Collect { items, collapsed_count }),
+            "official.todo" => todo.clone().map(|rows| { let limit = preferences.island_collect_collapsed_count as usize; CardBody::Todo { rows, collapsed_count: limit } }),
             "official.island-messages" if preferences.island_message_card_visible => Some(CardBody::Messages),
             _ if id.starts_with("plugin.") => match (instances.get(id), manifests.remove(id))
             {
@@ -256,6 +265,7 @@ pub(crate) fn project(app: &AppHandle) -> Result<IslandProjection, String>
                 CardBody::Music => "音乐".to_string(),
                 CardBody::Weather(_) => "天气".to_string(),
                 CardBody::Collect { .. } => "收集箱".to_string(),
+                CardBody::Todo { .. } => "待办".to_string(),
                 CardBody::Messages => "消息通知".to_string(),
                 CardBody::Plugin(plugin) => plugin.name.clone(),
             };
@@ -395,8 +405,17 @@ pub(super) fn project_weather(app: &AppHandle, preferences: &ApplicationPreferen
     app.state::<crate::backend::features::weather::WeatherState>().forecast_for_city(source, &preferences.island_weather_city_id).ok()
 }
 
-pub(super) fn project_collect(app: &AppHandle, collapsed_count: usize) -> Result<(Vec<(CollectItem, Option<ImageRef>)>, usize), String>
+/// 待办卡投影：读一次任务事实，按列表顺序展开父/子行；收起条数按偏好。
+pub(super) fn project_todo(app: &AppHandle, preferences: &ApplicationPreferences) -> Result<Vec<crate::native_ui::render::content::TodoIslandRow>, String>
 {
+    let settings = app.state::<crate::preferences::SettingsState>();
+    let config = crate::preferences::resolve_config_directory(&settings.preferences()?.config_directory)?;
+    let snapshot = crate::backend::features::todo::snapshot(&config).map_err(|error| format!("读取待办失败：{error}"))?;
+    // 收起与展开的截断交给绘制侧按卡态决定，这里给出完整行序。
+    Ok(crate::native_ui::render::content::island_rows(&snapshot.tasks, crate::backend::infrastructure::tools::time::host_unix_millis(), false, usize::MAX))
+}
+
+pub(super) fn project_collect(app: &AppHandle, collapsed_count: usize) -> Result<(Vec<(CollectItem, Option<ImageRef>)>, usize), String>{
     let settings = app.state::<crate::preferences::SettingsState>();
     let config = crate::preferences::resolve_config_directory(&settings.preferences()?.config_directory)?;
     let mut items = crate::backend::features::collect::list_existing(&config).map_err(|error| format!("读取收集项失败：{error}"))?;

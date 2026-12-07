@@ -69,6 +69,12 @@ pub(crate) enum Body
         items: Vec<(CollectItem, Option<ImageRef>)>,
         limit: usize,
     },
+    /// 待办展开卡：只读父/子任务行，收起时只显示前 limit 条父任务。
+    Todo
+    {
+        rows: Vec<crate::native_ui::render::content::TodoIslandRow>,
+        limit: usize,
+    },
     Messages(Vec<MessageRow>),
     Plugin(String),
 }
@@ -239,6 +245,12 @@ impl Body
                 overview_h + days_h + source_h
             }
             Self::Collect { items, limit } => collect_rects(items, if fold { *limit } else { 50 }).last().map_or(20., |r| r.bottom()),
+            Self::Todo { rows, limit } =>
+            {
+                // 收起只留前 limit 条父任务行；展开按全部行算高。
+                let shown = if fold { rows.iter().take_while({ let mut n = 0usize; move |row| { if row.depth == 0 { n += 1; } n <= *limit } }).count() } else { rows.len() };
+                (shown as f32 * 22.).max(20.)
+            }
         }
     }
 }
@@ -507,6 +519,37 @@ impl IslandCard
                         list.push(DrawCommand::PopOpacity);
                     }
                     list.push(DrawCommand::PopClip);
+                }
+            }
+            Body::Todo { rows, limit } =>
+            {
+                // 只读行：父任务行 + 缩进 12 的子任务行；收起时只显示前 limit 条父任务（投影已截断）。
+                let _ = limit;
+                if rows.is_empty()
+                {
+                    label(list, b, "暂无待办", 12., muted);
+                }
+                let mut y = b.y;
+                for row in rows
+                {
+                    let indent = if row.depth == 0 { 0. } else { 12. };
+                    let height = 18.;
+                    if y + height > b.bottom()
+                    {
+                        break;
+                    }
+                    if row.done
+                    {
+                        list.push(DrawCommand::PushOpacity { opacity: 0.45 });
+                    }
+                    label(list, Rect::new(b.x + indent, y, (b.width - indent - 64.).max(0.), height), &row.title, 12., text);
+                    // 状态文案右对齐，只描述时间事实。
+                    label(list, Rect::new((b.right() - 64.).max(b.x), y, 64., height), &row.status, 11., muted);
+                    if row.done
+                    {
+                        list.push(DrawCommand::PopOpacity);
+                    }
+                    y += height + 4.;
                 }
             }
             Body::Messages(rows) =>
