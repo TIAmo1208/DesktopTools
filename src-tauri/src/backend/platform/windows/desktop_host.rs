@@ -366,6 +366,61 @@ fn component_host_event_needs_time_consumers(payload: &str) -> bool { !host_even
 /// 逐屏 WebView 订阅的事件；原生浮岛直接订阅应用事件。
 const FORWARDED_EVENTS: &[&str] = &[crate::contracts::DESKTOP_HOST_SNAPSHOT_CHANGED_EVENT, crate::contracts::WORKSPACE_SNAPSHOT_CHANGED_EVENT, crate::contracts::DESKTOP_ITEM_SNAPSHOT_CHANGED_EVENT, crate::contracts::COMPONENT_RUNTIME_SNAPSHOT_CHANGED_EVENT, crate::contracts::ISLAND_PLUGIN_MESSAGE_EVENT, "music-session-changed", "music-timeline-changed", "preferences-changed", "windows-accent-color-changed", "component-host-event", "desktop-refresh-policy-changed", "folder-portal-changed", "collect-items-changed", "weather-configuration-changed", "weather-forecast-changed", "audio-spectrum-changed", "audio-spectrum-device-changed", "island-messages-changed", "island-drop-active", super::popup_layer::POPUP_RESULT_EVENT, crate::contracts::PLUGIN_SETTINGS_CHANGED_EVENT, crate::contracts::PLUGIN_EVENT_CHANNEL];
 
+/// 一条宿主事件投递给某一屏所需的事实；不含 HWND，便于纯函数判定。
+#[derive(Clone, Copy, Default)]
+struct DeliveryFacts
+{
+    /// 本事件是频谱帧事件。
+    spectrum_event: bool,
+    /// 音乐控件与频谱都开启。
+    spectrum_active: bool,
+    /// 该屏有音乐控件（只在频谱事件时取值）。
+    has_music_control: bool,
+    /// 这是 loopback 通道数据通知（不依赖时间消费者）。
+    loopback_event: bool,
+    /// 该屏有时间消费者（只在组件宿主事件时取值）。
+    has_time_consumers: bool,
+    /// 该屏处于刷新暂停。
+    paused: bool,
+    /// 门户监听故障仍需投递。
+    watcher_failed: bool,
+}
+
+/// 暂停期间仍然投递的事件：策略、偏好、收录与弹层结果不因暂停被丢弃。
+fn delivers_while_paused(name: &str) -> bool { matches!(name, "desktop-refresh-policy-changed" | "preferences-changed" | "collect-items-changed" | "weather-configuration-changed" | super::popup_layer::POPUP_RESULT_EVENT) }
+
+/// 这条事件是否投递给这一屏：频谱按归属、loopback 按时间消费者、暂停按豁免清单。
+fn event_reaches_monitor(name: &str, facts: &DeliveryFacts) -> bool
+{
+    if facts.spectrum_event && (!facts.spectrum_active || !facts.has_music_control)
+    {
+        return false; // 该屏没有正在显示频谱的音乐控件。
+    }
+    if name == crate::contracts::COMPONENT_HOST_EVENT && !facts.loopback_event && !facts.has_time_consumers
+    {
+        return false;
+    }
+    delivers_while_paused(name) || facts.watcher_failed || !facts.paused
+}
+
+/// 拖动预览的源框：相对锚点（第一个条目）的位置与尺寸；缺失可见节点时按紧凑组 12 DIP 排列。
+///
+/// 只做取景算术，不决定数据从哪来——命中图与拖动会话都必须给出同形的矩形。
+fn drag_preview_visuals(item_ids: &[String], regions: &[&HitRegion], pointer_offset: &crate::contracts::WorkspacePoint) -> Vec<Value>
+{
+    let anchor = regions.iter().find(|region| item_ids.first() == Some(&region.id));
+    item_ids
+        .iter()
+        .enumerate()
+        .map(|(index, id)| {
+            let bounds = regions.iter().find(|region| &region.id == id);
+            let left = bounds.zip(anchor).map(|(bounds, anchor)| bounds.left - anchor.left).unwrap_or(index as f64 * 12.0) - pointer_offset.left;
+            let top = bounds.zip(anchor).map(|(bounds, anchor)| bounds.top - anchor.top).unwrap_or(index as f64 * 12.0) - pointer_offset.top;
+            serde_json::json!({"itemId": id, "bounds": {"left": left, "top": top, "width": bounds.map(|region| region.width).unwrap_or(78.0), "height": bounds.map(|region| region.height).unwrap_or(98.0)}})
+        })
+        .collect()
+}
+
 /// 将现有宿主事件转交 UI 线程的原生 WebView，页面重载后自动使用新的订阅入口。
 pub(crate) fn install_host_events(app: &AppHandle, read_preferences: crate::preferences::PreferencesReader)
 {
@@ -389,15 +444,18 @@ pub(crate) fn install_host_events(app: &AppHandle, read_preferences: crate::pref
                 NATIVE_HOSTS.with(|hosts| {
                     for host in hosts.borrow().iter()
                     {
-                        if spectrum_event && (!spectrum_active || !workspace.has_component_on_monitor(&host.monitor_id, "official.music-control"))
+                        // 只在需要时取昂贵事实：频谱事件才查音乐控件归属，组件宿主事件才查时间消费者。
+                        let facts = DeliveryFacts
                         {
-                            continue; // 该屏没有正在显示频谱的音乐控件。
-                        }
-                        if name == crate::contracts::COMPONENT_HOST_EVENT && !loopback_event && !crate::backend::features::component_runtime::ComponentRuntimeState::has_time_consumers(&host.monitor_id)
-                        {
-                            continue;
-                        }
-                        if !matches!(name, "desktop-refresh-policy-changed" | "preferences-changed" | "collect-items-changed" | "weather-configuration-changed" | super::popup_layer::POPUP_RESULT_EVENT) && !watcher_failed && super::refresh_policy::is_paused(&host.monitor_id)
+                            spectrum_event,
+                            spectrum_active,
+                            has_music_control: spectrum_event && workspace.has_component_on_monitor(&host.monitor_id, "official.music-control"),
+                            loopback_event,
+                            has_time_consumers: name == crate::contracts::COMPONENT_HOST_EVENT && crate::backend::features::component_runtime::ComponentRuntimeState::has_time_consumers(&host.monitor_id),
+                            paused: super::refresh_policy::is_paused(&host.monitor_id),
+                            watcher_failed,
+                        };
+                        if !event_reaches_monitor(name, &facts)
                         {
                             continue;
                         }
@@ -495,19 +553,8 @@ fn register_shell_drop_targets(hwnd: HWND, app: &AppHandle, monitor: &DesktopHos
                         {
                             let cached = HIT_REGIONS.get().and_then(|regions| regions.read().ok()); // 复用源宿主已经发布的实际项目几何。
                             let regions = cached.as_ref().map(|regions| regions.values().flatten().filter(|region| region.kind == "desktop-item").collect::<Vec<_>>()).unwrap_or_default();
-                            let anchor = regions.iter().find(|region| source.item_ids.first() == Some(&region.id));
-                            let visuals = source
-                                .item_ids
-                                .iter()
-                                .enumerate()
-                                .map(|(index, id)| {
-                                    let bounds = regions.iter().find(|region| &region.id == id);
-                                    let left = bounds.zip(anchor).map(|(bounds, anchor)| bounds.left - anchor.left).unwrap_or(index as f64 * 12.0) - source.pointer_offset.left;
-                                    let top = bounds.zip(anchor).map(|(bounds, anchor)| bounds.top - anchor.top).unwrap_or(index as f64 * 12.0) - source.pointer_offset.top;
-                                    serde_json::json!({"itemId": id, "bounds": {"left": left, "top": top, "width": bounds.map(|region| region.width).unwrap_or(78.0), "height": bounds.map(|region| region.height).unwrap_or(98.0)}})
-                                })
-                                .collect::<Vec<_>>(); // 缺少可见节点时仍保留完整集合，以紧凑组图像呈现。
-                            payload["visuals"] = serde_json::json!(visuals);
+                            // 缺少可见节点时仍保留完整集合，以紧凑组图像呈现。
+                            payload["visuals"] = serde_json::json!(drag_preview_visuals(&source.item_ids, &regions, &source.pointer_offset));
                         }
                         super::drop_target::set_preview_session(payload["session"].as_str().expect("原生会话字符串"), true);
                         let _ = relay_workspace_drag(payload.clone());
@@ -2052,8 +2099,9 @@ pub fn apply_host_hit_regions(host: &NativeDesktopHost, regions: Vec<HitRegion>)
     unsafe {
         SetWindowPos(raw_hwnd(host.hwnd), Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).map_err(|error| format!("提升正式宿主输入层级失败: {error}"))?;
     }
+    let count = regions.len(); // 已应用的语义区域数量：直接取入参，不再回读全局表。
     HIT_REGIONS.get_or_init(|| RwLock::new(HashMap::new())).write().map_err(|error| error.to_string())?.insert(host.monitor.id.clone(), regions);
-    Ok(HIT_REGIONS.get().expect("命中图已初始化").read().map_err(|error| error.to_string())?.get(&host.monitor.id).map(Vec::len).unwrap_or(0))
+    Ok(count)
 }
 
 /// 在连续拖动期间临时恢复正式宿主完整窗口区域。
@@ -2077,14 +2125,14 @@ pub(crate) fn cache_host_hit_regions(monitor_id: &str, regions: Vec<HitRegion>) 
 fn is_pixel_probe_region(region: &HitRegion) -> bool { region.kind != "workspace-background" }
 
 /// 捕获正式宿主窗口并确认命中区域内存在真实像素。
-pub fn probe_host_pixels(host: &NativeDesktopHost) -> Result<usize, String>
+pub fn probe_host_pixels(host: &NativeDesktopHost, regions: &[HitRegion]) -> Result<usize, String>
 {
     // 主显示器工作区像素尺寸。
     let width = host.monitor.work_width as i32;
     // 主显示器工作区物理像素高度。
     let height = host.monitor.work_height as i32;
-    // 当前完整语义命中图。
-    let hit_regions = HIT_REGIONS.get().ok_or_else(|| "正式宿主命中图尚未发布".to_string())?.read().map_err(|error| error.to_string())?.get(&host.monitor.id).cloned().ok_or_else(|| format!("显示器 {} 的正式宿主命中图尚未发布", host.monitor.id))?.into_iter().filter(is_pixel_probe_region).collect::<Vec<_>>();
+    // 当前完整语义命中图：由调用方给出，平台不再读全局副本，探针不会在同步窗口内报「尚未发布」。
+    let hit_regions = regions.iter().filter(|region| is_pixel_probe_region(region)).cloned().collect::<Vec<_>>();
     // 用于接收 PrintWindow 内容的内存设备上下文。
     let device_context = unsafe { CreateCompatibleDC(None) };
     if device_context.is_invalid()

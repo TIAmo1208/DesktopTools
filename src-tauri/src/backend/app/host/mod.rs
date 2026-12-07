@@ -307,7 +307,7 @@ impl DesktopHostRuntime
         // 已应用到 HWND 的语义区域数量。
         apply_host_hit_regions(&host, report.hit_regions.clone()).map_err(|error| DesktopHostError::platform_failed(&error))?;
         // 像素仅作诊断，空屏或 PrintWindow 捕获失败不阻塞接管。
-        let visible_pixels = probe_host_pixels(&host).unwrap_or(0); // 像素仅作诊断，失败不阻塞接管。
+        let visible_pixels = probe_host_pixels(&host, &report.hit_regions).unwrap_or(0); // 像素仅作诊断，失败不阻塞接管。
         // 将前端门槛写入当前逐屏宿主状态。
         {
             // 等待前端证据写入的正式宿主状态。

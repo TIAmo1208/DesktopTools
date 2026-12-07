@@ -1,4 +1,4 @@
-use super::{SHELL_HIDE_ICONS_BIT, component_host_event_needs_time_consumers, host_event_kind, is_pixel_probe_region, match_desktop_item_monitor_assignments, shell_flag_state_icons_visible};
+use super::{DeliveryFacts, SHELL_HIDE_ICONS_BIT, component_host_event_needs_time_consumers, event_reaches_monitor, host_event_kind, is_pixel_probe_region, match_desktop_item_monitor_assignments, shell_flag_state_icons_visible};
 use crate::contracts::{DesktopHostMonitor, DesktopItem, DesktopItemAvailability, HitRegion};
 use std::collections::HashMap;
 use windows::Win32::Foundation::POINT;
@@ -123,4 +123,63 @@ fn ui_overrides_projection_maps_known_tokens_only()
     assert_eq!(super::ui_css_from(&overrides).as_deref(), Some(":root{--interface-font-size:15px !important;--surface-radius:10px !important;}"));
     assert_eq!(super::ui_css_from(&std::collections::BTreeMap::new()), None);
     assert_eq!(super::ui_css_from(&std::collections::BTreeMap::from([("unknown.key".to_string(), 1.)])), None);
+}
+
+/// 暂停只挡非豁免事件；门户监听故障仍需投递以免丢重连信号。
+#[test]
+fn paused_screens_skip_only_non_exempt_events()
+{
+    let paused = DeliveryFacts { paused: true, ..Default::default() };
+    assert!(event_reaches_monitor("preferences-changed", &paused), "偏好变化不因暂停丢弃");
+    assert!(event_reaches_monitor("desktop-refresh-policy-changed", &paused), "策略事件本身要能改变暂停状态");
+    assert!(event_reaches_monitor("collect-items-changed", &paused));
+    assert!(!event_reaches_monitor("music-session-changed", &paused), "普通事件在暂停时跳过");
+    assert!(event_reaches_monitor("music-session-changed", &DeliveryFacts { watcher_failed: true, ..paused }), "门户监听故障仍要投递");
+    assert!(event_reaches_monitor("music-session-changed", &DeliveryFacts { paused: false, ..Default::default() }), "未暂停时正常投递");
+}
+
+/// 频谱事件只投给「音乐控件与频谱都开启且该屏有音乐控件」的显示器。
+#[test]
+fn spectrum_events_follow_monitor_ownership()
+{
+    let off = DeliveryFacts { spectrum_event: true, spectrum_active: false, has_music_control: true, ..Default::default() };
+    assert!(!event_reaches_monitor("audio-spectrum-changed", &off), "频谱未开启时没有订阅者");
+    let elsewhere = DeliveryFacts { spectrum_event: true, spectrum_active: true, has_music_control: false, ..Default::default() };
+    assert!(!event_reaches_monitor("audio-spectrum-changed", &elsewhere), "该屏没有音乐控件");
+    let owned = DeliveryFacts { spectrum_event: true, spectrum_active: true, has_music_control: true, ..Default::default() };
+    assert!(event_reaches_monitor("audio-spectrum-changed", &owned));
+    assert!(event_reaches_monitor("preferences-changed", &DeliveryFacts { has_music_control: false, ..Default::default() }), "非频谱事件不受归属判定影响");
+}
+
+/// 组件宿主事件按时间消费者投递；loopback 数据通知不需要消费者。
+#[test]
+fn component_host_events_need_time_consumers_unless_loopback()
+{
+    let none = DeliveryFacts { has_time_consumers: false, loopback_event: false, ..Default::default() };
+    assert!(!event_reaches_monitor(crate::contracts::COMPONENT_HOST_EVENT, &none), "没有时间消费者就不投递时间事件");
+    assert!(event_reaches_monitor(crate::contracts::COMPONENT_HOST_EVENT, &DeliveryFacts { has_time_consumers: true, ..none }), "有时间消费者时投递");
+    assert!(event_reaches_monitor(crate::contracts::COMPONENT_HOST_EVENT, &DeliveryFacts { loopback_event: true, ..none }), "通道数据通知按通道订阅投递");
+    assert!(event_reaches_monitor("preferences-changed", &none), "其它事件与时间消费者无关");
+}
+
+/// 拖动预览的源框相对锚点计算；缺可见节点时按下标紧凑排列并给默认尺寸。
+#[test]
+fn drag_preview_visuals_place_items_relative_to_anchor()
+{
+    let region = |id: &str, left: f64, top: f64, width: f64, height: f64| HitRegion { id: id.to_string(), kind: "desktop-item".to_string(), left, top, width, height, priority: 1, target_path: None };
+    let anchor = region("item.a", 100.0, 200.0, 80.0, 100.0);
+    let other = region("item.b", 130.0, 190.0, 80.0, 100.0);
+    let ids = vec!["item.a".to_string(), "item.b".to_string()];
+    let offset = crate::contracts::WorkspacePoint { left: 5.0, top: 7.0 };
+    let visuals = super::drag_preview_visuals(&ids, &[&anchor, &other], &offset);
+    assert_eq!(visuals[0]["itemId"], "item.a");
+    assert_eq!(visuals[0]["bounds"]["left"], -5.0, "锚点自身减去指针抓取偏移");
+    assert_eq!(visuals[0]["bounds"]["top"], -7.0);
+    assert_eq!(visuals[1]["bounds"]["left"], 25.0, "其余条目相对锚点");
+    assert_eq!(visuals[1]["bounds"]["top"], -17.0);
+    assert_eq!(visuals[1]["bounds"]["width"], 80.0);
+    let missing = super::drag_preview_visuals(&ids, &[&anchor], &offset);
+    assert_eq!(missing[1]["bounds"]["left"], 7.0, "缺可见节点时按 12 DIP 紧凑排列");
+    assert_eq!(missing[1]["bounds"]["width"], 78.0, "缺尺寸时回落到默认宽");
+    assert_eq!(missing[1]["bounds"]["height"], 98.0);
 }
