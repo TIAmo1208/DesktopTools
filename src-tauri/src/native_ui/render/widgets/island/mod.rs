@@ -19,6 +19,8 @@ mod gestures;
 mod hover;
 mod live_input;
 mod live_input_probe;
+mod notice_glyph;
+pub(crate) use notice_glyph::{NoticeGlyph, notice_glyph};
 use super::island_content::{self, CapsuleInput, MessageInput, MusicInput};
 use capsule::Capsule;
 pub(crate) use card_music::Music as ProductionMusic;

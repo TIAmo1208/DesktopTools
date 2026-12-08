@@ -332,3 +332,30 @@ fn weather_card_summary_wraps_instead_of_clipping()
         assert!(box_rect.bottom() <= card.height + 0.01, "摘要文本超出卡片：{box_rect:?}");
     }
 }
+
+/// 消息行与锚点共用三档图形：应用 Logo 位图 → 类型图形 → 铃铛，解码失败不留空白。
+#[test]
+fn message_rows_share_the_anchor_three_tier_glyph()
+{
+    use crate::backend::features::notifications::IslandMessage;
+    use base64::Engine;
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(2, 1, image::Rgba([255, 0, 0, 255]))).write_to(&mut encoded, image::ImageFormat::Png).unwrap();
+    let logo = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(encoded.into_inner()));
+    let notice = |id: u64, received_at_ms: u64, ty: &str, icon: Option<&str>| IslandMessage { id, r#type: ty.into(), content: format!("条目{id}"), source: "app".into(), loading: false, received_at_ms, progress: None, icon_url: icon.map(str::to_string), external: false };
+    let rows = cards::MessageRow::recent(
+        vec![notice(1, 100, "info", Some("data:image/png;base64,AAAA")), notice(2, 200, "success", None), notice(3, 300, "info", Some(&logo))],
+        chrono::Local::now(),
+        |_| Ok(18.),
+    )
+    .unwrap();
+    assert!(matches!(&rows[0].glyph, NoticeGlyph::Logo(_)), "有应用 Logo 用它");
+    assert!(matches!(&rows[1].glyph, NoticeGlyph::Type(_)), "无 Logo 的成功用类型图形");
+    assert!(matches!(&rows[2].glyph, NoticeGlyph::Bell), "解码失败回落铃铛，不留空白");
+    let card = IslandCard::prepared("official.island-messages", "消息通知", cards::Body::Messages(rows), false);
+    let list = frame(&card);
+    assert!(
+        list.commands().iter().any(|cmd| matches!(cmd, DrawCommand::Image { image, rect } if image.width() == 2 && image.height() == 1 && rect.width == 16. && rect.height == 8.)),
+        "Logo 按 16 DIP 图标位等比绘制"
+    );
+}

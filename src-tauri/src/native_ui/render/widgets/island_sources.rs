@@ -14,6 +14,7 @@ use crate::{
     backend::features::notifications::{IslandMessage, ToastManager},
     native_ui::render::{draw::ImageRef, music_tile::MusicView},
 };
+use super::island::{NoticeGlyph, notice_glyph};
 
 /// 会改变浮岛只读输入的既有事件。调用方只订阅这些事件，不另开定时轮询。
 pub(crate) const SOURCE_EVENTS: &[&str] = &[
@@ -55,27 +56,72 @@ pub(crate) fn source_event(name: &str, payload: &str) -> Option<SourceEvent>
 }
 
 /// 原生 Toast 与插件本地条目的统一锚点输入；展开消息卡仍只读取 `IslandProjection.messages`。
-pub(crate) fn message_input(native: &[IslandMessage], plugin: &[super::island_messages::PluginNotice], now_ms: u64, reading: bool) -> crate::native_ui::render::island_content::MessageInput
+///
+/// 正文与图形取同一份“最新条目”比较，调用方不必再排一次序。
+pub(crate) struct MessageAnchor
+{
+    /// 内容单元：计数与仍可显示的正文。
+    pub input: crate::native_ui::render::island_content::MessageInput,
+    /// 最新条目的三档图形：应用 Logo → 类型图形 → 铃铛。
+    pub glyph: NoticeGlyph,
+}
+
+impl Default for MessageAnchor
+{
+    fn default() -> Self { Self { input: Default::default(), glyph: NoticeGlyph::Bell } }
+}
+
+/// 最新条目：正文与图形都从它取，避免两处各写一套排序。
+#[derive(Clone, Copy)]
+enum Latest<'a>
+{
+    Native(&'a IslandMessage),
+    Plugin(&'a super::island_messages::PluginNotice),
+}
+
+pub(crate) fn message_anchor(native: &[IslandMessage], plugin: &[super::island_messages::PluginNotice], now_ms: u64, reading: bool) -> MessageAnchor
 {
     let native = native
         .iter()
         .filter(|message| reading || native_notice_alive(message, now_ms))
         .collect::<Vec<_>>();
-    let latest_native = native
-        .iter()
-        .max_by_key(|message| (message.received_at_ms, message.id))
-        .map(|message| (message.received_at_ms, if now_ms < message.received_at_ms.saturating_add(super::island_messages::CONTENT_MS) { message.content.as_str() } else { "" }));
-    let latest_plugin = plugin.first().map(|message| (message.received_at_ms, message.content_visible.then_some(message.text.as_str()).unwrap_or("")));
-    let text = match (latest_native, latest_plugin)
+    let latest_native = native.iter().max_by_key(|message| (message.received_at_ms, message.id)).copied();
+    let latest_plugin = plugin.first();
+    let latest = match (latest_native, latest_plugin)
     {
-        (Some(native), Some(plugin)) => Some(if plugin.0 >= native.0 { plugin.1 } else { native.1 }),
-        (Some(native), None) => Some(native.1),
-        (None, Some(plugin)) => Some(plugin.1),
+        (Some(native), Some(plugin)) if plugin.received_at_ms >= native.received_at_ms => Some(Latest::Plugin(plugin)),
+        (Some(native), _) => Some(Latest::Native(native)),
+        (None, Some(plugin)) => Some(Latest::Plugin(plugin)),
         (None, None) => None,
+    };
+    let text = latest
+        .and_then(|latest| match latest
+        {
+            Latest::Native(message) => (now_ms < message.received_at_ms.saturating_add(super::island_messages::CONTENT_MS)).then_some(message.content.as_str()),
+            Latest::Plugin(notice) => notice.content_visible.then_some(notice.text.as_str()),
+        })
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
+    let glyph = match latest
+    {
+        Some(Latest::Native(message)) => notice_glyph(&message.r#type, message.icon_url.as_deref(), message.loading),
+        Some(Latest::Plugin(notice)) => notice_glyph(notice_type(notice.tone), None, false),
+        None => NoticeGlyph::Bell,
+    };
+    MessageAnchor { input: crate::native_ui::render::island_content::MessageInput { count: native.len().saturating_add(plugin.len()).min(u32::MAX as usize) as u32, text }, glyph }
+}
+
+/// 插件语气对应的消息类型；锚点图形与展开消息行共用，不各写一套映射。
+pub(crate) fn notice_type(tone: super::island_messages::NoticeTone) -> &'static str
+{
+    use super::island_messages::NoticeTone;
+    match tone
+    {
+        NoticeTone::Done => "success",
+        NoticeTone::Error => "error",
+        NoticeTone::Waiting => "warning",
+        NoticeTone::Info => "info",
     }
-    .filter(|text| !text.is_empty())
-    .map(str::to_string);
-    crate::native_ui::render::island_content::MessageInput { count: native.len().saturating_add(plugin.len()).min(u32::MAX as usize) as u32, text }
 }
 
 fn native_notice_alive(message: &IslandMessage, now_ms: u64) -> bool
@@ -552,14 +598,29 @@ mod tests
         use super::super::island_messages::{NoticeTone, PluginNotice};
         let native = IslandMessage { id: 1, r#type: "info".into(), content: "原生".into(), source: "app".into(), loading: false, received_at_ms: 100, progress: None, icon_url: None, external: false };
         let plugin = PluginNotice { key: "plugin:plugin.demo:k".into(), action_id: 1, component_id: "plugin.demo".into(), text: "插件".into(), received_at_ms: 200, tone: NoticeTone::Info, uri: None, content_visible: true };
-        let input = message_input(&[native.clone()], std::slice::from_ref(&plugin), 201, false);
-        assert_eq!(input.count, 2);
-        assert_eq!(input.text.as_deref(), Some("插件"));
-        let input = message_input(&[native], &[PluginNotice { content_visible: false, ..plugin }], 201, false);
-        assert_eq!(input.text, None, "最新条目正文期结束后只留统一锚点，不让更旧正文重新抢占胶囊");
+        let anchor = message_anchor(&[native.clone()], std::slice::from_ref(&plugin), 201, false);
+        assert_eq!(anchor.input.count, 2);
+        assert_eq!(anchor.input.text.as_deref(), Some("插件"));
+        assert_eq!(anchor.glyph, NoticeGlyph::Bell, "插件信息条目没有应用 Logo，按类型回落铃铛");
+        let anchor = message_anchor(&[native], &[PluginNotice { content_visible: false, ..plugin.clone() }], 201, false);
+        assert_eq!(anchor.input.text, None, "最新条目正文期结束后只留统一锚点，不让更旧正文重新抢占胶囊");
+        let done = PluginNotice { tone: NoticeTone::Done, ..plugin.clone() };
+        assert_eq!(notice_type(NoticeTone::Done), "success");
+        assert!(matches!(message_anchor(&[], std::slice::from_ref(&done), 201, false).glyph, NoticeGlyph::Type(_)), "插件完成条目在锚点用类型图形");
         let old = IslandMessage { received_at_ms: 1, ..native_message("旧", 2) };
-        assert_eq!(message_input(std::slice::from_ref(&old), &[], 1 + super::super::island_messages::ANCHOR_MS + 1, false).count, 0);
-        assert_eq!(message_input(&[old], &[], 1 + super::super::island_messages::ANCHOR_MS + 1, true).count, 1, "阅读期保留");
+        assert_eq!(message_anchor(std::slice::from_ref(&old), &[], 1 + super::super::island_messages::ANCHOR_MS + 1, false).input.count, 0);
+        assert_eq!(message_anchor(&[old], &[], 1 + super::super::island_messages::ANCHOR_MS + 1, true).input.count, 1, "阅读期保留");
+        let system = IslandMessage { icon_url: Some(logo_url()), ..native_message("系统通知", 3) };
+        assert!(matches!(message_anchor(&[system], &[], 201, false).glyph, NoticeGlyph::Logo(_)), "系统通知条目在锚点用来源应用 Logo");
+    }
+
+    /// 一像素真实 PNG 数据 URL：与系统通知 Logo 走同一条解码路径。
+    fn logo_url() -> String
+    {
+        use base64::Engine;
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]))).write_to(&mut encoded, image::ImageFormat::Png).unwrap();
+        format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(encoded.into_inner()))
     }
 
     fn native_message(content: &str, id: u64) -> IslandMessage

@@ -46,12 +46,16 @@ pub struct Hover
     pub(crate) notice_links: Vec<bool>,
     /// 正式态胶囊按自己的期限过滤；hover 使用完整阅读集合定宽。
     pub(crate) capsule_messages: Option<MessageInput>,
+    /// hover 锚点行用的消息图形（阅读集合）。
+    pub(crate) message_glyph: NoticeGlyph,
+    /// 胶囊锚点用的消息图形（收敛集合）；两者集合不同，不能只存一份。
+    pub(crate) capsule_glyph: NoticeGlyph,
     pub(crate) font_size: f32,
     pub(super) receiving: Option<bool>,
 }
 impl Hover
 {
-    pub(crate) fn new(input: CapsuleInput, notices: Vec<(String, String, String)>, artist: String, app: String) -> Self { Self { input, notices, artist, app, anchors: vec![], plugin_ids: vec![], selected: None, width: 0., media_controls: [false, true, false], media_session: String::new(), notice_ids: vec![], notice_links: vec![], capsule_messages: None, font_size: 13., receiving: None } }
+    pub(crate) fn new(input: CapsuleInput, notices: Vec<(String, String, String)>, artist: String, app: String) -> Self { Self { input, notices, artist, app, anchors: vec![], plugin_ids: vec![], selected: None, width: 0., media_controls: [false, true, false], media_session: String::new(), notice_ids: vec![], notice_links: vec![], capsule_messages: None, message_glyph: NoticeGlyph::Bell, capsule_glyph: NoticeGlyph::Bell, font_size: 13., receiving: None } }
     /// 删除最长项后重新实测，不保留历史峰值；只切选中项不测宽。
     pub(crate) fn refresh(&mut self, vertical: bool, mut measure: impl FnMut(&str, f32) -> Result<f32>) -> Result<Capsule>
     {
@@ -65,6 +69,7 @@ impl Hover
         let mut capsule = Capsule::with_font(content, vertical, self.font_size, &mut measure)?;
         let font = self.font_size;
         capsule.artwork = self.input.music.anchor_artwork.clone();
+        capsule.notice_glyph = self.capsule_glyph.clone();
         let mut natural = ((self.anchors.len() + usize::from(self.receiving.is_some())).max(1) as f32 * STEP - 4.).min(MAX - 2. * PAD);
         for a in &self.anchors
         {
@@ -252,20 +257,32 @@ impl Hover
                 list.push(DrawCommand::FillRoundRect { rect: cell, radius: 14., color: border });
                 list.push(DrawCommand::StrokeRoundRect { rect: cell, radius: 14., width: 1., color: text });
             }
-            let glyph = match a
+            let icon_cell = inset(cell, if selected { 6. } else { 4. });
+            match a
             {
-                AnchorKind::Music => MUSIC,
-                AnchorKind::Messages => BELL,
-                AnchorKind::Plugin(_) => PLUGIN,
-            };
-            // 有封面时锚点圆里放封面（内接正方形，四角落在圆内），没有才回落音符图标。
-            match (a, self.input.music.anchor_artwork.as_ref())
-            {
-                (AnchorKind::Music, Some(cover)) =>
+                AnchorKind::Music =>
                 {
-                    list.push(DrawCommand::Image { rect: cell, image: cover.clone() });
+                    match self.input.music.anchor_artwork.as_ref()
+                    {
+                        // 有封面时锚点圆里放封面（内接正方形，四角落在圆内），没有才回落音符图标。
+                        Some(cover) => list.push(DrawCommand::Image { rect: cell, image: cover.clone() }),
+                        None => image(list, icon_cell, MUSIC, text),
+                    }
                 }
-                _ => image(list, inset(cell, if selected { 6. } else { 4. }), glyph, text),
+                AnchorKind::Messages => match &self.message_glyph
+                {
+                    NoticeGlyph::Logo(image) =>
+                    {
+                        let rect = crate::native_ui::render::draw::fit_center((image.width(), image.height()), icon_cell);
+                        if rect.width > 0.0
+                        {
+                            list.push(DrawCommand::Image { rect, image: image.clone() });
+                        }
+                    }
+                    NoticeGlyph::Type(svg) => image(list, icon_cell, *svg, text),
+                    NoticeGlyph::Bell => image(list, icon_cell, BELL, text),
+                },
+                AnchorKind::Plugin(_) => image(list, icon_cell, PLUGIN, text),
             }
         }
         let d = Rect::new(r.x + PAD, r.y + self.detail_y(), r.width - 2. * PAD, self.height() - self.detail_y() - PAD);

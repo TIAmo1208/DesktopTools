@@ -97,6 +97,8 @@ pub(crate) struct MessageRow
     pub(crate) navigable: bool,
     pub(super) stamp: String,
     pub(super) height: f32,
+    /// 与锚点共用同一条三档规则：应用 Logo → 类型图形 → 铃铛。
+    pub(super) glyph: NoticeGlyph,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Action
@@ -145,7 +147,8 @@ impl MessageRow
                     })
                     .unwrap_or_default();
                 let height = measure(&notice.content)?.clamp(18., 72.) + 18.;
-                Ok(Self { key: format!("native:{}", notice.id), navigable: false, notice, stamp, height })
+                let glyph = notice_glyph(&notice.r#type, notice.icon_url.as_deref(), notice.loading);
+                Ok(Self { key: format!("native:{}", notice.id), navigable: false, notice, stamp, height, glyph })
             })
             .collect()
     }
@@ -536,17 +539,30 @@ impl IslandCard
                         list.push(DrawCommand::FillRoundRect { rect: Rect::new(b.x, y - 5., b.width, 1.), radius: 0., color: border });
                     }
                     let n = &row.notice;
-                    let svg = match n.r#type.as_str()
+                    let icon = Rect::new(b.x + 2., y + 2., 16., 16.);
+                    // 与锚点同一条三档规则；加载中沿用 60% 不透明度。
+                    match &row.glyph
                     {
-                        "success" => include_str!("../../../../../../resources/editor-check.svg"),
-                        "warning" => include_str!("../../../../../../resources/message-warning.svg"),
-                        "error" => include_str!("../../../../../../resources/message-error.svg"),
-                        _ => include_str!("../../../../../../resources/info.svg"),
-                    };
-                    for (x, s, alpha) in [(b.x + 2., svg, if n.loading { 0.6 } else { 1. }), (b.right() - 22., include_str!("../../../../../../resources/editor-x.svg"), 1.)]
-                    {
-                        list.push(DrawCommand::Image { rect: Rect::new(x, y + 2., 16., 16.), image: capsule::icon(s, text.with_alpha(alpha), 0.8 * dpi.scale()) });
+                        NoticeGlyph::Logo(image) =>
+                        {
+                            let rect = crate::native_ui::render::draw::fit_center((image.width(), image.height()), icon);
+                            if rect.width > 0.0
+                            {
+                                if n.loading
+                                {
+                                    list.push(DrawCommand::PushOpacity { opacity: 0.6 });
+                                }
+                                list.push(DrawCommand::Image { rect, image: image.clone() });
+                                if n.loading
+                                {
+                                    list.push(DrawCommand::PopOpacity);
+                                }
+                            }
+                        }
+                        NoticeGlyph::Type(svg) => list.push(DrawCommand::Image { rect: icon, image: capsule::icon(*svg, text.with_alpha(if n.loading { 0.6 } else { 1. }), 0.8 * dpi.scale()) }),
+                        NoticeGlyph::Bell => list.push(DrawCommand::Image { rect: icon, image: capsule::icon(notice_glyph::BELL, text.with_alpha(if n.loading { 0.6 } else { 1. }), 0.8 * dpi.scale()) }),
                     }
+                    list.push(DrawCommand::Image { rect: Rect::new(b.right() - 22., y + 2., 16., 16.), image: capsule::icon(include_str!("../../../../../../resources/editor-x.svg"), text, 0.8 * dpi.scale()) });
                     list.push(DrawCommand::Text { rect: Rect::new(b.x + 28., y, 304., row.height - 18.), text: n.content.clone(), size: message_size, weight: 400, color: text, align: TextAlign::Start, max_lines: 4 });
                     let stamp = Rect::new(b.right() - 36. - 76., y + row.height - 16., 76., 16.);
                     label(list, Rect::new(b.x + 28., stamp.y, 224., 16.), &n.source, 11., muted);

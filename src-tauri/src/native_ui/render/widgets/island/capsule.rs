@@ -3,7 +3,7 @@ use super::*;
 use crate::{
     backend::platform::windows::shell_image::ShellImage,
     native_ui::render::{
-        draw::ImageRef,
+        draw::{ImageRef, fit_center},
         island_content::{AnchorKind, CapsuleContent, MainLineSource, WidthRule},
     },
 };
@@ -62,6 +62,8 @@ pub struct Capsule
     content: CapsuleContent,
     /// 当前曲目封面；音乐锚点有封面时用它替换音符图标。
     pub(super) artwork: Option<ImageRef>,
+    /// 最新消息条目的三档图形：应用 Logo / 类型图形 / 铃铛。
+    pub(super) notice_glyph: NoticeGlyph,
     owner: Option<usize>,
     label: String,
     count: Option<String>,
@@ -140,7 +142,7 @@ impl Capsule
             measure(&label, size)?.ceil().min(260.0)
         };
         let natural = if content.main.source != MainLineSource::Music { text_extent } else if vertical { label.chars().count() as f32 * size } else { measure(&label, size)?.ceil() };
-        let mut capsule = Self { content, artwork: None, owner, label, count, size, vertical, text_extent, count_extent, length: 0., natural, offset: 0., sampled_at: 0, advancing: false, timeline: None, outgoing: None, phase: 1., insert: None, relay: None, old_text: None, new_text: None };
+        let mut capsule = Self { content, artwork: None, notice_glyph: NoticeGlyph::Bell, owner, label, count, size, vertical, text_extent, count_extent, length: 0., natural, offset: 0., sampled_at: 0, advancing: false, timeline: None, outgoing: None, phase: 1., insert: None, relay: None, old_text: None, new_text: None };
         capsule.refresh_length();
         Ok(capsule)
     }
@@ -334,6 +336,8 @@ impl Capsule
             if alpha > 0.004
             {
                 list.push(DrawCommand::PushOpacity { opacity: alpha });
+                // 应用 Logo 是位图，先按原比例放进 20 DIP 安全区；其余档位仍是 SVG 图形。
+                let mut logo = None;
                 let svg = match self.content.anchors.get(i).map(|a| &a.kind)
                 {
                     Some(AnchorKind::Music) =>
@@ -350,11 +354,28 @@ impl Capsule
                             None => include_str!("../../../../../../resources/island-music-note.svg"),
                         }
                     }
-                    Some(AnchorKind::Messages) => include_str!("../../../../../../resources/bell.svg"),
+                    Some(AnchorKind::Messages) => match &self.notice_glyph
+                    {
+                        NoticeGlyph::Logo(image) =>
+                        {
+                            logo = Some(image.clone());
+                            ""
+                        }
+                        NoticeGlyph::Type(svg) => *svg,
+                        NoticeGlyph::Bell => notice_glyph::BELL,
+                    },
                     Some(AnchorKind::Plugin(_)) => include_str!("../../../../../../resources/settings-plugin.svg"),
                     None => CLOCK,
                 };
-                if !svg.is_empty()
+                if let Some(image) = logo
+                {
+                    let rect = fit_center((image.width(), image.height()), Rect::new(r.x + 4.0, r.y + 4.0, ICON, ICON));
+                    if rect.width > 0.0
+                    {
+                        list.push(DrawCommand::Image { rect, image });
+                    }
+                }
+                else if !svg.is_empty()
                 {
                     list.push(DrawCommand::Image { rect: Rect::new(r.x + 4.0, r.y + 4.0, ICON, ICON), image: icon(svg, text, scale) });
                 }
@@ -527,6 +548,18 @@ mod tests
         }
         assert_ne!(images[0].0.pixels(), images[1].0.pixels());
         assert_ne!(images[1].0.pixels(), images[2].0.pixels());
+    }
+    #[test]
+    fn message_anchor_logo_keeps_the_20_dip_safe_area()
+    {
+        let c = prepare(CapsuleInput { messages: MessageInput { count: 1, text: Some("新消息".into()) }, ..Default::default() }, false);
+        let mut with_logo = c.clone();
+        // 直接给共用选择函数的结果：锚点只负责把位图等比放进安全区。
+        with_logo.notice_glyph = NoticeGlyph::Logo(ImageRef::new(Arc::new(ShellImage { width: 2, height: 1, bgra: vec![0, 0, 255, 255, 0, 0, 255, 255], data_url: String::new() })));
+        let list = frame(&with_logo, false);
+        let logo: Vec<_> = list.commands().iter().filter_map(|op| if let DrawCommand::Image { image, rect } = op { Some((*rect, image)) } else { None }).collect();
+        assert_eq!(logo[0].0, Rect::new(12., 17., 20., 10.), "2:1 的 Logo 等比居中放进 20 DIP 安全区，不拉伸");
+        assert_eq!((logo[0].1.width(), logo[0].1.height()), (2, 1));
     }
     #[test]
     fn music_slots_do_not_resize_with_lyrics_and_vertical_clip_is_bounded()
