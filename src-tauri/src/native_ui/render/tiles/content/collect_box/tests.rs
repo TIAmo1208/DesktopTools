@@ -36,7 +36,7 @@ fn collect_box_draws_rows_and_separates_failure_from_empty()
         DrawCommand::Caption { text, .. } | DrawCommand::Text { text, .. } => Some(text.as_str()),
         _ => None,
     }).collect();
-    assert_eq!(texts, vec!["第一条", "第一行\n第二行", "第二条", "只在够高时出现", "2 项"], "顺序与摘要压缩按行模型，底部是状态栏");
+    assert_eq!(texts, vec!["第一条", "第一行", "第二行", "第二条", "只在够高时出现", "2 项"], "顺序与摘要压缩按行模型，底部是状态栏");
     // 高度不足时只画放得下的行：标题最小高 20，摘要放不下就不画。
     let mut short = DrawList::new();
     content.draw(&mut short, "official.collect-box", "id", Rect::new(0., 0., 320., 28. + 12. + 14.), 28., Color::TRANSPARENT);
@@ -286,6 +286,25 @@ fn collect_excerpt_flattens_markdown_like_the_page()
 }
 
 /// 摘要压缩去掉空行与行首缩进，最多三行。
+#[test]
+fn long_collect_summary_uses_one_caption_per_reserved_line()
+{
+    use crate::native_ui::render::geometry_dump::keys;
+    let long = "很长的无空格正文".repeat(30);
+    let content = Content { collect: vec![CollectRow { title: "标题".into(), summary: format!("{long}\n第二行\n第三行\n不显示"), source: CollectSource::Markdown(long.clone()), image: None }], ..Default::default() };
+    let mut list = DrawList::new();
+    content.draw(&mut list, "official.collect-box", "id", Rect::new(0., 0., 200., 240.), 28., Color::TRANSPARENT);
+    let rows = list.commands().iter().enumerate().filter_map(|(i, command)| (list.tag_at(i) == Some(keys::COLLECT_ITEM_SUMMARY)).then_some(command)).collect::<Vec<_>>();
+    assert_eq!(rows.len(), 3);
+    let mut bottom = 0.;
+    for (command, expected) in rows.into_iter().zip([long.as_str(), "第二行", "第三行"]) {
+        let DrawCommand::Caption { rect, text, .. } = command else { panic!("摘要应由原生单行省略") };
+        assert_eq!(text, expected);
+        assert!(rect.y >= bottom && rect.right() <= 200.);
+        bottom = rect.bottom();
+    }
+}
+
 #[test]
 fn collect_summary_keeps_three_non_empty_lines()
 {

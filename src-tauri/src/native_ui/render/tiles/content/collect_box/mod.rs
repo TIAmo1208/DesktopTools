@@ -199,10 +199,12 @@ fn markdown_title(content: &str) -> Option<String>
 
 /// 收集箱一行的实际高度：旧界面 `.official-component__collect li` 的盒模型——
 /// 边框 1 + 内距 6、标题最小高 20、摘要 13px×1.5 最多三行；有图片时至少容纳图像槽（宽 × 2/3）。
+fn collect_summary_lines(item: &CollectRow) -> impl Iterator<Item = &str> { item.summary.lines().take(3) }
+const COLLECT_SUMMARY_LINE_HEIGHT: f32 = 13. * 1.5;
+
 fn collect_row_height(item: &CollectRow, image_width: f32) -> f32
 {
-    let lines = (item.summary.lines().count().min(3)) as f32;
-    let text = 20. + lines * 13. * 1.5;
+    let text = 20. + collect_summary_lines(item).count() as f32 * COLLECT_SUMMARY_LINE_HEIGHT;
     let image = if item.image.is_some() { image_width * 2. / 3. } else { 0. };
     text.max(image) + 12. + 2.
 }
@@ -513,10 +515,17 @@ impl Content
                     list.push_tagged(crate::native_ui::render::geometry_dump::keys::COLLECT_ITEM_TITLE, DrawCommand::Caption { rect: Rect::new(text_x, title_y, text_w, title_h), text: item.title.clone(), size: title_size, weight: 400, color, align: TextAlign::Start });
                 }
                 let summary_top = title_y + title_h;
-                if !item.summary.is_empty() && text_w > 0. && visible_rect.bottom() > summary_top && rect.bottom() - 7. > visible_rect.y
+                if text_w > 0.
                 {
-                    // 摘要沿用正文 13px、行高 1.5、最多三行（旧 `-webkit-line-clamp: 3` 与 `opacity: 0.78`）。
-                    list.push_tagged(crate::native_ui::render::geometry_dump::keys::COLLECT_ITEM_SUMMARY, DrawCommand::Text { rect: Rect::new(text_x, summary_top, text_w, (rect.bottom() - 7. - summary_top).max(0.)), text: item.summary.clone(), size: detail_size, weight: 400, color: color.with_alpha(0.78), align: TextAlign::Start, max_lines: 0 });
+                    // 预留与绘制消费同一组摘要行；每行按当下列宽省略，不在已分配的行内再次换行。
+                    for (index, line) in collect_summary_lines(item).enumerate()
+                    {
+                        let line_box = Rect::new(text_x, summary_top + index as f32 * COLLECT_SUMMARY_LINE_HEIGHT, text_w, COLLECT_SUMMARY_LINE_HEIGHT);
+                        if line_box.y < visible_rect.bottom() && line_box.bottom() > visible_rect.y
+                        {
+                            list.push_tagged(crate::native_ui::render::geometry_dump::keys::COLLECT_ITEM_SUMMARY, DrawCommand::Caption { rect: line_box, text: line.into(), size: detail_size, weight: 400, color: color.with_alpha(0.78), align: TextAlign::Start });
+                        }
+                    }
                 }
             }
             list.push(DrawCommand::PopClip);
