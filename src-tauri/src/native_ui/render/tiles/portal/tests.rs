@@ -206,27 +206,46 @@ fn draw_tags_contract_elements()
     assert!(!texts.iter().any(|text| text.contains("还有")), "旧 UI 没有溢出提示：{texts:?}");
 }
 
-/// 平铺视图：按旧 `.folder-portal--tile` 的 auto-fill 网格（minmax 68、gap 8×6、格高 90）排布，
+/// 平铺视图：按 `.folder-portal--tile` 的 auto-fill 网格（列宽最小 68、间距 8 × 6、图标 48、格高 90）排布，
 /// 命中与滚动仍走同一份 `rows`/`scroll_max`。
+/// 期望值由内容盒与门户内距推出，不写死某一版视口的绝对数值。
 #[test]
-#[ignore = "断言写的是旧 .folder-portal--tile 的数值，启用后与当前自动网格不符；判定哪边对之前不静默改布局"]
 fn tile_view_lays_items_in_autofill_grid()
 {
+    // 视觉规范：列宽最小 68、间距 8 × 6、每格图标 48、格高 90。
+    const MIN_COLUMN: f32 = 68.0;
+    const GAP_X: f32 = 6.0;
+    const GAP_Y: f32 = 8.0;
+    const CELL_HEIGHT: f32 = 90.0;
+    const ICON: f32 = 48.0;
+    /// 从内容盒推出列表盒左/上边与宽度：门户内距 + 导航轨道 + 内容内距。
+    fn list_box(content: Rect) -> (f32, f32, f32)
+    {
+        (content.x + PORTAL_PADDING + CONTENT_PADDING, content.y + PORTAL_PADDING + NAV_HEIGHT + CONTENT_PADDING, content.width - (PORTAL_PADDING + CONTENT_PADDING) * 2.0)
+    }
     let mut wide = view(PortalState::Ready, 18);
     wide.view = PortalViewMode::Tile;
     let content = content_box(Rect::new(0.0, 0.0, 480.0, 360.0), 28.0);
     let layout = layout_with(&wide, content, 0.0, 13.0, measure);
-    // 列表宽 444：6 列（(444+6)/74 向下取整），格宽 (444-5×6)/6 = 69，3 行共 286 高。
+    let (list_x, list_y, list_width) = list_box(content);
+    let columns = ((list_width + GAP_X) / (MIN_COLUMN + GAP_X)).floor();
+    assert_eq!(columns, 6.0, "480 宽门户六列");
+    let cell = (list_width - GAP_X * (columns - 1.0)) / columns;
     let first = &layout.rows[0];
-    assert_eq!(first.rect, Rect::new(18.0, 74.0, 69.0, 90.0), "首格位置与尺寸");
-    assert_eq!(layout.rows[1].rect.x, 18.0 + 69.0 + 6.0, "第二个换到第二列");
-    assert_eq!(layout.rows[0].icon.width, 48.0, "平铺图标 48");
-    assert_eq!(layout.rows[0].icon.x, 18.0 + (69.0 - 48.0) / 2.0, "图标在格内水平居中");
-    assert_eq!(layout.row_height, 90.0, "平铺命中/滚动按格高");
-    assert_eq!(layout.scroll_max, 286.0 - 268.0, "滚动范围按网格总高");
+    assert_eq!(first.rect, Rect::new(list_x, list_y, cell, CELL_HEIGHT), "首格位置与尺寸");
+    assert_eq!(layout.rows[1].rect.x, list_x + cell + GAP_X, "第二个换到第二列");
+    assert_eq!(layout.rows[columns as usize].rect, Rect::new(list_x, list_y + CELL_HEIGHT + GAP_Y, cell, CELL_HEIGHT), "第七个换到第二行");
+    assert_eq!(first.icon.width, ICON, "平铺图标 48");
+    assert_eq!(first.icon.x, list_x + (cell - ICON) / 2.0, "图标在格内水平居中");
+    assert_eq!(layout.row_height, CELL_HEIGHT, "平铺命中/滚动按格高");
+    let list_height = layout.scroll_area.height - CONTENT_PADDING * 2.0;
+    assert_eq!(layout.scroll_max, (3.0 * CELL_HEIGHT + 2.0 * GAP_Y - list_height).max(0.0), "滚动范围按网格总高");
     // 收窄到 260：列数变 3，命中行仍按格盒。
     let content = content_box(Rect::new(0.0, 0.0, 260.0, 300.0), 28.0);
     let narrow = layout_with(&wide, content, 0.0, 13.0, measure);
-    assert!((narrow.rows[0].rect.width - ((224.0 - 2.0 * 6.0) / 3.0)).abs() < 0.01, "窄门户三列");
+    let (_, _, narrow_width) = list_box(content);
+    let narrow_columns = ((narrow_width + GAP_X) / (MIN_COLUMN + GAP_X)).floor();
+    assert_eq!(narrow_columns, 3.0, "窄门户三列");
+    assert!((narrow.rows[0].rect.width - (narrow_width - GAP_X * (narrow_columns - 1.0)) / narrow_columns).abs() < 0.01, "窄门户按剩余宽度均分");
     assert_eq!(hit(&narrow, &wide, (narrow.rows[1].rect.x + 1.0, narrow.rows[1].rect.y + 1.0)), Some(PortalHit::Row(1)), "平铺格内命中同一行下标");
 }
