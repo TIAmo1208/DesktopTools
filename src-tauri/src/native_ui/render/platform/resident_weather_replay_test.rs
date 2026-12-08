@@ -51,7 +51,7 @@ fn item_drag_offset_uses_full_source_row_even_when_clipped_at_both_dpis(){
         let mut selection=crate::native_ui::render::input::Selection::default();
         let second=crate::native_ui::render::input::Hit {region:crate::native_ui::render::input::HitRegion::Member("other".into()), ..hit.clone()};
         selection.click(&hits,Some(&second),false,false); selection.click(&hits,Some(&hit),true,false);
-        let (_,frozen)=super::select_and_press(&hits,&mut selection,Some(&hit),press,false,false);
+        let (_,frozen)=crate::native_ui::render::input::select_and_press(&hits,&mut selection,Some(&hit),press,false,false);
         let frozen=frozen.unwrap(); assert!(frozen.collapse_on_release); assert_eq!(frozen.items,["row","other"]);
         assert_eq!(frozen.positions.unwrap().iter().map(|p|(p.left,p.top)).collect::<Vec<_>>(),[(f64::from(full.x),f64::from(full.y)),(f64::from(other.x),f64::from(other.y))]);
         let offset=(frozen.grab.left,frozen.grab.top);

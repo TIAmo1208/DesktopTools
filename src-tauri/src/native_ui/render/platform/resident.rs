@@ -11,7 +11,10 @@
 
 #[path = "resident_music.rs"]
 mod resident_music;
+#[path = "session.rs"]
+mod session;
 use resident_music::MusicRuntime;
+use session::{Command, StepOutcome, SurfaceEvent, SurfaceSession, WindowCommand, reference_label, selection_summary};
 use crate::backend::platform::shell::DragLifetime;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,7 +44,7 @@ use super::{
     content::{CollectSort, CollectSource, CollectView, Content, collect_bands, collect_scroll_from_pointer, weather_bar_fraction, weather_bar_grab},
     geometry::{DpiScale, HostGeometry, PixelRect},
     host::{Devices, SurfaceHost},
-    input::{DesktopCursor, FocusAction, FocusState, Hit, HitRegion, HitScene, ItemPress, Selection, TargetKind, TileGestureKind, cursor_for, gesture_at, hover_identity, open_reference, preview_suppresses, select_and_press, tile_gesture_bounds},
+    input::{DesktopCursor, FocusAction, Hit, HitRegion, HitScene, ItemPress, TargetKind, TileGestureKind, cursor_for, gesture_at, hover_identity, open_reference, preview_suppresses, tile_gesture_bounds},
     menu::{MenuEntry, MenuEvent, MenuState, MenuStyle},
     menu_popup::MenuPopup,
     rename_edit::{RENAME_BLUR, RENAME_CANCEL, RENAME_COMMIT, RenameColors, RenameEdit, color_ref, rename_pixels},
@@ -177,9 +180,8 @@ struct Screen
     monitor: String,
     desktop: HostGeometry,
     dpi: DpiScale,
-    focus: FocusState,
-    /// 选择集合：项目与围栏成员共用一份，与焦点分离。
-    selection: Selection,
+    /// 选择、焦点、项目按压与框选由会话唯一持有；窗口不保存副本。
+    session: SurfaceSession,
     hits: HitScene,
     hovered: Option<String>,
     work_dip: super::draw::Rect,
@@ -197,10 +199,6 @@ struct Screen
     collect_hover: Option<(String, usize)>,
     /// 逐块复用的场景缓存：全局输入不变时未变的内容块直接复用上一帧绘制列表。
     scene_cache: SceneCache,
-    /// 框选进行中：(起点, 当前点, 起点容器)；起点容器为 `None` 表示桌面。
-    marquee: Option<((f32, f32), (f32, f32), Option<String>)>,
-    /// 按住左键的起点与锚点项目：越过系统拖动阈值才升级成拖动。
-    press: Option<ItemPress>,
     /// 拖动中：项目集合、指针位置与目标围栏（`None` 表示未归类区域）。
     drag: Option<(Vec<String>, (f32, f32), Option<String>)>,
     /// 格子按住待跟手：起点几何 + 手势种类；下一次指针移动即变成拖拽/缩放。
@@ -1737,7 +1735,7 @@ impl Shared
 {
     /// 重算命中场景：焦点与插件帧变化后调用，绘制与命中继续同源。
     fn refresh_hits(&self, screen: &mut Screen)    {
-        screen.hits = HitScene::new(scene_hits(&self.s, &self.p, &screen.monitor, screen.desktop, screen.focus.focused_id(), self.plugins.borrow().frames_for(&screen.monitor)), screen.focus.focused_id());
+        screen.hits = HitScene::new(scene_hits(&self.s, &self.p, &screen.monitor, screen.desktop, screen.session.focus.focused_id(), self.plugins.borrow().frames_for(&screen.monitor)), screen.session.focus.focused_id());
         // 投放几何与命中同源：命中图更新后整体替换，OLE 线程只读这份快照。
         if let Ok(mut scene) = screen.drop_scene.lock()
         {
@@ -3423,7 +3421,7 @@ fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, dev
         // 手势期（缩放与移动）都把临时边界交给装配：内容按当前矩形重排/跟随位置；
         // 缩放直接呈现这帧实时重排的内容，移动的源块随后由冻结帧接手（跨屏时交给目标屏）。
         let live = screen.tile_drag.as_ref().map(|gesture| (gesture.id.as_str(), gesture.current));
-        draw_with_focus_content_thumbs_plugins_selected_cached(&shared.s,&shared.p,&screen.monitor,screen.desktop,screen.focus.focused_id(),expanded,content,thumbs,plugins.frames_for(&screen.monitor),screen.selection.ids(),Some(&mut sample),&mut screen.scene_cache,&keys,live,screen.hover_member.as_deref())
+        draw_with_focus_content_thumbs_plugins_selected_cached(&shared.s,&shared.p,&screen.monitor,screen.desktop,screen.session.focus.focused_id(),expanded,content,thumbs,plugins.frames_for(&screen.monitor),screen.session.selection.ids(),Some(&mut sample),&mut screen.scene_cache,&keys,live,screen.hover_member.as_deref())
     };
     screen.music_motion.retain(|_,(_,buttons)|buttons.is_some());
     // 频谱帧间隔取设置里的「刷新帧率」：这里是原生侧唯一的节奏来源，不能写死 16ms，
@@ -3478,7 +3476,7 @@ fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, dev
         list.push(super::draw::DrawCommand::StrokeRoundRect { rect, width: 2., radius: 6., color: accent });
     }
     // 框选矩形：叠在场景之上，随拖动更新。
-    if let Some(((sx, sy), (cx, cy), _)) = screen.marquee
+    if let Some(((sx, sy), (cx, cy), _)) = screen.session.marquee
         && ((cx - sx).abs() >= 4.0 || (cy - sy).abs() >= 4.0)
     {
         let accent = super::input::focus_border_color(&shared.p.desktop_appearance.accent_color);
@@ -3529,7 +3527,7 @@ fn deactivate(shared: &mut Shared, screen: &mut Screen)
     // 左键仍按下：拖动/缩放/框选/滚动条归鼠标捕获（按下时 `SetCapture`），焦点被系统收回时要继续，
     // 只在松键（`WM_LBUTTONUP`）收尾；否则按住移动的整条链路会在第一帧静默失效。
     let held = unsafe { GetKeyState(0x01) } < 0;
-    screen.focus.set(None);
+    screen.session.focus.set(None);
     if let (Some((instance, _)), Some(content)) = (screen.hovered_control.take(), shared.content.as_ref())
     {
         content.set_hover(&instance, None);
@@ -3550,10 +3548,10 @@ fn deactivate(shared: &mut Shared, screen: &mut Screen)
     {
         let _ = unsafe { ReleaseCapture() };
     }
-    screen.press = None;
+    screen.session.press = None;
     screen.tile_press = None;
     screen.tile_drag = None;
-    screen.marquee = None;
+    screen.session.marquee = None;
     shared.dismiss_transients();
     let _ = unsafe { ReleaseCapture() };
     shared.refresh_hits(screen);
@@ -3572,24 +3570,6 @@ fn announce_desktop(hwnd: HWND, text: &str)
             let _ = UiaRaiseNotificationEvent(&provider, NotificationKind_Other, NotificationProcessing_CurrentThenMostRecent, &BSTR::from(text), &BSTR::from("desktop-tools.desktop"));
         }
     }
-}
-
-/// 选择集合的读屏摘要：报数量与前几个名称，长列表不刷屏。
-fn selection_summary(selection: &[String]) -> String
-{
-    if selection.is_empty()
-    {
-        return "桌面工作区，未选择".into();
-    }
-    let names: Vec<String> = selection.iter().take(5).map(|reference| reference_label(reference)).collect();
-    let more = if selection.len() > 5 { format!(" 等 {} 项", selection.len()) } else { String::new() };
-    format!("已选中 {} 项：{}{}", selection.len(), names.join("、"), more)
-}
-
-/// 项目引用 → 读屏用的显示名：路径取文件名，其它引用（PIDL 等）原样。
-fn reference_label(reference: &str) -> String
-{
-    std::path::Path::new(reference).file_name().and_then(|name| name.to_str()).filter(|name| !name.is_empty()).map(str::to_string).unwrap_or_else(|| reference.to_string())
 }
 
 /// Delete 键的删除请求：只删当前选择集合；没有选择时不猜焦点格子。
@@ -3869,8 +3849,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             monitor: m.id.clone(),
             desktop,
             dpi,
-            focus: FocusState::default(),
-            selection: Selection::default(),
+            session: SurfaceSession::default(),
             hits: empty_hits,
             hovered: None,
             work_dip: crate::native_ui::render::draw::Rect::new(0., 0., desktop.dip_size().0, desktop.dip_size().1),
@@ -3884,8 +3863,6 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             portal_hover: None,
             collect_hover: None,
             scene_cache: SceneCache::default(),
-            marquee: None,
-            press: None,
             drag: None,
             tile_press: None,
             tile_drag: None,
@@ -4430,15 +4407,15 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         continue;
                     }
                     // 拖动：越过系统拖动阈值（`SM_CXDRAG`/`SM_CYDRAG`）即升级，拖动中实时更新目标围栏。
-                    if let Some(press) = screen.press.as_ref()
+                    if let Some(press) = screen.session.press.as_ref()
                     {
                         if screen.drag.is_some() || pointer_exceeds(press.origin, (x, y), system_drag_threshold(screen.dpi))
                         {
                             if screen.drag.is_none()
                             {
-                                let ItemPress { items, positions, grab, .. } = screen.press.take().expect("已检查按下快照");
+                                let ItemPress { items, positions, grab, .. } = screen.session.press.take().expect("已检查按下快照");
                                 let owner = screen.hwnd.0 as isize; // 源窗口：启动动作回到泵线程时把鼠标捕获交给它。
-                                screen.marquee = None;
+                                screen.session.marquee = None;
                                 shared.set_cross_preview(None);
                                 let _ = unsafe { ReleaseCapture() };
                                 if let Some(app) = shared.app.clone() {
@@ -4468,17 +4445,17 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                                 screen.drag = Some((items, (x, y), target));
                             }
                             // 拖动期间不再参与框选与悬停。
-                            screen.marquee = None;
+                            screen.session.marquee = None;
                             screen.dirty = true;
                             continue;
                         }
                     }
                     // 框选：按住左键拖动超过 4 DIP 才显示选区。
-                    if let Some((start, _current, container)) = screen.marquee.clone()
+                    if let Some((start, _current, container)) = screen.session.marquee.clone()
                     {
                         if (x - start.0).abs() >= 4.0 || (y - start.1).abs() >= 4.0
                         {
-                            screen.marquee = Some((start, (x, y), container));
+                            screen.session.marquee = Some((start, (x, y), container));
                             screen.dirty = true;
                         }
                     }
@@ -4630,28 +4607,23 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                             continue;
                         }
                     }
-                    let (changed, press) = select_and_press(&screen.hits, &mut screen.selection, hit.as_ref(), (x, y), additive, range);
-                    screen.dirty |= changed;
-                    screen.press = press;
-                    // 读屏：选择集合变化时播报数量与名称（旧 WebView 由页面文本提供同一信息）。
-                    if changed
+                    // 判定只借用当前命中图；窗口播报与命中图发布仍由这一层按序执行。
+                    let event = SurfaceEvent { point_dip: (x, y), hit: hit.as_ref(), ctrl: additive, shift: range, now_ms: header_now_ms, hits: &screen.hits };
+                    let (outcome, commands) = screen.session.step(&event);
+                    for command in commands
                     {
-                        announce_desktop(screen.hwnd, &selection_summary(screen.selection.ids()));
+                        match command
+                        {
+                            Command::RebuildHits =>
+                            {
+                                shared.focus_changes += 1;
+                                shared.refresh_hits(screen);
+                            }
+                            Command::Invalidate => screen.dirty = true,
+                            Command::Window(WindowCommand::Announce(text)) => announce_desktop(screen.hwnd, &text),
+                        }
                     }
-                    // 空白处按下：准备框选；真正生效要等拖动超过阈值。
-                    screen.marquee = match hit.as_ref()
-                    {
-                        None => Some(((x, y), (x, y), None)),
-                        Some(hit) if hit.kind == TargetKind::Background => Some(((x, y), (x, y), None)),
-                        Some(hit) if hit.kind == TargetKind::Fence && hit.region == HitRegion::Content => Some(((x, y), (x, y), Some(hit.id.clone()))),
-                        _ => None,
-                    };
-                    if screen.focus.apply(FocusAction::Click, &screen.hits, hit.as_ref()).is_some()
-                    {
-                        shared.focus_changes += 1;
-                        shared.refresh_hits(screen);
-                        screen.dirty = true;
-                    }
+                    if outcome == StepOutcome::Consumed { continue; }
                     // 控件按下底色与滚动条抓取。
                     if let Some((instance, control)) = shared.control_under(screen, (x, y))
                     {
@@ -4741,23 +4713,23 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     if let Some((items, pointer, target)) = screen.drag.take()
                     {
                         let _ = unsafe { ReleaseCapture() };
-                        screen.press = None;
+                        screen.session.press = None;
                         shared.commit_item_drag(&screen.monitor, items, pointer, target);
                         screen.dirty = true;
                         continue;
                     }
-                    if let Some(press) = screen.press.take() && press.collapse_on_release {
+                    if let Some(press) = screen.session.press.take() && press.collapse_on_release {
                         let hit = screen.hits.hit(x, y);
                         if hit.as_ref().and_then(open_reference) == press.items.first().map(String::as_str) {
-                            screen.dirty |= screen.selection.click(&screen.hits, hit.as_ref(), false, false);
+                            screen.dirty |= screen.session.selection.click(&screen.hits, hit.as_ref(), false, false);
                         }
                     }
                     // 框选收尾：按起点容器把选区内的对象加入选择集合。
-                    if let Some(((sx, sy), (cx, cy), container)) = screen.marquee.take()
+                    if let Some(((sx, sy), (cx, cy), container)) = screen.session.marquee.take()
                         && ((cx - sx).abs() >= 4.0 || (cy - sy).abs() >= 4.0)
                     {
                         let rect = crate::native_ui::render::draw::Rect::new(sx.min(cx), sy.min(cy), (cx - sx).abs(), (cy - sy).abs());
-                        if screen.selection.select_in_rect(&screen.hits, rect, container.as_deref())
+                        if screen.session.selection.select_in_rect(&screen.hits, rect, container.as_deref())
                         {
                             screen.dirty = true;
                         }
@@ -4949,9 +4921,9 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     {
                         let tracked = screens[index].tile_press.is_some()
                             || screens[index].tile_drag.is_some()
-                            || screens[index].press.is_some()
+                            || screens[index].session.press.is_some()
                             || screens[index].drag.is_some()
-                            || screens[index].marquee.is_some()
+                            || screens[index].session.marquee.is_some()
                             || screens[index].scroll_drag.is_some();
                         match capture_change_action(unsafe { GetKeyState(0x01) } < 0, tracked, unsafe { GetCapture() } == screens[index].hwnd)
                         {
@@ -4974,11 +4946,11 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         let _ = unsafe { ReleaseCapture() };
                         shared.commit_item_drag(&screen.monitor, items, pointer, target);
                     }
-                    screen.press = None;
+                    screen.session.press = None;
                     screen.tile_press = None;
                     screen.tile_drag = None;
                     shared.set_cross_preview(None);
-                    screen.marquee = None;
+                    screen.session.marquee = None;
                     screen.scroll_drag = None;
                     if let Some((instance, _)) = screen.pressed_control.take()
                         && let Some(content) = shared.content.as_ref()
@@ -4998,7 +4970,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     {
                         Some(hit) if matches!(hit.region, HitRegion::Member(_)) || hit.kind == TargetKind::Item =>
                         {
-                            let ids: Vec<String> = if screen.selection.is_empty() { open_reference(hit).map(|value| vec![value.to_string()]).unwrap_or_default() } else { screen.selection.ids().to_vec() };
+                            let ids: Vec<String> = if screen.session.selection.is_empty() { open_reference(hit).map(|value| vec![value.to_string()]).unwrap_or_default() } else { screen.session.selection.ids().to_vec() };
                             if ids.is_empty() { crate::contracts::WorkspaceContextMenuTarget::Background } else { crate::contracts::WorkspaceContextMenuTarget::Items { item_ids: ids } }
                         }
                         Some(hit) if hit.kind == TargetKind::Fence => crate::contracts::WorkspaceContextMenuTarget::Fence { fence_id: hit.id.clone() },
@@ -5261,11 +5233,11 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     let screen = &mut screens[index];
                     // Delete：把当前选择集合移入回收站（旧 WebView 的 Del 语义）。删除走 Shell
                     // IFileOperation，放后台线程，桌面消息循环不等文件操作；结果由 Shell 变化协调回传。
-                    if let Some(ids) = delete_request(wp as u16, screen.selection.ids())
+                    if let Some(ids) = delete_request(wp as u16, screen.session.selection.ids())
                     {
                         if let Some(app) = shared.app.clone()
                         {
-                            screen.selection.clear();
+                            screen.session.selection.clear();
                             screen.dirty = true;
                             announce_desktop(screen.hwnd, &selection_summary(&[]));
                             std::thread::spawn(move || {
@@ -5286,7 +5258,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     }
                     // F2：焦点在围栏上时打开重命名编辑窗（旧界面标题 F2 入口）；其它焦点保持原行为。
                     if wp as u16 == 0x71
-                        && let Some(id) = screen.focus.focused_id().map(str::to_string)
+                        && let Some(id) = screen.session.focus.focused_id().map(str::to_string)
                         && shared.s.fences.iter().any(|fence| fence.id == id)
                     {
                         let (desktop, dpi, offset_px) = (screen.desktop, screen.dpi, screen.work_offset);
@@ -5294,7 +5266,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         continue;
                     }
                     let reverse = unsafe { GetKeyState(0x10) } < 0;
-                    if let Some(id) = screen.focus.focused_id() && shared.s.components.iter().any(|c| c.instance_id == id && c.component_id == "official.music-control")
+                    if let Some(id) = screen.session.focus.focused_id() && shared.s.components.iter().any(|c| c.instance_id == id && c.component_id == "official.music-control")
                         && !shared.s.tile_appearances.get(&format!("component:{id}")).is_some_and(|a| a.collapsed)
                         && let Some(content) = &mut shared.content {
                         let current = content.music_focus.as_ref().filter(|(tile,_)| tile == id).map(|(_,i)| *i);
@@ -5313,7 +5285,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     if wp as u16 == 0x0D
                     {
                         // 回车：焦点是桌面项目时打开它（焦点在围栏上不猜成员）。
-                        if let Some(id) = screen.focus.focused_id().map(str::to_string)
+                        if let Some(id) = screen.session.focus.focused_id().map(str::to_string)
                             && let Some(entry) = screen.hits.entries().into_iter().find(|entry| entry.id == id && entry.kind == TargetKind::Item)
                         {
                             match crate::backend::platform::windows::open_desktop_items(&[entry.id.clone()])
@@ -5333,13 +5305,13 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         _ => None,
                     };
                     if let Some(action) = action
-                        && screen.focus.apply(action, &screen.hits, None).is_some()
+                        && screen.session.focus.apply(action, &screen.hits, None).is_some()
                     {
                         shared.focus_changes += 1;
                         shared.refresh_hits(screen);
                         screen.dirty = true;
                         // 读屏：键盘焦点移动时报出格子名称（焦点与选择分离，这里只报焦点）。
-                        let text = screen.focus.focused_id().map(|id| format!("焦点：{}", focus_label(&shared.s, id))).unwrap_or_else(|| "焦点：工作区".into());
+                        let text = screen.session.focus.focused_id().map(|id| format!("焦点：{}", focus_label(&shared.s, id))).unwrap_or_else(|| "焦点：工作区".into());
                         announce_desktop(screen.hwnd, &text);
                     }
                 }
@@ -5510,10 +5482,10 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             let hits_changed = kinds & (crate::native_ui::render::content::RELOAD_SCENE | crate::native_ui::render::content::RELOAD_WEATHER | crate::native_ui::render::content::RELOAD_COLLECT) != 0;
             for screen in screens.iter_mut()
             {
-                if let Some(id) = screen.focus.focused_id().map(str::to_string)
+                if let Some(id) = screen.session.focus.focused_id().map(str::to_string)
                     && !focus_survives(&shared.s, &id)
                 {
-                    screen.focus.set(None);
+                    screen.session.focus.set(None);
                 }
                 if hits_changed
                 {
@@ -5695,11 +5667,11 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             let monitor = object_monitor(&shared.s, &id).map(str::to_string);
             for screen in screens.iter_mut()
             {
-                if monitor.as_deref() != Some(screen.monitor.as_str()) || screen.focus.focused_id() == Some(id.as_str())
+                if monitor.as_deref() != Some(screen.monitor.as_str()) || screen.session.focus.focused_id() == Some(id.as_str())
                 {
                     continue;
                 }
-                screen.focus.set(Some(id.clone()));
+                screen.session.focus.set(Some(id.clone()));
                 shared.focus_changes += 1;
                 shared.refresh_hits(screen);
                 screen.dirty = true;
