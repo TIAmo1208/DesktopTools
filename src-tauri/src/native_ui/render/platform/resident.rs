@@ -13,6 +13,9 @@
 mod resident_music;
 #[path = "session.rs"]
 mod session;
+#[path = "menu_session.rs"]
+mod menu_session;
+use menu_session::{Cascade, MenuScreen, MenuSession};
 use resident_music::MusicRuntime;
 use session::{Command, ControlInput, ControlView, DesktopSession, SelectEvent, StepOutcome, SurfaceEvent, SurfaceSession, WindowCommand, reference_label, selection_summary};
 use crate::backend::platform::shell::DragLifetime;
@@ -45,7 +48,7 @@ use super::{
     geometry::{DpiScale, HostGeometry, PixelRect},
     host::{Devices, SurfaceHost},
     input::{DesktopCursor, FocusAction, Hit, HitRegion, HitScene, ItemPress, TargetKind, TileGestureKind, cursor_for, gesture_at, hover_identity, open_reference, preview_suppresses, tile_gesture_bounds},
-    menu::{MenuEntry, MenuEvent, MenuState, MenuStyle},
+    menu::{MenuEntry, MenuEvent, MenuStyle},
     menu_popup::MenuPopup,
     rename_edit::{RENAME_BLUR, RENAME_CANCEL, RENAME_COMMIT, RenameColors, RenameEdit, color_ref, rename_pixels},
     painter::Painter,
@@ -230,6 +233,15 @@ fn invalidate_screen_scene(scene_cache: &mut SceneCache, dirty: &mut bool)
     *dirty = true;
 }
 
+impl Screen
+{
+    /// 当前宿主屏作为打开菜单的坐标和动作上下文。
+    fn menu_screen(&self) -> MenuScreen
+    {
+        MenuScreen { work: self.work_dip, dpi: self.dpi, offset_px: self.work_offset, monitor: Some(self.monitor.clone()) }
+    }
+}
+
 impl Drop for Screen
 {
     /// 提前返回或正常结束时都销毁窗口；已销毁或句柄失效时跳过，避免重复销毁。
@@ -306,27 +318,16 @@ struct Shared
     plugins: std::cell::RefCell<PluginStage>,
     hover: HoverPreview,
     preview: Option<PreviewState>,
-    menu: Option<MenuState>,
-    /// 承载当前菜单的置顶弹层窗口：桌面宿主在桌面 z 带，菜单必须由独立置顶窗口承载才不被前台窗口盖住。
-    menu_popup: Option<MenuPopup>,
-    /// 菜单弹层需要重画（悬停/键盘高亮变化）。
+    /// 一级与二级菜单的成对资源和路由上下文。
+    menu: Option<MenuSession>,
+    /// 宿主本轮合并悬停/键盘高亮重绘，不由弹层自行提交。
     menu_dirty: bool,
-    /// 当前一级菜单的目标；关闭时一次释放所有路由数据。
-    menu_target: Option<MenuTarget>,
-    /// 二级菜单（悬停/点击/右方向键级联）：与一级共用同一套菜单状态机，只是另一个置顶弹层。
-    menu_child: Option<MenuState>,
-    /// 承载二级菜单的置顶弹层窗口。
-    menu_child_popup: Option<MenuPopup>,
-    /// 悬停级联的展开期限：指针停在父项满 200ms 后展开（旧基线 `setTimeout(..., 200)`）。
-    menu_hover_due: Option<(usize, Instant)>,
     /// 围栏标题重命名：用户显式动作打开的临时可激活编辑窗（同一时刻最多一扇）。
     rename_edit: Option<RenameEdit>,
     /// 重命名会话代次：给编辑窗的提交/取消消息配对，旧消息不能落到新会话上。
     rename_generation: u64,
     /// 发起重命名的那一屏：编辑结束后把键盘焦点交回它的宿主（旧界面编辑框卸载后焦点回正文）。
     rename_monitor: Option<String>,
-    /// 打开菜单那一屏的上下文（工作区 DIP、DPI、屏幕原点）：换成下一级选择菜单时沿用同一屏。
-    menu_screen_context: Option<(super::draw::Rect, DpiScale, (i32, i32))>,
     /// 悬停临时展开中的格子：(格子身份, 进入前的折叠位)；只改内存快照，离开即恢复，不写回偏好。
     hover_expand: Option<(String, bool)>,
     /// 刚被手动折叠的格子：指针离开前不再被悬停自动展开（否则点完立刻自己展开）。
@@ -337,10 +338,6 @@ struct Shared
     fence_scroll_pending: Option<(String, f32, String)>,
     /// 上述提交的到期时刻：滚轮帧只改本地快照，停手后再落布局事务。
     fence_scroll_due: Option<Instant>,
-    /// 菜单锚点（该屏 DIP），动作解释时用于创建围栏/投放位置。
-    menu_anchor: (f32, f32),
-    /// 菜单所在显示器 id：动作解释需要该屏工作区与缩放。
-    menu_monitor: Option<String>,
     paints: u64,
     focus_changes: u64,
     hover_changes: u64,
@@ -1725,23 +1722,15 @@ fn shared_state(s: WorkspaceSnapshot, p: ApplicationPreferences, content: Option
         hover: HoverPreview::new(),
         preview: None,
         menu: None,
-        menu_popup: None,
         menu_dirty: false,
-        menu_target: None,
-        menu_child: None,
-        menu_child_popup: None,
-        menu_hover_due: None,
         rename_edit: None,
         rename_generation: 0,
         rename_monitor: None,
-        menu_screen_context: None,
         hover_expand: None,
         hover_expand_suppressed: None,
         hover_expand_resettle: false,
         fence_scroll_pending: None,
         fence_scroll_due: None,
-        menu_anchor: (0., 0.),
-        menu_monitor: None,
         paints: 0,
         focus_changes: 0,
         hover_changes: 0,
@@ -1878,7 +1867,7 @@ impl Shared
     fn apply_menu_choice(&mut self, choice: &str)
     {
         // 先消费计划，再解释编号；没有计划才使用同路由里的命中引用。
-        let (plan, reference) = match self.menu_target.as_mut()
+        let (plan, reference) = match self.menu.as_mut().map(|menu| &mut menu.target)
         {
             Some(MenuTarget::Workspace { plan, reference }) => (plan.take(), reference.as_deref().unwrap_or_default()),
             _ => (None, ""),
@@ -1908,9 +1897,9 @@ impl Shared
     fn activate_menu_entry(&mut self, origin: MenuEntryOrigin, choice: &str, painter: &mut Painter, devices: &Devices)
     {
         // 内容菜单选择期间保持所属格子的临时展开；外观命令仍按保存状态执行。
-        if !matches!(self.menu_target, Some(MenuTarget::PortalCrumbs { .. } | MenuTarget::CollectSort(_))) { self.release_hover_expand(); }
+        if !matches!(self.menu_target(), Some(MenuTarget::PortalCrumbs { .. } | MenuTarget::CollectSort(_))) { self.release_hover_expand(); }
         // 折叠面包屑菜单：只切该门户实例的当前目录。关闭（Esc / 菜单外按下）不经过这里，不会导航。
-        if let Some(MenuTarget::PortalCrumbs { portal, paths }) = &self.menu_target
+        if let Some(MenuTarget::PortalCrumbs { portal, paths }) = self.menu.as_ref().map(|menu| &menu.target)
         {
             match choice.parse::<usize>().ok().and_then(|position| paths.get(position))
             {
@@ -1941,7 +1930,7 @@ impl Shared
             return;
         }
         // 排序菜单：只有选中项才提交；取消不经过这里（Esc/菜单外点击只 close_menu），不会改状态。
-        if let Some(MenuTarget::FenceSort(fence_id)) = &self.menu_target
+        if let Some(MenuTarget::FenceSort(fence_id)) = self.menu_target()
         {
             let fence_id = fence_id.clone();
             match fence_sort_choice(choice)
@@ -1953,7 +1942,7 @@ impl Shared
             return;
         }
         // 收集箱排序/筛选：排序选中即关闭；筛选/重置写回后保持打开（旧界面 closeOnSelect:false）。
-        if let Some(MenuTarget::CollectSort(instance)) = &self.menu_target
+        if let Some(MenuTarget::CollectSort(instance)) = self.menu_target()
         {
             let instance = instance.clone();
             match collect_menu_choice(choice)
@@ -1971,7 +1960,7 @@ impl Shared
         }
         // 组件/门户二级菜单（标题显示方式、功能选项显示、天气显示模式、收集箱排列）：
         // 选中即提交并关闭整组，取消（Esc / 点菜单外）不经过这里。
-        if let Some(MenuTarget::Tile(instance)) = &self.menu_target
+        if let Some(MenuTarget::Tile(instance)) = self.menu_target()
             && let Some(child) = tile_child_choice(choice)
         {
             let instance = instance.clone();
@@ -1988,7 +1977,7 @@ impl Shared
             self.close_menu();
             return;
         }
-        if let Some(MenuTarget::Tile(instance)) = &self.menu_target
+        if let Some(MenuTarget::Tile(instance)) = self.menu_target()
         {
             let instance = instance.clone();
             match choice
@@ -2076,7 +2065,7 @@ impl Shared
         {
             // 围栏菜单首项「重命名」不是领域命令：打开临时可激活编辑窗（用户显式动作，允许抢焦点）。
             if choice.parse::<u32>().ok() == Some(crate::backend::commands::workspace_menu::RENAME_FENCE)
-                && let Some(fence_id) = self.menu_target.as_ref().and_then(MenuTarget::planned_fence).map(str::to_owned)
+                && let Some(fence_id) = self.menu_target().and_then(MenuTarget::planned_fence).map(str::to_owned)
             {
                 self.start_fence_rename_from_menu(&fence_id);
                 self.close_menu();
@@ -2178,15 +2167,16 @@ impl Shared
     /// 从菜单动作打开重命名：位置取打开菜单那一屏的工作区与 DPI。
     fn start_fence_rename_from_menu(&mut self, fence_id: &str)
     {
-        let Some((work, dpi, offset_px)) = self.menu_screen_context
+        let Some(MenuScreen { work, dpi, offset_px, monitor }) = self.menu.as_ref().map(|menu| &menu.screen)
         else
         {
             crate::log_warn!("原生常驻：菜单所在屏幕上下文缺失，忽略重命名");
             return;
         };
+        let (dpi, offset_px) = (*dpi, *offset_px);
         let pixels = PixelRect::from_xywh(offset_px.0, offset_px.1, dpi.dip_to_px(work.width).max(1), dpi.dip_to_px(work.height).max(1));
         let desktop = HostGeometry::for_work_area(pixels, dpi);
-        let monitor = self.menu_monitor.clone().unwrap_or_default();
+        let monitor = monitor.clone().unwrap_or_default();
         self.start_fence_rename(fence_id, &monitor, desktop, dpi, offset_px);
     }
 
@@ -2261,14 +2251,15 @@ impl Shared
             crate::log_warn!("原生常驻：诊断入口没有应用上下文，忽略菜单动作");
             return;
         };
-        let monitor = self.menu_monitor.as_deref().and_then(|id| crate::backend::platform::windows::enumerate_desktop_monitors().ok().and_then(|list| list.into_iter().find(|monitor| monitor.id == id)));
+        let Some(menu) = self.menu.as_ref() else { return };
+        let monitor = menu.screen.monitor.as_deref().and_then(|id| crate::backend::platform::windows::enumerate_desktop_monitors().ok().and_then(|list| list.into_iter().find(|monitor| monitor.id == id)));
         let Some(monitor) = monitor
         else
         {
             crate::log_warn!("原生常驻：菜单所在显示器已失效，忽略动作");
             return;
         };
-        match crate::backend::commands::workspace_menu::action_for_choice(plan, command_id, &self.s, &monitor, f64::from(self.menu_anchor.0), f64::from(self.menu_anchor.1))
+        match crate::backend::commands::workspace_menu::action_for_choice(plan, command_id, &self.s, &monitor, f64::from(menu.anchor.0), f64::from(menu.anchor.1))
         {
             Ok(crate::backend::commands::workspace_menu::WorkspaceMenuAction::Layout(command)) =>
             {
@@ -2359,18 +2350,9 @@ impl Shared
     /// 收起菜单：状态与置顶弹层窗口一起销毁（两者必须同步，留一个就是「菜单关不掉」或残留窗口）。
     fn close_menu(&mut self)
     {
-        // 二级菜单与一级一起关闭：留半个级联就是「菜单关不掉」或残留弹层。
-        self.close_child_menu();
-        // 菜单关掉后指针可能还压在展开的格子上（用户不该被迫再动一次鼠标）：交给常驻循环按真实指针收敛一次。
+        // 关闭后宿主仍需按真实指针复核临时展开；此标记不能随会话销毁。
         self.hover_expand_resettle = true;
-        if let Some(popup) = self.menu_popup.take()
-        {
-            popup.close();
-        }
-        self.menu = None;
-        self.menu_target = None;
-        self.menu_monitor = None;
-        self.menu_screen_context = None;
+        if let Some(menu) = self.menu.take() { menu.close(); }
         self.menu_dirty = false;
     }
 
@@ -2378,47 +2360,23 @@ impl Shared
     ///
     /// `pointer` 是右键位置（工作区 DIP）：菜单左上角贴指针展开（旧基线锚点语义）。
     #[allow(clippy::too_many_arguments)]
-    fn open_menu(&mut self, entries: Vec<MenuEntry>, pointer: (f32, f32), work: super::draw::Rect, dpi: DpiScale, offset_px: (i32, i32), painter: &mut Painter, devices: &Devices) -> bool
+    fn open_menu(&mut self, entries: Vec<MenuEntry>, target: MenuTarget, pointer: (f32, f32), screen: MenuScreen, painter: &mut Painter, devices: &Devices) -> bool
+    {
+        self.open_menu_with(entries, target, pointer, screen, |rect, dpi, offset, list| MenuPopup::show(rect, dpi, offset, devices, painter, list))
+    }
+
+    /// 替换旧会话，再尝试建窗；失败时仍保持关闭态和宿主重收敛标记。
+    fn open_menu_with(&mut self, entries: Vec<MenuEntry>, target: MenuTarget, pointer: (f32, f32), screen: MenuScreen, mut show: impl FnMut(super::draw::Rect, DpiScale, (i32, i32), super::draw::DrawList) -> Result<MenuPopup>) -> bool
     {
         self.close_menu();
-        let style = MenuStyle::default();
-        let menu = match MenuState::open(entries, pointer, &style, work)
-        {
-            Ok(menu) => menu,
-            Err(error) =>
-            {
-                crate::log_warn!("原生常驻：右键菜单布局失败：{error}");
-                return false;
-            }
-        };
-        let colors = super::theme::resolve(&self.p).menu;
-        let params = crate::native_ui::render::ui_params::UiParams::load(&self.p);
-        let list = menu.draw_with_params(&style, &colors, &params);
-        let rect = menu.rect();
-        match MenuPopup::show(rect, dpi, offset_px, devices, painter, list)
-        {
-            Ok(popup) =>
-            {
-                self.menu = Some(menu);
-                self.menu_popup = Some(popup);
-                self.menu_anchor = pointer;
-                self.menu_screen_context = Some((work, dpi, offset_px));
-                self.menu_dirty = false;
-                true
-            }
-            Err(error) =>
-            {
-                crate::log_warn!("原生常驻：菜单弹层创建失败：{error}");
-                self.close_menu();
-                false
-            }
-        }
+        self.menu = MenuSession::open(entries, target, screen, pointer, &self.p, &mut show);
+        self.menu.is_some()
     }
 
     /// 级联二级菜单的绘制列表（局部坐标）；没有二级菜单时返回 `None`。
     fn child_menu_draw_list(&self) -> Option<super::draw::DrawList>
     {
-        let menu = self.menu_child.as_ref()?;
+        let menu = &self.menu.as_ref()?.child.as_ref()?.model;
         let colors = super::theme::resolve(&self.p).menu;
         let params = crate::native_ui::render::ui_params::UiParams::load(&self.p);
         Some(menu.draw_with_params(&MenuStyle::default(), &colors, &params))
@@ -2432,12 +2390,12 @@ impl Shared
         {
             return;
         };
-        let Some(popup) = self.menu_child_popup.as_mut()
+        let Some(layer) = self.menu.as_mut().and_then(|menu| menu.child.as_mut())
         else
         {
             return;
         };
-        if let Err(error) = popup.submit(painter, devices, list)
+        if let Err(error) = layer.popup.submit(painter, devices, list)
         {
             crate::log_warn!("原生常驻：二级菜单重绘失败：{error}");
         }
@@ -2446,118 +2404,50 @@ impl Shared
     /// 悬停级联：父项停满 200ms 后展开二级；移到没有子菜单的项则收起二级（旧基线同一套定时器语义）。
     fn advance_menu_cascade(&mut self, painter: &mut Painter, devices: &Devices) -> bool
     {
-        let Some((index, due)) = self.menu_hover_due
-        else
+        match self.menu.as_mut().and_then(|menu| menu.advance(Instant::now()))
         {
-            return false;
-        };
-        if Instant::now() < due
-        {
-            return false;
-        }
-        self.menu_hover_due = None;
-        if self.menu.as_ref().is_some_and(|menu| menu.expanded() == Some(index))
-        {
-            // 已经展开的就是这一项：不重建弹层（避免同一父项反复进出时闪一下）。
-            return false;
-        }
-        let has_children = self.menu.as_ref().and_then(|menu| menu.entries.get(index)).and_then(MenuEntry::children).is_some();
-        if has_children
-        {
-            self.open_child_menu(index, painter, devices)
-        }
-        else
-        {
-            self.close_child_menu();
-            self.repaint_menu(painter, devices);
-            false
+            Some(Cascade::Open(index)) => self.open_child_menu(index, painter, devices),
+            Some(Cascade::Close) =>
+            {
+                self.close_child_menu();
+                self.repaint_menu(painter, devices);
+                false
+            }
+            None => false,
         }
     }
 
     /// 打开某一父项的二级菜单：位置贴在父项行右侧（放不下翻到左侧），弹层规格与一级一致。
     fn open_child_menu(&mut self, index: usize, painter: &mut Painter, devices: &Devices) -> bool
     {
-        // 换到另一个父项时先销毁上一张二级弹层，避免残留一张盖着桌面的旧菜单。
-        if let Some(popup) = self.menu_child_popup.take()
-        {
-            popup.close();
-        }
-        self.menu_child = None;
-        let Some((entries, parent_rect, row)) = self.menu.as_ref().and_then(|menu| {
-            let row = menu.row_of(index)?;
-            let entries = menu.entries.get(index)?.children()?.to_vec();
-            Some((entries, menu.rect(), row))
-        })
-        else
-        {
-            return false;
-        };
-        let Some((work, dpi, offset_px)) = self.menu_screen_context
-        else
-        {
-            return false;
-        };
-        let style = MenuStyle::default();
-        let layout = match super::menu::child_layout(parent_rect, &row, &entries, &style, work)
-        {
-            Ok(layout) => layout,
-            Err(error) =>
-            {
-                crate::log_warn!("原生常驻：二级菜单布局失败：{error}");
-                return false;
-            }
-        };
-        let colors = super::theme::resolve(&self.p).menu;
-        let child = MenuState::from_layout(entries, layout);
-        let list = child.draw(&style, &colors);
-        match MenuPopup::show(child.rect(), dpi, offset_px, devices, painter, list)
-        {
-            Ok(popup) =>
-            {
-                self.menu_child = Some(child);
-                self.menu_child_popup = Some(popup);
-                if let Some(menu) = self.menu.as_mut()
-                {
-                    menu.set_expanded(Some(index));
-                }
-                // 父项底色/箭头状态随展开变化。
-                self.repaint_menu(painter, devices);
-                true
-            }
-            Err(error) =>
-            {
-                crate::log_warn!("原生常驻：二级菜单弹层创建失败：{error}");
-                false
-            }
-        }
+        let opened = self.menu.as_mut().is_some_and(|menu| menu.open_child(index, &self.p, &mut |rect, dpi, offset, list| MenuPopup::show(rect, dpi, offset, devices, painter, list)));
+        // 父项底色/箭头状态随展开变化。
+        if opened { self.repaint_menu(painter, devices); }
+        opened
     }
 
     /// 收起二级菜单（保留一级与它的悬停/高亮）。
     fn close_child_menu(&mut self)
     {
-        if let Some(popup) = self.menu_child_popup.take()
-        {
-            popup.close();
-        }
-        self.menu_child = None;
-        self.menu_hover_due = None;
-        if let Some(menu) = self.menu.as_mut()
-        {
-            menu.set_expanded(None);
-        }
+        if let Some(menu) = self.menu.as_mut() { menu.close_child(); }
     }
 
     /// 二级项的围栏由父计划提供；点击根项或二级已收回时不能走围栏子项分派。
     fn child_menu_fence(&self, origin: MenuEntryOrigin) -> Option<&str>
     {
-        if !matches!(origin, MenuEntryOrigin::Child) || self.menu_child.is_none() { return None; }
-        self.menu_target.as_ref()?.planned_fence()
+        if !matches!(origin, MenuEntryOrigin::Child) { return None; }
+        let menu = self.menu.as_ref()?;
+        menu.child.as_ref()?;
+        menu.target.planned_fence()
     }
+
+    /// 只从活动会话借用动作目标。
+    fn menu_target(&self) -> Option<&MenuTarget> { self.menu.as_ref().map(|menu| &menu.target) }
 
     /// 当前菜单所属的格子身份：格子菜单、面包屑菜单、排序菜单与围栏领域菜单都带。
     fn menu_owner(&self) -> Option<&str>
     {
-        let target = self.menu_target.as_ref()?;
+        let target = self.menu_target()?;
         match target
         {
             MenuTarget::Tile(id) | MenuTarget::FenceSort(id) | MenuTarget::CollectSort(id) | MenuTarget::PortalCrumbs { portal: id, .. } => Some(id),
@@ -2571,7 +2461,7 @@ impl Shared
     /// 当前菜单的绘制列表（局部坐标）；没有菜单时返回 `None`。
     fn menu_draw_list(&self) -> Option<super::draw::DrawList>
     {
-        let menu = self.menu.as_ref()?;
+        let menu = &self.menu.as_ref()?.root.model;
         let colors = super::theme::resolve(&self.p).menu;
         let params = crate::native_ui::render::ui_params::UiParams::load(&self.p);
         Some(menu.draw_with_params(&MenuStyle::default(), &colors, &params))
@@ -2585,12 +2475,12 @@ impl Shared
         {
             return;
         };
-        let Some(popup) = self.menu_popup.as_mut()
+        let Some(menu) = self.menu.as_mut()
         else
         {
             return;
         };
-        if let Err(error) = popup.submit(painter, devices, list)
+        if let Err(error) = menu.root.popup.submit(painter, devices, list)
         {
             crate::log_warn!("原生常驻：菜单重绘失败：{error}");
         }
@@ -2673,12 +2563,7 @@ impl Shared
     #[allow(clippy::too_many_arguments)]
     fn open_fence_sort_menu(&mut self, fence_id: &str, mode: crate::contracts::FenceSortMode, pointer: (f32, f32), work: super::draw::Rect, dpi: DpiScale, offset_px: (i32, i32), painter: &mut Painter, devices: &Devices) -> bool
     {
-        if !self.open_menu(fence_sort_menu_entries(mode), pointer, work, dpi, offset_px, painter, devices)
-        {
-            return false;
-        }
-        self.menu_target = Some(MenuTarget::FenceSort(fence_id.to_string()));
-        true
+        self.open_menu(fence_sort_menu_entries(mode), MenuTarget::FenceSort(fence_id.to_string()), pointer, MenuScreen { work, dpi, offset_px, monitor: None }, painter, devices)
     }
 
     /// 收集箱排序按钮：在按钮下沿弹出排序/筛选菜单（旧界面命令组第一枚，锚点 = 按钮左下角）。
@@ -2687,12 +2572,7 @@ impl Shared
     fn open_collect_sort_menu(&mut self, instance: &str, anchor: (f32, f32), work: super::draw::Rect, dpi: DpiScale, offset_px: (i32, i32), painter: &mut Painter, devices: &Devices) -> bool
     {
         let view = self.session.content.as_ref().map_or_else(CollectView::default, |content| content.collect_view(instance));
-        if !self.open_menu(collect_sort_menu_entries(view), anchor, work, dpi, offset_px, painter, devices)
-        {
-            return false;
-        }
-        self.menu_target = Some(MenuTarget::CollectSort(instance.to_string()));
-        true
+        self.open_menu(collect_sort_menu_entries(view), MenuTarget::CollectSort(instance.to_string()), anchor, MenuScreen { work, dpi, offset_px, monitor: None }, painter, devices)
     }
 
     /// 收集箱菜单选中：更新该实例视图；排序选中后关闭，筛选/重置写回组件 state 并保持菜单打开
@@ -2713,7 +2593,7 @@ impl Shared
         // 复选项不关闭菜单：条数不变时只替换条目并原地重画，弹层几何不动。
         if let Some(menu) = self.menu.as_mut()
         {
-            menu.entries = collect_sort_menu_entries(next);
+            menu.root.model.entries = collect_sort_menu_entries(next);
         }
         self.repaint_menu(painter, devices);
         true
@@ -2947,7 +2827,7 @@ impl Shared
             crate::log_warn!("原生常驻：诊断入口没有应用上下文，忽略添加天气城市");
             return;
         };
-        let Some(monitor) = self.menu_monitor.clone()
+        let Some(monitor) = self.menu.as_ref().and_then(|menu| menu.screen.monitor.clone())
         else
         {
             return;
@@ -4116,24 +3996,24 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 continue;
             }
             // 二级菜单置顶弹层：与一级同一套状态机，但高亮/点击落在二级层。
-            if shared.menu_child_popup.as_ref().is_some_and(|popup| popup.hwnd == hwnd)
+            if let Some(layer) = shared.menu.as_ref().and_then(|menu| menu.child.as_ref()).filter(|layer| layer.popup.hwnd == hwnd)
             {
-                let local = shared.menu_child_popup.as_ref().map(|popup| popup.local_dip(lp)).unwrap_or((0., 0.));
+                let local = layer.popup.local_dip(lp);
                 match msg
                 {
                     WM_MOUSEMOVE =>
                     {
                         // 指针进入二级：取消一级的悬停展开计时（父子层之间转移不结束悬停组，也不收起菜单）。
-                        shared.menu_hover_due = None;
-                        if let Some(menu) = shared.menu_child.as_mut()
-                            && let Some(MenuEvent::Highlight(_, _)) = menu.hover(local.0, local.1)
+                        if let Some(menu) = shared.menu.as_mut() { menu.hover_due = None; }
+                        if let Some(layer) = shared.menu.as_mut().and_then(|menu| menu.child.as_mut())
+                            && let Some(MenuEvent::Highlight(_, _)) = layer.model.hover(local.0, local.1)
                         {
                             shared.menu_dirty = true;
                         }
                     }
                     WM_LBUTTONDOWN =>
                     {
-                        if let Some(MenuEvent::Activated(id)) = shared.menu_child.as_mut().and_then(|menu| menu.click(local.0, local.1))
+                        if let Some(MenuEvent::Activated(id)) = shared.menu.as_mut().and_then(|menu| menu.child.as_mut()).and_then(|layer| layer.model.click(local.0, local.1))
                         {
                             shared.activate_menu_entry(MenuEntryOrigin::Child, &id, &mut painter, &devices);
                             for screen in screens.iter_mut()
@@ -4153,15 +4033,15 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 continue;
             }
             // 菜单置顶弹层自己的鼠标消息：客户区坐标是菜单局部像素，换成菜单局部 DIP 再喂状态机。
-            if shared.menu_popup.as_ref().is_some_and(|popup| popup.hwnd == hwnd)
+            if let Some(menu) = shared.menu.as_ref().filter(|menu| menu.root.popup.hwnd == hwnd)
             {
-                let local = shared.menu_popup.as_ref().map(|popup| popup.local_dip(lp)).unwrap_or((0., 0.));
+                let local = menu.root.popup.local_dip(lp);
                 match msg
                 {
                     WM_MOUSEMOVE =>
                     {
                         // 悬停级联：指针停在父项满 200ms 展开二级（旧基线定时器）；移到无子项则 200ms 后收起二级。
-                        let hovered = shared.menu.as_mut().and_then(|menu| match menu.hover(local.0, local.1) {
+                        let hovered = shared.menu.as_mut().and_then(|menu| match menu.root.model.hover(local.0, local.1) {
                             Some(MenuEvent::Highlight(_, index)) => Some(index),
                             _ => None,
                         });
@@ -4169,15 +4049,18 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         {
                             shared.menu_dirty = true;
                             // 普通菜单（没有二级、也没有已展开的二级）不需要级联计时。
-                            let cascade = shared.menu_child.is_some() || shared.menu.as_ref().is_some_and(|menu| matches!(menu.entries.get(index), Some(MenuEntry::Item { children: Some(_), .. })));
-                            shared.menu_hover_due = cascade.then(|| (index, Instant::now() + Duration::from_millis(200)));
+                            if let Some(menu) = shared.menu.as_mut()
+                            {
+                                let cascade = menu.child.is_some() || matches!(menu.root.model.entries.get(index), Some(MenuEntry::Item { children: Some(_), .. }));
+                                menu.hover_due = cascade.then(|| (index, Instant::now() + Duration::from_millis(200)));
+                            }
                         }
                     }
                     WM_LBUTTONDOWN =>
                     {
                         // 有二级菜单的父项：点击只展开二级、不执行命令（旧基线点击父项开子菜单）。
-                        let submenu = shared.menu.as_ref().and_then(|menu| menu.row_at(local.0, local.1)).filter(|index| {
-                            shared.menu.as_ref().is_some_and(|menu| matches!(menu.entries.get(*index), Some(MenuEntry::Item { enabled: true, children: Some(_), .. })))
+                        let submenu = shared.menu.as_ref().and_then(|menu| menu.root.model.row_at(local.0, local.1)).filter(|index| {
+                            shared.menu.as_ref().is_some_and(|menu| matches!(menu.root.model.entries.get(*index), Some(MenuEntry::Item { enabled: true, children: Some(_), .. })))
                         });
                         if let Some(index) = submenu
                         {
@@ -4187,7 +4070,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                                 screen.dirty = true;
                             }
                         }
-                        else if let Some(MenuEvent::Activated(id)) = shared.menu.as_mut().and_then(|menu| menu.click(local.0, local.1))
+                        else if let Some(MenuEvent::Activated(id)) = shared.menu.as_mut().and_then(|menu| menu.root.model.click(local.0, local.1))
                         {
                             // 点在条目上触发；点在容器内距等空白处什么也不做（旧基线：菜单内的按下不算外部点击）。
                             shared.activate_menu_entry(MenuEntryOrigin::Root, &id, &mut painter, &devices);
@@ -4596,12 +4479,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         {
                             let entries = labels.iter().enumerate().map(|(position, label)| MenuEntry::item(&position.to_string(), label)).collect();
                             let anchor = layout.folded.map_or((x, y), |button| (button.x, button.bottom() + 2.0));
-                            let (work, dpi, offset) = (screen.work_dip, screen.dpi, screen.work_offset);
-                            if shared.open_menu(entries, anchor, work, dpi, offset, &mut painter, &devices)
-                            {
-                                shared.menu_target = Some(MenuTarget::PortalCrumbs { portal: portal_id, paths });
-                                shared.menu_monitor = Some(screen.monitor.clone());
-                            }
+                            shared.open_menu(entries, MenuTarget::PortalCrumbs { portal: portal_id, paths }, anchor, screen.menu_screen(), &mut painter, &devices);
                         }
                         screen.portal_hover = None;
                         screen.dirty = true;
@@ -4913,10 +4791,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         // 菜单按格子类型逐项还原旧界面：公共外观与折叠组 + 各格子自己的业务项，
                         // 折叠显示值读**保存的**偏好（悬停临时展开只影响呈现），与旧 `DesktopTileBase` 同一组。
                         let entries = shared.tile_menu_entries(&instance);
-                        if shared.open_menu(entries, (x, y), screen.work_dip, screen.dpi, screen.work_offset, &mut painter, &devices)
+                        if shared.open_menu(entries, MenuTarget::Tile(instance), (x, y), screen.menu_screen(), &mut painter, &devices)
                         {
-                            shared.menu_target = Some(MenuTarget::Tile(instance));
-                            shared.menu_monitor = Some(screen.monitor.clone());
                             screen.dirty = true;
                             continue;
                         }
@@ -4951,10 +4827,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                             // 分组、勾选与配色全部来自计划；分隔线跳过首项与连续重复，不出现空组或双线。
                             // 围栏计划里的三个选择入口挂二级菜单（悬停/点击/右方向键展开）；其余计划保持单层。
                             let entries = if plan.fence_id.is_some() { fence_menu_entries(&plan, &saved_scene) } else { plan_menu_entries(&plan.commands) };
-                            if shared.open_menu(entries, (x, y), screen.work_dip, screen.dpi, screen.work_offset, &mut painter, &devices)
+                            if shared.open_menu(entries, MenuTarget::Workspace { reference, plan: Some(plan) }, (x, y), screen.menu_screen(), &mut painter, &devices)
                             {
-                                shared.menu_target = Some(MenuTarget::Workspace { reference, plan: Some(plan) });
-                                shared.menu_monitor = Some(screen.monitor.clone());
                                 screen.dirty = true;
                             }
                         }
@@ -5081,15 +4955,15 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     if shared.menu.is_some()
                     {
                         // 二级菜单打开时键盘先归二级：← / Esc 收回一级，↑/↓ 在二级内移动，Enter 执行。
-                        if shared.menu_child.is_some()
+                        if shared.menu.as_ref().is_some_and(|menu| menu.child.is_some())
                         {
                             let key = wp as u16;
                             let mut close_child = key == 0x25; // VK_LEFT
                             let mut child_choice = None;
                             let mut child_highlight = false;
-                            if !close_child && let Some(menu) = shared.menu_child.as_mut()
+                            if !close_child && let Some(layer) = shared.menu.as_mut().and_then(|menu| menu.child.as_mut())
                             {
-                                match menu.key(key)
+                                match layer.model.key(key)
                                 {
                                     Some(MenuEvent::Activated(id)) => child_choice = Some(id),
                                     Some(MenuEvent::Closed(_)) => close_child = true,
@@ -5122,7 +4996,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         let mut open_child = None;
                         if let Some(menu) = shared.menu.as_mut()
                         {
-                            match menu.key(wp as u16)
+                            match menu.root.model.key(wp as u16)
                             {
                                 Some(MenuEvent::Activated(id)) => choice = Some(id),
                                 Some(MenuEvent::Closed(_)) => close = true,
@@ -5719,7 +5593,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             }
         }
         // 悬停级联有 200ms 期限：等待上限缩到剩余时间，空闲等待不能把展开拖成几百毫秒。
-        if let Some((_, due)) = shared.menu_hover_due
+        if let Some((_, due)) = shared.menu.as_ref().and_then(|menu| menu.hover_due)
         {
             let remaining = due.saturating_duration_since(Instant::now()).as_millis().min(u128::from(wait_ms)) as u32;
             wait_ms = wait_ms.min(remaining);
@@ -6076,7 +5950,7 @@ mod tests
         assert!(matches!(entries[4], MenuEntry::Item { ref label, checked: Some(true), radio: false, .. } if label == "文本"), "类型筛选是复选 ✓：{entries:?}");
         // 分组标题不可点、不进键盘候选：键盘从第一项开始。
         let work = super::super::draw::Rect::new(0., 0., 800., 600.);
-        let mut menu = MenuState::open(entries, (10., 10.), &MenuStyle::default(), work).expect("菜单应可布局");
+        let mut menu = crate::native_ui::render::menu::MenuState::open(entries, (10., 10.), &MenuStyle::default(), work).expect("菜单应可布局");
         let heading = menu.layout.rows[3].rect;
         assert_eq!(menu.click(heading.x + 2., heading.y + 2.), None, "分组标题不可点");
         assert_eq!(menu.key(0x28), Some(MenuEvent::Highlight(None, 0)), "键盘从第一项开始，跳过标题");
@@ -6403,13 +6277,13 @@ mod hover_expand_tests
         let dpi = DpiScale::new(120);
         let work = crate::native_ui::render::draw::Rect::new(0., 0., 800., 500.);
         let click = |s: &mut Shared, p: &mut Painter, y: i32| {
-            let popup = s.menu_popup.as_ref().unwrap();
+            let popup = &s.menu.as_ref().unwrap().root.popup;
             let xy = (dpi.dip_to_px(y as f32) << 16) | 20;
             unsafe { SendMessageW(popup.hwnd, WM_LBUTTONDOWN, None, Some(LPARAM(xy as isize))); }
             let event = QUEUE.with_borrow_mut(|q| q.pop_back()).unwrap();
             assert_eq!((event.0, event.1), (popup.hwnd, WM_LBUTTONDOWN));
             let (x, y) = popup.local_dip(event.3);
-            let Some(MenuEvent::Activated(id)) = s.menu.as_mut().unwrap().click(x, y) else { panic!("未选中菜单项") };
+            let Some(MenuEvent::Activated(id)) = s.menu.as_mut().unwrap().root.model.click(x, y) else { panic!("未选中菜单项") };
             s.activate_menu_entry(MenuEntryOrigin::Root, &id, p, &devices);
         };
         let rows = |s: &Shared| { let c = s.session.content.as_ref().unwrap(); c.collect_layout_for(work, "c1").iter().map(|(i, _)| c.collect_name(*i).unwrap().to_owned()).collect::<Vec<_>>() };
@@ -6424,8 +6298,8 @@ mod hover_expand_tests
         let layout = crate::native_ui::render::portal_tile::layout(&v, work, 0., 13.);
         let targets = layout.folded_targets(&v.breadcrumb).unwrap();
         let entries = targets.iter().enumerate().map(|(i, (label, _))| MenuEntry::item(&i.to_string(), label)).collect();
-        assert!(shared.open_menu(entries, (100., 100.), work, dpi, (-12000, -12000), &mut painter, &devices));
-        shared.menu_target = Some(MenuTarget::PortalCrumbs { portal: "p1".into(), paths: targets.into_iter().map(|(_, p)| p).collect() });
+        let target = MenuTarget::PortalCrumbs { portal: "p1".into(), paths: targets.into_iter().map(|(_, p)| p).collect() };
+        assert!(shared.open_menu(entries, target, (100., 100.), MenuScreen { work, dpi, offset_px: (-12000, -12000), monitor: None }, &mut painter, &devices));
         click(&mut shared, &mut painter, 16);
         let c = shared.session.content.as_ref().unwrap();
         let chosen = c.portal_view("p1").unwrap();
@@ -6475,23 +6349,23 @@ mod hover_expand_tests
         let (work, dpi, offset) = (super::super::draw::Rect::new(0., 0., 800., 500.), DpiScale::new(120), (-12000, -12000));
         // 与置顶弹层里的真实点击同一条路径：父项开二级、叶子项激活。
         let click_row = |shared: &mut Shared, painter: &mut Painter, devices: &Devices, index: usize| {
-            let local = shared.menu.as_ref().unwrap().row_of(index).unwrap().rect;
+            let local = shared.menu.as_ref().unwrap().root.model.row_of(index).unwrap().rect;
             let (x, y) = (local.x + 4., local.y + 2.);
-            let submenu = shared.menu.as_ref().unwrap().row_at(x, y).filter(|row| matches!(shared.menu.as_ref().unwrap().entries.get(*row), Some(MenuEntry::Item { enabled: true, children: Some(_), .. })));
+            let submenu = shared.menu.as_ref().unwrap().root.model.row_at(x, y).filter(|row| matches!(shared.menu.as_ref().unwrap().root.model.entries.get(*row), Some(MenuEntry::Item { enabled: true, children: Some(_), .. })));
             if let Some(row) = submenu
             {
                 shared.open_child_menu(row, painter, devices);
                 return;
             }
-            let Some(MenuEvent::Activated(id)) = shared.menu.as_mut().unwrap().click(x, y) else { panic!("点选未命中叶子项") };
+            let Some(MenuEvent::Activated(id)) = shared.menu.as_mut().unwrap().root.model.click(x, y) else { panic!("点选未命中叶子项") };
             shared.activate_menu_entry(MenuEntryOrigin::Root, &id, painter, devices);
         };
         let index_of = |entries: &[MenuEntry], id: &str| entries.iter().position(|entry| matches!(entry, MenuEntry::Item { id: entry_id, .. } if entry_id == id)).unwrap();
         // 门户：列表 → 平铺，内容与命中几何都换一套。
         let entries = tile_menu_entries(&shared.s, shared.session.content.as_ref(), &shared.hover_expand, &portal_id, true, None);
         let layout_index = index_of(&entries, "portal-layout");
-        assert!(shared.open_menu(entries, (100., 100.), work, dpi, offset, &mut painter, &devices));
-        shared.menu_target = Some(MenuTarget::Tile(portal_id.clone())); // 与生产一致：打开格子菜单后绑定目标实例。
+        let menu_screen = || MenuScreen { work, dpi, offset_px: offset, monitor: Some("A".into()) };
+        assert!(shared.open_menu(entries, MenuTarget::Tile(portal_id.clone()), (100., 100.), menu_screen(), &mut painter, &devices));
         click_row(&mut shared, &mut painter, &devices, layout_index);
         let view = shared.session.content.as_ref().unwrap().portal_view(&portal_id).unwrap();
         assert_eq!(view.view, crate::native_ui::render::portal_tile::PortalViewMode::Tile, "点击后切到平铺");
@@ -6503,8 +6377,7 @@ mod hover_expand_tests
         shared.session.content.as_mut().unwrap().portals_mut().to_path(&portal_id, &deep.to_string_lossy());
         let entries = tile_menu_entries(&shared.s, shared.session.content.as_ref(), &shared.hover_expand, &portal_id, true, None);
         let root_index = index_of(&entries, "portal-root");
-        assert!(shared.open_menu(entries, (100., 100.), work, dpi, offset, &mut painter, &devices));
-        shared.menu_target = Some(MenuTarget::Tile(portal_id.clone()));
+        assert!(shared.open_menu(entries, MenuTarget::Tile(portal_id.clone()), (100., 100.), menu_screen(), &mut painter, &devices));
         click_row(&mut shared, &mut painter, &devices, root_index);
         let view = shared.session.content.as_ref().unwrap().portal_view(&portal_id).unwrap();
         assert_eq!(std::path::Path::new(&view.current), tree.canonicalize().unwrap(), "点击后回到根目录");
@@ -6513,13 +6386,12 @@ mod hover_expand_tests
         let menu = WeatherMenu { sources: vec![("qweather".into(), "和风".into())], cities: vec![], source: Some("qweather".into()), city: Some("101010100".into()) };
         let entries = tile_menu_entries(&shared.s, shared.session.content.as_ref(), &shared.hover_expand, &weather_id, true, Some(&menu));
         let mode_index = entries.iter().position(|entry| matches!(entry, MenuEntry::Item { id, .. } if id == "tile-weather-mode")).expect("天气菜单要有显示模式二级");
-        assert!(shared.open_menu(entries, (100., 100.), work, dpi, offset, &mut painter, &devices));
-        shared.menu_target = Some(MenuTarget::Tile(weather_id.clone()));
+        assert!(shared.open_menu(entries, MenuTarget::Tile(weather_id.clone()), (100., 100.), menu_screen(), &mut painter, &devices));
         click_row(&mut shared, &mut painter, &devices, mode_index);
-        let child = shared.menu_child.as_mut().expect("点击父项应打开二级");
+        let child = &mut shared.menu.as_mut().unwrap().child.as_mut().expect("点击父项应打开二级").model;
         let full_index = child.entries.iter().position(|entry| matches!(entry, MenuEntry::Item { id, .. } if id == "weather-mode-full")).expect("二级有完整预报");
         let local = child.row_of(full_index).unwrap().rect;
-        let Some(MenuEvent::Activated(id)) = shared.menu_child.as_mut().unwrap().click(local.x + 4., local.y + 2.) else { panic!("二级点选未命中") };
+        let Some(MenuEvent::Activated(id)) = child.click(local.x + 4., local.y + 2.) else { panic!("二级点选未命中") };
         shared.activate_menu_entry(MenuEntryOrigin::Child, &id, &mut painter, &devices);
         let snapshot = shared.test_workspace.as_ref().unwrap().snapshot().unwrap();
         let weather = snapshot.components.iter().find(|component| component.instance_id == weather_id).expect("天气实例");
@@ -6540,13 +6412,12 @@ mod hover_expand_tests
         // 从完整档再选回小时预报：允许缩小，且固定位仍保持自动。
         let entries = tile_menu_entries(&shared.s, shared.session.content.as_ref(), &shared.hover_expand, &weather_id, true, Some(&menu));
         let mode_index = entries.iter().position(|entry| matches!(entry, MenuEntry::Item { id, .. } if id == "tile-weather-mode")).expect("天气菜单要有显示模式二级");
-        assert!(shared.open_menu(entries, (100., 100.), work, dpi, offset, &mut painter, &devices));
-        shared.menu_target = Some(MenuTarget::Tile(weather_id.clone()));
+        assert!(shared.open_menu(entries, MenuTarget::Tile(weather_id.clone()), (100., 100.), menu_screen(), &mut painter, &devices));
         click_row(&mut shared, &mut painter, &devices, mode_index);
-        let child = shared.menu_child.as_mut().expect("点击父项应打开二级");
+        let child = &mut shared.menu.as_mut().unwrap().child.as_mut().expect("点击父项应打开二级").model;
         let hourly_index = child.entries.iter().position(|entry| matches!(entry, MenuEntry::Item { id, .. } if id == "weather-mode-hourly")).expect("二级有小时预报");
         let local = child.row_of(hourly_index).unwrap().rect;
-        let Some(MenuEvent::Activated(id)) = shared.menu_child.as_mut().unwrap().click(local.x + 4., local.y + 2.) else { panic!("二级点选未命中") };
+        let Some(MenuEvent::Activated(id)) = child.click(local.x + 4., local.y + 2.) else { panic!("二级点选未命中") };
         shared.activate_menu_entry(MenuEntryOrigin::Child, &id, &mut painter, &devices);
         let snapshot = shared.test_workspace.as_ref().unwrap().snapshot().unwrap();
         let weather = snapshot.components.iter().find(|component| component.instance_id == weather_id).expect("天气实例");
@@ -6751,31 +6622,64 @@ mod hover_expand_tests
         let plugins = std::cell::RefCell::new(PluginStage::load(&snapshot, &prefs, Some(&root)));
         let mut shared = shared_state(snapshot, prefs, None, plugins, None);
         std::fs::remove_dir(&root).unwrap();
-        let work = Rect::new(0., 0., 800., 600.);
-        let model = || MenuState::open(vec![MenuEntry::item("item", "选项")], (10., 10.), &MenuStyle::default(), work).unwrap();
+        let _com = crate::native_ui::render::host::ComApartment::enter().unwrap();
+        let devices = Devices::new().unwrap();
+        let mut painter = Painter::new().unwrap();
+        let screen = || MenuScreen { work: Rect::new(0., 0., 800., 600.), dpi: DpiScale::new(96), offset_px: (-12000, -12000), monitor: Some("A".into()) };
+        let entries = || vec![MenuEntry::submenu("one", "一组", vec![MenuEntry::item("1", "选项一")]), MenuEntry::submenu("two", "二组", vec![MenuEntry::item("2", "选项二")])];
+        let alive = |hwnd| unsafe { IsWindow(Some(hwnd)).as_bool() };
         for (target, owner) in targets
         {
-            shared.menu_target = Some(target);
-            shared.menu = Some(model());
-            shared.menu_monitor = Some("A".into());
-            shared.menu_screen_context = Some((work, DpiScale::new(96), (0, 0)));
+            assert!(shared.open_menu(entries(), target, (10., 10.), screen(), &mut painter, &devices));
+            let root = shared.menu.as_ref().unwrap().root.popup.hwnd;
+            assert!(alive(root));
             assert_eq!(shared.menu_owner(), owner);
-            if let Some(MenuTarget::Workspace { plan: Some(_), reference }) = &shared.menu_target
+            if let Some(MenuTarget::Workspace { plan: Some(_), reference }) = shared.menu_target()
             {
                 assert_eq!(reference.as_deref(), Some("same-plan-file"));
-                assert_eq!(shared.child_menu_fence(MenuEntryOrigin::Child), None, "二级未打开时不应有围栏派生路由");
-                shared.menu_child = Some(model());
+                assert_eq!(shared.child_menu_fence(MenuEntryOrigin::Child), None);
+                assert!(shared.open_child_menu(0, &mut painter, &devices));
                 assert_eq!(shared.child_menu_fence(MenuEntryOrigin::Child), Some("f"));
-                assert_eq!(shared.child_menu_fence(MenuEntryOrigin::Root), None, "二级已打开也不拦截根命令");
+                assert_eq!(shared.child_menu_fence(MenuEntryOrigin::Root), None);
             }
+            let child = shared.menu.as_ref().unwrap().child.as_ref().map(|child| child.popup.hwnd);
             shared.close_menu();
-            assert!(shared.menu.is_none() && shared.menu_target.is_none() && shared.menu_child.is_none(), "关闭后根模型、目标及子模型均不可读");
+            assert!(!alive(root) && child.is_none_or(|hwnd| !alive(hwnd)));
+            assert!(shared.menu.is_none(), "关闭后根/子模型、目标与源屏均不可读");
             assert_eq!(shared.menu_owner(), None);
             assert_eq!(shared.child_menu_fence(MenuEntryOrigin::Child), None);
-            assert!(shared.menu_monitor.is_none() && shared.menu_screen_context.is_none(), "不能沿用上一菜单的屏幕");
             assert!(shared.hover_expand_resettle, "关闭仍触发悬停重收敛");
             shared.hover_expand_resettle = false;
         }
+
+        // 替换与 Esc 的子层关闭只销毁对应 HWND，不影响原一级。
+        assert!(shared.open_menu(entries(), MenuTarget::Tile("c1".into()), (10., 10.), screen(), &mut painter, &devices));
+        let root = shared.menu.as_ref().unwrap().root.popup.hwnd;
+        assert!(shared.open_child_menu(0, &mut painter, &devices));
+        let old_child = shared.menu.as_ref().unwrap().child.as_ref().unwrap().popup.hwnd;
+        assert!(shared.open_child_menu(1, &mut painter, &devices));
+        let menu = shared.menu.as_ref().unwrap();
+        let new_child = menu.child.as_ref().unwrap();
+        assert_eq!(menu.root.popup.hwnd, root);
+        assert!(alive(root) && !alive(old_child) && alive(new_child.popup.hwnd));
+        assert!(matches!(&new_child.model.entries[0], MenuEntry::Item { id, .. } if id == "2"));
+        let new_child = new_child.popup.hwnd;
+        let layer = shared.menu.as_mut().unwrap().child.as_mut().unwrap();
+        assert!(matches!(layer.model.key(0x1B), Some(MenuEvent::Closed(_))), "Esc 先由活动子层解释");
+        shared.close_child_menu();
+        assert!(shared.menu.as_ref().unwrap().child.is_none() && alive(root) && !alive(new_child));
+
+        // 根窗失败的真实入口先关旧组；故障注入确保新的目标、源屏、锚点没被发布。
+        shared.hover_expand_resettle = false;
+        shared.menu_dirty = true;
+        let mut attempted = false;
+        assert!(!shared.open_menu_with(entries(), MenuTarget::Tile("next".into()), (20., 20.), screen(), |_, _, _, _| {
+            attempted = true;
+            Err(Error::new(E_FAIL, "注入弹层创建失败"))
+        }));
+        assert!(attempted && !alive(root));
+        assert!(shared.menu.is_none() && shared.menu_target().is_none());
+        assert!(shared.hover_expand_resettle && !shared.menu_dirty);
     }
 
     /// 菜单关闭后按真实指针收敛：指针仍在这个格子上就保持（或补展开），指到别处才还原。
