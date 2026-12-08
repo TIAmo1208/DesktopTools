@@ -1355,7 +1355,8 @@ struct TileTarget
 /// 手柄带向矩形外探出（所以不要求点在矩形内），但被展开格子/门户/预览覆盖时一律让位。
 fn tile_target_at(shared: &Shared, screen: &Screen, point: (f32, f32), control: Option<&(String, String)>) -> Option<TileTarget>
 {
-    if control.is_some()
+    // 门户有自己的按钮/导航/行命中，不在组件 hovered_control 里；必须先于标题与手柄。
+    if control.is_some() || shared.portal_collapse_at(screen, point).is_some() || shared.portal_under(screen, point).is_some()
     {
         return None;
     }
