@@ -7,7 +7,7 @@ use crate::native_ui::render::{
     geometry::HostGeometry,
     input::{FocusAction, FocusState, Hit, HitRegion, HitScene, ItemPress, Selection, TargetKind, select_and_press},
     portal_tile::{self, PortalHit, PortalLayout, PortalView},
-    workspace_scene::{component_content_box, component_control_at, music_control_at, portal_content_box},
+    workspace_scene::{component_content_box, component_control_at, component_hover_control_at, music_control_at, portal_content_box},
 };
 
 /// 常驻会话组唯一持有跨屏内容；后台读盘结果由适配器写回这一处。
@@ -162,7 +162,7 @@ impl ControlView<'_>
     }
 
     /// 命中控件的几何与绘制同源；音乐按钮优先用最后实际绘制的位置。
-    pub(super) fn control_under(&self, content: &Content) -> Option<(String, String)>
+    pub(super) fn control_under(&self, content: &Content, pressed: bool) -> Option<(String, String)>
     {
         let component = self.top_component()?;
         let instance = &component.instance_id;
@@ -170,9 +170,13 @@ impl ControlView<'_>
         {
             music_control_at(self.scene, self.prefs, self.desktop, instance, content, self.point_dip, self.music_buttons)
         }
-        else
+        else if pressed
         {
             component_control_at(self.scene, self.prefs, self.desktop, component, content, self.point_dip)
+        }
+        else
+        {
+            component_hover_control_at(self.scene, self.prefs, self.desktop, component, content, self.point_dip)
         }?;
         Some((instance.clone(), control))
     }
@@ -278,7 +282,7 @@ impl SurfaceSession
     /// 按下先设底色、保存抓取点，再捕获并标脏；不要合并适配器已做过的初次捕获。
     fn control_down(&mut self, view: &ControlView<'_>, content: &Content, commands: &mut Vec<Command>)
     {
-        let Some((instance, control)) = view.control_under(content)
+        let Some((instance, control)) = view.control_under(content, true)
         else
         {
             return;
@@ -506,6 +510,51 @@ mod tests
         assert_eq!(click(&mut session, center(folded)), (StepOutcome::Consumed, vec![PortalCommand::OpenCrumbMenu { portal: ID.into(), anchor: (folded.x, folded.bottom() + 2.), ancestors: vec![("a".into(), r"C:\root\a".into()), ("b".into(), r"C:\root\a\b".into())] }, PortalCommand::ClearHoverAndInvalidate,]));
         assert_eq!(session.content.as_ref().unwrap().portal_view(ID).unwrap().current, DEEP, "打开面包屑不预先导航");
         assert_eq!(READS.with(|reads| reads.get()), 0);
+    }
+
+    /// 真实组件几何：点滑块下方轨道立即跳，随后指针移动仍沿同一抓取点滚动。
+    #[test]
+    fn collect_track_click_jumps_and_keeps_dragging()
+    {
+        use crate::native_ui::render::{
+            content::geometry_content,
+            geometry::{DpiScale, PixelRect},
+            workspace_scene::scene_hits,
+        };
+        const ID: &str = "fixture";
+        let scene = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [],
+            "components": [{ "instanceId": ID, "componentId": "official.collect-box", "monitorId": "A", "bounds": { "left": 40, "top": 40, "width": 420, "height": 220 }, "stateVersion": 1, "state": {} }],
+            "tileAppearances": { "component:fixture": { "titleMode": "fixed", "buttonMode": "hover", "collapsed": false, "autoExpand": false } }
+        }))
+        .unwrap();
+        let prefs = ApplicationPreferences { collect_enabled: true, ..Default::default() };
+        let geometry = HostGeometry::for_work_area(PixelRect::new(0, 0, 900, 600), DpiScale::new(96));
+        let hits = HitScene::new(scene_hits(&scene, &prefs, "A", geometry, None, None), None);
+        let area = collect_bands(component_content_box(&scene, &prefs, "A", geometry, ID).unwrap()).0;
+        let desktop = DesktopSession { content: Some(geometry_content("collect-box", "展开", ID).unwrap()) };
+        let content = desktop.content.as_ref().unwrap();
+        let (track, thumb) = content.collect_scrollbar(area, ID).expect("样例必须溢出");
+        let x = track.x + track.width / 2.;
+        let lower = (x, track.bottom() - 1.);
+        assert!(!thumb.contains(lower.0, lower.1));
+        let mut surface = SurfaceSession::default();
+        let step = |surface: &mut SurfaceSession, input: ControlInput, point_dip: (f32, f32)| {
+            let top = hits.hit(point_dip.0, point_dip.1);
+            let view = ControlView { scene: &scene, prefs: &prefs, monitor: "A", desktop: geometry, point_dip, top: top.as_ref(), music_buttons: None };
+            desktop.step(surface, &SurfaceEvent::Control { input, view }).1
+        };
+        let top = hits.hit(lower.0, lower.1);
+        let hover = ControlView { scene: &scene, prefs: &prefs, monitor: "A", desktop: geometry, point_dip: lower, top: top.as_ref(), music_buttons: None };
+        assert_eq!(hover.control_under(content, false), None, "轨道不改变悬停高亮");
+        assert_eq!(step(&mut surface, ControlInput::Down, lower), [Command::Window(WindowCommand::Capture), Command::Invalidate]);
+        let max = content.collect_scroll_max(area, ID);
+        assert_eq!(content.collect_scroll(ID), max);
+        assert_eq!(surface.scroll_drag, Some((ID.into(), thumb.height / 2.)));
+        assert_eq!(step(&mut surface, ControlInput::Drag, (x, track.y + track.height / 2.)), [Command::Invalidate]);
+        assert!((content.collect_scroll(ID) - max / 2.).abs() < 0.01);
+        assert_eq!(step(&mut surface, ControlInput::Down, (x, track.y + 1.)), [Command::Window(WindowCommand::Capture), Command::Invalidate]);
+        assert_eq!(content.collect_scroll(ID), 0.);
     }
 
     #[test]

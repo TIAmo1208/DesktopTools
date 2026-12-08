@@ -1,14 +1,27 @@
 use super::*;
+use crate::native_ui::render::content::collect_bands;
 
 /// 指针落在哪个可交互控件上：收集箱滚动条滑块、天气翻页按钮（只返回可用控件）。
 /// 诊断与常驻运行器共用；命中几何与绘制都从同一个内容盒算出。
 pub(in crate::native_ui::render) fn control_at(s: &WorkspaceSnapshot, p: &ApplicationPreferences, monitor: &str, desktop: HostGeometry, content: &crate::native_ui::render::content::Content, point: (f32, f32)) -> Option<(String, String)>
 {
-    s.components.iter().filter(|c| c.projection_monitor_id.as_deref().unwrap_or(&c.monitor_id) == monitor).find_map(|c| component_control_at(s, p, desktop, c, content, point).map(|control| (c.instance_id.clone(), control)))
+    // 诊断窗口共用此入口处理悬停和控件底色；它另有轨道按下处理。
+    s.components.iter().filter(|c| c.projection_monitor_id.as_deref().unwrap_or(&c.monitor_id) == monitor).find_map(|c| component_hover_control_at(s, p, desktop, c, content, point).map(|control| (c.instance_id.clone(), control)))
 }
 
 /// 常驻只检查最上层命中的实例，覆盖天气的其他格子不能把点击透传给天气。
 pub(in crate::native_ui::render) fn component_control_at(s: &WorkspaceSnapshot, p: &ApplicationPreferences, desktop: HostGeometry, component: &crate::contracts::ComponentInstanceSnapshot, content: &crate::native_ui::render::content::Content, point: (f32, f32)) -> Option<String>
+{
+    component_control_at_inner(s, p, desktop, component, content, point, true)
+}
+
+/// 常驻悬停仍只强调滑块；按下允许轨道跳转，但不让整条轨道都触发悬停底色。
+pub(in crate::native_ui::render) fn component_hover_control_at(s: &WorkspaceSnapshot, p: &ApplicationPreferences, desktop: HostGeometry, component: &crate::contracts::ComponentInstanceSnapshot, content: &crate::native_ui::render::content::Content, point: (f32, f32)) -> Option<String>
+{
+    component_control_at_inner(s, p, desktop, component, content, point, false)
+}
+
+fn component_control_at_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences, desktop: HostGeometry, component: &crate::contracts::ComponentInstanceSnapshot, content: &crate::native_ui::render::content::Content, point: (f32, f32), allow_collect_track: bool) -> Option<String>
 {
     let instance = &component.instance_id;
     let appearance = s.tile_appearances.get(&format!("component:{instance}"));
@@ -56,8 +69,8 @@ pub(in crate::native_ui::render) fn component_control_at(s: &WorkspaceSnapshot, 
     if collapsed || !area.contains(point.0, point.1) { return None; }
     if component.component_id == "official.collect-box"
     {
-        if let Some((_, thumb)) = content.collect_scrollbar(area, &component.instance_id)
-            && thumb.contains(point.0, point.1)
+        if let Some((track, thumb)) = content.collect_scrollbar(collect_bands(area).0, &component.instance_id)
+            && (thumb.contains(point.0, point.1) || allow_collect_track && track.contains(point.0, point.1))
         {
             return Some("scrollbar".to_string());
         }

@@ -1815,7 +1815,7 @@ impl Shared
     {
         let content = self.session.content.as_ref()?;
         let top = screen.hits.hit(point.0, point.1);
-        self.control_view(screen, point, top.as_ref()).control_under(content)
+        self.control_view(screen, point, top.as_ref()).control_under(content, false)
     }
 
     /// 提交控件输入，按序执行会话命令；当前阶段没有提前消费宿主消息。
@@ -3431,8 +3431,29 @@ fn capture_change_action(left_down: bool, tracked: bool, still_ours: bool) -> Ca
     if still_ours { CaptureAction::Keep } else { CaptureAction::Recapture }
 }
 
-/// 某屏收到失活：清焦点、悬停/按下底色、拖动捕获；菜单与预览是全局的，只在该屏持有菜单时收起。
-fn deactivate(shared: &mut Shared, screen: &mut Screen)
+/// 右键菜单不激活弹层，显式右键只把键盘交给对应宿主，并同步本轮前台基线。
+fn focus_context_menu_host(hwnd: HWND, last_foreground: &mut HWND)
+{
+    unsafe {
+        if GetFocus() != hwnd { let _ = SetFocus(Some(hwnd)); }
+        *last_foreground = GetForegroundWindow();
+    }
+}
+
+/// 只用菜单所属屏的真实失焦关闭会话；迟到消息可能已被新一次焦点交接覆盖。
+fn menu_host_lost_focus(owner: Option<&str>, source: &str, hwnd: HWND, current_focus: HWND) -> bool
+{
+    owner.is_none_or(|owner| owner == source) && current_focus != hwnd
+}
+
+/// 宿主附着在 Explorer 子层，前台查询返回的可能是宿主的根窗而不是 HWND 本身。
+fn menu_foreground_matches_host(foreground: HWND, host_root: HWND) -> bool
+{
+    !host_root.0.is_null() && foreground == host_root
+}
+
+/// 某屏收到失活：清焦点、悬停/按下底色与拖动捕获；非所属屏不关闭活动菜单。
+fn deactivate(shared: &mut Shared, screen: &mut Screen, close_menu: bool)
 {
     // 左键仍按下：拖动/缩放/框选/滚动条归鼠标捕获（按下时 `SetCapture`），焦点被系统收回时要继续，
     // 只在松键（`WM_LBUTTONUP`）收尾；否则按住移动的整条链路会在第一帧静默失效。
@@ -3462,7 +3483,15 @@ fn deactivate(shared: &mut Shared, screen: &mut Screen)
     screen.tile_press = None;
     screen.tile_drag = None;
     screen.session.marquee = None;
-    shared.dismiss_transients();
+    if close_menu
+    {
+        shared.dismiss_transients();
+    }
+    else
+    {
+        shared.hover.hide();
+        if let Some(preview) = shared.preview.as_mut() { preview.hide(); }
+    }
     let _ = unsafe { ReleaseCapture() };
     shared.refresh_hits(screen);
     screen.dirty = true;
@@ -3903,11 +3932,14 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             if foreground != last_foreground
             {
                 last_foreground = foreground;
-                if !screens.iter().any(|screen| screen.hwnd == foreground)
+                let menu_on_foreground_root = shared.menu.as_ref().and_then(|menu| menu.screen.monitor.as_deref())
+                    .and_then(|owner| screens.iter().find(|screen| screen.monitor == owner))
+                    .is_some_and(|screen| menu_foreground_matches_host(foreground, unsafe { GetAncestor(screen.hwnd, GA_ROOT) }));
+                if !menu_on_foreground_root && !screens.iter().any(|screen| screen.hwnd == foreground)
                 {
                     for screen in screens.iter_mut()
                     {
-                        deactivate(&mut shared, screen);
+                        deactivate(&mut shared, screen, true);
                     }
                 }
             }
@@ -4677,7 +4709,13 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 WM_KILLFOCUS =>
                 {
                     let screen = &mut screens[index];
-                    deactivate(&mut shared, screen);
+                    let focus = unsafe { GetFocus() };
+                    if focus != screen.hwnd
+                    {
+                        let owner = shared.menu.as_ref().and_then(|menu| menu.screen.monitor.as_deref());
+                        let close_menu = menu_host_lost_focus(owner, &screen.monitor, screen.hwnd, focus);
+                        deactivate(&mut shared, screen, close_menu);
+                    }
                 }
                 WM_CAPTURECHANGED | WM_CANCELMODE =>
                 {
@@ -4747,6 +4785,11 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     // 格子（组件/围栏本体）走自绘覆盖菜单。前者由 Shell 执行系统动词，
                     // 后者只有产品命令，用自绘才不会为了几个开关去弹一个系统菜单。
                     let shell_menu = menu_route(hit.as_ref().map(|hit| hit.kind)) == MenuRoute::Shell;
+                    if !shell_menu || shared.app.is_none()
+                    {
+                        // 这里只给自绘菜单交接焦点，系统菜单继续由 Shell 自己处理键盘。
+                        focus_context_menu_host(screen.hwnd, &mut last_foreground);
+                    }
                     // 格子（组件 / 门户）用自绘菜单：系统菜单没有这些产品动作。
                     if !shell_menu
                         && let Some(instance) = hit.as_ref().filter(|hit| matches!(hit.kind, TargetKind::Component | TargetKind::Portal)).map(|hit| hit.id.clone())
@@ -6643,6 +6686,33 @@ mod hover_expand_tests
         assert!(attempted && !alive(root));
         assert!(shared.menu.is_none() && shared.menu_target().is_none());
         assert!(shared.hover_expand_resettle && !shared.menu_dirty);
+
+        // 用真正的非激活根弹层测方向键与 Enter 产生的动作，不把系统焦点移到测试窗。
+        assert!(shared.open_menu(vec![MenuEntry::item("first", "第一项"), MenuEntry::item("second", "第二项")], MenuTarget::Tile("c1".into()), (10., 10.), screen(), &mut painter, &devices));
+        let root = shared.menu.as_mut().unwrap();
+        let root_hwnd = root.root.popup.hwnd;
+        assert!(matches!(root.root.model.key(0x28), Some(MenuEvent::Highlight(_, 0))));
+        assert!(matches!(root.root.model.key(0x28), Some(MenuEvent::Highlight(_, 1))));
+        assert!(matches!(root.root.model.key(0x26), Some(MenuEvent::Highlight(_, 0))));
+        let Some(MenuEvent::Activated(choice)) = root.root.model.key(0x0D) else { panic!("Enter 应执行当前项") };
+        assert_eq!(choice, "first");
+        shared.activate_menu_entry(MenuEntryOrigin::Root, &choice, &mut painter, &devices);
+        assert!(shared.menu.is_none() && !alive(root_hwnd));
+    }
+
+    /// 模拟离屏宿主间的失焦通知与前台读数，不抢真实桌面的键盘焦点。
+    #[test]
+    fn context_menu_ignores_late_and_other_screen_focus_loss()
+    {
+        let host = HWND(1usize as *mut _);
+        let other = HWND(2usize as *mut _);
+        let explorer_root = HWND(3usize as *mut _);
+        assert!(!menu_host_lost_focus(Some("A"), "A", host, host), "焦点已交回时，迟到通知不能关新菜单");
+        assert!(!menu_host_lost_focus(Some("A"), "B", other, host), "其它屏失焦不能关新菜单");
+        assert!(menu_host_lost_focus(Some("A"), "A", host, other), "菜单所属宿主真实失焦仍要关闭");
+        assert!(menu_foreground_matches_host(explorer_root, explorer_root), "Explorer 根窗是宿主前台");
+        assert!(!menu_foreground_matches_host(other, explorer_root), "其它应用不是桌面前台");
+        assert!(!menu_foreground_matches_host(HWND::default(), HWND::default()), "空句柄不能抵扣失活");
     }
 
     /// 菜单关闭后按真实指针收敛：指针仍在这个格子上就保持（或补展开），指到别处才还原。
