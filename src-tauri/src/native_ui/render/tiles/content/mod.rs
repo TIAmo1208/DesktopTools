@@ -175,7 +175,7 @@ impl Content
     }
 
     /// 某实例的悬停/按下控件（绘制用）。
-    fn hover_press(&self, instance: &str) -> (Option<String>, Option<String>)
+    pub(super) fn hover_press(&self, instance: &str) -> (Option<String>, Option<String>)
     {
         (self.hovers.borrow().get(instance).cloned(), self.presses.borrow().get(instance).cloned())
     }
