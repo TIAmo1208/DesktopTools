@@ -6501,6 +6501,41 @@ mod hover_expand_tests
         assert_eq!((cache.rebuilt, cache.reused), (0, warm_blocks), "重建后正常复用，不持续整屏失效");
     }
 
+    /// 走真实悬停展开、绘制装配和命中图：覆盖之前可抓围栏，之后只命中收集箱内容。
+    #[test]
+    fn hover_expanded_collect_owns_the_covered_resize_point()
+    {
+        let mut snapshot = scene();
+        snapshot.fences.retain(|fence| fence.id == "f3");
+        snapshot.folder_portals.clear();
+        snapshot.components[0].component_id = "official.collect-box".into();
+        snapshot.components[0].bounds = crate::contracts::WorkspaceRect { left: 200., top: 130., width: 420., height: 360. };
+        let prefs = ApplicationPreferences { collect_enabled: true, ..Default::default() };
+        let desktop = HostGeometry::for_work_area(PixelRect::new(0, 0, 900, 600), DpiScale::new(96));
+        let point = (298., 300.);
+        let hit_scene = |snapshot: &WorkspaceSnapshot, focus: Option<&str>| HitScene::new(scene_hits(snapshot, &prefs, "A", desktop, focus, None), focus);
+        let closed_hits = hit_scene(&snapshot, None);
+        let closed = closed_hits.rect_of("c1").unwrap();
+        assert!(!closed.contains(point.0, point.1));
+        let edge = gesture_at(&closed_hits.entries(), point, |id| tile_collapsed(&snapshot, id)).expect("未展开可抓围栏右边");
+        assert_eq!(closed_hits.entries()[edge.0].id, "f3");
+        assert_eq!(cursor_for(Some(edge.1)), DesktopCursor::SizeEw);
+
+        let (mut expanded, mut suppressed) = (None, None);
+        assert!(advance_hover_expand(&mut snapshot, &mut expanded, &mut suppressed, Some("c1")));
+        let focus = Some("c1");
+        let open_hits = hit_scene(&snapshot, focus);
+        let draw = scene_blocks(&snapshot, &prefs, "A", desktop, None, None, None, focus);
+        let painted = draw.iter().find(|block| block.id == "c1").unwrap().rect;
+        assert!(painted.height > closed.height && painted.contains(point.0, point.1));
+        assert_eq!(open_hits.rect_of("c1"), Some(painted), "展开绘制盒与命中盒同源");
+        let hit = open_hits.hit(point.0, point.1).expect("展开区仍正常命中");
+        assert_eq!((hit.id.as_str(), hit.region), ("c1", HitRegion::Content));
+        let gesture = gesture_at(&open_hits.entries(), point, |id| tile_collapsed(&snapshot, id));
+        assert_eq!(gesture, None, "下层围栏不可登记缩放");
+        assert_eq!(cursor_for(gesture.map(|(_, kind)| kind)), DesktopCursor::Arrow);
+    }
+
     /// 当前块的绘制高度（格子矩形高；折叠时是收起高度）。
     fn block_height(s: &WorkspaceSnapshot, id: &str) -> f32
     {
@@ -7285,10 +7320,9 @@ mod debug_release_tests
         }
     }
 
-    /// 回归：上层显示区仍然拦下层标题拖拽，但下层手柄带不因被盖住而失效
-    /// （手柄是矩形外的交互冗余，旧页面的八向手柄同样可越过边框抓取）。
+    /// 上层显示区挡住下层标题和手柄；外探的手柄仍可在未遮挡处抓取。
     #[test]
-    fn higher_display_blocks_title_but_not_resize_handles()
+    fn higher_display_blocks_only_covered_gestures()
     {
         use crate::native_ui::render::input::HitEntry;
         let lower = HitEntry::new("lower", TargetKind::Fence, super::super::draw::Rect::new(100., 100., 200., 200.), 28., Vec::new(), 50, 1000, None);
@@ -7297,8 +7331,14 @@ mod debug_release_tests
         let entries = vec![&lower, &upper];
         // 下层标题带同时落在上层显示区内：标题拖拽让位（上一轮的遮挡规则保持）。
         assert_eq!(gesture_at(&entries, (200., 110.), |_| Some(false)), None, "被盖住的下层标题不能拖");
-        // 下层右边手柄（矩形内 2 DIP）虽在上层显示区内，仍可抓边缩放。
-        assert_eq!(gesture_at(&entries, (298., 200.), |_| Some(false)), Some((0, TileGestureKind::Resize { north: false, east: true, south: false, west: false })), "手柄带不被遮挡规则拦掉");
+        // 手柄的内侧与外探部分都不能在同一上层显示区内透传。
+        for point in [(298., 200.), (302., 200.)]
+        {
+            let zone = gesture_at(&entries, point, |_| Some(false));
+            assert_eq!(zone, None, "被盖住的下层缩放不可命中：{point:?}");
+            assert_eq!(cursor_for(zone.map(|(_, kind)| kind)), DesktopCursor::Arrow);
+        }
+        assert_eq!(gesture_at(&entries, (302., 280.), |_| Some(false)), Some((0, TileGestureKind::Resize { north: false, east: true, south: false, west: false })), "露出的外侧手柄仍可缩放");
         // 没被盖住的标题依然可拖。
         assert_eq!(gesture_at(&entries, (110., 110.), |_| Some(false)), Some((0, TileGestureKind::Move)), "露出的标题仍可移动");
     }

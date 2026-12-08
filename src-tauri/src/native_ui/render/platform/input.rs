@@ -685,17 +685,18 @@ pub fn tile_gesture_zone(rect: Rect, header: f32, collapsed: bool, point: (f32, 
 /// 围栏标题工具列（三枚按钮所在的条带）不属于移动/缩放手势区。
 pub fn fence_commands_contain(kind: TargetKind, rect: Rect, point: (f32, f32)) -> bool { kind == TargetKind::Fence && super::workspace_scene::fence_commands_rect(rect).contains(point.0, point.1) }
 
-/// 候选条目被更高层的显示区盖住时不能再接手势：展开的格子压住下层标题带，下层不能拖。
+/// 候选条目被更高层的显示区盖住时，移动和缩放都不参与命中。
 pub fn blocked_by_higher_display(owner: Option<usize>, index: usize) -> bool { owner.is_some_and(|owner| owner > index) }
 
 /// 命中图里的手势候选（纯函数，按下、hover、光标与单测共用同一判定）：
 /// 控件优先且调用方已排除；按绘制顺序从高到低取八块手柄或标题带。
 pub fn gesture_at(entries: &[&HitEntry], point: (f32, f32), collapsed: impl Fn(&str) -> Option<bool>) -> Option<(usize, TileGestureKind)>
 {
-    // 指针下最上层拥有显示矩形的条目（含桌面项目与背景）：更低层的标题带不能再抢事件。
+    // 使用绘制顺序中的显示区所有者截断更低层；露在所有上层显示区之外的外探手柄仍可用。
     let owner = display_owner(entries, point);
     for (index, entry) in entries.iter().enumerate().rev()
     {
+        if blocked_by_higher_display(owner, index) { break; }
         if !matches!(entry.kind, TargetKind::Component | TargetKind::Portal | TargetKind::Fence)
         {
             continue;
@@ -711,11 +712,6 @@ pub fn gesture_at(entries: &[&HitEntry], point: (f32, f32), collapsed: impl Fn(&
         let folded = collapsed(&entry.id).unwrap_or(false);
         let header = if folded { rect.height } else { 28.0 };
         let Some(kind) = tile_gesture_zone(rect, header, folded, point) else { continue };
-        // 遮挡只挡标题移动（上层显示区真的压在标题上）；手柄带向矩形外探出，是被盖住后仍要能抓边的交互冗余。
-        if blocked_by_higher_display(owner, index) && kind == TileGestureKind::Move
-        {
-            continue;
-        }
         return Some((index, kind));
     }
     None
