@@ -122,10 +122,6 @@ impl UiParams
         value
     }
 
-    /// 该键当前生效层是否是设置层（偏好 `uiParams`）；浮层的来源徽标用。
-    #[cfg(debug_assertions)]
-    pub(in crate::native_ui::render) fn from_settings(&self, key: &str) -> bool { self.values.get(key).is_some_and(|resolved| resolved.source == Source::Settings) }
-
     /// 组件范围取值（带全局键回退）：`<scope>.<suffix>` 未配置时回退 `official.<suffix>`。
     /// 全局键对全部桌面格子生效：`official.card.radius`、`official.card.shadow.offsetY`、`official.title.*`。
     pub(in crate::native_ui::render) fn len_scoped(&self, scope: &str, suffix: &str, base: f32, min: f32, max: f32) -> f32

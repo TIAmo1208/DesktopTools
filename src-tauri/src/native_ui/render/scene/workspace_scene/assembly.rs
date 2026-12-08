@@ -5,8 +5,6 @@ pub(in crate::native_ui::render) fn draw_snapshot(s: &WorkspaceSnapshot, p: &App
 /// 带插件帧的绘制：帧集合由装配方准备，绘制只读。
 pub(in crate::native_ui::render) fn draw_snapshot_with_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>) -> DrawList { draw_with_content_with_plugins(s, p, id, g, None, thumbs, plugins) }
 
-/// 带取图来源的绘制：真实项目图标/缩略图由 [`Thumbs`] 只读缓存提供，未就绪先画占位。
-pub(in crate::native_ui::render) fn draw_snapshot_with(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, thumbs: &Thumbs) -> DrawList { draw_with_content(s, p, id, g, None, Some(thumbs)) }
 /// 绘制与命中共用的块：`order` 只在 [`scene_blocks`] 里算一次，绘制顺序与命中优先级都来自它。
 #[derive(Clone)]
 pub(in crate::native_ui::render) struct Block
@@ -655,8 +653,6 @@ pub(in crate::native_ui::render) fn draw_with_focus_and_plugins(s: &WorkspaceSna
 /// 带焦点、内置内容与插件帧的绘制：输入原型窗口用同一条绘制路径，内容与桌面一致。
 pub(in crate::native_ui::render) fn draw_with_focus_content_and_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, content: Option<&crate::native_ui::render::content::Content>, plugins: Option<&PluginTiles>) -> DrawList { draw_with_focus_inner(s, p, id, g, focus, content, None, plugins, &[]) }
 
-/// 带焦点、内置内容、真实图标/缩略图与插件帧的绘制：常驻桌面默认路径用这条，避免画出占位图标。
-pub(in crate::native_ui::render) fn draw_with_focus_content_thumbs_and_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>) -> DrawList { draw_with_focus_inner(s, p, id, g, focus, content, thumbs, plugins, &[]) }
 
 /// 带焦点、内容、真实图标、插件帧与选择集合的绘制：常驻桌面用这条，选中项画强调描边。
 

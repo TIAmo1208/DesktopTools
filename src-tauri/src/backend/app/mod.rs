@@ -2,7 +2,6 @@ use std::sync::Mutex;
 
 pub(crate) mod desktop_drop;
 pub(crate) mod desktop_menu;
-pub(crate) mod preferences_writer;
 pub(crate) mod system_notifications;
 pub(crate) mod tray;
 

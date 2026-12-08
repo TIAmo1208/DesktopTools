@@ -1565,13 +1565,6 @@ impl IslandWindow
     /// 当前几何。
     pub fn geometry(&self) -> IslandGeometry { unsafe { (*self.runtime).geometry.clone() } }
 
-    pub(crate) fn cancel_pending_seek(&self)
-    {
-        unsafe {
-            (*self.runtime).pending_seek = None;
-            (*self.runtime).expanded.dirty = true;
-        }
-    }
     pub(crate) fn use_authoritative_actions(&self)
     {
         unsafe {

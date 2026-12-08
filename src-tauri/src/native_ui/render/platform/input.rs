@@ -1339,21 +1339,6 @@ mod tests
         assert!(!topology_consistent(&a, &[]), "空拓扑必须判不一致");
     }
 
-    /// 造一个只含一个组件的快照（用于「关闭的格子不产出目标」用例）。
-    fn snapshot_with_component(monitor: &str, component_id: &str) -> crate::contracts::WorkspaceSnapshot
-    {
-        serde_json::from_value(serde_json::json!({
-            "schemaVersion": 1, "revision": 1,
-            "fences": [],
-            "components": [{
-                "instanceId": "c1", "componentId": component_id, "monitorId": monitor,
-                "bounds": {"left": 10.0, "top": 10.0, "width": 360.0, "height": 280.0},
-                "stateVersion": 1, "state": {}
-            }],
-            "unclassifiedItems": []
-        })).unwrap()
-    }
-
     /// F4-a：空拓扑不算一致成功；拓扑不一致或各屏目标为 0 一律不可验（正向导出，默认 false）。
     #[test]
     fn verifiable_is_derived_positively()

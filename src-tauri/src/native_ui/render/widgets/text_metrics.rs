@@ -18,8 +18,6 @@ use windows::{
     core::{HSTRING, w},
 };
 
-/// 页面字体栈里能直接命中的族：与绘制器共用同一份回退顺序（见 `painter::UI_FAMILIES`）。
-const FAMILIES: [&str; 4] = crate::native_ui::render::painter::UI_FAMILIES;
 /// 文本格式缓存上限（字号档位很少）。
 const MAX_FORMATS: usize = 16;
 /// 宽度缓存上限：超出整体清空，不做 LRU。
