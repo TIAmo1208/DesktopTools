@@ -18,17 +18,25 @@ fn portal_header_uses_the_shared_two_button_slots()
     assert!(list.commands().iter().any(|command| matches!(command, DrawCommand::PushOpacity { opacity } if *opacity == 0.5)));
 }
 
-/// 围栏外框下限：内容视口 164×110 + 每侧 1 DIP 边框与留白（+4），固定标题再 +28。
-/// 也就是文档里的 168×142 / 悬浮标题 168×114；这一条与组件的下限互不参与对方的 max。
+/// 围栏外框恰好容纳单个完整成员；改变单格宽度随之变化，不改变高度策略。
 #[test]
-fn fence_minimum_follows_documented_viewport_floor()
+fn fence_minimum_fits_one_complete_member()
 {
     let fixed = TileAppearance { title: None, title_mode: TileTitleMode::Fixed, button_mode: crate::contracts::TileButtonMode::Fixed, collapsed: false, auto_expand: false };
     let hover = TileAppearance { title_mode: TileTitleMode::Hover, ..fixed.clone() };
-    let p = ApplicationPreferences::default();
-    assert_eq!(fence_minimum(Some(&fixed), &p), (168., 142.), "固定标题档");
-    assert_eq!(fence_minimum(Some(&hover), &p), (168., 114.), "悬浮标题不占标题轨道");
-    assert_eq!(fence_minimum(None, &p), (168., 142.), "缺省外观按固定标题");
+    let mut p = ApplicationPreferences::default();
+    for width in [64, 68, 124] {
+        p.fence_grid.width = width;
+        let (outer, height) = fence_minimum(Some(&fixed), &p);
+        assert_eq!(height, 142.);
+        let clip = fence_viewport(Rect::new(0., 0., outer as f32, height as f32), 28.);
+        let list = fence_grid(&p, clip.width, FenceLayoutMode::List, 2);
+        let tile = fence_grid(&p, clip.width, FenceLayoutMode::Tile, 2);
+        assert_eq!((list.width, tile.width, tile.columns), (f32::from(width), f32::from(width), 1));
+        assert_eq!(fence_minimum(Some(&hover), &p), (outer, 114.), "悬浮标题不占标题轨道");
+        assert_eq!(fence_minimum(None, &p), (outer, height));
+        assert!(outer >= crate::contracts::TILE_MIN_WIDTH, "持久布局还能接受该宽度");
+    }
 }
 
 /// 组件呈现级下限与绘制同源：天气固定「完整」档 430×320 内容 + 24 留白 + 28 标题 = 454×372，

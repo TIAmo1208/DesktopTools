@@ -129,6 +129,9 @@ fn stroke_inside(rect: Rect, radius: f32, width: f32, color: Color) -> DrawComma
 
 /// 与 `.desktop-tile` 的 `FENCE_Z_INDEX_BASE` 一致的层级基数（围栏与门户都用它）。
 const TILE_Z_BASE: i32 = 1000;
+/// 各侧已存在的成员内距与围栏外框内缩，同时用于最小宽度。
+pub(super) const FENCE_GRID_PAD: f32 = 8.;
+pub(super) const FENCE_VIEWPORT_INSET: f32 = 2.;
 
 /// 围栏成员网格的列数与尺寸：绘制与滚轮共用同一份换算，避免两处各算一套导致滚动上限对不上。
 pub(in crate::native_ui::render) struct FenceGrid
@@ -149,20 +152,22 @@ pub(in crate::native_ui::render) struct FenceGrid
 pub(in crate::native_ui::render) fn fence_grid(p: &ApplicationPreferences, clip_width: f32, mode: FenceLayoutMode, count: usize) -> FenceGrid
 {
     let grid = p.fence_grid;
+    let padding = 2. * FENCE_GRID_PAD;
     let (width, height, column_gap, row_gap) = match mode
     {
         FenceLayoutMode::Tile => (grid.width as f32, grid.height as f32, grid.column_gap as f32, grid.row_gap as f32),
-        FenceLayoutMode::List => ((clip_width - 16.).max(0.), 46., 0., 4.),
+        FenceLayoutMode::List => ((clip_width - padding).max(0.), 46., 0., 4.),
     };
-    let columns = (((clip_width - 16. + column_gap) / (width + column_gap).max(1.)).floor() as usize).max(1);
+    let columns = (((clip_width - padding + column_gap) / (width + column_gap).max(1.)).floor() as usize).max(1);
     let rows = count.div_ceil(columns);
-    let content_height = if rows == 0 { 0. } else { 16. + rows as f32 * height + (rows - 1) as f32 * row_gap };
+    let content_height = if rows == 0 { 0. } else { padding + rows as f32 * height + (rows - 1) as f32 * row_gap };
     FenceGrid { columns, width, height, column_gap, row_gap, content_height }
 }
 
 /// 围栏滚动/绘制共同使用的内容视口，坐标都以桌面宿主为原点。
 pub(in crate::native_ui::render) fn fence_viewport(r: Rect, header: f32) -> Rect {
-    Rect::new(r.x + 2., r.y + 2. + header, (r.width - 4.).max(0.), (r.height - header - 4.).max(0.))
+    let inset = FENCE_VIEWPORT_INSET;
+    Rect::new(r.x + inset, r.y + inset + header, (r.width - 2. * inset).max(0.), (r.height - header - 2. * inset).max(0.))
 }
 
 /// 成员网格决定溢出，滚轮和覆盖式滑块共享同一个上限。
@@ -190,7 +195,7 @@ impl FenceRows {
             let grid = fence_grid(p, clip.width, fence.layout_mode, fence.members.len());
             let first = ((fence.scroll_top as f32 / (grid.height + grid.row_gap).max(1.)).floor() as usize).saturating_sub(1).saturating_mul(grid.columns);
             for index in first.min(fence.members.len())..fence.members.len() {
-                let rect = Rect::new(clip.x + 8. + (index % grid.columns) as f32 * (grid.width + grid.column_gap), clip.y + 8. + (index / grid.columns) as f32 * (grid.height + grid.row_gap) - fence.scroll_top as f32, grid.width, grid.height);
+                let rect = Rect::new(clip.x + FENCE_GRID_PAD + (index % grid.columns) as f32 * (grid.width + grid.column_gap), clip.y + FENCE_GRID_PAD + (index / grid.columns) as f32 * (grid.height + grid.row_gap) - fence.scroll_top as f32, grid.width, grid.height);
                 if rect.y >= clip.bottom() { break; }
                 if rect.bottom() > clip.y { self.rows.push((index, rect, DrawList::new())); }
             }

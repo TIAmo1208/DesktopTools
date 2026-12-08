@@ -74,15 +74,15 @@ pub(in crate::native_ui::render) fn component_bounds_live(c: &crate::contracts::
     bounds
 }
 
-/// 围栏外框下限：内容视口下限 `164 × 110 DIP` 加公共外壳（每侧边框与留白各 1 DIP），
-/// 固定标题再占 `28 DIP`，即固定档 `168 × 142`、悬浮档 `168 × 114`（见 `CONTEXT.md` 桌面组织区域）。
-///
-/// 围栏与组件是两套独立下限，互不参与对方的 `max`。
+/// 围栏手势下限：一格完整成员加内容内距、公共外壳。高度仍沿用原视口下限与标题策略。
 pub(in crate::native_ui::render) fn fence_minimum(a: Option<&TileAppearance>, p: &ApplicationPreferences) -> (f64, f64)
 {
     let scale = f64::from(p.font_size) / 13.;
     let header = if a.is_some_and(|a| a.title_mode == TileTitleMode::Hover) { 0. } else { f64::from(HEADER) };
-    ((164. * scale + 4.).ceil(), (110. * scale + 4. + header).ceil())
+    let shell = f64::from(2. * super::assembly::FENCE_VIEWPORT_INSET);
+    // 列表单行伸缩，最窄仍保留平铺单格的完整预算；该格宽已受图标与两行名称的设置校验。
+    let width = f64::from(p.fence_grid.width) + f64::from(2. * super::assembly::FENCE_GRID_PAD) + shell;
+    (width, (110. * scale + shell + header).ceil())
 }
 
 /// 组件实例的内容盒：与 [`scene_blocks`] 用同一套外壳几何，供装配插件帧用。

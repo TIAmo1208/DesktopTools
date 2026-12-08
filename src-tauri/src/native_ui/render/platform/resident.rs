@@ -7144,10 +7144,11 @@ mod tile_gesture_tests
     fn resize_clamps_to_the_minimum_the_caller_resolved()
     {
         let start = crate::contracts::WorkspaceRect { left: 100.0, top: 100.0, width: 400.0, height: 380.0 };
-        let fence = (168.0, 142.0);
+        let prefs = ApplicationPreferences::default();
+        let fence = crate::native_ui::render::workspace_scene::fence_minimum(None, &prefs);
         // 从左上角抓，把指针拖到右下很远：西边与北边越过对侧，只能退回各自下限。
         let squeezed = tile_gesture_bounds(start, (100.0, 100.0), (2000.0, 2000.0), TileGestureKind::Resize { north: true, east: false, south: false, west: true }, &[], (1280.0, 720.0), false, fence);
-        assert_eq!((squeezed.width, squeezed.height), (168.0, 142.0), "围栏按 168×142 夹住");
+        assert_eq!((squeezed.width, squeezed.height), fence, "拖动只钳到共享一格下限");
         let global = (crate::contracts::TILE_MIN_WIDTH, crate::contracts::TILE_MIN_HEIGHT);
         let loose = tile_gesture_bounds(start, (100.0, 100.0), (2000.0, 2000.0), TileGestureKind::Resize { north: true, east: false, south: false, west: true }, &[], (1280.0, 720.0), false, global);
         assert_eq!((loose.width, loose.height), (80.0, 48.0), "同一手势换全局下限就只夹到 80×48");
