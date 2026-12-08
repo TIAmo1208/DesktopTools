@@ -8,6 +8,7 @@ mod card_samples;
 #[cfg(test)]
 mod card_tests;
 mod cards;
+mod deferred;
 mod drop_probe;
 mod expanded;
 mod expanded_input;
@@ -896,126 +897,10 @@ impl IslandWindow
             }
 
             let rt = unsafe { &mut *self.runtime };
-            if let Some(action) = rt.pending_control.take()
+            let painter = rt.painter;
+            if let deferred::CardActionOutcome::ContinueOuter = deferred::explain_card_actions(rt, |text, size| unsafe { (&mut *painter).measure_caption_width(text, size, 400) })?
             {
-                rt.expanded.card_action = rt.config.cards.iter().enumerate().find_map(|(i, c)| match (&c.body, action)
-                {
-                    (cards::Body::Music(_), Hit::Transport(0)) => Some((i, cards::Action::Previous)),
-                    (cards::Body::Music(_), Hit::Transport(2)) => Some((i, cards::Action::Next)),
-                    (cards::Body::Music(_), Hit::TogglePlayback) => Some((i, cards::Action::Playback)),
-                    (cards::Body::Messages(rows), Hit::Dismiss(n)) => rows.get(n).map(|r| (i, cards::Action::Dismiss(r.notice.id))),
-                    _ => None,
-                });
-            }
-            if let Some((i, action)) = rt.expanded.card_action.take()
-            {
-                if let Some(c) = rt.config.cards.get_mut(i)
-                {
-                    let dismissed = if std::mem::take(&mut rt.expanded.keyboard_action)
-                    {
-                        match (&c.body, action)
-                        {
-                            (cards::Body::Messages(rows), cards::Action::Dismiss(id)) => rows.iter().position(|r| r.notice.id == id),
-                            _ => None,
-                        }
-                    }
-                    else
-                    {
-                        None
-                    };
-                    match action
-                    {
-                        cards::Action::Previous | cards::Action::Next =>
-                        {
-                            if let cards::Body::Music(m) = &c.body
-                            {
-                                if let Some(op) = m.transport(if action == cards::Action::Previous { 0 } else { 2 })
-                                {
-                                    rt.actions.push(op);
-                                }
-                            }
-                            continue;
-                        }
-                        cards::Action::CollectRow(n) =>
-                        {
-                            if let cards::Body::Collect { items, .. } = &c.body
-                            {
-                                if let Some((it, _)) = items.get(n).filter(|(it, _)| it.available)
-                                {
-                                    rt.actions.push(RuntimeAction::Source(super::island_sources::IslandAction::OpenCollect(it.name.clone())));
-                                }
-                            }
-                            continue;
-                        }
-                        cards::Action::OpenPlugin =>
-                        {
-                            if let Some(uri) = &c.open_uri { rt.actions.push(RuntimeAction::Source(super::island_sources::IslandAction::OpenPluginUri { component_id: c.id.clone(), uri: uri.clone() })); }
-                            continue;
-                        }
-                        cards::Action::Seek => continue,
-                        cards::Action::Fold => rt.actions.push(RuntimeAction::CardCollapsed { id: c.id.clone(), collapsed: !c.folded }),
-                        cards::Action::Playback =>
-                        {
-                            if rt.authoritative
-                            {
-                                if let cards::Body::Music(m) = &c.body
-                                {
-                                    if let Some(op) = m.transport(1)
-                                    {
-                                        rt.actions.push(op);
-                                    }
-                                }
-                                continue;
-                            }
-                        }
-                        cards::Action::Dismiss(id) =>
-                        {
-                            if rt.authoritative
-                            {
-                                if let cards::Body::Messages(rows) = &c.body
-                                {
-                                    if let Some(row) = rows.iter().find(|r| r.notice.id == id)
-                                    {
-                                        rt.actions.push(RuntimeAction::DismissNotice(row.key.clone()));
-                                    }
-                                }
-                                continue;
-                            }
-                        }
-                    }
-                    let keep = c.apply(action);
-                    let h = &mut rt.config.hover_content;
-                    match &c.body
-                    {
-                        cards::Body::Music(m) => h.input.music.playing = m.view.playback == "playing",
-                        cards::Body::Messages(rows) =>
-                        {
-                            h.notices = rows.iter().map(|r| (r.notice.source.clone(), r.notice.content.clone(), r.stamp.clone())).collect();
-                            h.input.messages.count = rows.len() as u32;
-                            h.input.messages.text = rows.first().map(|r| r.notice.content.clone());
-                            if let Some(index) = dismissed
-                            {
-                                let visible = rows.len().min(if c.folded { 1 } else { 5 });
-                                rt.expanded.focus = rows.get(index.min(visible.saturating_sub(1))).map(|r| accessibility::Focus { id: c.id.clone(), action: Some(cards::Action::Dismiss(r.notice.id)) });
-                            }
-                        }
-                        _ =>
-                        {}
-                    }
-                    if !keep
-                    {
-                        rt.config.cards.remove(i);
-                        if dismissed.is_some()
-                        {
-                            rt.expanded.focus = rt.config.cards.iter().skip(i).chain(rt.config.cards[..i].iter()).find(|c| c.id != "scroll-fixture").map(|c| accessibility::Focus { id: c.id.clone(), action: None });
-                        }
-                    }
-                    let painter = unsafe { &mut *rt.painter };
-                    rt.config.capsule = h.refresh(rt.config.edge.horizontal(), |s, n| painter.measure_caption_width(s, n, 400))?;
-                    rt.repaint_hover = true;
-                    rt.expanded.dirty = rt.hover.current == IslandState::Expanded;
-                    rt.events.push(format!("[cards] 诊断快照操作 {action:?}"));
-                }
+                continue;
             }
 
             if std::mem::take(&mut rt.repaint_hover) && self.state() == IslandState::Compact
@@ -2162,6 +2047,107 @@ mod tests
         use crate::native_ui::render::music_tile::MusicView;
         let music = cards::Body::Music(card_music::Music { lyric_width: 0., lyric_offset: 0., view: MusicView { has_session: true, title: "晴天".into(), artist: "周杰伦".into(), source: "诊断".into(), playback: "playing".into(), bins, ..Default::default() }, session: "s".into(), timeline_sample: None, range: None, position_ms: Some(62_000), duration_ms: Some(185_000) });
         IslandConfig { edge: IslandEdge::Top, capsule: test_content().0, hover_content: test_content().1, offset: 0.0, radius: 12.0, notch: false, cards: vec![IslandCard::prepared("official.music-control", "音乐", music, false)] }
+    }
+
+    /// 在两条测试窗口消息的分发之间检查状态，不依靠时间预算只跑一轮。
+    #[test]
+    fn deferred_card_action_skips_remaining_stages_before_next_dispatch()
+    {
+        const STAGE_ACTION: u32 = WM_APP + 100;
+        const READ_NEXT_ROUND: u32 = WM_APP + 101;
+        // 仅在离屏夹具安装测试窗口过程，其余消息仍走生产过程。
+        unsafe extern "system" fn probe(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
+        {
+            if !matches!(message, STAGE_ACTION | READ_NEXT_ROUND) { return unsafe { island_proc(hwnd, message, wparam, lparam) }; }
+            let rt = unsafe { &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut IslandRuntime) };
+            if message == STAGE_ACTION
+            {
+                rt.expanded.card_action = Some((0, cards::Action::OpenPlugin));
+                rt.expanded.keyboard_action = true;
+                rt.repaint_hover = true;
+                rt.pending_expand = true;
+                rt.pending_poll = true;
+                rt.drop_changed = Some(0);
+            }
+            else
+            {
+                // 必须已解释上一条动作，但本轮标脏、投放、展开与轮询都还没动。
+                let skipped = rt.expanded.card_action.is_none() && !rt.expanded.keyboard_action && rt.actions.len() == 1 && rt.repaint_hover && rt.pending_expand && rt.pending_poll && rt.drop_changed == Some(0);
+                rt.events.push(format!("测试：余段跳过 {skipped}"));
+                rt.repaint_hover = false;
+                rt.pending_expand = false;
+                rt.pending_poll = false;
+                rt.drop_changed = None;
+            }
+            LRESULT(0)
+        }
+        let _serial = ISLAND_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _apartment = ComApartment::enter().expect("COM");
+        let mut devices = Devices::new().expect("设备");
+        let mut painter = Painter::new().expect("画笔");
+        let mut config = config();
+        config.cards[0].open_uri = Some("https://example.invalid/".into());
+        let dpi = DpiScale::new(96);
+        let pixel = PixelRect::new(-12000, -12000, -11400, -11700);
+        let window = IslandWindow::open(config, IslandState::Collapsed, crate::native_ui::render::theme::builtin(&Default::default()), &mut painter, &mut devices, pixel, rect_from_pixels(pixel, dpi), dpi).expect("隔离浮岛");
+        let previous_proc = unsafe { SetWindowLongPtrW(window.hwnd, GWLP_WNDPROC, probe as *const () as isize) };
+        assert_ne!(previous_proc, 0, "安装离屏窗口测试过程");
+        unsafe {
+            PostMessageW(Some(window.hwnd), STAGE_ACTION, WPARAM(0), LPARAM(0)).unwrap();
+            PostMessageW(Some(window.hwnd), READ_NEXT_ROUND, WPARAM(0), LPARAM(0)).unwrap();
+        }
+        for _ in 0..3
+        {
+            window.pump_for(50).expect("解释测试消息");
+            if unsafe { &*window.runtime }.events.iter().any(|event| event.starts_with("测试：余段跳过")) { break; }
+        }
+        unsafe { SetWindowLongPtrW(window.hwnd, GWLP_WNDPROC, previous_proc); }
+        let rt = unsafe { &*window.runtime };
+        assert!(rt.events.iter().any(|event| event == "测试：余段跳过 true"), "下一条消息应看见动作已解释、余段未运行：{:?}", rt.events);
+        assert!(matches!(rt.actions.as_slice(), [RuntimeAction::Source(super::super::island_sources::IslandAction::OpenPluginUri { component_id, uri })] if component_id == "music" && uri == "https://example.invalid/"));
+    }
+
+    /// 测宽失败前已消费动作并修改本地投影，失败后不能标脏、碰余段或自动重试。
+    #[test]
+    fn deferred_card_action_keeps_take_and_dirty_order_on_failure()
+    {
+        let _serial = ISLAND_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _apartment = ComApartment::enter().expect("COM");
+        let mut devices = Devices::new().expect("设备");
+        let mut painter = Painter::new().expect("画笔");
+        let mut config = music_config(vec![]);
+        let cards::Body::Music(music) = &mut config.cards[0].body else { panic!("样例缺少音乐卡") };
+        music.view.enabled[1] = true;
+        let dpi = DpiScale::new(96);
+        let pixel = PixelRect::new(-12000, -12000, -11400, -11700);
+        let window = IslandWindow::open(config, IslandState::Collapsed, crate::native_ui::render::theme::builtin(&Default::default()), &mut painter, &mut devices, pixel, rect_from_pixels(pixel, dpi), dpi).expect("隔离浮岛");
+        let rt = unsafe { &mut *window.runtime };
+        rt.pending_control = Some(Hit::TogglePlayback);
+        rt.expanded.card_action = Some((0, cards::Action::Fold));
+        rt.expanded.keyboard_action = true;
+        rt.config.hover_content.input.music.playing = true;
+        rt.pending_expand = true;
+        rt.pending_poll = true;
+        rt.drop_changed = Some(1);
+        let event_count = rt.events.len();
+        let published = published_frames();
+        let error = deferred::explain_card_actions(rt, |_, _| Err(Error::new(E_FAIL, "注入测宽失败"))).unwrap_err();
+        assert_eq!(error.code(), E_FAIL);
+        // hover 操作先覆盖旧 Fold，再清理三个已消费槽；禁用错误时的回滚和补跑。
+        assert!(rt.pending_control.is_none() && rt.expanded.card_action.is_none() && !rt.expanded.keyboard_action);
+        assert!(rt.actions.is_empty() && !rt.config.cards[0].folded);
+        assert!(matches!(&rt.config.cards[0].body, cards::Body::Music(music) if music.view.playback == "paused"));
+        assert!(!rt.config.hover_content.input.music.playing);
+        assert!(!rt.expanded.dirty && !rt.repaint_hover);
+        assert_eq!((rt.pending_expand, rt.pending_poll, rt.drop_changed), (true, true, Some(1)));
+        assert_eq!((rt.events.len(), published_frames()), (event_count, published));
+        assert_eq!(deferred::explain_card_actions(rt, |_, _| panic!("已消费动作不能再测宽")).unwrap(), deferred::CardActionOutcome::Proceed);
+
+        // 无效索引仍会取掉动作，但不能顺带清键盘来源。
+        rt.expanded.card_action = Some((usize::MAX, cards::Action::Fold));
+        rt.expanded.keyboard_action = true;
+        assert_eq!(deferred::explain_card_actions(rt, |_, _| panic!("无效索引不能测宽")).unwrap(), deferred::CardActionOutcome::Proceed);
+        assert!(rt.expanded.card_action.is_none() && rt.expanded.keyboard_action);
     }
 
     /// 无窗口真实装配：频谱只改展开态音乐卡里的一小条，收起/紧凑态绘制列表完全不变。
