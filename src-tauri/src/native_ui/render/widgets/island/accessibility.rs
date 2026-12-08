@@ -64,7 +64,8 @@ fn entries(rt: &IslandRuntime) -> Vec<(Focus, Rect)>
                 let mut y = body.y;
                 for row in rows.iter().take(if c.folded { 1 } else { 5 })
                 {
-                    add(Some(Action::Dismiss(row.notice.id)), Rect::new(body.right() - 28., y, 28., 28.));
+                    if row.navigable { add(Some(Action::OpenNotice(row.notice.id)), Rect::new(body.x, y, (body.width - 28.).max(0.), row.height)); }
+                    add(Some(row.dismiss_action()), Rect::new(body.right() - 28., y, 28., 28.));
                     y += row.height + 9.;
                 }
             }
@@ -187,7 +188,8 @@ fn status(rt: &IslandRuntime) -> String
                 Some(Action::Previous) => "上一曲",
                 Some(Action::CollectRow(_)) => "打开收集项",
                 Some(Action::Playback) => "播放或暂停",
-                Some(Action::Dismiss(_)) => "关闭消息",
+                Some(Action::Dismiss(_) | Action::DismissPluginNotice(_)) => "关闭消息",
+                Some(Action::OpenNotice(_)) => "打开消息",
             };
             let position = rt.config.cards.iter().filter(|c| c.id != "scroll-fixture").position(|c| c.id == f.id).unwrap_or(0) + 1;
             return format!("第{position}张，{}，{action}", c.title);

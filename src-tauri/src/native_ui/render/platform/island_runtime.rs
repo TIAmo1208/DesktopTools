@@ -390,7 +390,21 @@ pub(super) fn build_config(projection: &IslandProjection, local_messages: &super
     capsule.advancing = projection.music.view.playback == "playing";
     capsule.sampled_at = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
     capsule.timeline = projection.music.position_ms.map(|pos| (pos, projection.music.lyric_span));
-    let rows = MessageRow::recent(projection.messages.clone(), chrono::Local::now(), |s| painter.measure(s, 12., 400, 304.))?;
+    let clock = chrono::Local::now();
+    let mut rows = MessageRow::recent(projection.messages.clone(), clock, |s| painter.measure(s, 12., 400, 304.))?;
+    // 展开卡只额外收录有校验过的打开目标的插件消息；原生消息不猜链接。
+    for notice in plugin_notices.iter().filter(|notice| notice.uri.is_some())
+    {
+        let projected = crate::backend::features::notifications::IslandMessage {
+            id: notice.action_id, content: notice.text.clone(), source: notice.component_id.clone(), received_at_ms: notice.received_at_ms,
+            r#type: match notice.tone { super::island_messages::NoticeTone::Done => "success", super::island_messages::NoticeTone::Error => "error", super::island_messages::NoticeTone::Waiting => "warning", _ => "info" }.into(),
+            loading: false, progress: None, icon_url: None, external: false,
+        };
+        let mut plugin = MessageRow::recent(vec![projected], clock, |s| painter.measure(s, 12., 400, 304.))?;
+        if let Some(row) = plugin.first_mut() { row.key.clone_from(&notice.key); row.navigable = true; }
+        rows.append(&mut plugin);
+    }
+    MessageRow::sort_recent(&mut rows);
     let mut cards = Vec::new();
     for card in &projection.cards
     {
@@ -848,6 +862,8 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
                     refresh_card_folds(&mut projection, &previous, &mut session_folds);
                     let ids = projection.cards.iter().filter_map(|c| if matches!(c.body, CardBody::Plugin(_)) { Some(c.id.as_str()) } else { None }).collect::<Vec<_>>();
                     local_messages.retain_summaries(ids);
+                    plugin_notices = local_messages.view(now, reading);
+                    message_deadline = local_messages.next_deadline(now, reading);
                     refresh = true;
                 }
                 Err(e) => crate::log_warn!("原生浮岛：重读投影失败：{e}"),

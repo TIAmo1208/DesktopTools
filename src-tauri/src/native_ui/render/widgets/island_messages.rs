@@ -27,6 +27,8 @@ pub(crate) enum NoticeTone
 pub(crate) struct PluginNotice
 {
     pub key: String,
+    /// 本轮消息的稳定动作身份；同 key 被替换后旧按压不能打开新的目标。
+    pub action_id: u64,
     pub component_id: String,
     pub text: String,
     pub received_at_ms: u64,
@@ -60,13 +62,14 @@ pub(crate) enum PluginSummaryState
 pub(crate) struct IslandMessages
 {
     notices: VecDeque<PluginNotice>,
+    next_action_id: u64,
     summaries: HashMap<String, PluginSummaryState>,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl IslandMessages
 {
-    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self { Self { notices: VecDeque::new(), summaries: HashMap::new(), wake: Arc::new(wake) } }
+    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self { Self { notices: VecDeque::new(), next_action_id: 0, summaries: HashMap::new(), wake: Arc::new(wake) } }
 
     /// 只在浮岛真实可运行时接收；隐藏、锁屏、全屏隐藏期间直接丢弃，不在恢复时补播。
     pub fn receive(&mut self, message: IslandPluginMessage, visible: bool) -> Result<bool, String>
@@ -92,11 +95,11 @@ impl IslandMessages
             IslandMessageKind::Done => NoticeTone::Done,
             IslandMessageKind::Error => NoticeTone::Error,
         };
-        let next = PluginNotice { key: key.clone(), component_id: source, text, received_at_ms, tone, uri, content_visible: true };
-        if self.notices.iter().find(|notice| notice.key == key) == Some(&next)
-        {
-            return Ok(false);
-        }
+        let old = self.notices.iter().find(|notice| notice.key == key);
+        let mut next = PluginNotice { key: key.clone(), action_id: old.map_or(0, |notice| notice.action_id), component_id: source, text, received_at_ms, tone, uri, content_visible: true };
+        if old == Some(&next) { return Ok(false); }
+        self.next_action_id += 1;
+        next.action_id = self.next_action_id;
         self.notices.retain(|notice| notice.key != key);
         self.notices.push_back(next);
         while self.notices.len() > MESSAGE_LIMIT

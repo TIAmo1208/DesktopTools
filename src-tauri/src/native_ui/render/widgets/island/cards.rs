@@ -109,10 +109,22 @@ pub(super) enum Action
     Seek,
     CollectRow(usize),
     Dismiss(u64),
+    OpenNotice(u64),
+    DismissPluginNotice(u64),
 }
 /// 消息输入为原生队列的只读投影，最多取最近五条；测量使用与绘制相同的 12px 正文字号和 304 DIP 轨道。
 impl MessageRow
 {
+    /// 合并两个不同所有者的投影时，保留时间顺序及最多五条的呈现预算。
+    pub(crate) fn sort_recent(rows: &mut Vec<Self>) {
+        rows.sort_by(|a, b| (b.notice.received_at_ms, b.notice.id).cmp(&(a.notice.received_at_ms, a.notice.id)).then_with(|| a.key.cmp(&b.key)));
+        rows.truncate(5);
+    }
+
+    pub(super) fn dismiss_action(&self) -> Action {
+        if self.navigable { Action::DismissPluginNotice(self.notice.id) } else { Action::Dismiss(self.notice.id) }
+    }
+
     pub fn recent(mut rows: Vec<IslandMessage>, now: chrono::DateTime<chrono::Local>, mut measure: impl FnMut(&str) -> Result<f32>) -> Result<Vec<Self>>
     {
         rows.sort_by_key(|r| std::cmp::Reverse((r.received_at_ms, r.id)));
@@ -341,8 +353,13 @@ impl IslandCard
                 let mut y0 = b.y;
                 rows.iter().take(if self.folded { 1 } else { 5 }).find_map(|row| {
                     let close = Rect::new(b.right() - 28., y0, 28., 28.);
+                    let body = Rect::new(b.x, y0, (close.x - b.x).max(0.), row.height);
                     y0 += row.height + 9.;
-                    close.contains(x, y).then_some(Action::Dismiss(row.notice.id))
+                    if close.contains(x, y) {
+                        Some(row.dismiss_action())
+                    } else {
+                        (row.navigable && body.contains(x, y)).then_some(Action::OpenNotice(row.notice.id))
+                    }
                 })
             }
             _ => None,
@@ -357,7 +374,7 @@ impl IslandCard
             (Body::Music(m), Action::Playback) if m.view.button_enabled(1) => m.view.playback = if m.view.playback == "playing" { "paused" } else { "playing" }.into(),
             (Body::Messages(rows), Action::Dismiss(id)) =>
             {
-                rows.retain(|r| r.notice.id != id);
+                rows.retain(|r| r.navigable || r.notice.id != id);
                 if rows.is_empty()
                 {
                     return false;

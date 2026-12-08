@@ -551,7 +551,7 @@ mod tests
     {
         use super::super::island_messages::{NoticeTone, PluginNotice};
         let native = IslandMessage { id: 1, r#type: "info".into(), content: "原生".into(), source: "app".into(), loading: false, received_at_ms: 100, progress: None, icon_url: None, external: false };
-        let plugin = PluginNotice { key: "plugin:plugin.demo:k".into(), component_id: "plugin.demo".into(), text: "插件".into(), received_at_ms: 200, tone: NoticeTone::Info, uri: None, content_visible: true };
+        let plugin = PluginNotice { key: "plugin:plugin.demo:k".into(), action_id: 1, component_id: "plugin.demo".into(), text: "插件".into(), received_at_ms: 200, tone: NoticeTone::Info, uri: None, content_visible: true };
         let input = message_input(&[native.clone()], std::slice::from_ref(&plugin), 201, false);
         assert_eq!(input.count, 2);
         assert_eq!(input.text.as_deref(), Some("插件"));

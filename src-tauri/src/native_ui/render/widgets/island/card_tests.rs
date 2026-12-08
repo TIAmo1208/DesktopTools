@@ -69,6 +69,23 @@ fn message_fold_shows_latest_only_then_five_and_dismiss_promotes_next()
     assert_eq!(labels(&frame(c)).iter().filter(|s| s.starts_with("条目")).copied().collect::<Vec<_>>(), ["条目1", "条目2", "条目3", "条目4", "条目5"]);
 }
 #[test]
+fn linked_message_body_opens_and_close_keeps_separate_stable_action()
+{
+    let mut cards = fixture();
+    let card = &mut cards[3];
+    card.folded = false;
+    let rect = Rect::new(0., 0., 400., card.height);
+    let body = card.body_box(rect);
+    let point = (body.x + 48., body.y + 8.);
+    assert_eq!(card.hit(rect, point.0, point.1), None, "原生正文无 URI");
+    let cards::Body::Messages(rows) = &mut card.body else { unreachable!() };
+    rows[0].navigable = true;
+    rows[0].notice.id = 42;
+    assert_eq!(card.hit(rect, point.0, point.1), Some(cards::Action::OpenNotice(42)));
+    assert_eq!(card.hit(rect, body.right() - 14., point.1), Some(cards::Action::DismissPluginNotice(42)));
+}
+
+#[test]
 fn plugin_toolbar_keeps_fold_and_requires_a_declared_navigation_target()
 {
     let mut c = IslandCard::prepared("plugin.dsh-status", "DSH", cards::Body::Plugin("摘要".into()), false);

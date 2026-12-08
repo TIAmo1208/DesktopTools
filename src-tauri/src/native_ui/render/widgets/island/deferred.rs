@@ -46,7 +46,7 @@ pub(super) fn explain_card_actions(rt: &mut IslandRuntime, measure: impl FnMut(&
     {
         match (&c.body, action)
         {
-            (cards::Body::Messages(rows), cards::Action::Dismiss(id)) => rows.iter().position(|r| r.notice.id == id),
+            (cards::Body::Messages(rows), cards::Action::Dismiss(id)) => rows.iter().position(|r| !r.navigable && r.notice.id == id),
             _ => None,
         }
     }
@@ -86,6 +86,16 @@ pub(super) fn explain_card_actions(rt: &mut IslandRuntime, measure: impl FnMut(&
             }
             return Ok(CardActionOutcome::ContinueOuter);
         }
+        cards::Action::OpenNotice(id) | cards::Action::DismissPluginNotice(id) =>
+        {
+            if rt.authoritative && let cards::Body::Messages(rows) = &c.body
+                && let Some(row) = rows.iter().find(|row| row.navigable && row.notice.id == id)
+            {
+                let key = row.key.clone();
+                rt.actions.push(if action == cards::Action::OpenNotice(id) { RuntimeAction::OpenNotice(key) } else { RuntimeAction::DismissNotice(key) });
+            }
+            return Ok(CardActionOutcome::ContinueOuter);
+        }
         cards::Action::Seek => return Ok(CardActionOutcome::ContinueOuter),
         cards::Action::Fold => rt.actions.push(RuntimeAction::CardCollapsed { id: c.id.clone(), collapsed: !c.folded }),
         cards::Action::Playback =>
@@ -108,7 +118,7 @@ pub(super) fn explain_card_actions(rt: &mut IslandRuntime, measure: impl FnMut(&
             {
                 if let cards::Body::Messages(rows) = &c.body
                 {
-                    if let Some(row) = rows.iter().find(|r| r.notice.id == id)
+                    if let Some(row) = rows.iter().find(|r| !r.navigable && r.notice.id == id)
                     {
                         rt.actions.push(RuntimeAction::DismissNotice(row.key.clone()));
                     }
@@ -130,7 +140,7 @@ pub(super) fn explain_card_actions(rt: &mut IslandRuntime, measure: impl FnMut(&
             if let Some(index) = dismissed
             {
                 let visible = rows.len().min(if c.folded { 1 } else { 5 });
-                rt.expanded.focus = rows.get(index.min(visible.saturating_sub(1))).map(|r| accessibility::Focus { id: c.id.clone(), action: Some(cards::Action::Dismiss(r.notice.id)) });
+                rt.expanded.focus = rows.get(index.min(visible.saturating_sub(1))).map(|r| accessibility::Focus { id: c.id.clone(), action: Some(r.dismiss_action()) });
             }
         }
         _ =>
