@@ -305,6 +305,7 @@ impl PortalSessions
             return false;
         }
         session.hover = index;
+        self.touch();
         true
     }
 
