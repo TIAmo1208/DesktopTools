@@ -474,7 +474,7 @@ impl Weather
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.font.to_bits().hash(&mut hasher);
-        self.source.hash(&mut hasher);
+        self.source.key().hash(&mut hasher);
         self.fixed.map(mode_label).hash(&mut hasher);
         mode_label(self.last_mode.get()).hash(&mut hasher);
         self.code.hash(&mut hasher);
