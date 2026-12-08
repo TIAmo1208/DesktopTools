@@ -43,6 +43,24 @@ fn music_controls_do_not_share_capsule_expansion_and_disabled_controls_stay_iner
     assert_eq!(h.hit(r, r.x + 4., r.y + r.height / 2.), Hit::Body);
 }
 #[test]
+fn notice_text_is_centered_in_the_close_button_rail()
+{
+    let input = CapsuleInput { messages: MessageInput { count: 1, text: Some("消息".into()) }, ..Default::default() };
+    let mut hover = Hover::new(input, vec![("来源".into(), "正文".into(), "10:00".into())], String::new(), String::new());
+    hover.refresh(false, measure).unwrap();
+    let card = Rect::new(0., 0., hover.width, hover.height());
+    let rail = hover.control(card, 0, false);
+    let mut list = DrawList::new();
+    hover.paint(&mut list, card, Color(0xffffffff), Color(0x000000ff), 1.);
+    let rect = list.commands().iter().find_map(|cmd| match cmd {
+        DrawCommand::Caption { rect, text, .. } if text.contains("正文") => Some(*rect),
+        _ => None,
+    }).unwrap();
+    assert!(rect.y > rail.y && rect.bottom() < rail.bottom());
+    assert_eq!(rect.y + rect.height / 2., rail.y + rail.height / 2.);
+}
+
+#[test]
 fn every_move_does_not_extend_hover_entry_or_leave_deadline()
 {
     let mut state = HoverState::new();

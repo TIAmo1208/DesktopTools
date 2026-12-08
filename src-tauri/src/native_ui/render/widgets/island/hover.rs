@@ -318,8 +318,11 @@ impl Hover
             {
                 for (i, (source, msg, time)) in self.notices.iter().take(5).enumerate()
                 {
-                    label(list, Rect::new(d.x, d.y + i as f32 * BUTTON, d.width - BUTTON - 8., BUTTON), &format!("{source} · {msg} · {time}"), 13.);
-                    image(list, inset(self.control(r, i, false), 6.), include_str!("../../../../../../resources/editor-x.svg"), text);
+                    let close = self.control(r, i, false);
+                    // Caption 自上沿绘制；用单行行高在正文轨内和关闭按钮垂直对齐。
+                    let height = 19.;
+                    label(list, Rect::new(d.x, close.y + (close.height - height) / 2., d.width - BUTTON - 8., height), &format!("{source} · {msg} · {time}"), 13.);
+                    image(list, inset(close, 6.), include_str!("../../../../../../resources/editor-x.svg"), text);
                 }
             }
             Some(AnchorKind::Plugin(s)) => label(list, d, s, 13.),
