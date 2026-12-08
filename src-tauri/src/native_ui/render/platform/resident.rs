@@ -222,6 +222,14 @@ struct Screen
     frames: super::presentation::SurfaceFrames,
 }
 
+/// 宿主因系统主题、调参版本或偏好通知手工使一屏场景失效的唯一入口。
+/// 两个引用来自同一屏；资源重建、命中刷新与唤醒各由原触发方负责。
+fn invalidate_screen_scene(scene_cache: &mut SceneCache, dirty: &mut bool)
+{
+    scene_cache.clear();
+    *dirty = true;
+}
+
 impl Drop for Screen
 {
     /// 提前返回或正常结束时都销毁窗口；已销毁或句柄失效时跳过，避免重复销毁。
@@ -4241,8 +4249,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         shared.plugins = std::cell::RefCell::new(PluginStage::load(&shared.s, &shared.p, None));
                         if let Some(preview) = &mut shared.preview { preview.set_theme(&shared.p); }
                         for screen in &mut screens {
-                            screen.scene_cache.clear();
-                            screen.dirty = true;
+                            invalidate_screen_scene(&mut screen.scene_cache, &mut screen.dirty);
                         }
                         crate::log_info!("原生常驻：桌面按系统深浅色重建，深色={}", shared.system_dark);
                     }
@@ -5286,8 +5293,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             tuning_revision = next_tuning;
             for screen in screens.iter_mut()
             {
-                screen.scene_cache.clear();
-                screen.dirty = true;
+                invalidate_screen_scene(&mut screen.scene_cache, &mut screen.dirty);
             }
         }
         let (push_reload, push_repaint) = take_pushes();
@@ -5309,8 +5315,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             for screen in &mut screens
             {
                 shared.refresh_hits(screen);
-                screen.scene_cache.clear(); // 偏好/主题/字号变化：逐块缓存整体失效。
-                screen.dirty = true;
+                invalidate_screen_scene(&mut screen.scene_cache, &mut screen.dirty);
             }
         }
         // 后台重载结果：接管场景、内容、插件与命中，全部在桌面线程上做廉价替换。
@@ -6592,6 +6597,31 @@ mod hover_expand_tests
             "unclassifiedItems": []
         }))
         .expect("悬停展开场景应可反序列化")
+    }
+
+    /// 即使场景版本、几何与块键都没动，手工失效也让该屏下次绘制重建，而非只提交通常的复用帧。
+    #[test]
+    fn invalidating_screen_scene_rebuilds_its_cached_blocks_on_next_draw()
+    {
+        let snapshot = scene();
+        let prefs = ApplicationPreferences::default();
+        let desktop = HostGeometry::for_work_area(PixelRect::new(0, 0, 1920, 1080), DpiScale::new(96));
+        let keys = BlockKeys { scene: snapshot.revision, ..Default::default() };
+        let draw = |cache: &mut SceneCache| draw_with_focus_content_thumbs_plugins_selected_cached(&snapshot, &prefs, "A", desktop, None, None, None, None, None, &[], None, cache, &keys, None, None);
+        let mut cache = SceneCache::default();
+        draw(&mut cache);
+        let warm_blocks = cache.rebuilt;
+        assert!(warm_blocks > 0, "夹具必须有可重建的块");
+        draw(&mut cache);
+        assert_eq!((cache.rebuilt, cache.reused), (0, warm_blocks), "输入不变时复用热缓存");
+
+        let mut dirty = false;
+        invalidate_screen_scene(&mut cache, &mut dirty);
+        assert!(dirty, "下轮必须安排绘制");
+        draw(&mut cache);
+        assert_eq!((cache.rebuilt, cache.reused), (warm_blocks, 0), "命中同一组键也必须重建而非复用");
+        draw(&mut cache);
+        assert_eq!((cache.rebuilt, cache.reused), (0, warm_blocks), "重建后正常复用，不持续整屏失效");
     }
 
     /// 当前块的绘制高度（格子矩形高；折叠时是收起高度）。
