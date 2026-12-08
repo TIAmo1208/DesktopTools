@@ -105,7 +105,13 @@ impl BlockKeys
 /// 文字和图标仍在上层，hover 不改变命中几何。
 fn draw_item_hover(list:&mut DrawList,rect:Rect,color:Color) {
     list.push(DrawCommand::FillRoundRect{rect,radius:3.,color:color.with_alpha(0.18)});
-    list.push(DrawCommand::StrokeRoundRect{rect,radius:3.,width:1.,color:color.with_alpha(0.35)});
+    list.push(stroke_inside(rect, 3., 1., color.with_alpha(0.35)));
+}
+
+/// 外缘取与底色相同的盒：Direct2D 描边以路径为中心，路径只退入半个线宽。
+fn stroke_inside(rect: Rect, radius: f32, width: f32, color: Color) -> DrawCommand {
+    let inset = width / 2.;
+    DrawCommand::StrokeRoundRect { rect: Rect::new(rect.x + inset, rect.y + inset, (rect.width - width).max(0.), (rect.height - width).max(0.)), radius: (radius - inset).max(0.), width, color }
 }
 
 /// 与 `.desktop-tile` 的 `FENCE_Z_INDEX_BASE` 一致的层级基数（围栏与门户都用它）。
@@ -714,8 +720,7 @@ fn finish_blocks(mut blocks: Vec<Block>, p: &ApplicationPreferences, g: HostGeom
         {
             // 焦点边框画在该块自己的指令末尾：和内容同层，随块一起被抬到最上层。
             let r = block.rect;
-            let radius = block.component_id.as_deref().map_or(radius, |component| params.len(&format!("{component}.card.radius"), radius, 0., CARD_RADIUS_MAX));
-            let inner = Rect::new(r.x + 0.5, r.y + 0.5, (r.width - 1.).max(0.), (r.height - 1.).max(0.));
+            let radius = if block.kind == crate::native_ui::render::input::TargetKind::Item { 3. } else { block.component_id.as_deref().map_or(radius, |component| params.len(&format!("{component}.card.radius"), radius, 0., CARD_RADIUS_MAX)) };
             // 主题冷光（decoration.light）：原生桌面上唯一稳定的「活动表面」是焦点块，冷光跟随焦点描边。
             let glow = crate::native_ui::render::theme::resolve(p).decor.light;
             if let Some((color, intensity)) = glow
@@ -727,36 +732,35 @@ fn finish_blocks(mut blocks: Vec<Block>, p: &ApplicationPreferences, g: HostGeom
                     block.list.push(DrawCommand::StrokeRoundRect { rect: halo, radius: radius + spread, width: 1., color: color.with_alpha(alpha * if spread > 1. { 0.35 } else { 0.6 }) });
                 }
             }
-            block.list.push(DrawCommand::StrokeRoundRect { rect: inner, radius: (radius - 0.5).max(0.), width: 1., color: accent });
+            block.list.push(stroke_inside(r, radius, 1., accent));
         }
     }
-    // 选择描边：按身份找成员/项目的可见矩形，join 之后叠在内容之上。
-    let accent = crate::native_ui::render::input::focus_border_color(&p.desktop_appearance.accent_color);
-    let mut outlines = Vec::new();
+    // 选中和 hover 共用项目/行外缘；描边也归所属块并裁到相同的内容视口。
     if !selected.is_empty()
     {
-        for block in blocks.iter()
+        for block in blocks.iter_mut()
         {
             if block.kind == crate::native_ui::render::input::TargetKind::Item && selected.iter().any(|id| id == &block.id)
             {
-                outlines.push((block.rect, false));
+                block.list.push(stroke_inside(block.rect, 3., 2., accent));
             }
-            for (member, rect) in block.members.iter()
+            let mut clipping = false;
+            for (member, rect) in &block.members
             {
                 if selected.iter().any(|id| id == member)
                 {
-                    outlines.push((*rect, true));
+                    if let Some(clip) = block.content_clip && !clipping
+                    {
+                        block.list.push(DrawCommand::PushClip { rect: clip });
+                        clipping = true;
+                    }
+                    block.list.push_tagged(crate::native_ui::render::geometry_dump::keys::FENCE_ITEM_SELECTION, stroke_inside(*rect, 3., 2., accent));
                 }
             }
+            if clipping { block.list.push(DrawCommand::PopClip); }
         }
     }
     let mut list = join(blocks, p, params);
-    for (rect, fence_member) in outlines
-    {
-        let inset = 1.0;
-        let stroke = DrawCommand::StrokeRoundRect { rect: Rect::new(rect.x + inset, rect.y + inset, (rect.width - inset * 2.).max(0.), (rect.height - inset * 2.).max(0.)), radius: 4., width: 2., color: accent };
-        if fence_member { list.push_tagged(crate::native_ui::render::geometry_dump::keys::FENCE_ITEM_SELECTION, stroke); } else { list.push(stroke); }
-    }
     append_overlay(&mut list, p, g);
     list
 }
@@ -793,6 +797,25 @@ mod block_cache_tests
 {
     use super::*;
     use crate::native_ui::render::geometry::{DpiScale, HostGeometry, PixelRect};
+
+    #[test]
+    fn selected_member_uses_hover_outer_box_and_content_clip()
+    {
+        let row = Rect::new(6., 10., 100., 22.);
+        let clip = Rect::new(5., 15., 110., 75.);
+        let mut list = DrawList::new();
+        list.push(DrawCommand::PushClip { rect: clip });
+        draw_item_hover(&mut list, row, Color(0xffffffff));
+        list.push(DrawCommand::PopClip);
+        let block = Block { id: "f".into(), kind: crate::native_ui::render::input::TargetKind::Fence, rect: Rect::new(0., 0., 130., 100.), header: 15., members: vec![("item".into(), row)], actions: vec![], content_clip: Some(clip), priority: 50, z: 1, list, component_id: None };
+        let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 400, 300), DpiScale::new(96));
+        let list = finish_blocks(vec![block], &ApplicationPreferences::default(), g, None, &["item".into()], &UiParams::baseline());
+        let i = (0..list.len()).find(|i| list.tag_at(*i) == Some(crate::native_ui::render::geometry_dump::keys::FENCE_ITEM_SELECTION)).unwrap();
+        assert!(matches!(list.commands()[i - 1], DrawCommand::PushClip { rect } if rect == clip));
+        let DrawCommand::StrokeRoundRect { rect, width, .. } = list.commands()[i] else { panic!("选中描边缺失") };
+        assert_eq!(Rect::new(rect.x-width/2., rect.y-width/2., rect.width+width, rect.height+width), row);
+        assert!(matches!(list.commands()[i + 1], DrawCommand::PopClip));
+    }
 
     /// 只改时钟指纹：只有时钟块重建，天气/收集/门户块直接复用上一帧的绘制列表；块顺序不变。
     #[test]
