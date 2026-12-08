@@ -4,6 +4,12 @@ use super::*;
 /// 绘制：导航、滚动列表或状态行；所有会进几何契约的元素就地打清单键。
 pub fn draw(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle)
 {
+    draw_with_folder_icon(list, view, layout, style, None);
+}
+
+/// 常驻复用已缓存的 Shell 文件夹图标，独立诊断和失败路径仍画内置图形。
+pub(in crate::native_ui::render) fn draw_with_folder_icon(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle, folder_icon: Option<&crate::native_ui::render::draw::ImageRef>)
+{
     if layout.content.width <= 0.0 || layout.content.height <= 0.0
     {
         return;
@@ -16,7 +22,7 @@ pub fn draw(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style
     match view.state
     {
         PortalState::Loading | PortalState::Empty | PortalState::Error => draw_state(list, view, layout, style),
-        PortalState::Ready => draw_items(list, view, layout, style),
+        PortalState::Ready => draw_items(list, view, layout, style, folder_icon),
     }
     list.push(DrawCommand::PopClip);
     // 覆盖式滚动条只在已滚动时出现：旧实现是 WebView 的覆盖滚动条，静止时不占画面（自定）。
@@ -59,7 +65,7 @@ fn draw_nav(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style
 }
 
 /// 列表：行底色（悬停 / 选中）、图标槽、名称；行盒与名称盒都按布局导出。
-fn draw_items(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle)
+fn draw_items(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle, folder_icon: Option<&crate::native_ui::render::draw::ImageRef>)
 {
     let Some(items) = layout.items
     else
@@ -83,9 +89,16 @@ fn draw_items(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, sty
             list.push(DrawCommand::FillRoundRect { rect: row.rect, radius: ITEM_RADIUS, color: style.accent.with_alpha(0.18) });
         }
         let item = &view.items[row.index];
-        let (fill, stroke) = if item.is_dir { (FOLDER_FILL, FOLDER_STROKE) } else { (FILE_FILL, FILE_STROKE) };
-        list.push_tagged(crate::native_ui::render::geometry_dump::keys::PORTAL_ITEM_ICON, DrawCommand::FillRoundRect { rect: row.icon, radius: 0.0, color: fill });
-        list.push(DrawCommand::StrokeRoundRect { rect: Rect::new(row.icon.x + 0.5, row.icon.y + 0.5, (row.icon.width - 1.0).max(0.0), (row.icon.height - 1.0).max(0.0)), radius: 0.0, width: 1.0, color: stroke });
+        if item.is_dir && let Some(image) = folder_icon
+        {
+            list.push_tagged(crate::native_ui::render::geometry_dump::keys::PORTAL_ITEM_ICON, DrawCommand::Image { rect: row.icon, image: image.clone() });
+        }
+        else
+        {
+            let (fill, stroke) = if item.is_dir { (FOLDER_FILL, FOLDER_STROKE) } else { (FILE_FILL, FILE_STROKE) };
+            list.push_tagged(crate::native_ui::render::geometry_dump::keys::PORTAL_ITEM_ICON, DrawCommand::FillRoundRect { rect: row.icon, radius: 0.0, color: fill });
+            list.push(DrawCommand::StrokeRoundRect { rect: Rect::new(row.icon.x + 0.5, row.icon.y + 0.5, (row.icon.width - 1.0).max(0.0), (row.icon.height - 1.0).max(0.0)), radius: 0.0, width: 1.0, color: stroke });
+        }
         // 名称单行：旧列表是 span 自适应宽度、不换行。绘制用整行可用宽（页面不会在空格处提前断行），
         // 布局盒另记一条空文本注释：宽度是页面 span 的固有宽度，供几何契约逐项对账。
         if view.view == PortalViewMode::Tile

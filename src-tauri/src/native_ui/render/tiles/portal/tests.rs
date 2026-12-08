@@ -5,6 +5,27 @@ fn measure(text: &str, size: f32, _weight: u16) -> f32 { text.chars().map(|chara
 
 fn view(state: PortalState, items: usize) -> PortalView { PortalView { root: "C:\\资料".into(), current: "C:\\资料".into(), breadcrumb: vec![Breadcrumb { label: "资料".into(), path: "C:\\资料".into() }], items: (0..items).map(|index| PortalItem { name: format!("素材文件 {index}.pdf"), is_dir: index % 4 == 0 }).collect(), state, error: None, selected: None, hover: None, view: PortalViewMode::List } }
 
+/// 同一图标槽优先使用 Shell 位图，无位图时仍绘制内置文件夹；文件行保持不变。
+#[test]
+fn folders_use_shell_icon_without_changing_file_rows_or_geometry()
+{
+    use crate::native_ui::render::{draw::ImageRef, geometry_dump::keys};
+    let view = view(PortalState::Ready, 2);
+    let layout = layout_with(&view, Rect::new(0., 0., 300., 280.), 0., 13., measure);
+    let style = PortalStyle { text: Color(0xffffffff), accent: Color(0x2266ffff), dark: true };
+    let image = ImageRef::new(std::sync::Arc::new(crate::backend::platform::windows::shell_image::ShellImage { width: 1, height: 1, bgra: vec![0, 0, 0, 255], data_url: String::new() }));
+    let icons = |image: Option<&ImageRef>| {
+        let mut list = DrawList::new();
+        draw_with_folder_icon(&mut list, &view, &layout, &style, image);
+        list.commands().iter().enumerate().filter(|(index, _)| list.tag_at(*index) == Some(keys::PORTAL_ITEM_ICON)).map(|(_, cmd)| cmd.clone()).collect::<Vec<_>>()
+    };
+    let fallback = icons(None);
+    let shell = icons(Some(&image));
+    assert!(matches!(fallback[0], DrawCommand::FillRoundRect { rect, .. } if rect == layout.rows[0].icon));
+    assert!(matches!(shell[0], DrawCommand::Image { rect, .. } if rect == layout.rows[0].icon));
+    assert_eq!(fallback[1], shell[1]);
+}
+
 /// 内容盒与导航按旧视口几何：480×360 的格子 → 内容 476×328、导航 3,31·474×28。
 #[test]
 fn geometry_matches_reference_boxes()

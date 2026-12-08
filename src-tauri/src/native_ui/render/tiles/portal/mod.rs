@@ -24,6 +24,7 @@ mod paint;
 mod tests;
 pub use geometry::{CrumbNode, RowLayout, PortalLayout, PortalHit, line_height, row_height, content_box, layout, layout_with, hit};
 pub use paint::draw;
+pub(in crate::native_ui::render) use paint::draw_with_folder_icon;
 
 /// 导航轨道最低高（`文件夹门户.md`「导航轨道最低 28px」）。
 pub const NAV_HEIGHT: f32 = 28.0;

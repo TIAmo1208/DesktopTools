@@ -514,7 +514,8 @@ fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str
                         && let Some(view) = content.portal_view(&portal.id)
                     {
                         let layout = crate::native_ui::render::portal_tile::layout(&view, area, content.portal_scroll(&portal.id), p.font_size as f32);
-                        crate::native_ui::render::portal_tile::draw(&mut l, &view, &layout, &portal_style(p));
+                        let folder_icon = thumbs.and_then(Thumbs::folder_icon);
+                        crate::native_ui::render::portal_tile::draw_with_folder_icon(&mut l, &view, &layout, &portal_style(p), folder_icon.as_ref());
                     }
                     content_clip = Some(area);
                 }

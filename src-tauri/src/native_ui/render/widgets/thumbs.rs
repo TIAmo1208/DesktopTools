@@ -79,6 +79,12 @@ pub struct Thumbs
 
 impl Thumbs
 {
+    /// 复用已解码的系统通用目录图标，不对门户的每一行发起查盘或取图。
+    pub(in crate::native_ui::render) fn folder_icon(&self) -> Option<super::draw::ImageRef>
+    {
+        self.generic_folder.clone().map(super::draw::ImageRef::new)
+    }
+
     /// 载入系统显示名与图标：直接读既有 Shell 枚举结果，不新开目录扫描。
     ///
     /// 调用线程需要 COM 公寓（Shell 图像列表要求 STA）；失败时返回错误，由调用方决定是否只画占位。
