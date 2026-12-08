@@ -103,9 +103,16 @@ impl BlockKeys
 }
 
 /// 文字和图标仍在上层，hover 不改变命中几何。
-fn draw_item_hover(list:&mut DrawList,rect:Rect,color:Color) {
-    list.push(DrawCommand::FillRoundRect{rect,radius:3.,color:color.with_alpha(0.18)});
-    list.push(stroke_inside(rect, 3., 1., color.with_alpha(0.35)));
+const ITEM_SURFACE_RADIUS: f32 = 3.;
+
+fn draw_item_hover(list: &mut DrawList, rect: Rect, color: Color, selected: bool) {
+    list.push(DrawCommand::FillRoundRect { rect, radius: ITEM_SURFACE_RADIUS, color: color.with_alpha(0.18) });
+    // 选中描边会覆盖同一项目外缘；别先在相同曲面叠一条悬停描边。
+    if !selected { list.push(item_outline(rect, 1., color.with_alpha(0.35))); }
+}
+
+fn item_outline(rect: Rect, width: f32, color: Color) -> DrawCommand {
+    stroke_inside(rect, ITEM_SURFACE_RADIUS, width, color)
 }
 
 /// 外缘取与底色相同的盒：Direct2D 描边以路径为中心，路径只退入半个线宽。
@@ -164,19 +171,19 @@ pub(in crate::native_ui::render) fn scene_blocks(s: &WorkspaceSnapshot, p: &Appl
 pub(in crate::native_ui::render) type MusicPainter<'a> = dyn FnMut(&str, &crate::native_ui::render::music_tile::MusicLayout, Color, Color) -> (DrawList, [Rect; 3]) + 'a;
 fn scene_blocks_with_music(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, sample: Option<&mut MusicPainter<'_>>, params: &UiParams) -> Vec<Block>
 {
-    scene_blocks_impl(s, p, id, g, content, thumbs, plugins, focus, sample, None, None, None, None, params)
+    scene_blocks_impl(s, p, id, g, content, thumbs, plugins, focus, sample, None, None, None, (None, false), params)
 }
 
 /// 逐块复用入口：全局输入不变时，内容块按各自脏来源指纹决定重建还是复用（仅测试直接使用）。
 #[cfg(test)]
 pub(in crate::native_ui::render) fn scene_blocks_cached(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, expanded: Option<&str>, sample: Option<&mut MusicPainter<'_>>, cache: &mut SceneCache, keys: &BlockKeys, live: Option<(&str, crate::contracts::WorkspaceRect)>, hover: Option<&str>) -> Vec<Block>
 {
-    scene_blocks_cached_inner(s, p, id, g, content, thumbs, plugins, focus, expanded, sample, cache, keys, live, hover)
+    scene_blocks_cached_inner(s, p, id, g, content, thumbs, plugins, focus, expanded, sample, cache, keys, live, (hover, false))
 }
 
 /// 逐块复用入口的共用实现：块缓存重建或调参版本变化时换一份参数快照，块与快照同生命周期。
 #[allow(clippy::too_many_arguments)]
-fn scene_blocks_cached_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, expanded: Option<&str>, sample: Option<&mut MusicPainter<'_>>, cache: &mut SceneCache, keys: &BlockKeys, live: Option<(&str, crate::contracts::WorkspaceRect)>, hover: Option<&str>) -> Vec<Block>
+fn scene_blocks_cached_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, expanded: Option<&str>, sample: Option<&mut MusicPainter<'_>>, cache: &mut SceneCache, keys: &BlockKeys, live: Option<(&str, crate::contracts::WorkspaceRect)>, hover: (Option<&str>, bool)) -> Vec<Block>
 {
     let reusable = cache.begin(s, g, focus, expanded);
     let revision = crate::native_ui::render::tuning::revision();
@@ -192,7 +199,7 @@ fn scene_blocks_cached_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences, 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, mut sample: Option<&mut MusicPainter<'_>>, mut cache: Option<&mut SceneCache>, keys: Option<&BlockKeys>, live: Option<(&str, crate::contracts::WorkspaceRect)>, hover: Option<&str>, params: &UiParams) -> Vec<Block>
+fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, mut sample: Option<&mut MusicPainter<'_>>, mut cache: Option<&mut SceneCache>, keys: Option<&BlockKeys>, live: Option<(&str, crate::contracts::WorkspaceRect)>, (hover, hover_selected): (Option<&str>, bool), params: &UiParams) -> Vec<Block>
 {
     if let Some(state) = cache.as_mut()
     {
@@ -216,7 +223,7 @@ fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str
         let rect = local_rect(WorkspaceRect { left: pt.left, top: pt.top, width: p.desktop_grid.width.into(), height: p.desktop_grid.height.into() }, g, None);
         let mut l = DrawList::new();
         // 未归类项目直接落在壁纸上：图像 + 带阴影的名称（规范要求阴影保证可读性）。
-        if hover == Some(item.stable_reference.as_str()) { draw_item_hover(&mut l,rect,theme.palette.resolve_name("--color-focus").unwrap_or(text)); }
+        if hover == Some(item.stable_reference.as_str()) { draw_item_hover(&mut l, rect, theme.palette.resolve_name("--color-focus").unwrap_or(text), hover_selected); }
         draw_item(&mut l, &item.stable_reference, rect, false, text, item_shadow, thumbs);
         // 未归类桌面项在前端是 `desktop-item`，优先级 70（比围栏/门户/组件本体都高）。
         blocks.push(Block { id: item.stable_reference.clone(), kind: TargetKind::Item, rect, header: 0., members: Vec::new(), actions: Vec::new(), content_clip: None, priority: 70, z: item.z_index as i32, list: l, component_id: None });
@@ -272,7 +279,7 @@ fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str
                 if rect.bottom() > clip.y
                 {
                     // 围栏成员：平铺图上文下、列表图左文右（规范：平铺 48×48、列表 36×36）。
-                    if hover == Some(member.as_str()) { draw_item_hover(&mut l,rect,theme.palette.resolve_name("--color-focus").unwrap_or(text)); }
+                    if hover == Some(member.as_str()) { draw_item_hover(&mut l, rect, theme.palette.resolve_name("--color-focus").unwrap_or(text), hover_selected); }
                     l.note_box(crate::native_ui::render::geometry_dump::keys::FENCE_ITEM, rect);
                     draw_item_keyed(&mut l, member, rect, f.layout_mode == FenceLayoutMode::List, text, false, thumbs, Some((crate::native_ui::render::geometry_dump::keys::FENCE_ITEM_IMAGE, crate::native_ui::render::geometry_dump::keys::FENCE_ITEM_NAME)));
                     members.push((member.clone(), rect));
@@ -696,7 +703,8 @@ pub(in crate::native_ui::render) fn draw_with_focus_content_thumbs_plugins_selec
 #[allow(clippy::too_many_arguments)]
 pub(in crate::native_ui::render) fn draw_with_focus_content_thumbs_plugins_selected_cached(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, expanded: Option<&str>, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, selected: &[String], sample: Option<&mut MusicPainter<'_>>, cache: &mut SceneCache, keys: &BlockKeys, live: Option<(&str, crate::contracts::WorkspaceRect)>, hover: Option<&str>) -> DrawList
 {
-    let blocks = scene_blocks_cached_inner(s, p, id, g, content, thumbs, plugins, focus, expanded, sample, cache, keys, live, hover);
+    let hover_selected = hover.is_some_and(|member| selected.iter().any(|id| id == member));
+    let blocks = scene_blocks_cached_inner(s, p, id, g, content, thumbs, plugins, focus, expanded, sample, cache, keys, live, (hover, hover_selected));
     let params = cache.params.clone();
     let rebuilt = cache.rebuilt;
     let list = finish_blocks(blocks, p, g, focus, selected, &params);
@@ -717,10 +725,11 @@ fn finish_blocks(mut blocks: Vec<Block>, p: &ApplicationPreferences, g: HostGeom
     if let Some(focus) = focus
     {
         if let Some(block) = blocks.iter_mut().rev().find(|block| block.id == focus)
+            && !(block.kind == crate::native_ui::render::input::TargetKind::Item && selected.iter().any(|id| id == &block.id))
         {
             // 焦点边框画在该块自己的指令末尾：和内容同层，随块一起被抬到最上层。
             let r = block.rect;
-            let radius = if block.kind == crate::native_ui::render::input::TargetKind::Item { 3. } else { block.component_id.as_deref().map_or(radius, |component| params.len(&format!("{component}.card.radius"), radius, 0., CARD_RADIUS_MAX)) };
+            let radius = if block.kind == crate::native_ui::render::input::TargetKind::Item { ITEM_SURFACE_RADIUS } else { block.component_id.as_deref().map_or(radius, |component| params.len(&format!("{component}.card.radius"), radius, 0., CARD_RADIUS_MAX)) };
             // 主题冷光（decoration.light）：原生桌面上唯一稳定的「活动表面」是焦点块，冷光跟随焦点描边。
             let glow = crate::native_ui::render::theme::resolve(p).decor.light;
             if let Some((color, intensity)) = glow
@@ -742,7 +751,7 @@ fn finish_blocks(mut blocks: Vec<Block>, p: &ApplicationPreferences, g: HostGeom
         {
             if block.kind == crate::native_ui::render::input::TargetKind::Item && selected.iter().any(|id| id == &block.id)
             {
-                block.list.push(stroke_inside(block.rect, 3., 2., accent));
+                block.list.push(item_outline(block.rect, 2., accent));
             }
             let mut clipping = false;
             for (member, rect) in &block.members
@@ -754,7 +763,7 @@ fn finish_blocks(mut blocks: Vec<Block>, p: &ApplicationPreferences, g: HostGeom
                         block.list.push(DrawCommand::PushClip { rect: clip });
                         clipping = true;
                     }
-                    block.list.push_tagged(crate::native_ui::render::geometry_dump::keys::FENCE_ITEM_SELECTION, stroke_inside(*rect, 3., 2., accent));
+                    block.list.push_tagged(crate::native_ui::render::geometry_dump::keys::FENCE_ITEM_SELECTION, item_outline(*rect, 2., accent));
                 }
             }
             if clipping { block.list.push(DrawCommand::PopClip); }
@@ -805,7 +814,7 @@ mod block_cache_tests
         let clip = Rect::new(5., 15., 110., 75.);
         let mut list = DrawList::new();
         list.push(DrawCommand::PushClip { rect: clip });
-        draw_item_hover(&mut list, row, Color(0xffffffff));
+        draw_item_hover(&mut list, row, Color(0xffffffff), true);
         list.push(DrawCommand::PopClip);
         let block = Block { id: "f".into(), kind: crate::native_ui::render::input::TargetKind::Fence, rect: Rect::new(0., 0., 130., 100.), header: 15., members: vec![("item".into(), row)], actions: vec![], content_clip: Some(clip), priority: 50, z: 1, list, component_id: None };
         let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 400, 300), DpiScale::new(96));
@@ -815,6 +824,15 @@ mod block_cache_tests
         let DrawCommand::StrokeRoundRect { rect, width, .. } = list.commands()[i] else { panic!("选中描边缺失") };
         assert_eq!(Rect::new(rect.x-width/2., rect.y-width/2., rect.width+width, rect.height+width), row);
         assert!(matches!(list.commands()[i + 1], DrawCommand::PopClip));
+        let same_surface = |commands: &[DrawCommand]| {
+            let shapes = commands.iter().filter(|command| matches!(command, DrawCommand::FillRoundRect { .. } | DrawCommand::StrokeRoundRect { .. })).collect::<Vec<_>>();
+            matches!(shapes.as_slice(), [DrawCommand::FillRoundRect { rect: fill, radius: fill_radius, .. }, DrawCommand::StrokeRoundRect { rect: center, radius, width, .. }]
+                if *width == 2. && *fill_radius == *radius + *width / 2. && *fill == Rect::new(center.x - width / 2., center.y - width / 2., center.width + width, center.height + width))
+        };
+        assert!(same_surface(list.commands()), "同一项目只有一条底色和一条等外缘选中边");
+        let mut duplicate = list.commands().to_vec();
+        duplicate.insert(i, item_outline(row, 1., Color(0xffffffff)));
+        assert!(!same_surface(&duplicate), "叠回旧悬停细边时必须失败");
     }
 
     /// 只改时钟指纹：只有时钟块重建，天气/收集/门户块直接复用上一帧的绘制列表；块顺序不变。
