@@ -817,10 +817,14 @@ fn hover_expand_allowed(s: &WorkspaceSnapshot, current: &Option<(String, bool)>,
     collapsed && auto_expand_enabled(s, id)
 }
 
-/// 预览是所属格子的延伸悬停区，但只维持已展开的原格子，不把背后的别的格子展开。
-fn preview_keeps_hover_expand(current: &Option<(String, bool)>, covered_owner: Option<&str>) -> bool
+/// 同一套展开判定消费普通命中与一条独立的预览所有者事实；消息类型不参与决策。
+fn step_hover_expand(s: &mut WorkspaceSnapshot, current: &mut Option<(String, bool)>, suppressed: &mut Option<String>, hovered: Option<&str>, preview_owner: Option<&str>) -> (bool, bool)
 {
-    current.as_ref().is_some_and(|(id, _)| Some(id.as_str()) == covered_owner)
+    if current.as_ref().is_some_and(|(id, _)| Some(id.as_str()) == preview_owner) {
+        // 只维持原所有者，不让预览触发新展开或解除手动折叠抑制。
+        return (false, true);
+    }
+    (advance_hover_expand(s, current, suppressed, hovered), false)
 }
 
 /// 推进悬停临时展开：指针换到别的目标或离开时先还原上一个，再展开新目标；返回命中几何是否变化。
@@ -4172,7 +4176,9 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 WM_MOUSELEAVE => {
                     // 输入穿透的预览仍属于原格子的展开范围，判定必须先于清理悬停反馈。
                     let covered_owner = shared.preview.as_ref().filter(|preview| preview.is_over_cursor()).and_then(PreviewState::owner);
-                    if preview_keeps_hover_expand(&shared.hover_expand, covered_owner) { continue; }
+                    let menu_owner = shared.hover_expand.as_ref().map(|(id, _)| id.as_str()).filter(|id| shared.menu_owner() == Some(*id)).map(str::to_owned);
+                    let (expanded_changed, preview_held) = step_hover_expand(&mut shared.s, &mut shared.hover_expand, &mut shared.hover_expand_suppressed, menu_owner.as_deref(), covered_owner);
+                    if preview_held { continue; }
                     if let Some(content) = &mut shared.session.content { content.header_commands.pointer(index, None, true, header_now_ms); }
                     screens[index].hovered = None;
                     screens[index].hover_member = None;
@@ -4185,7 +4191,6 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     // 其余情况立刻还原；菜单销毁后由下一次指针移动收敛。
                     shared.hover.hide();
                     if let Some(state) = &mut shared.preview { state.hide(); }
-                    let keep = shared.hover_expand.as_ref().map(|(id, _)| id.as_str()).is_some_and(|id| shared.menu_owner() == Some(id));
                     let screen = &mut screens[index];
                     // 真正离开宿主：输入反馈一起清掉，否则收集行、控件底色与门户行会留着最后一次高亮。
                     // 菜单与预览共用热区时不清（`continue` 已经在上面挡掉了那种情况）。
@@ -4212,7 +4217,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     {
                         screen.dirty = true;
                     }
-                    if !keep && release_hover_expand(&mut shared.s, &mut shared.hover_expand)
+                    if expanded_changed
                     {
                         shared.refresh_hits(screen);
                         screen.dirty = true;
@@ -4226,7 +4231,6 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     let covered = preview_covers(&shared, screen, (x, y));
                     let hit = screen.hits.hit(x, y);
                     let preview_owner = shared.preview.as_ref().and_then(PreviewState::owner);
-                    let keep_preview_owner = covered && preview_keeps_hover_expand(&shared.hover_expand, preview_owner);
                     let suppress = preview_suppresses(covered, hit.as_ref().map(|hit| hit.id.as_str()), preview_owner);
                     let hit = if suppress { None } else { hit };
                     screen.hover_member = hit.as_ref().and_then(hover_identity);
@@ -4250,7 +4254,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     }
                     // 折叠格子的悬停临时展开：指针进入格子即展开，换目标或离开时还原；只改内存快照，
                     // 不写盘、不进布局事务（围栏、门户与组件同一条规则，旧界面见 `useDesktopTileExpansion`）。
-                    if !keep_preview_owner && advance_hover_expand(&mut shared.s, &mut shared.hover_expand, &mut shared.hover_expand_suppressed, hovered.as_deref())
+                    let (expanded_changed, preview_held) = step_hover_expand(&mut shared.s, &mut shared.hover_expand, &mut shared.hover_expand_suppressed, hovered.as_deref(), preview_owner.filter(|_| covered));
+                    if expanded_changed
                     {
                         // 自动展开的格子接手工作区焦点：与手动展开同一条焦点/置顶规则。
                         shared.focus_request = shared.hover_expand.as_ref().map(|(id, _)| id.clone());
@@ -4300,7 +4305,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         screen.dirty = true;
                     }
                     let target = screen.collect_hover.as_ref().filter(|_| wp & 1 == 0 && shared.menu.is_none() && screen.drag.is_none() && screen.tile_drag.is_none()).and_then(|(id, row)| shared.session.content.as_ref()?.collect_name(*row).map(|name| format!("{id}:{name}")));
-                    if !keep_preview_owner
+                    if !preview_held
                     {
                         if shared.hover.observe(target.as_deref(), header_now_ms) == HoverAction::Hide && let Some(preview) = &mut shared.preview { preview.hide(); }
                         preview_anchor = row.map(|row| (index, row, (x,y)));
@@ -5340,7 +5345,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         {
             let covered_owner = shared.preview.as_ref().filter(|preview| preview.is_over_cursor()).and_then(PreviewState::owner);
             let target = cursor_target(&screens);
-            if !preview_keeps_hover_expand(&shared.hover_expand, covered_owner) && advance_hover_expand(&mut shared.s, &mut shared.hover_expand, &mut shared.hover_expand_suppressed, target.as_deref())
+            if step_hover_expand(&mut shared.s, &mut shared.hover_expand, &mut shared.hover_expand_suppressed, target.as_deref(), covered_owner).0
             {
                 shared.focus_request = shared.hover_expand.as_ref().map(|(id, _)| id.clone());
                 for screen in screens.iter_mut()
@@ -5475,8 +5480,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 if shared.preview.is_none() { shared.preview = Some(PreviewState::new(&shared.p)); }
                 if let Some(state) = &mut shared.preview {
                     // 预览覆盖区内只保留它所属格子的 hover；被盖住的其它格子不接输入。
-                    state.set_owner(owner);
-                    if let Err(e) = state.show(&card, screen.work_dip, pointer, screen.dpi, screen.work_offset, &devices, &mut painter) { crate::log_warn!("预览：{e}"); }
+                    if let Err(e) = state.show_owned(owner, &card, screen.work_dip, pointer, screen.dpi, screen.work_offset, &devices, &mut painter) { crate::log_warn!("预览：{e}"); }
                 }
             }
         }
@@ -6543,11 +6547,11 @@ mod hover_expand_tests
         let (mut expanded, mut suppressed) = (None, None);
         assert!(advance_hover_expand(&mut snapshot, &mut expanded, &mut suppressed, Some("c1")));
         assert!(preview_suppresses(true, None, Some("c1")), "无下层命中时旧 hover 输入必为空");
-        assert!(preview_keeps_hover_expand(&expanded, Some("c1")));
-        assert!(!preview_keeps_hover_expand(&expanded, Some("f")), "别的格子不能借预览保留展开");
+        assert_eq!(step_hover_expand(&mut snapshot, &mut expanded, &mut suppressed, None, Some("c1")), (false, true));
         assert_eq!(tile_collapsed(&snapshot, "c1"), Some(false));
-        assert!(!preview_keeps_hover_expand(&expanded, None));
-        assert!(advance_hover_expand(&mut snapshot, &mut expanded, &mut suppressed, None));
+        assert_eq!(step_hover_expand(&mut snapshot, &mut expanded, &mut suppressed, Some("c1"), None), (false, false), "离开预览返回原格子仍保持展开");
+        assert_eq!(step_hover_expand(&mut snapshot, &mut expanded, &mut suppressed, None, Some("f")), (true, false), "其它预览不能借用原格子的展开");
+        assert_eq!(step_hover_expand(&mut snapshot, &mut expanded, &mut suppressed, None, Some("c1")), (false, false), "停留在预览上不会凭空展开");
         assert_eq!(tile_collapsed(&snapshot, "c1"), Some(true));
     }
 

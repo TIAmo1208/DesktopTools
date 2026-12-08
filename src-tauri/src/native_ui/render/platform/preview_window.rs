@@ -470,7 +470,13 @@ impl PreviewState
     /// 显示一张预览卡；已有预览先关，单实例。
     pub(super) fn show(&mut self, content: &PreviewContent, work: Rect, pointer: (f32, f32), dpi: DpiScale, offset_px: (i32, i32), devices: &Devices, painter: &mut Painter) -> Result<()>
     {
-        self.hide();
+        self.show_owned(None, content, work, pointer, dpi, offset_px, devices, painter)
+    }
+
+    /// 旧预览清理和新预览所有者登记属于同一次替换，图片解码也沿用该所有者。
+    pub(super) fn show_owned(&mut self, owner: Option<String>, content: &PreviewContent, work: Rect, pointer: (f32, f32), dpi: DpiScale, offset_px: (i32, i32), devices: &Devices, painter: &mut Painter) -> Result<()>
+    {
+        self.begin_show(owner);
         if let PreviewContent::Image(path) = content {
             self.next_image = Some(path.clone());
             self.anchor = Some((work,pointer,dpi,offset_px));
@@ -515,7 +521,10 @@ impl PreviewState
     /// 指针（虚拟桌面物理像素）是否落在预览的显示区域内：宿主据此把这块输入交给预览。
     pub(super) fn contains_physical(&self, x: i32, y: i32) -> bool { self.window.as_ref().is_some_and(|window| window.contains_physical(x, y)) }
     /// 预览所属的格子实例（覆盖区内只保留它的 hover）。
-    pub(super) fn set_owner(&mut self, owner: Option<String>) { self.owner = owner; }
+    fn begin_show(&mut self, owner: Option<String>) {
+        self.hide();
+        self.owner = owner;
+    }
     pub(super) fn owner(&self) -> Option<&str> { self.owner.as_deref() }
 
     /// 空闲是否超过预览窗存活上限。
@@ -607,6 +616,18 @@ mod tests
     }
 
     /// 浮层默认贴指针右下；右侧/下方越界翻到另一侧，再钳回工作区。
+    #[test]
+    fn preview_owner_lives_from_replacement_to_dismissal()
+    {
+        let mut preview = PreviewState::new(&ApplicationPreferences::default());
+        preview.begin_show(Some("first".into()));
+        assert_eq!(preview.owner(), Some("first"));
+        preview.begin_show(Some("second".into()));
+        assert_eq!(preview.owner(), Some("second"), "替换先清旧代再登记新归属");
+        preview.hide();
+        assert_eq!(preview.owner(), None);
+    }
+
     #[test]
     fn card_rect_flips_and_clamps_inside_work_area()
     {
