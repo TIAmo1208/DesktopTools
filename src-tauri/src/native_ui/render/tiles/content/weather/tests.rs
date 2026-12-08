@@ -612,6 +612,31 @@ fn weather_reflows_tuned_fonts_and_restores_auto_mode()
     assert_eq!(content.weather_scrollbar("id", area), Some(base_bar));
 }
 
+/// 当底栏宽度变小时，先省略来源，不缩窄仍能完整呈现的失败说明。
+#[test]
+fn weather_footer_keeps_failure_width_as_available_width_changes()
+{
+    let mut weather = geometry_weather("就绪");
+    weather.fixed = Some(WeatherMode::Summary);
+    weather.footer = Some("超长的供应商和更新时间".repeat(20));
+    weather.failure = Some("读取失败".into());
+    let content = Content { weather: HashMap::from([("id".into(), weather)]), ..Default::default() };
+    let measure = |width| {
+        let mut list = DrawList::new();
+        content.draw_weather(&mut list, Rect::new(0., 0., width, 140.), "id", Color::TRANSPARENT, &crate::native_ui::render::ui_params::UiParams::baseline());
+        let get = |pick: fn(&str) -> bool| list.commands().iter().find_map(|command| match command {
+            DrawCommand::Caption { rect, text, .. } if pick(text) => Some(*rect),
+            _ => None,
+        }).unwrap();
+        (get(|s| s.starts_with("超长")), get(|s| s == "读取失败"))
+    };
+    let (narrow, narrow_error) = measure(168.);
+    let (wide, wide_error) = measure(250.);
+    assert_eq!(narrow_error.width, wide_error.width);
+    assert!(narrow_error.width > caption_width("读取失败", 11., 400));
+    assert!(wide.width > narrow.width && narrow.right() < narrow_error.x && wide.right() < wide_error.x);
+}
+
 /// 元素键只改指定文字尺寸：小时时间用覆盖值，其它文字保持默认；读取记录供浮层清单使用。
 #[test]
 fn element_font_sizes_are_scoped()

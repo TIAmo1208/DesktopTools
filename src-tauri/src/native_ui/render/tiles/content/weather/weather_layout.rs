@@ -123,7 +123,7 @@ impl Layout
         }
         let count = w.days.len().min(7);
         let col = ((r.width - 48.) / 7.).max(1.);
-        let day_description_h = if mode == WeatherMode::Full
+        let day_description_h = if matches!(mode, WeatherMode::Full | WeatherMode::Summary)
         {
             w.days.iter().take(7).map(|day| wrapped_height(&day.description, font * 0.8333, 400, col).ceil().max(16.)).fold(0., f32::max)
         }
@@ -185,7 +185,8 @@ impl Layout
         list.push_tagged(keys::WEATHER_CURRENT_TEMPERATURE, caption(t, &w.temperature, temp, color, TextAlign::Start));
         let x = t.right() + 8.;
         let h = line(cond, true);
-        list.push_tagged(keys::WEATHER_CURRENT_CONDITION, caption(Rect::new(x, r.y + (main - h) / 2., width(&w.condition, cond).min((r.right() - x).max(0.)), h), &w.condition, cond, color, TextAlign::Start));
+        // 温度使用实测槽位；天况作为可省略项使用剩余列宽，而非贴文字的分数像素宽度。
+        list.push_tagged(keys::WEATHER_CURRENT_CONDITION, caption(Rect::new(x, r.y + (main - h) / 2., (r.right() - x).max(0.), h), &w.condition, cond, color, TextAlign::Start));
         let r2 = Rect::new(r.x, r.y + main.max(temp + 8.), r.width, line(detail, true));
         if let Some(range) = &w.today_range
         {
@@ -218,21 +219,19 @@ impl Layout
             list.push_tagged("weather.footer", DrawCommand::PushClip { rect: r });
             rule(list, r, color);
             let failure = w.failure.as_deref().unwrap_or("");
-            let natural = width(text, size);
-            let error_w = width(failure, size);
-            let space = (r.width - if failure.is_empty() { 0. } else { 8. }).max(0.);
-            let shrink = (space / (natural + error_w).max(1.)).min(1.);
-            let left = natural * shrink;
             let h = line(size, true);
+            // 失败提示优先保留自然宽；优先省略来源/更新时间，不同时按比例缩窄两个可读字符串。
+            let error_w = if failure.is_empty() { 0. } else { (width(failure, size).ceil() + 1.).min(r.width) };
+            let left = (r.width - error_w - if error_w > 0. { 8. } else { 0. }).max(0.);
             list.push(caption(Rect::new(r.x, r.y + 3., left, h), text, size, color, TextAlign::Start));
-            if !failure.is_empty()
+            if error_w > 0.
             {
-                list.push(caption(Rect::new(r.x + left + 8., r.y + 3., space - left, h), failure, size, Color(0xdf3939ff), TextAlign::Start));
+                list.push(caption(Rect::new(r.right() - error_w, r.y + 3., error_w, h), failure, size, Color(0xdf3939ff), TextAlign::End));
             }
             list.push(DrawCommand::PopClip);
         }
     }
-    /// 摘要档的横向 7 天：与完整档同一列网格，去掉标题、描述限一行，模块高度因此是确定的。
+    /// 摘要档的横向 7 天：与完整档同样按真实列宽测量描述，仅去掉模块标题。
     fn paint_days_compact(&self, list: &mut DrawList, r: Rect, w: &Weather, color: Color)
     {
         let Sizes { day_label: label_size, day_icon: icon, day_range_compact: range_size, .. } = self.sizes;
@@ -248,7 +247,7 @@ impl Layout
             list.note_box(keys::WEATHER_DAY, Rect::new(x, r.y, cw, r.height));
             list.push(caption(Rect::new(x, r.y, cw, line(label_size, true)), label, label_size, color, TextAlign::Center));
             weather_glyph(list, Rect::new(x + (cw - icon) / 2., r.y + hh + COMPACT_DAY_GAP, icon, icon), w.source, day.code.as_deref(), color);
-            list.push(DrawCommand::Text { rect: Rect::new(x, r.y + hh + 2. * COMPACT_DAY_GAP + icon, cw, description_h), text: day.description.clone(), size: small, weight: 400, color, align: TextAlign::Center, max_lines: 1 });
+            list.push(DrawCommand::Text { rect: Rect::new(x, r.y + hh + 2. * COMPACT_DAY_GAP + icon, cw, description_h), text: day.description.clone(), size: small, weight: 400, color, align: TextAlign::Center, max_lines: 0 });
             list.push(caption(Rect::new(x, r.y + hh + 2. * COMPACT_DAY_GAP + icon + description_h + COMPACT_SECTION_GAP, cw, line(range_size, false)), &day.range, range_size, color, TextAlign::Center));
         }
     }
