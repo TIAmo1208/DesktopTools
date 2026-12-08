@@ -3453,7 +3453,7 @@ fn menu_host_lost_focus(owner: Option<&str>, source: &str, hwnd: HWND, current_f
 }
 
 /// 宿主附着在 Explorer 子层，前台查询返回的可能是宿主的根窗而不是 HWND 本身。
-fn menu_foreground_matches_host(foreground: HWND, host_root: HWND) -> bool
+fn foreground_matches_desktop_root(foreground: HWND, host_root: HWND) -> bool
 {
     !host_root.0.is_null() && foreground == host_root
 }
@@ -3938,10 +3938,9 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             if foreground != last_foreground
             {
                 last_foreground = foreground;
-                let menu_on_foreground_root = shared.menu.as_ref().and_then(|menu| menu.screen.monitor.as_deref())
-                    .and_then(|owner| screens.iter().find(|screen| screen.monitor == owner))
-                    .is_some_and(|screen| menu_foreground_matches_host(foreground, unsafe { GetAncestor(screen.hwnd, GA_ROOT) }));
-                if !menu_on_foreground_root && !screens.iter().any(|screen| screen.hwnd == foreground)
+                // 点击子宿主交接键盘焦点时，系统可能报告 Explorer 根窗成为前台。
+                // 这仍在桌面内，不能清除刚取得焦点并置顶的格子。
+                if !screens.iter().any(|screen| screen.hwnd == foreground || foreground_matches_desktop_root(foreground, unsafe { GetAncestor(screen.hwnd, GA_ROOT) }))
                 {
                     for screen in screens.iter_mut()
                     {
@@ -4451,6 +4450,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     {
                         unsafe {
                             let _ = SetFocus(Some(screens[index].hwnd));
+                            // 明确的桌面点击已经采纳本次前台交接；不要让滞后的轮询撤销其焦点。
+                            last_foreground = GetForegroundWindow();
                         }
                     }
                     // 菜单在自己的置顶窗口里：本窗口收到的点击一定是「菜单外点击」，
@@ -6569,6 +6570,47 @@ mod hover_expand_tests
         assert_eq!(cursor_for(gesture.map(|(_, kind)| kind)), DesktopCursor::Arrow);
     }
 
+    /// 回到 Explorer 根窗的前台变化不能清掉滚动条刚取得的置顶焦点。
+    #[test]
+    fn collect_track_press_stays_top_when_explorer_is_foreground()
+    {
+        use crate::native_ui::render::content::geometry_content;
+        let mut snapshot = scene();
+        snapshot.fences.retain(|fence| fence.id == "f3");
+        snapshot.folder_portals.clear();
+        snapshot.components[0].component_id = "official.collect-box".into();
+        snapshot.components[0].bounds = crate::contracts::WorkspaceRect { left: 40., top: 175., width: 220., height: 230. };
+        let (mut expanded, mut suppressed) = (None, None);
+        assert!(advance_hover_expand(&mut snapshot, &mut expanded, &mut suppressed, Some("c1")));
+        let prefs = ApplicationPreferences { collect_enabled: true, ..Default::default() };
+        let desktop = HostGeometry::for_work_area(PixelRect::new(0, 0, 900, 600), DpiScale::new(96));
+        let content = geometry_content("collect-box", "展开", "c1").unwrap();
+        let area = collect_bands(component_content_box(&snapshot, &prefs, "A", desktop, "c1").unwrap()).0;
+        let (track, _) = content.collect_scrollbar(area, "c1").expect("夹具必须溢出");
+        let point_dip = (track.x + 2., track.bottom() - 2.);
+        let desktop_session = DesktopSession { content: Some(content) };
+        let mut surface = SurfaceSession::default();
+        surface.focus.set(Some("c1".into()));
+        let hits = HitScene::new(scene_hits(&snapshot, &prefs, "A", desktop, Some("c1"), None), Some("c1"));
+        let hit = hits.hit(point_dip.0, point_dip.1).unwrap();
+        assert_eq!(hit.id, "c1");
+        for _ in 0..2
+        {
+            let event = SurfaceEvent::Select(SelectEvent { point_dip, hit: Some(&hit), ctrl: false, shift: false, now_ms: 0, hits: &hits });
+            desktop_session.step(&mut surface, &event);
+            let view = ControlView { scene: &snapshot, prefs: &prefs, monitor: "A", desktop, point_dip, top: Some(&hit), music_buttons: None };
+            let (_, commands) = desktop_session.step(&mut surface, &SurfaceEvent::Control { input: ControlInput::Down, view });
+            assert!(commands.contains(&Command::Window(WindowCommand::Capture)));
+            let root = HWND(2usize as *mut _);
+            let parent = HWND(2usize as *mut _);
+            assert!(foreground_matches_desktop_root(root, parent), "Explorer 根窗不触发全局失活");
+            assert!(!foreground_matches_desktop_root(HWND(3usize as *mut _), parent), "真正切到其它程序仍失活");
+            let painted = scene_blocks(&snapshot, &prefs, "A", desktop, None, None, None, surface.focus.focused_id());
+            assert_eq!(painted.last().map(|block| block.id.as_str()), Some("c1"), "按下滚动条不应让自动展开格子掉层");
+            surface.scroll_drag = None;
+        }
+    }
+
     /// 当前块的绘制高度（格子矩形高；折叠时是收起高度）。
     fn block_height(s: &WorkspaceSnapshot, id: &str) -> f32
     {
@@ -6778,9 +6820,9 @@ mod hover_expand_tests
         assert!(!menu_host_lost_focus(Some("A"), "A", host, host), "焦点已交回时，迟到通知不能关新菜单");
         assert!(!menu_host_lost_focus(Some("A"), "B", other, host), "其它屏失焦不能关新菜单");
         assert!(menu_host_lost_focus(Some("A"), "A", host, other), "菜单所属宿主真实失焦仍要关闭");
-        assert!(menu_foreground_matches_host(explorer_root, explorer_root), "Explorer 根窗是宿主前台");
-        assert!(!menu_foreground_matches_host(other, explorer_root), "其它应用不是桌面前台");
-        assert!(!menu_foreground_matches_host(HWND::default(), HWND::default()), "空句柄不能抵扣失活");
+        assert!(foreground_matches_desktop_root(explorer_root, explorer_root), "Explorer 根窗是宿主前台");
+        assert!(!foreground_matches_desktop_root(other, explorer_root), "其它应用不是桌面前台");
+        assert!(!foreground_matches_desktop_root(HWND::default(), HWND::default()), "空句柄不能抵扣失活");
     }
 
     /// 菜单关闭后按真实指针收敛：指针仍在这个格子上就保持（或补展开），指到别处才还原。
