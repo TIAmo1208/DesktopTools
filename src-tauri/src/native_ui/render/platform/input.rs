@@ -19,6 +19,39 @@ use super::{
     geometry::{DpiScale, PixelRect},
 };
 
+pub(in crate::native_ui::render) const FENCE_SCROLLBAR_ACTION: &str = "fence-scrollbar";
+
+/// 覆盖式纵向滚动条：围栏与收集箱共用几何、抓取换算和滑块样式。
+#[derive(Clone, Copy)]
+pub(in crate::native_ui::render) struct VerticalScrollbar {
+    pub track: Rect,
+    pub thumb: Rect,
+    pub max: f32,
+}
+
+impl VerticalScrollbar {
+    pub const WIDTH: f32 = 4.;
+
+    pub fn new(area: Rect, max: f32, scroll: f32) -> Option<Self> {
+        if max <= 0. || area.height <= 0. || area.width <= 0. { return None; }
+        let width = Self::WIDTH.min(area.width);
+        let track = Rect::new(area.right() - width, area.y, width, area.height);
+        let h = (area.height * area.height / (area.height + max).max(1.)).max(16.).min(area.height);
+        let thumb = Rect::new(track.x, track.y + (track.height - h) * (scroll / max).clamp(0., 1.), width, h);
+        Some(Self { track, thumb, max })
+    }
+
+    pub fn offset(self, y: f32, grab: f32) -> f32 {
+        let travel = self.track.height - self.thumb.height;
+        if travel <= 0. { 0. } else { ((y - self.track.y - grab) / travel).clamp(0., 1.) * self.max }
+    }
+
+    pub fn draw(self, list: &mut DrawList, color: Color, hovered: bool, pressed: bool) {
+        let alpha = if pressed { 0.75 } else if hovered { 0.60 } else { 0.45 };
+        list.push(super::draw::DrawCommand::FillRoundRect { rect: self.thumb, radius: 2., color: color.with_alpha(alpha) });
+    }
+}
+
 /// 前端焦点态用的临时层级（`DesktopTileBase.css` 的 `z-index: 17000`）。
 ///
 /// 原生不比较这个数值：`scene_blocks` 直接把焦点块移到块列表末尾，绘制与命中同时生效，
@@ -272,6 +305,9 @@ fn region_at(entry: &HitEntry, x: f32, y: f32) -> HitRegion
     if entry.kind == TargetKind::Background
     {
         return HitRegion::Background;
+    }
+    if entry.kind == TargetKind::Fence && entry.actions.iter().any(|(key, rect)| key == FENCE_SCROLLBAR_ACTION && rect.contains(x, y)) {
+        return HitRegion::Action(FENCE_SCROLLBAR_ACTION.into());
     }
     if entry.header > 0.0 && y < entry.rect.y + entry.header
     {

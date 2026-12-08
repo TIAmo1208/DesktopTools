@@ -1,5 +1,6 @@
 //! 收集行、预览来源、列表滚动、命中与绘制。
 use super::*;
+use crate::native_ui::render::input::VerticalScrollbar;
 
 #[cfg(test)]
 mod tests;
@@ -7,15 +8,7 @@ mod tests;
 /// 拖动/点击滚动条时的偏移换算：指针相对滑块顶部的抓取偏移 `grab`，结果钳在 `0..max`。
 pub(in crate::native_ui::render) fn collect_scroll_from_pointer(area: Rect, scroll_max: f32, pointer_y: f32, grab: f32) -> f32
 {
-    let total = (area.height + scroll_max).max(1.); // 内容总高 = 内容盒高 + 可滚动范围。
-    let thumb_h = (area.height * area.height / total).max(16.).min(area.height);
-    let travel = (area.height - thumb_h).max(0.);
-    if travel <= 0. || scroll_max <= 0.
-    {
-        return 0.;
-    }
-    let progress = ((pointer_y - area.y - grab) / travel).clamp(0., 1.);
-    progress * scroll_max
+    VerticalScrollbar::new(area, scroll_max, 0.).map_or(0., |bar| bar.offset(pointer_y, grab))
 }
 
 /// 收集箱的一行：标题 + 压缩空行后的摘要（最多三行由绘制侧截断）。
@@ -288,16 +281,11 @@ impl Content
     /// 收集箱滚动条几何：轨道（右侧 4 DIP 整列）与滑块；不可滚动时返回 None。
     pub(in crate::native_ui::render) fn collect_scrollbar(&self, area: Rect, instance: &str) -> Option<(Rect, Rect)>
     {
-        let scroll_max = self.collect_scroll_max(area, instance);
-        if scroll_max <= 0.
-        {
-            return None;
-        }
-        let total = self.collect_total_height(instance).max(1.);
-        let thumb_h = (area.height * area.height / total).max(16.).min(area.height);
-        let travel = (area.height - thumb_h).max(0.);
-        let progress = (self.collect_scroll(instance) / scroll_max).clamp(0., 1.);
-        Some((Rect::new(area.right() - 4., area.y, 4., area.height), Rect::new(area.right() - 4., area.y + travel * progress, 4., thumb_h)))
+        self.collect_vertical_bar(area, instance).map(|bar| (bar.track, bar.thumb))
+    }
+
+    fn collect_vertical_bar(&self, area: Rect, instance: &str) -> Option<VerticalScrollbar> {
+        VerticalScrollbar::new(area, self.collect_scroll_max(area, instance), self.collect_scroll(instance))
     }
 
     /// 某实例的可见行源下标：先按该实例的筛选，再按置顶/排序；分离布局再按类型分组（旧界面 `orderCollectViewItems`）。
@@ -530,11 +518,10 @@ impl Content
             }
             list.push(DrawCommand::PopClip);
             // 滚动条：只画 4 DIP 覆盖式滑块（页面是系统滚动条，原生先给可滚动提示，不占行宽）。
-            if let Some((_, thumb)) = self.collect_scrollbar(area, id)
+            if let Some(bar) = self.collect_vertical_bar(area, id)
             {
                 let (hover, press) = self.hover_press(id);
-                let alpha = if press.as_deref() == Some("scrollbar") { 0.75 } else if hover.as_deref() == Some("scrollbar") { 0.6 } else { 0.45 };
-                list.push(DrawCommand::FillRoundRect { rect: thumb, radius: 2., color: color.with_alpha(alpha) });
+                bar.draw(list, color, hover.as_deref() == Some("scrollbar"), press.as_deref() == Some("scrollbar"));
             }
             // 状态栏：与页面同一口径（读取失败 / N 项），次要色 70%；矮内容盒没有状态轨道就不画。
             if status.height > 0.

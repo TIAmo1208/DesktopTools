@@ -210,6 +210,8 @@ struct Screen
     hover_zone: Option<TileGestureKind>,
     /// 单项 hover 身份（围栏成员 / 顶层未归类项）；容器身份仍走 `hovered`，两者不合并。
     hover_member: Option<String>,
+    fence_scroll_hover: Option<String>,
+    fence_scroll_drag: Option<(String, f32)>,
     /// 外部投放用的几何槽位：命中图更新后同步，OLE 线程只读。
     drop_scene: crate::backend::platform::windows::native_drop::DropSceneHandle,
     /// 已注册的投放接口：必须持有到窗口销毁。
@@ -891,7 +893,9 @@ fn fence_wheel_step(delta: i16) -> f32 { f32::from(delta) / 120.0 * 100.0 }
 fn fence_scroll_after(current: f32, delta: i16, max: f32) -> f32 { (current - fence_wheel_step(delta)).clamp(0., max.max(0.)) }
 
 /// 围栏滚轮只在内容/成员上生效：标题带用于悬停工具列，不能因为滚轮把围栏内容滚走。
-fn fence_wheel_applies(kind: TargetKind, region: &HitRegion) -> bool { kind == TargetKind::Fence && matches!(region, HitRegion::Content | HitRegion::Member(_)) }
+fn fence_wheel_applies(kind: TargetKind, region: &HitRegion) -> bool {
+    kind == TargetKind::Fence && (matches!(region, HitRegion::Content | HitRegion::Member(_)) || matches!(region, HitRegion::Action(key) if key == super::input::FENCE_SCROLLBAR_ACTION))
+}
 
 /// 围栏内容区的滚轮目标：命中围栏内容/成员时返回 (围栏标识, 新滚动位置)，标题带与其它目标返回 `None`。
 fn fence_wheel_target(shared: &Shared, screen: &Screen, point: (f32, f32), delta: i16) -> Option<(String, f32)>
@@ -901,19 +905,29 @@ fn fence_wheel_target(shared: &Shared, screen: &Screen, point: (f32, f32), delta
     {
         return None;
     }
-    let entry = screen.hits.entries().into_iter().find(|entry| entry.id == hit.id)?;
-    let fence = shared.s.fences.iter().find(|fence| fence.id == hit.id)?;
-    // 与装配同一份内容框（见 `scene_blocks` 的 `content_clip`）：外框内缩 2，标题轨道以下。
-    let content = super::draw::Rect::new(entry.rect.x + 2., entry.rect.y + 2. + entry.header, (entry.rect.width - 4.).max(0.), (entry.rect.height - entry.header - 4.).max(0.));
-    if content.height <= 0.
-    {
-        return None;
-    }
-    let grid = super::workspace_scene::fence_grid(&shared.p, content.width, fence.layout_mode, fence.members.len());
-    let max = (grid.content_height - content.height).max(0.);
-    let current = fence.scroll_top as f32;
-    let next = fence_scroll_after(current, delta, max);
-    ((next - current).abs() >= 0.01).then(|| (fence.id.clone(), next))
+    let (bar, current) = fence_bar(shared, screen, &hit.id)?;
+    let next = fence_scroll_after(current, delta, bar.max);
+    ((next - current).abs() >= 0.01).then_some((hit.id, next))
+}
+
+/// 绘制、滚轮和拖动都按当前命中视口计算；已捕获时不要求指针仍在格子内。
+fn fence_bar(shared: &Shared, screen: &Screen, id: &str) -> Option<(super::input::VerticalScrollbar, f32)> {
+    let entry = screen.hits.entries().into_iter().find(|entry| entry.id == id)?;
+    let fence = shared.s.fences.iter().find(|fence| fence.id == id)?;
+    let appearance = shared.s.tile_appearances.get(&format!("fence:{id}"));
+    if appearance.map_or(fence.collapsed, |a| a.collapsed) { return None; }
+    // 命中图给悬浮标题补了热带；该带不占列表高度。
+    let header = if appearance.is_some_and(|a| a.title_mode == crate::contracts::TileTitleMode::Hover) { 0. } else { entry.header };
+    let clip = super::workspace_scene::fence_viewport(entry.rect, header);
+    Some((super::workspace_scene::fence_scrollbar(&shared.p, fence, clip)?, fence.scroll_top as f32))
+}
+
+fn is_fence_track(hit: &Hit) -> bool {
+    hit.kind == TargetKind::Fence && matches!(&hit.region, HitRegion::Action(key) if key == super::input::FENCE_SCROLLBAR_ACTION)
+}
+
+fn fence_track_at(shared: &Shared, screen: &Screen, hit: &Hit) -> Option<super::input::VerticalScrollbar> {
+    is_fence_track(hit).then(|| fence_bar(shared, screen, &hit.id).map(|(bar, _)| bar)).flatten()
 }
 
 /// 围栏标题按钮的执行端：生产实现是 [`Shared`]，单测用 spy 记录分派，既不开窗口也不碰桌面。
@@ -1363,7 +1377,7 @@ struct TileTarget
 fn tile_target_at(shared: &Shared, screen: &Screen, point: (f32, f32), control: Option<&(String, String)>) -> Option<TileTarget>
 {
     // 门户有自己的按钮/导航/行命中，不在组件 hovered_control 里；必须先于标题与手柄。
-    if control.is_some() || shared.portal_header_command(screen, point).is_some() || shared.portal_under(screen, point).is_some()
+    if control.is_some() || screen.hits.hit(point.0, point.1).as_ref().is_some_and(is_fence_track) || shared.portal_header_command(screen, point).is_some() || shared.portal_under(screen, point).is_some()
     {
         return None;
     }
@@ -2218,6 +2232,16 @@ impl Shared
 
     /// 把停手后的围栏滚动位置提交成一次布局事务（不形成撤销单元）。
     /// 失败只记日志：画面保留本地滚动位置，下一次滚轮会再次尝试。
+    fn apply_fence_scroll(&mut self, screen: &mut Screen, id: String, next: f32) {
+        let Some(fence) = self.s.fences.iter_mut().find(|fence| fence.id == id) else { return; };
+        if (fence.scroll_top as f32 - next).abs() < 0.01 { return; }
+        fence.scroll_top = f64::from(next);
+        self.refresh_hits(screen);
+        screen.dirty = true;
+        self.fence_scroll_pending = Some((id, next, screen.monitor.clone()));
+        self.fence_scroll_due = Some(Instant::now() + Duration::from_millis(150));
+    }
+
     fn commit_fence_scroll(&mut self, fence_id: &str, scroll_top: f32, monitor_id: &str)
     {
         let Some(app) = self.app.as_ref()
@@ -3334,7 +3358,9 @@ fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, dev
             next_frame |= active;
             (list,buttons)
         };
-        let keys = block_keys(shared, content);
+        let mut keys = block_keys(shared, content);
+        keys.fence_scroll_hover.clone_from(&screen.fence_scroll_hover);
+        keys.fence_scroll_pressed = screen.fence_scroll_drag.as_ref().map(|(id, _)| id.clone());
         let expanded = shared.hover_expand.as_ref().map(|(id, _)| id.as_str());
         // 手势期（缩放与移动）都把临时边界交给装配：内容按当前矩形重排/跟随位置；
         // 缩放直接呈现这帧实时重排的内容，移动的源块随后由冻结帧接手（跨屏时交给目标屏）。
@@ -3482,6 +3508,8 @@ fn deactivate(shared: &mut Shared, screen: &mut Screen, close_menu: bool)
         content.set_pressed(&instance, None);
     }
     screen.session.scroll_drag = None;
+    screen.fence_scroll_drag = None;
+    screen.fence_scroll_hover = None;
     // 拖动与按压随失活一起取消，避免松手事件丢失后卡在拖动态。
     if screen.drag.take().is_some()
     {
@@ -3813,6 +3841,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             tile_drag: None,
             hover_zone: None,
             hover_member: None,
+            fence_scroll_hover: None,
+            fence_scroll_drag: None,
             drop_scene: std::sync::Arc::new(std::sync::Mutex::new(Default::default())),
             drop_target: None,
             host,
@@ -4169,7 +4199,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     if preview_held { continue; }
                     if let Some(content) = &mut shared.session.content { content.header_commands.pointer(index, None, true, header_now_ms); }
                     screens[index].hovered = None;
-                    screens[index].dirty |= screens[index].hover_member.take().is_some();
+                    let screen = &mut screens[index];
+                    screen.dirty |= screen.hover_member.take().is_some() | screen.fence_scroll_hover.take().is_some();
                     // 调参浮层只画在最近悬停所在的屏：离开时补一帧，清掉旧屏上的面板。
                     if crate::native_ui::render::tuning::enabled()
                     {
@@ -4220,6 +4251,17 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     let hit = screen.hits.hit(x, y);
                     let preview_owner = shared.preview.as_ref().and_then(PreviewState::owner);
                     let suppress = preview_suppresses(covered, hit.as_ref().map(|hit| hit.id.as_str()), preview_owner);
+                    if let Some((id, grab)) = screen.fence_scroll_drag.clone() {
+                        if let Some((bar, _)) = fence_bar(&shared, screen, &id) {
+                            shared.apply_fence_scroll(screen, id, bar.offset(y, grab));
+                        }
+                        continue;
+                    }
+                    let over_thumb = hit.as_ref().filter(|_| !suppress).and_then(|hit| {
+                        let bar = fence_track_at(&shared, screen, hit)?;
+                        bar.thumb.contains(x, y).then(|| hit.id.clone())
+                    });
+                    if over_thumb != screen.fence_scroll_hover { screen.fence_scroll_hover = over_thumb; screen.dirty = true; }
                     let hit = if suppress { None } else { hit };
                     let member = hit.as_ref().and_then(hover_identity);
                     if member != screen.hover_member {
@@ -4505,6 +4547,15 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     }
                     if outcome == StepOutcome::Consumed { continue; }
                     let hit = screen.hits.hit(x, y);
+                    if let Some(hit) = hit.as_ref() && let Some(bar) = fence_track_at(&shared, screen, hit) {
+                        let on_thumb = bar.thumb.contains(x, y);
+                        let grab = if on_thumb { y - bar.thumb.y } else { bar.thumb.height / 2. };
+                        let id = hit.id.clone();
+                        screen.fence_scroll_drag = Some((id.clone(), grab));
+                        if !on_thumb { shared.apply_fence_scroll(screen, id, bar.offset(y, grab)); }
+                        screen.dirty = true;
+                        continue;
+                    }
                     // Ctrl 切换加选、Shift 在容器内扩选；两者都不按则单选。
                     let additive = unsafe { GetKeyState(0x11) } < 0;
                     let range = unsafe { GetKeyState(0x10) } < 0;
@@ -4562,6 +4613,11 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 WM_LBUTTONUP =>
                 {
                     let screen = &mut screens[index];
+                    if screen.fence_scroll_drag.take().is_some() {
+                        let _ = unsafe { ReleaseCapture() };
+                        screen.dirty = true;
+                        continue;
+                    }
                     // 格子手势收尾：有位移才提交一次边界，纯点击只清按压态（不提交）。
                     if let Some(gesture) = screen.tile_drag.take()
                     {
@@ -4706,14 +4762,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     // 先只改本地快照让画面跟手，停手后再合并成一次布局事务（见循环顶部的 flush）。
                     if let Some((fence_id, next)) = fence_wheel_target(&shared, &screens[index], (x, y), delta)
                     {
-                        if let Some(fence) = shared.s.fences.iter_mut().find(|fence| fence.id == fence_id)
-                        {
-                            fence.scroll_top = f64::from(next);
-                        }
-                        shared.refresh_hits(&mut screens[index]);
-                        screens[index].dirty = true;
-                        shared.fence_scroll_pending = Some((fence_id, next, screens[index].monitor.clone()));
-                        shared.fence_scroll_due = Some(Instant::now() + Duration::from_millis(150));
+                        shared.apply_fence_scroll(&mut screens[index], fence_id, next);
                         continue;
                     }
                     // 门户列表独立滚动：指针在门户内容盒内时只改该门户的滚动偏移。
@@ -4752,7 +4801,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                             || screens[index].session.press.is_some()
                             || screens[index].drag.is_some()
                             || screens[index].session.marquee.is_some()
-                            || screens[index].session.scroll_drag.is_some();
+                            || screens[index].session.scroll_drag.is_some()
+                            || screens[index].fence_scroll_drag.is_some();
                         match capture_change_action(unsafe { GetKeyState(0x01) } < 0, tracked, unsafe { GetCapture() } == screens[index].hwnd)
                         {
                             CaptureAction::Keep => continue,
@@ -4780,6 +4830,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     shared.set_cross_preview(None);
                     screen.session.marquee = None;
                     screen.session.scroll_drag = None;
+                    screen.fence_scroll_drag = None;
                     if let Some((instance, _)) = screen.session.pressed_control.take()
                         && let Some(content) = shared.session.content.as_ref()
                     {

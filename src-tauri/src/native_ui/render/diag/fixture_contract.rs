@@ -8,6 +8,13 @@ fn check_targets(hits: &[HitTarget]) -> Result<(), String>
     let mut violations = Vec::new();
     for hit in hits {
         if hit.role == Role::Preview { continue; } // 仅悬停，不参与点击验收。
+        use crate::native_ui::render::input::{FENCE_SCROLLBAR_ACTION, VerticalScrollbar};
+        if hit.role == Role::Action && hit.key.strip_prefix("action[").and_then(|key| key.strip_suffix(']')) == Some(FENCE_SCROLLBAR_ACTION) {
+            if (hit.rect.width - VerticalScrollbar::WIDTH).abs() > 0.01 || hit.rect.height <= 0. {
+                violations.push(format!("{} 围栏覆盖滚动轨应为 {} DIP 宽且有正高度", hit.key, VerticalScrollbar::WIDTH));
+            }
+            continue;
+        }
         let rect = if hit.role == Role::Member { hit.rect } else { hit.visible };
         if !(rect.width >= 24. && rect.height >= 24.) {
             violations.push(format!("{} ({:?}) 点击区实测 {}×{} DIP，可见 {}×{} DIP，要求至少 24×24 DIP", hit.key, hit.role, rect.width, rect.height, hit.visible.width, hit.visible.height));
@@ -55,6 +62,9 @@ mod tests {
     fn reports_each_small_target_but_not_the_clipped_tail_of_a_full_member() {
         use crate::native_ui::render::draw::Rect;
         let target = |key: &str, role, w, h, vh| HitTarget { key: key.into(), role, rect: Rect::new(0., 0., w, h), visible: Rect::new(0., 0., w, vh) };
+        assert!(check_targets(&[target("action[fence-scrollbar]", Role::Action, 4., 90., 90.)]).is_ok());
+        assert!(check_targets(&[target("action[fence-scrollbar]", Role::Action, 5., 90., 90.)]).is_err());
+        assert!(check_targets(&[target("action[other]", Role::Action, 4., 90., 90.)]).is_err());
         let error = check_targets(&[target("member", Role::Member, 24., 24., 2.), target("collapse", Role::Button, 23., 24., 24.), target("thumb", Role::ScrollThumb, 4., 26., 26.)]).unwrap_err();
         assert!(!error.contains("member") && error.contains("collapse") && error.contains("23×24") && error.contains("thumb") && error.contains("4×26"), "{error}");
     }

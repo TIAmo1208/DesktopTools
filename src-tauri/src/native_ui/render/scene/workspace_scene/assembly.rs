@@ -88,6 +88,8 @@ pub(in crate::native_ui::render) struct BlockKeys
     pub weather: std::collections::HashMap<String, u64>,
     pub collect: std::collections::HashMap<String, u64>,
     pub portal: std::collections::HashMap<String, u64>,
+    pub fence_scroll_hover: Option<String>,
+    pub fence_scroll_pressed: Option<String>,
 }
 
 impl BlockKeys
@@ -156,6 +158,17 @@ pub(in crate::native_ui::render) fn fence_grid(p: &ApplicationPreferences, clip_
     let rows = count.div_ceil(columns);
     let content_height = if rows == 0 { 0. } else { 16. + rows as f32 * height + (rows - 1) as f32 * row_gap };
     FenceGrid { columns, width, height, column_gap, row_gap, content_height }
+}
+
+/// 围栏滚动/绘制共同使用的内容视口，坐标都以桌面宿主为原点。
+pub(in crate::native_ui::render) fn fence_viewport(r: Rect, header: f32) -> Rect {
+    Rect::new(r.x + 2., r.y + 2. + header, (r.width - 4.).max(0.), (r.height - header - 4.).max(0.))
+}
+
+/// 成员网格决定溢出，滚轮和覆盖式滑块共享同一个上限。
+pub(in crate::native_ui::render) fn fence_scrollbar(p: &ApplicationPreferences, fence: &crate::contracts::FenceSnapshot, clip: Rect) -> Option<crate::native_ui::render::input::VerticalScrollbar> {
+    let grid = fence_grid(p, clip.width, fence.layout_mode, fence.members.len());
+    crate::native_ui::render::input::VerticalScrollbar::new(clip, grid.content_height - clip.height, fence.scroll_top as f32)
 }
 
 /// 仅缓存可见行。成员顺序由 SceneCache 的场景修订负责，临时滚动和缩放分别比较偏移与视口。
@@ -299,10 +312,11 @@ fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str
             params,
         );
         let mut members: Vec<(String, Rect)> = Vec::new();
+        let mut actions = Vec::new();
         let mut content_clip = None;
         if !collapsed && r.height > header + 4.
         {
-            let clip = Rect::new(r.x + 2., r.y + 2. + header, (r.width - 4.).max(0.), r.height - header - 4.);
+            let clip = fence_viewport(r, header);
             content_clip = Some(clip);
             // 围栏内容框就是清单里的「成员网格」。
             l.note_box(crate::native_ui::render::geometry_dump::keys::FENCE_ITEMS, clip);
@@ -324,6 +338,10 @@ fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str
                 l.append(commands);
                 members.push((member.clone(), *rect));
             }
+            if let Some(bar) = fence_scrollbar(p, f, clip) {
+                actions.push((crate::native_ui::render::input::FENCE_SCROLLBAR_ACTION.into(), bar.track));
+                bar.draw(&mut l, text, keys.is_some_and(|keys| keys.fence_scroll_hover.as_deref() == Some(f.id.as_str())), keys.is_some_and(|keys| keys.fence_scroll_pressed.as_deref() == Some(f.id.as_str())));
+            }
             l.push(DrawCommand::PopClip);
         }
         // 悬浮标题围栏没有标题轨道：工具列悬停时临时覆盖在内容顶部 28 DIP，内容不动。
@@ -338,7 +356,7 @@ fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str
             draw_fence_header(&mut l, r, HEADER, label, title_size, title_weight, text, commands_opacity.unwrap_or(0.), title_opacity, FenceHeaderStyle { collapsed, sort: f.sort_mode, list_layout: f.layout_mode == FenceLayoutMode::List }, g.dpi.scale());
         }
         // 围栏本体：`1000 + 持久 z`、优先级 50。
-        blocks.push(Block { id: f.id.clone(), kind: TargetKind::Fence, rect: r, header, members, actions: Vec::new(), content_clip, priority: 50, z: TILE_Z_BASE + f.z_index as i32, list: l, component_id: None });
+        blocks.push(Block { id: f.id.clone(), kind: TargetKind::Fence, rect: r, header, members, actions, content_clip, priority: 50, z: TILE_Z_BASE + f.z_index as i32, list: l, component_id: None });
     }
     for c in &s.components
     {
@@ -891,6 +909,31 @@ mod block_cache_tests
         assert_eq!(cache.fence_rows["f"].records, 4, "再画不生成成员图标或名称命令");
         assert_eq!(before.len(), after.len());
         assert_eq!(before.commands().iter().zip(after.commands()).filter(|(a, b)| a != b).count(), 4);
+    }
+
+    #[test]
+    fn fence_overflow_draws_and_hits_the_same_draggable_scrollbar()
+    {
+        use crate::native_ui::render::input::{FENCE_SCROLLBAR_ACTION, HitRegion, HitScene};
+        let mut scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+            "schemaVersion":1,"revision":5,"components":[],"unclassifiedItems":[],
+            "fences":[{"id":"f","title":"围栏","monitorId":"A","bounds":{"left":0,"top":0,"width":280,"height":160},"members":["a","b","c","d","e"],"layoutMode":"list","scrollTop":0,"collapsed":false,"autoExpand":false,"lastExpandedHeight":160,"zIndex":1}]
+        })).unwrap();
+        let prefs = ApplicationPreferences::default();
+        let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 400, 300), DpiScale::new(96));
+        let block = scene_blocks(&scene, &prefs, "A", g, None, None, None, None).remove(0);
+        let bar = fence_scrollbar(&prefs, &scene.fences[0], block.content_clip.unwrap()).unwrap();
+        assert_eq!(block.actions, [(FENCE_SCROLLBAR_ACTION.to_string(), bar.track)]);
+        assert!(block.list.commands().iter().any(|cmd| matches!(cmd, DrawCommand::FillRoundRect { rect, .. } if *rect == bar.thumb)));
+        let hit = HitScene::new(super::super::scene_hits(&scene, &prefs, "A", g, None, None), None);
+        let y = bar.track.bottom() - 1.;
+        assert_eq!(hit.hit(bar.track.x + 1., y).unwrap().region, HitRegion::Action(FENCE_SCROLLBAR_ACTION.into()));
+        let grab = bar.thumb.height / 2.;
+        assert_eq!(bar.offset(y, grab), bar.max, "点底端应跳到末行");
+        assert_eq!(bar.offset(bar.thumb.y + grab, grab), 0., "按住滑块不跳位");
+        assert_eq!(bar.offset(bar.track.bottom() + 40., grab), bar.max, "捕获后出轨仍钳制");
+        scene.fences[0].members.truncate(1);
+        assert!(scene_blocks(&scene, &prefs, "A", g, None, None, None, None)[0].actions.is_empty(), "没有溢出不生成轨道命中");
     }
 
     /// 只改时钟指纹：只有时钟块重建，天气/收集/门户块直接复用上一帧的绘制列表；块顺序不变。
