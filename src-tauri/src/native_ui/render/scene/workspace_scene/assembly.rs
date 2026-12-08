@@ -35,6 +35,7 @@ pub(in crate::native_ui::render) struct SceneCache
     expanded: Option<String>,
     /// 块身份 → (内容指纹, 块)。
     blocks: std::collections::HashMap<String, (u64, Block)>,
+    fence_rows: std::collections::HashMap<String, FenceRows>,
     /// 诊断计数：本帧真正重建/复用的内容块数。
     pub rebuilt: u64,
     pub reused: u64,
@@ -57,6 +58,7 @@ impl SceneCache
         if !reusable
         {
             self.blocks.clear();
+            self.fence_rows.clear();
         }
         self.rebuilt = 0;
         self.reused = 0;
@@ -68,6 +70,7 @@ impl SceneCache
     {
         self.revision = u64::MAX;
         self.blocks.clear();
+        self.fence_rows.clear();
     }
 
     /// 本屏参数快照（克隆共享读取记录）：调参浮层按需读取。
@@ -153,6 +156,42 @@ pub(in crate::native_ui::render) fn fence_grid(p: &ApplicationPreferences, clip_
     let rows = count.div_ceil(columns);
     let content_height = if rows == 0 { 0. } else { 16. + rows as f32 * height + (rows - 1) as f32 * row_gap };
     FenceGrid { columns, width, height, column_gap, row_gap, content_height }
+}
+
+/// 仅缓存可见行。成员顺序由 SceneCache 的场景修订负责，临时滚动和缩放分别比较偏移与视口。
+#[derive(Default)]
+struct FenceRows {
+    geometry: Option<(Rect, FenceLayoutMode, u64)>,
+    images: Option<(usize, u64)>,
+    rows: Vec<(usize, Rect, DrawList)>,
+    #[cfg(test)] records: usize,
+}
+
+impl FenceRows {
+    fn prepare(&mut self, fence: &crate::contracts::FenceSnapshot, p: &ApplicationPreferences, clip: Rect, text: Color, thumbs: Option<&Thumbs>) {
+        let geometry = (clip, fence.layout_mode, fence.scroll_top.to_bits());
+        let moved = self.geometry != Some(geometry);
+        if moved {
+            self.geometry = Some(geometry);
+            self.rows.clear();
+            let grid = fence_grid(p, clip.width, fence.layout_mode, fence.members.len());
+            let first = ((fence.scroll_top as f32 / (grid.height + grid.row_gap).max(1.)).floor() as usize).saturating_sub(1).saturating_mul(grid.columns);
+            for index in first.min(fence.members.len())..fence.members.len() {
+                let rect = Rect::new(clip.x + 8. + (index % grid.columns) as f32 * (grid.width + grid.column_gap), clip.y + 8. + (index / grid.columns) as f32 * (grid.height + grid.row_gap) - fence.scroll_top as f32, grid.width, grid.height);
+                if rect.y >= clip.bottom() { break; }
+                if rect.bottom() > clip.y { self.rows.push((index, rect, DrawList::new())); }
+            }
+        }
+        let images = thumbs.map(|thumbs| (thumbs as *const Thumbs as usize, thumbs.settled()));
+        if moved || images != self.images {
+            self.images = images;
+            for (index, rect, list) in &mut self.rows {
+                *list = DrawList::new();
+                draw_item_keyed(list, &fence.members[*index], *rect, fence.layout_mode == FenceLayoutMode::List, text, false, thumbs, Some((crate::native_ui::render::geometry_dump::keys::FENCE_ITEM_IMAGE, crate::native_ui::render::geometry_dump::keys::FENCE_ITEM_NAME)));
+                #[cfg(test)] { self.records += 1; }
+            }
+        }
+    }
 }
 
 /// 生成该显示器上的全部块，并**按绘制顺序**返回（层级低 → 高）。
@@ -268,23 +307,22 @@ fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str
             // 围栏内容框就是清单里的「成员网格」。
             l.note_box(crate::native_ui::render::geometry_dump::keys::FENCE_ITEMS, clip);
             l.push(DrawCommand::PushClip { rect: clip });
-            let grid = fence_grid(p, clip.width, f.layout_mode, f.members.len());
-            let (w, h, dx, dy, columns) = (grid.width, grid.height, grid.column_gap, grid.row_gap, grid.columns);
-            for (i, member) in f.members.iter().enumerate()
-            {
-                let rect = Rect::new(clip.x + 8. + (i % columns) as f32 * (w + dx), clip.y + 8. + (i / columns) as f32 * (h + dy) - f.scroll_top as f32, w, h);
-                if rect.y >= clip.bottom()
-                {
-                    break;
-                }
-                if rect.bottom() > clip.y
-                {
-                    // 围栏成员：平铺图上文下、列表图左文右（规范：平铺 48×48、列表 36×36）。
-                    if hover == Some(member.as_str()) { draw_item_hover(&mut l, rect, theme.palette.resolve_name("--color-focus").unwrap_or(text), hover_selected); }
-                    l.note_box(crate::native_ui::render::geometry_dump::keys::FENCE_ITEM, rect);
-                    draw_item_keyed(&mut l, member, rect, f.layout_mode == FenceLayoutMode::List, text, false, thumbs, Some((crate::native_ui::render::geometry_dump::keys::FENCE_ITEM_IMAGE, crate::native_ui::render::geometry_dump::keys::FENCE_ITEM_NAME)));
-                    members.push((member.clone(), rect));
-                }
+            let cached = cache.is_some();
+            let mut scratch = FenceRows::default();
+            let rows = cache.as_deref_mut().map_or(&mut scratch, |cache| cache.fence_rows.entry(f.id.clone()).or_default());
+            rows.prepare(f, p, clip, text, thumbs);
+            let accent = theme.palette.resolve_name("--color-focus").unwrap_or(text);
+            for (index, rect, commands) in &rows.rows {
+                let member = &f.members[*index];
+                let hot = hover == Some(member.as_str());
+                if cached {
+                    // 悬停只改两条固定槽的颜色，不插删指令，避免中间行失去差分对齐。
+                    l.push(DrawCommand::FillRoundRect { rect: *rect, radius: ITEM_SURFACE_RADIUS, color: if hot { accent.with_alpha(0.18) } else { Color::TRANSPARENT } });
+                    l.push(item_outline(*rect, 1., if hot && !hover_selected { accent.with_alpha(0.35) } else { Color::TRANSPARENT }));
+                } else if hot { draw_item_hover(&mut l, *rect, accent, hover_selected); }
+                l.note_box(crate::native_ui::render::geometry_dump::keys::FENCE_ITEM, *rect);
+                l.append(commands);
+                members.push((member.clone(), *rect));
             }
             l.push(DrawCommand::PopClip);
         }
@@ -833,6 +871,26 @@ mod block_cache_tests
         let mut duplicate = list.commands().to_vec();
         duplicate.insert(i, item_outline(row, 1., Color(0xffffffff)));
         assert!(!same_surface(&duplicate), "叠回旧悬停细边时必须失败");
+    }
+
+    #[test]
+    fn fence_hover_reuses_rows_and_changes_only_four_paint_commands()
+    {
+        let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "revision": 29, "components": [], "unclassifiedItems": [],
+            "fences": [{"id":"f", "title":"围栏", "monitorId":"A", "bounds":{"left":0,"top":0,"width":320,"height":290}, "members":["a","b","c","d"], "layoutMode":"list", "scrollTop":0, "collapsed":false, "autoExpand":false,"lastExpandedHeight":290,"zIndex":1}]
+        })).unwrap();
+        let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 400, 320), DpiScale::new(96));
+        let prefs = ApplicationPreferences::default();
+        let mut cache = SceneCache::default();
+        let keys = BlockKeys::default();
+        let draw = |hover, cache: &mut SceneCache| scene_blocks_cached(&scene, &prefs, "A", g, None, None, None, None, None, None, cache, &keys, None, Some(hover)).remove(0).list;
+        let before = draw("a", &mut cache);
+        assert_eq!(cache.fence_rows["f"].records, 4);
+        let after = draw("d", &mut cache);
+        assert_eq!(cache.fence_rows["f"].records, 4, "再画不生成成员图标或名称命令");
+        assert_eq!(before.len(), after.len());
+        assert_eq!(before.commands().iter().zip(after.commands()).filter(|(a, b)| a != b).count(), 4);
     }
 
     /// 只改时钟指纹：只有时钟块重建，天气/收集/门户块直接复用上一帧的绘制列表；块顺序不变。

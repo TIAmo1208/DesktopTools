@@ -4169,7 +4169,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     if preview_held { continue; }
                     if let Some(content) = &mut shared.session.content { content.header_commands.pointer(index, None, true, header_now_ms); }
                     screens[index].hovered = None;
-                    screens[index].hover_member = None;
+                    screens[index].dirty |= screens[index].hover_member.take().is_some();
                     // 调参浮层只画在最近悬停所在的屏：离开时补一帧，清掉旧屏上的面板。
                     if crate::native_ui::render::tuning::enabled()
                     {
@@ -4221,7 +4221,11 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     let preview_owner = shared.preview.as_ref().and_then(PreviewState::owner);
                     let suppress = preview_suppresses(covered, hit.as_ref().map(|hit| hit.id.as_str()), preview_owner);
                     let hit = if suppress { None } else { hit };
-                    screen.hover_member = hit.as_ref().and_then(hover_identity);
+                    let member = hit.as_ref().and_then(hover_identity);
+                    if member != screen.hover_member {
+                        screen.hover_member = member;
+                        screen.dirty = true; // 成员变更只更新绘制，不重建命中图。
+                    }
                     let hovered = hit.map(|hit| hit.id);
                     if let Some(content) = &mut shared.session.content {
                         // 音乐/天气与围栏共用同一条 200ms 标题轨道。
