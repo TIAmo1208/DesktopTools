@@ -6,7 +6,8 @@ use crate::native_ui::render::{
     draw::Rect,
     geometry::HostGeometry,
     input::{FocusAction, FocusState, Hit, HitRegion, HitScene, ItemPress, Selection, TargetKind, select_and_press},
-    workspace_scene::{component_content_box, component_control_at, music_control_at},
+    portal_tile::{self, PortalHit, PortalLayout, PortalView},
+    workspace_scene::{component_content_box, component_control_at, music_control_at, portal_content_box},
 };
 
 /// 常驻会话组唯一持有跨屏内容；后台读盘结果由适配器写回这一处。
@@ -19,6 +20,94 @@ impl DesktopSession
 {
     /// 每步使用同一份跨屏内容，仅更新消息目标屏的界面态。
     pub(super) fn step(&self, surface: &mut SurfaceSession, event: &SurfaceEvent<'_>) -> (StepOutcome, Vec<Command>) { surface.step(event, self.content.as_ref()) }
+
+    /// 当前屏门户按下阶段；与普通控件分开，因为导航需要可变借用共享内容。
+    pub(super) fn step_portal_down(&mut self, event: &PortalPointer<'_>) -> (StepOutcome, Vec<PortalCommand>)
+    {
+        let Some(content) = self.content.as_mut()
+        else
+        {
+            return (StepOutcome::FallThrough, Vec::new());
+        };
+        let Some((portal, view, layout, hit)) = event.under(content)
+        else
+        {
+            return (StepOutcome::FallThrough, Vec::new());
+        };
+        let sessions = content.portals_mut();
+        let mut commands = Vec::new();
+        match hit
+        {
+            PortalHit::Back => sessions.to_parent(&portal),
+            PortalHit::Root => sessions.to_root(&portal),
+            PortalHit::Crumb(index) =>
+            {
+                if let Some(node) = view.breadcrumb.get(index)
+                {
+                    sessions.to_path(&portal, &node.path);
+                }
+            }
+            PortalHit::Retry => sessions.retry(&portal),
+            PortalHit::Row(index) => sessions.select(&portal, Some(index)),
+            PortalHit::Folded =>
+            {
+                if let Some(ancestors) = layout.folded_targets(&view.breadcrumb)
+                {
+                    let anchor = layout.folded.map_or(event.point_dip, |button| (button.x, button.bottom() + 2.0));
+                    commands.push(PortalCommand::OpenCrumbMenu { portal, anchor, ancestors });
+                }
+            }
+        }
+        commands.push(PortalCommand::ClearHoverAndInvalidate);
+        (StepOutcome::Consumed, commands)
+    }
+}
+
+/// 门户按下所需的当步事实；悬停、滚轮和双击也复用同一命中判定。
+pub(super) struct PortalPointer<'a>
+{
+    pub(super) scene: &'a WorkspaceSnapshot,
+    pub(super) prefs: &'a ApplicationPreferences,
+    pub(super) monitor: &'a str,
+    pub(super) desktop: HostGeometry,
+    pub(super) hits: &'a HitScene,
+    pub(super) point_dip: (f32, f32),
+}
+
+impl PortalPointer<'_>
+{
+    /// 只解释指针下最高层的门户，其行和导航区域用同一份内容布局。
+    pub(super) fn under(&self, content: &Content) -> Option<(String, PortalView, PortalLayout, PortalHit)>
+    {
+        if !self.prefs.folder_portal_enabled
+        {
+            return None;
+        }
+        let hit = self.hits.hit(self.point_dip.0, self.point_dip.1)?;
+        if hit.kind != TargetKind::Portal
+        {
+            return None;
+        }
+        let portal = self.scene.folder_portals.iter().find(|portal| portal.id == hit.id && portal.monitor_id == self.monitor)?;
+        let area = portal_content_box(self.scene, self.prefs, self.monitor, self.desktop, &portal.id)?;
+        let view = content.portal_view(&portal.id)?;
+        let layout = portal_tile::layout(&view, area, content.portal_scroll(&portal.id), self.prefs.font_size as f32);
+        let hit = portal_tile::hit(&layout, &view, self.point_dip)?;
+        Some((portal.id.clone(), view, layout, hit))
+    }
+}
+
+/// 门户按下的适配器命令；会话不给菜单模型或窗口。
+#[derive(Debug, PartialEq)]
+pub(super) enum PortalCommand
+{
+    OpenCrumbMenu
+    {
+        portal: String,
+        anchor: (f32, f32),
+        ancestors: Vec<(String, String)>,
+    },
+    ClearHoverAndInvalidate,
 }
 
 /// 适配器每次交付一个已翻译的判定阶段。
@@ -113,7 +202,7 @@ pub(super) enum WindowCommand
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum StepOutcome
 {
-    /// 已消费；当前切片的早退仍由适配器处理，不返回这一结果。
+    /// 已消费：执行本步命令后跳过当前消息的后续分派。
     Consumed,
     FallThrough,
 }
@@ -338,6 +427,86 @@ mod tests
 {
     use super::*;
     use crate::native_ui::render::{draw::Rect, input::HitEntry};
+
+    /// 用实际门户几何与固定会话夹具驱动五条分支和省略号，不开窗、不读目录。
+    #[test]
+    fn portal_down_navigates_and_emits_ordered_menu_intent()
+    {
+        use crate::native_ui::render::{
+            geometry::{DpiScale, PixelRect},
+            portal_session::PortalSessions,
+            portal_tile::{PortalItem, PortalState},
+            workspace_scene::scene_hits,
+        };
+        const ROOT: &str = r"C:\root";
+        const DEEP: &str = r"C:\root\a\b\c\d";
+        const ID: &str = "portal";
+        thread_local! { static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+        let scene = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [],
+            "folderPortals": [{ "id": ID, "rootPath": ROOT, "monitorId": "A", "bounds": { "left": 40, "top": 40, "width": 460, "height": 280 }, "zIndex": 0,
+                "appearance": { "title": null, "titleMode": "fixed", "buttonMode": "hover", "collapsed": false, "autoExpand": false } }]
+        }))
+        .unwrap();
+        let prefs = ApplicationPreferences { folder_portal_enabled: true, font_size: 13, ..Default::default() };
+        let desktop = HostGeometry::for_work_area(PixelRect::new(0, 0, 900, 600), DpiScale::new(96));
+        let hits = HitScene::new(scene_hits(&scene, &prefs, "A", desktop, None, None), None);
+        let area = portal_content_box(&scene, &prefs, "A", desktop, ID).unwrap();
+        let center = |rect: Rect| (rect.x + rect.width / 2., rect.y + rect.height / 2.);
+        let fixture = |state: PortalState| {
+            let mut content = Content::default();
+            let items = (state == PortalState::Ready).then(|| PortalItem { name: "item.txt".into(), is_dir: false }).into_iter().collect();
+            *content.portals_mut() = PortalSessions::fixture(ID, ROOT, items, state, (state == PortalState::Error).then(|| "不可读".into()));
+            content.portals_mut().defer_reads(|| READS.with(|reads| reads.set(reads.get() + 1)));
+            DesktopSession { content: Some(content) }
+        };
+        let click = |session: &mut DesktopSession, point_dip| session.step_portal_down(&PortalPointer { scene: &scene, prefs: &prefs, monitor: "A", desktop, hits: &hits, point_dip });
+        let layout = |session: &DesktopSession| portal_tile::layout(&session.content.as_ref().unwrap().portal_view(ID).unwrap(), area, 0., 13.);
+        let reading_commands = (StepOutcome::Consumed, vec![PortalCommand::ClearHoverAndInvalidate]);
+        for (label, pick, expected) in [("上一级", 0, r"C:\root\a\b\c"), ("根目录", 1, ROOT), ("祖先路径", 2, r"C:\root\a\b\c")]
+        {
+            let mut session = fixture(PortalState::Ready);
+            session.content.as_mut().unwrap().portals_mut().to_path(ID, DEEP);
+            let layout = layout(&session);
+            let rect = match pick
+            {
+                0 => layout.back,
+                1 => layout.root,
+                _ => layout.crumbs.iter().find(|node| node.index == Some(3)).unwrap().button.unwrap(),
+            };
+            READS.with(|reads| reads.set(0));
+            assert_eq!(click(&mut session, center(rect)), reading_commands, "{label}");
+            let view = session.content.as_ref().unwrap().portal_view(ID).unwrap();
+            assert_eq!(view.current, expected, "{label}");
+            assert_eq!(view.state, PortalState::Loading, "{label}");
+            assert_eq!(READS.with(|reads| reads.get()), 1, "{label}：只请求一次读取");
+        }
+
+        let mut session = fixture(PortalState::Error);
+        let retry = layout(&session).retry.unwrap();
+        session.content.as_mut().unwrap().portals_mut().set_scroll(ID, 20.);
+        READS.with(|reads| reads.set(0));
+        assert_eq!(click(&mut session, center(retry)), reading_commands);
+        let content = session.content.as_ref().unwrap();
+        assert_eq!(content.portal_view(ID).unwrap().state, PortalState::Loading);
+        assert_eq!(content.portal_scroll(ID), 0., "重试清滚动");
+        assert_eq!(READS.with(|reads| reads.get()), 1);
+
+        let mut session = fixture(PortalState::Ready);
+        let row = layout(&session).rows[0].rect;
+        READS.with(|reads| reads.set(0));
+        assert_eq!(click(&mut session, center(row)), reading_commands);
+        assert_eq!(session.content.as_ref().unwrap().portal_view(ID).unwrap().selected, Some(0));
+        assert_eq!(READS.with(|reads| reads.get()), 0, "选行不重读目录");
+        assert_eq!(click(&mut session, center(layout(&fixture(PortalState::Ready)).back)), (StepOutcome::FallThrough, vec![]), "根目录上一级禁用，不拦截通用输入");
+
+        session.content.as_mut().unwrap().portals_mut().to_path(ID, DEEP);
+        let folded = layout(&session).folded.unwrap();
+        READS.with(|reads| reads.set(0));
+        assert_eq!(click(&mut session, center(folded)), (StepOutcome::Consumed, vec![PortalCommand::OpenCrumbMenu { portal: ID.into(), anchor: (folded.x, folded.bottom() + 2.), ancestors: vec![("a".into(), r"C:\root\a".into()), ("b".into(), r"C:\root\a\b".into())] }, PortalCommand::ClearHoverAndInvalidate,]));
+        assert_eq!(session.content.as_ref().unwrap().portal_view(ID).unwrap().current, DEEP, "打开面包屑不预先导航");
+        assert_eq!(READS.with(|reads| reads.get()), 0);
+    }
 
     #[test]
     fn mouse_down_session_matches_resident_decisions()

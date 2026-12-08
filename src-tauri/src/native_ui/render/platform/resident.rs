@@ -17,7 +17,7 @@ mod session;
 mod menu_session;
 use menu_session::{Cascade, MenuScreen, MenuSession};
 use resident_music::MusicRuntime;
-use session::{Command, ControlInput, ControlView, DesktopSession, SelectEvent, StepOutcome, SurfaceEvent, SurfaceSession, WindowCommand, reference_label, selection_summary};
+use session::{Command, ControlInput, ControlView, DesktopSession, PortalCommand, PortalPointer, SelectEvent, StepOutcome, SurfaceEvent, SurfaceSession, WindowCommand, reference_label, selection_summary};
 use crate::backend::platform::shell::DragLifetime;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,7 +55,7 @@ use super::{
     preview_hover::{HoverAction, HoverPreview},
     preview_window::{PreviewContent, PreviewState},
     thumbs::Thumbs,
-    workspace_scene::{component_content_box, config_dir, draw_with_focus_content_thumbs_plugins_selected_cached, portal_content_box, read_scene, scene_hits, BlockKeys, PluginStage, SceneCache},
+    workspace_scene::{component_content_box, config_dir, draw_with_focus_content_thumbs_plugins_selected_cached, read_scene, scene_hits, BlockKeys, PluginStage, SceneCache},
 };
 
 /// 一轮循环最长等待时间：既保证时钟按秒刷新，也让指针移动及时响应。
@@ -1789,23 +1789,8 @@ impl Shared
     /// 指针落在哪个门户的哪个目标：返回门户实例、只读视图、布局与命中。
     fn portal_under(&self, screen: &Screen, point: (f32, f32)) -> Option<(String, super::portal_tile::PortalView, super::portal_tile::PortalLayout, super::portal_tile::PortalHit)>
     {
-        if !self.p.folder_portal_enabled
-        {
-            return None;
-        }
-        let content = self.session.content.as_ref()?;
-        // 先按命中图（层级从高到低）找到指针下的门户，再只算它的内容命中。
-        let hit = screen.hits.hit(point.0, point.1)?;
-        if hit.kind != TargetKind::Portal
-        {
-            return None;
-        }
-        let portal = self.s.folder_portals.iter().find(|portal| portal.id == hit.id && portal.monitor_id == screen.monitor)?;
-        let area = portal_content_box(&self.s, &self.p, &screen.monitor, screen.desktop, &portal.id)?;
-        let view = content.portal_view(&portal.id)?;
-        let layout = super::portal_tile::layout(&view, area, content.portal_scroll(&portal.id), self.p.font_size as f32);
-        let hit = super::portal_tile::hit(&layout, &view, point)?;
-        Some((portal.id.clone(), view, layout, hit))
+        let event = PortalPointer { scene: &self.s, prefs: &self.p, monitor: &screen.monitor, desktop: screen.desktop, hits: &screen.hits, point_dip: point };
+        event.under(self.session.content.as_ref()?)
     }
 
     /// 收集箱某一行的预览内容：Markdown 原文或图片路径。
@@ -4443,48 +4428,26 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         continue;
                     }
                     // 门户内部点击：先按命中目标处理导航、重试或选中行，不再参与桌面选择与拖动。
-                    if let Some((portal_id, view, layout, portal_hit)) = shared.portal_under(screen, (x, y))
+                    let event = PortalPointer { scene: &shared.s, prefs: &shared.p, monitor: &screen.monitor, desktop: screen.desktop, hits: &screen.hits, point_dip: (x, y) };
+                    let (outcome, commands) = shared.session.step_portal_down(&event);
+                    for command in commands
                     {
-                        // 折叠省略号要弹出的祖先层级；借用结束后再开菜单（弹层需要 &mut shared）。
-                        let mut crumb_menu: Option<(Vec<String>, Vec<String>)> = None;
-                        if let Some(content) = shared.session.content.as_mut()
+                        match command
                         {
-                            let sessions = content.portals_mut();
-                            match portal_hit
+                            PortalCommand::OpenCrumbMenu { portal, anchor, ancestors } =>
                             {
-                                super::portal_tile::PortalHit::Back => sessions.to_parent(&portal_id),
-                                super::portal_tile::PortalHit::Root => sessions.to_root(&portal_id),
-                                super::portal_tile::PortalHit::Crumb(index) =>
-                                {
-                                    if let Some(node) = view.breadcrumb.get(index)
-                                    {
-                                        sessions.to_path(&portal_id, &node.path);
-                                    }
-                                }
-                                // 省略号：与祖先段共用导航按钮几何，菜单锚在按钮下沿；项顺序 = 由浅到深的隐藏层级。
-                                super::portal_tile::PortalHit::Folded =>
-                                {
-                                    if let Some(targets) = layout.folded_targets(&view.breadcrumb)
-                                    {
-                                        let labels = targets.iter().map(|(label, _)| label.clone()).collect();
-                                        let paths = targets.into_iter().map(|(_, path)| path).collect();
-                                        crumb_menu = Some((labels, paths));
-                                    }
-                                }
-                                super::portal_tile::PortalHit::Retry => sessions.retry(&portal_id),
-                                super::portal_tile::PortalHit::Row(index) => sessions.select(&portal_id, Some(index)),
+                                let (labels, paths): (Vec<_>, Vec<_>) = ancestors.into_iter().unzip();
+                                let entries = labels.iter().enumerate().map(|(position, label)| MenuEntry::item(&position.to_string(), label)).collect();
+                                shared.open_menu(entries, MenuTarget::PortalCrumbs { portal, paths }, anchor, screen.menu_screen(), &mut painter, &devices);
+                            }
+                            PortalCommand::ClearHoverAndInvalidate =>
+                            {
+                                screen.portal_hover = None;
+                                screen.dirty = true;
                             }
                         }
-                        if let Some((labels, paths)) = crumb_menu
-                        {
-                            let entries = labels.iter().enumerate().map(|(position, label)| MenuEntry::item(&position.to_string(), label)).collect();
-                            let anchor = layout.folded.map_or((x, y), |button| (button.x, button.bottom() + 2.0));
-                            shared.open_menu(entries, MenuTarget::PortalCrumbs { portal: portal_id, paths }, anchor, screen.menu_screen(), &mut painter, &devices);
-                        }
-                        screen.portal_hover = None;
-                        screen.dirty = true;
-                        continue;
                     }
+                    if outcome == StepOutcome::Consumed { continue; }
                     let hit = screen.hits.hit(x, y);
                     // Ctrl 切换加选、Shift 在容器内扩选；两者都不按则单选。
                     let additive = unsafe { GetKeyState(0x11) } < 0;
