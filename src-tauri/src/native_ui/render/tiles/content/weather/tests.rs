@@ -75,10 +75,38 @@ fn compact_weather_preserves_status_and_bounds()
         {
             assert!(rect.width > 0. && rect.height >= 12. && rect.x >= clip.x && rect.y >= clip.y && rect.bottom() <= clip.bottom() && rect.right() <= clip.right());
         }
-        assert_eq!((rows[0].0.height, *rows[0].2, *rows[0].3), (40., 40., 400));
+        let (rect, temperature, size, weight) = rows[0];
+        assert_eq!((*size, *weight), (40., 400));
+        assert!(rect.width > crate::native_ui::render::text_metrics::caption_width(temperature, *size, *weight));
+        assert!(rect.height >= crate::native_ui::render::text_metrics::wrapped_height(temperature, *size, *weight, rect.width));
         assert_eq!(rows[1].1, "仅供测试的长天气描述");
         assert_eq!(rows[2].1, "今天 10° – 20°");
         assert!(rows[2].0.y >= rows[1].0.bottom());
+    }
+}
+
+/// 四个显式档位都用实测尺寸装温度；96/120/144 DPI 的可用盒换算不改变文字字号。
+#[test]
+fn current_temperature_has_room_for_its_natural_width_and_height()
+{
+    use crate::native_ui::render::{geometry::DpiScale, geometry_dump::keys, ui_params::UiParams};
+    for dpi in [96, 120, 144] {
+        let scale = DpiScale::new(dpi);
+        for (mode, width, height) in [(WeatherMode::Summary, 168., 68.), (WeatherMode::Hourly, 380., 120.), (WeatherMode::Daily, 200., 300.), (WeatherMode::Full, 430., 320.)] {
+            let mut weather = geometry_weather("就绪");
+            weather.fixed = Some(mode);
+            weather.temperature = "-12°".into();
+            let content = Content { weather: HashMap::from([("id".into(), weather)]), ..Default::default() };
+            let area = Rect::new(0., 0., scale.px_to_dip(scale.dip_to_px(width)), scale.px_to_dip(scale.dip_to_px(height)));
+            let mut list = DrawList::new();
+            content.draw_weather(&mut list, area, "id", Color::TRANSPARENT, &UiParams::baseline());
+            let command = list.commands().iter().enumerate().find(|(i, _)| list.tag_at(*i) == Some(keys::WEATHER_CURRENT_TEMPERATURE)).unwrap().1;
+            let DrawCommand::Caption { rect, text, size, weight, .. } = command else { panic!("当前温度必须有文字盒") };
+            assert_eq!(*size, 40.);
+            assert!(rect.width > caption_width(text, *size, *weight));
+            assert!(rect.height >= crate::native_ui::render::text_metrics::wrapped_height(text, *size, *weight, rect.width));
+            assert!(rect.right() <= area.right() && rect.bottom() <= area.bottom());
+        }
     }
 }
 

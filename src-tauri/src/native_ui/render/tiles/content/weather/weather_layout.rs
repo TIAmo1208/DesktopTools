@@ -10,7 +10,7 @@ use crate::native_ui::render::{
 const WEATHER_ICON: f32 = 28.;
 /// 紧凑预报紧接摘要，每行由实际字高决定；间距只分隔相邻内容。
 const COMPACT_SECTION_GAP: f32 = 1.;
-const COMPACT_DAY_GAP: f32 = 2.;
+const COMPACT_DAY_GAP: f32 = 1.;
 
 /// 天气的元素尺寸只解析一次；同一输入同时用于选档、测量与绘制。
 fn px(params: &UiParams, key: &str, base: f32, min: f32, max: f32) -> f32 { params.len(&format!("official.weather.{key}"), base, min, max) }
@@ -28,6 +28,8 @@ pub(super) struct Layout
     sizes: Sizes,
     hour_cell: f32,
     day_description_h: f32,
+    temperature_h: f32,
+    temperature_w: f32,
     /// 摘要档的紧凑模块：没有标题与翻页按钮，命中也不提供小时翻页。
     pub(super) compact: bool,
 }
@@ -74,7 +76,7 @@ impl Layout
             }
             let layout = Self::for_mode(r, w, sizes, mode);
             let bottom = if mode == WeatherMode::Hourly { r.bottom() } else { layout.footer.y };
-            let fits_width = layout.hourly.is_none_or(|hour| hour.width >= layout.hour_cell);
+            let fits_width = layout.hourly.is_none_or(|hour| hour.width + 0.001 >= layout.hour_cell);
             let fits_height = layout.current.bottom() <= bottom && layout.hourly.is_none_or(|hour| hour.bottom() <= bottom) && layout.daily.is_none_or(|day| day.bottom() <= bottom);
             if fits_width && fits_height
             {
@@ -87,8 +89,12 @@ impl Layout
     fn for_mode(r: Rect, w: &Weather, sizes: Sizes, mode: WeatherMode) -> Self
     {
         let font = w.font;
-        let main = sizes.temp.max(WEATHER_ICON).max(line(sizes.condition, true));
-        let current_h = main + 8. + line(sizes.detail, true);
+        // 温度不能省略；给真实文字整行的自然高，以及向上取整后的自然宽和一 DIP 取整余量。
+        let temperature_w = width(&w.temperature, sizes.temp).ceil() + 1.;
+        let temperature_h = wrapped_height(&w.temperature, sizes.temp, 400, 10_000.).ceil().max(sizes.temp);
+        let main = temperature_h.max(WEATHER_ICON).max(line(sizes.condition, true));
+        let detail_y = main.max(sizes.temp + 8.);
+        let current_h = detail_y + line(sizes.detail, true);
         let hour_text_h = line(sizes.hour_time, false) + line(sizes.hour_temp, false);
         let hour_header = if mode == WeatherMode::Full { 30. } else { 39. };
         let hour_h = if w.hours.is_empty()
@@ -101,13 +107,13 @@ impl Layout
         };
         let hour_cell = w.hours.iter().map(|hour| width(&hour.time, sizes.hour_time).max(width(&hour.temperature, sizes.hour_temp))).fold(HOUR_GLYPH, f32::max) + 2. * HOUR_CELL_PAD;
         let bar_h = |width: f32| -> f32 { if hour_limit(width, w.hours.len(), hour_cell) > 0.01 { 10. } else { 0. } };
-        let natural_width = (44. + width(&w.temperature, sizes.temp) + width(&w.condition, sizes.condition)).max(w.today_range.as_deref().map_or(0., |s| width(s, sizes.detail)));
+        let natural_width = (44. + temperature_w + width(&w.condition, sizes.condition)).max(w.today_range.as_deref().map_or(0., |s| width(s, sizes.detail)));
         let side = mode == WeatherMode::Hourly;
         let current = Rect::new(r.x, r.y, if side { natural_width.min((r.width - 8. - hour_cell).max(0.)) } else { r.width }, current_h);
         let mut hourly = match mode
         {
             WeatherMode::Hourly => Some(Rect::new(current.right() + 8., r.y, (r.right() - current.right() - 8.).max(0.), hour_h)),
-            WeatherMode::Full => Some(Rect::new(r.x, current.bottom() + 4., r.width, hour_h)),
+            WeatherMode::Full => Some(Rect::new(r.x, current.bottom() + 2., r.width, hour_h)),
             _ => None,
         };
         // 轨道沿用原留白；正文的实际行高先完整计入模块高度。
@@ -137,7 +143,7 @@ impl Layout
         {
             Self::daily_row_height(font, sizes) * count as f32 + 5. * count.saturating_sub(1) as f32
         };
-        let mut daily = matches!(mode, WeatherMode::Full | WeatherMode::Daily).then(|| Rect::new(r.x, hourly.unwrap_or(current).bottom() + if mode == WeatherMode::Full { 5. } else { 8. }, r.width, 7. + line(font, true) + 8. + day_h + if count > 0 && w.daily_error.is_some() { 8. + line(font - 1., true) } else { 0. }));
+        let mut daily = matches!(mode, WeatherMode::Full | WeatherMode::Daily).then(|| Rect::new(r.x, hourly.unwrap_or(current).bottom() + if mode == WeatherMode::Full { 3. } else { 8. }, r.width, 7. + line(font, true) + 8. + day_h + if count > 0 && w.daily_error.is_some() { 8. + line(font - 1., true) } else { 0. }));
         let footer_h = (line(sizes.detail, true) + 3.).max(18.);
         let footer = Rect::new(r.x, r.bottom() - footer_h, r.width, footer_h);
         let mut compact = false;
@@ -159,7 +165,7 @@ impl Layout
                 compact = true;
             }
         }
-        Self { mode, current, hourly, daily, footer, font, sizes, hour_cell, day_description_h, compact }
+        Self { mode, current, hourly, daily, footer, font, sizes, hour_cell, day_description_h, temperature_w, temperature_h, compact }
     }
 
     fn daily_row_height(font: f32, sizes: Sizes) -> f32 { line(sizes.day_label, true).max(line(sizes.day_range, false)).max(line(font * 0.8333, true)).max(sizes.day_icon + 6.).max(22.) }
@@ -170,17 +176,17 @@ impl Layout
     {
         let r = self.current;
         let Sizes { temp, condition: cond, detail, .. } = self.sizes;
-        let main = temp.max(WEATHER_ICON).max(line(cond, true));
+        let main = self.temperature_h.max(WEATHER_ICON).max(line(cond, true));
         list.note_box(keys::WEATHER_CURRENT, r);
         let glyph = Rect::new(r.x, r.y + (main - 28.) / 2., 28., 28.);
         list.note_box(keys::WEATHER_CURRENT_GLYPH, glyph);
         weather_glyph(list, glyph, w.source, w.code.as_deref(), color);
-        let t = Rect::new(r.x + 36., r.y + (main - temp) / 2., width(&w.temperature, temp), temp);
+        let t = Rect::new(r.x + 36., r.y + (main - self.temperature_h) / 2., self.temperature_w, self.temperature_h);
         list.push_tagged(keys::WEATHER_CURRENT_TEMPERATURE, caption(t, &w.temperature, temp, color, TextAlign::Start));
         let x = t.right() + 8.;
         let h = line(cond, true);
         list.push_tagged(keys::WEATHER_CURRENT_CONDITION, caption(Rect::new(x, r.y + (main - h) / 2., width(&w.condition, cond).min((r.right() - x).max(0.)), h), &w.condition, cond, color, TextAlign::Start));
-        let r2 = Rect::new(r.x, r.y + main + 8., r.width, line(detail, true));
+        let r2 = Rect::new(r.x, r.y + main.max(temp + 8.), r.width, line(detail, true));
         if let Some(range) = &w.today_range
         {
             list.push_tagged(keys::WEATHER_CURRENT_RANGE, caption(r2, range, detail, color, TextAlign::Start));
