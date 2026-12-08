@@ -43,6 +43,22 @@ fn music_controls_do_not_share_capsule_expansion_and_disabled_controls_stay_iner
     assert_eq!(h.hit(r, r.x + 4., r.y + r.height / 2.), Hit::Body);
 }
 #[test]
+fn hover_measures_reading_anchors_before_transition_without_extending_capsule()
+{
+    let input = CapsuleInput { messages: MessageInput { count: 1, text: None }, ..Default::default() };
+    let mut hover = Hover::new(input, vec![("来源".into(), "长消息".repeat(20), String::new())], String::new(), String::new());
+    hover.capsule_messages = Some(MessageInput::default());
+    let capsule = hover.refresh(false, measure).unwrap();
+    let empty = Hover::new(CapsuleInput::default(), vec![], String::new(), String::new()).refresh(false, measure).unwrap();
+    assert_eq!(capsule.length, empty.length, "胶囊不复活过期锚点");
+    assert_eq!(hover.anchors, [AnchorKind::Messages]);
+    let width = hover.width;
+    assert_eq!(width, 392., "进入前已算到消息自然宽");
+    hover.enter();
+    assert_eq!(hover.width, width, "切态不重新撑宽");
+}
+
+#[test]
 fn notice_text_is_centered_in_the_close_button_rail()
 {
     let input = CapsuleInput { messages: MessageInput { count: 1, text: Some("消息".into()) }, ..Default::default() };

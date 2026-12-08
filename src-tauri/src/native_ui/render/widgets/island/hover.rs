@@ -44,17 +44,20 @@ pub struct Hover
     pub(crate) media_session: String,
     pub(crate) notice_ids: Vec<String>,
     pub(crate) notice_links: Vec<bool>,
+    /// 正式态胶囊按自己的期限过滤；hover 使用完整阅读集合定宽。
+    pub(crate) capsule_messages: Option<MessageInput>,
     pub(super) receiving: Option<bool>,
 }
 impl Hover
 {
-    pub(crate) fn new(input: CapsuleInput, notices: Vec<(String, String, String)>, artist: String, app: String) -> Self { Self { input, notices, artist, app, anchors: vec![], plugin_ids: vec![], selected: None, width: 0., media_controls: [false, true, false], media_session: String::new(), notice_ids: vec![], notice_links: vec![], receiving: None } }
+    pub(crate) fn new(input: CapsuleInput, notices: Vec<(String, String, String)>, artist: String, app: String) -> Self { Self { input, notices, artist, app, anchors: vec![], plugin_ids: vec![], selected: None, width: 0., media_controls: [false, true, false], media_session: String::new(), notice_ids: vec![], notice_links: vec![], capsule_messages: None, receiving: None } }
     /// 删除最长项后重新实测，不保留历史峰值；只切选中项不测宽。
     pub(crate) fn refresh(&mut self, vertical: bool, mut measure: impl FnMut(&str, f32) -> Result<f32>) -> Result<Capsule>
     {
         let previous = self.selected.and_then(|i| self.anchors.get(i)).cloned();
         // 锚点行列出全部锚点（胶囊只截前 3 枚），与胶囊共用同一份插入序。
-        let content = island_content::capsule(&self.input, vertical);
+        let collapsed = self.capsule_messages.as_ref().map(|messages| CapsuleInput { messages: messages.clone(), ..self.input.clone() });
+        let content = island_content::capsule(collapsed.as_ref().unwrap_or(&self.input), vertical);
         let present = island_content::present_kinds(&self.input);
         self.anchors = island_content::ordered_anchors(&present, &self.input.order);
         self.selected = previous.and_then(|a| self.anchors.iter().position(|e| *e == a)).or_else(|| (!self.anchors.is_empty()).then_some(0));

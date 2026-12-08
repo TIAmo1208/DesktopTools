@@ -37,7 +37,7 @@ pub(crate) struct PluginNotice
 
 impl PluginNotice
 {
-    fn expires_at(&self) -> Option<u64>
+    pub(super) fn expires_at(&self) -> Option<u64>
     {
         (!matches!(self.tone, NoticeTone::Waiting | NoticeTone::Error)).then(|| self.received_at_ms.saturating_add(CONTENT_MS.max(ANCHOR_MS)))
     }

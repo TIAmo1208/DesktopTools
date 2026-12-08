@@ -354,24 +354,21 @@ fn edge(value: &str) -> IslandEdge
     }
 }
 
-pub(super) fn build_config(projection: &IslandProjection, local_messages: &super::island_messages::IslandMessages, plugin_notices: &[super::island_messages::PluginNotice], reading: bool, painter: &mut Painter, anchor_order: &mut Vec<island_content::AnchorKind>) -> windows::core::Result<IslandConfig>
+pub(super) fn build_config(projection: &IslandProjection, local_messages: &super::island_messages::IslandMessages, plugin_notices: &[super::island_messages::PluginNotice], _reading: bool, painter: &mut Painter, anchor_order: &mut Vec<island_content::AnchorKind>) -> windows::core::Result<IslandConfig>
 {
     let p = &projection.preferences;
     let music_visible = p.island_anchor_visible.get("music").copied().unwrap_or(true);
     let message_visible = p.island_anchor_visible.get("message").copied().unwrap_or(true);
+    let now = now_millis();
+    let capsule_plugins = plugin_notices.iter().filter(|notice| notice.expires_at().is_none_or(|deadline| now < deadline)).cloned().collect::<Vec<_>>();
+    let messages = |reading| if message_visible { island_sources::message_input(&projection.messages, if reading { plugin_notices } else { &capsule_plugins }, now, reading) } else { MessageInput::default() };
     let lyric = projection.music.view.current_lyric.and_then(|i| projection.music.view.lyrics.get(i)).map(|line| line.0.clone());
     let (plugin_ids, plugins) = island_sources::plugin_anchors(projection, local_messages).into_iter().filter(|plugin| crate::contracts::settings::island_plugin_anchor_visible(p, &plugin.component_id)).map(|plugin| (plugin.component_id, plugin.text)).unzip();
     let mut input = CapsuleInput {
         clock: format!("{:02}:{:02}", chrono::Local::now().hour(), chrono::Local::now().minute()),
         music: MusicInput { session: music_visible && projection.music.view.has_session, playing: projection.music.view.playback == "playing", lyric, title: (!projection.music.view.title.is_empty()).then(|| projection.music.view.title.clone()), artwork: projection.music.view.artwork.clone(), anchor_artwork: projection.music.anchor_artwork.clone() },
-        messages: if message_visible
-        {
-            island_sources::message_input(&projection.messages, plugin_notices, now_millis(), reading)
-        }
-        else
-        {
-            MessageInput::default()
-        },
+        // 进入 hover 前先算阅读期锚点，不能等窗口切态后再插入消息。
+        messages: messages(true),
         plugins,
         order: Vec::new(),
     };
@@ -383,6 +380,7 @@ pub(super) fn build_config(projection: &IslandProjection, local_messages: &super
     combined.truncate(5);
     let notices = combined.iter().map(|item| item.1.clone()).collect();
     let mut hover = Hover::new(input, notices, projection.music.view.artist.clone(), projection.music.view.source.clone());
+    hover.capsule_messages = Some(messages(false));
     hover.plugin_ids = plugin_ids;
     hover.media_controls = projection.music.view.enabled;
     hover.media_session = projection.music.session_id.clone();
