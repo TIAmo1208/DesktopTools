@@ -14,6 +14,11 @@ fn theme_with_overrides(preferences: &crate::contracts::settings::ApplicationPre
 {
     let mut theme = super::theme::resolve(preferences);
     theme.ui = super::ui_params::UiParams::load(preferences).merged_ui();
+    // 明确覆盖仍优先，未配置的正文卡片字号随全局设置。
+    let font = f32::from(preferences.font_size);
+    for (key, value) in [("island.card.title.fontSize", font), ("island.card.plugin.fontSize", font), ("island.card.message.fontSize", font * (12. / 13.))] {
+        theme.ui.entry(key.into()).or_insert(value);
+    }
     theme
 }
 use windows::{
@@ -381,6 +386,7 @@ pub(super) fn build_config(projection: &IslandProjection, local_messages: &super
     let notices = combined.iter().map(|item| item.1.clone()).collect();
     let mut hover = Hover::new(input, notices, projection.music.view.artist.clone(), projection.music.view.source.clone());
     hover.capsule_messages = Some(messages(false));
+    hover.font_size = f32::from(p.font_size);
     hover.plugin_ids = plugin_ids;
     hover.media_controls = projection.music.view.enabled;
     hover.media_session = projection.music.session_id.clone();
@@ -391,7 +397,8 @@ pub(super) fn build_config(projection: &IslandProjection, local_messages: &super
     capsule.sampled_at = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
     capsule.timeline = projection.music.position_ms.map(|pos| (pos, projection.music.lyric_span));
     let clock = chrono::Local::now();
-    let mut rows = MessageRow::recent(projection.messages.clone(), clock, |s| painter.measure(s, 12., 400, 304.))?;
+    let message_size = theme_with_overrides(p).ui.get("island.card.message.fontSize").copied().filter(|size| (6. ..=32.).contains(size)).unwrap_or(12.);
+    let mut rows = MessageRow::recent(projection.messages.clone(), clock, |s| painter.measure(s, message_size, 400, 304.))?;
     // 展开卡只额外收录有校验过的打开目标的插件消息；原生消息不猜链接。
     for notice in plugin_notices.iter().filter(|notice| notice.uri.is_some())
     {
@@ -400,7 +407,7 @@ pub(super) fn build_config(projection: &IslandProjection, local_messages: &super
             r#type: match notice.tone { super::island_messages::NoticeTone::Done => "success", super::island_messages::NoticeTone::Error => "error", super::island_messages::NoticeTone::Waiting => "warning", _ => "info" }.into(),
             loading: false, progress: None, icon_url: None, external: false,
         };
-        let mut plugin = MessageRow::recent(vec![projected], clock, |s| painter.measure(s, 12., 400, 304.))?;
+        let mut plugin = MessageRow::recent(vec![projected], clock, |s| painter.measure(s, message_size, 400, 304.))?;
         if let Some(row) = plugin.first_mut() { row.key.clone_from(&notice.key); row.navigable = true; }
         rows.append(&mut plugin);
     }
@@ -599,7 +606,8 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
     let (mut devices, mut painter) = graphics()?;
     let mut projection = island_sources::project(&app)?;
     // 浮岛只创建一次绘制器，启动时必须显式套用偏好字体，否则一直用系统界面字体。
-    painter.set_family(&projection.preferences.font_family).map_err(|error| format!("浮岛绘制器字体初始化失败：{error}"))?;
+    let mut applied_font = projection.preferences.font_family.clone();
+    painter.set_family(&applied_font).map_err(|error| format!("浮岛绘制器字体初始化失败：{error}"))?;
     let mut pending_cards = std::collections::BTreeSet::new();
     let mut card_reading = false;
     /// 已由权威天气事件采纳的绑定：同绑定的在途磁盘读返回后不得覆盖它。
@@ -722,12 +730,6 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
                     weather_epoch.invalidate();pending_cards.insert("official.weather");
                 }
                 let previous = std::mem::replace(&mut projection.preferences, p);
-                // 字体在偏好里而不是主题里：换字要原地切换绘制器并重绘，否则浮岛一直用启动时的字体。
-                if previous.font_family != projection.preferences.font_family
-                    && let Err(error) = painter.set_family(&projection.preferences.font_family)
-                {
-                    crate::log_warn!("浮岛绘制器切换字体失败：{error}");
-                }
                 refresh_card_folds(&mut projection, &previous, &mut session_folds);
                 refresh = true;
             }
@@ -901,6 +903,19 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
             }
         }
         let visibility = Visibility { enabled: projection.preferences.island_enabled && !invalid_state, hide_on_fullscreen: projection.preferences.island_hide_on_fullscreen, locked: policy.locked, fullscreen: policy.fullscreen, screenshot: screenshot && screenshot_hide_enabled(cfg!(debug_assertions), projection.preferences.island_hide_on_screenshot) };
+        // 依据绘制器已采纳的字体，而非可能在另一条信号中更新的投影快照。
+        if refresh && applied_font != projection.preferences.font_family {
+            match painter.set_family(&projection.preferences.font_family) {
+                Ok(changed) => {
+                    applied_font.clone_from(&projection.preferences.font_family);
+                    if changed {
+                        if let Some(s) = surface.as_ref() { s.window.invalidate_font(); }
+                        refresh = true;
+                    }
+                }
+                Err(error) => crate::log_warn!("浮岛绘制器切换字体失败：{error}"),
+            }
+        }
         match lifecycle.reconcile(visibility, refresh, policy_event)
         {
             LifecycleAction::Open =>

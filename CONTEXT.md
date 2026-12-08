@@ -395,7 +395,7 @@ _避免使用_：插件直接访问页面全局、按实例名自称能力、把
 **浮岛**：
 桌面常驻的独立原生呈现位：不依赖桌面宿主，正式路径由 `NativeIslandRuntime` 在独立线程持有 HWND、DirectComposition 表面、OLE 注册与消息泵，常驻主屏工作区边缘。浮岛不持有布局、不参与撤销、不在工作区快照内；位置、顺序、形态与圆角继续只保存在 `islandEdge`、`islandOffset`、`islandForm`、`islandCardOrder`、`islandRadius`，逐卡收起与记忆继续使用 `islandCardCollapsed`、`islandCardCollapseMemory`、`islandCardDefaultCollapsed`、`islandCollectCollapsedDefault`、`islandCollectCollapsedCount`。`islandEdge` 空串按顶部；`capsule` 离工作区边 `6 DIP`，`notch` 贴边且非展开态沿边外扩 `12 DIP`；当前只使用主显示器。
 
-正式启动不加载 `desktop-tools-island`、`island=1` 页面或页面几何提交。原生运行时从偏好、组件运行时、ToastManager、SMTC/歌词/频谱、天气与收集箱读取权威投影；设置保存直接发送最新偏好，普通业务事件触发重投影，频谱帧直接更新当前绘制投影。锁屏恒隐藏；开启全屏隐藏时，物理屏全覆盖才隐藏，仅最大化或只覆盖工作区不隐藏；发布版开启 `islandHideOnScreenshot` 时，Win+Shift+S 与 PrtSc 提前隐藏，截图工具离开或等待超时后恢复；debug 构建不因截图热键隐藏。常态与 hover 的窗口拖动只沿当前边移动，松手写回同一份 `islandEdge` / `islandOffset`；浮岛 HWND 注册 Shell 投放目标，仅在卡片顺序含 `official.collect-box` 时接收，收入仍走收集箱的同一业务入口。
+正式启动不加载 `desktop-tools-island`、`island=1` 页面或页面几何提交。原生运行时从偏好、组件运行时、ToastManager、SMTC/歌词/频谱、天气与收集箱读取权威投影；设置保存直接发送最新偏好，普通业务事件触发重投影，频谱帧直接更新当前绘制投影。界面字体族切换使原有像素失效；胶囊、hover 正文与卡片通用文字规格默认跟随设置字号，单项覆盖优先。锁屏恒隐藏；开启全屏隐藏时，物理屏全覆盖才隐藏，仅最大化或只覆盖工作区不隐藏；发布版开启 `islandHideOnScreenshot` 时，Win+Shift+S 与 PrtSc 提前隐藏，截图工具离开或等待超时后恢复；debug 构建不因截图热键隐藏。常态与 hover 的窗口拖动只沿当前边移动，松手写回同一份 `islandEdge` / `islandOffset`；浮岛 HWND 注册 Shell 投放目标，仅在卡片顺序含 `official.collect-box` 时接收，收入仍走收集箱的同一业务入口。
 
 当前实现已把正式启动、偏好热更新、前台策略、截图隐藏和退出清理改线到原生运行时，并接入官方音乐、天气、收集箱、消息卡与插件摘要投影；`--native-surface-island` 仍是自包含诊断，不代表正式数据、资源或真机门禁通过。旧 WebView 行为只在只读对照仓 `E:/Project/WebView/DesktopTools_temp/DesktopTools` 查阅，不是运行时回退开关。插件完整渲染树、`renderIslandHover`、全部插件动作与动态自然高仍未等价，音乐进度拖动、收集项打开/拖出、天气真实账户、插件消息合流、多屏混合 DPI、任务栏四边、锁屏/全屏/截图竞态、不抢焦点、读屏和资源占用仍待正式构建与真机验证。决策见 [ADR-0058](docs/adr/0058-浮岛呈现层迁原生.md)。
 _避免使用_：桌面小部件、悬浮窗、桌面格子（浮岛不是工作区格子）

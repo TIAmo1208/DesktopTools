@@ -748,6 +748,8 @@ pub struct IslandRuntime
     system_settings_changed: bool,
     /// 上一帧的绘制列表与窗口物理像素矩形；用于跳过未变化帧、只提交脏区（`浮岛.md` §56「跳过重复几何」）。
     frames: super::presentation::SurfaceFrames,
+    /// 字体族不在指令列表里，换字体后强制重画一次并丢掉静态层的旧像素。
+    font_dirty: bool,
     /// 最近一次真实提交的更新区面积（物理像素²）与是否整面；隔离探针读数，不代表整机开销。
     pub last_paint_area: u64,
     pub last_paint_full: bool,
@@ -817,7 +819,7 @@ impl IslandWindow
         let host = SurfaceHost::attach(hwnd, HostGeometry::for_work_area(PixelRect::new(x, y, x + width, y + height), dpi), &devices.composition)?;
         let mut hover = HoverState::new();
         hover.switch(state, "打开时指定");
-        let runtime = Box::into_raw(Box::new(IslandRuntime { config, hover, geometry: geometry.clone(), theme, host, painter: painter as *mut Painter, devices: devices as *mut Devices, work_px, dpi, events: Vec::new(), expanded: Default::default(), sampler, clock: ClockSource::Real, pending_poll: false, press: None, pressed_at: 0, pressed_command: None, moving: None, last_spoken: String::new(), known_anchors: None, new_anchor_count: 0, drop_kind: 0, drop_changed: None, pending_control: None, repaint_hover: false, hover_margin_since: None, last_pointer: None, pending_expand: false, timer_on: false, timer_stamps: Vec::new(), actions: Vec::new(), authoritative: false, live_press: None, key_seek: None, pending_seek: None, motion: Default::default(), next_frame: 0, motion_enabled: false, topology_changed: false, system_settings_changed: false, frames: Default::default(), last_paint_area: 0, last_paint_full: false, ink: Default::default() }));
+        let runtime = Box::into_raw(Box::new(IslandRuntime { config, hover, geometry: geometry.clone(), theme, host, painter: painter as *mut Painter, devices: devices as *mut Devices, work_px, dpi, events: Vec::new(), expanded: Default::default(), sampler, clock: ClockSource::Real, pending_poll: false, press: None, pressed_at: 0, pressed_command: None, moving: None, last_spoken: String::new(), known_anchors: None, new_anchor_count: 0, drop_kind: 0, drop_changed: None, pending_control: None, repaint_hover: false, hover_margin_since: None, last_pointer: None, pending_expand: false, timer_on: false, timer_stamps: Vec::new(), actions: Vec::new(), authoritative: false, live_press: None, key_seek: None, pending_seek: None, motion: Default::default(), next_frame: 0, motion_enabled: false, topology_changed: false, system_settings_changed: false, frames: Default::default(), font_dirty: false, last_paint_area: 0, last_paint_full: false, ink: Default::default() }));
         ISLAND_LIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         guard.runtime = runtime;
         unsafe {
@@ -1024,7 +1026,7 @@ impl IslandWindow
         let host_geometry = HostGeometry::for_work_area(PixelRect::new(x, y, x + width, y + height), runtime.dpi);
         let painter = unsafe { &mut *runtime.painter };
         let devices = unsafe { &mut *runtime.devices };
-        let outcome = if let Some(layers) = expanded_input::drag_layers(runtime).or_else(|| scroll_layers(runtime))
+        let outcome = if !runtime.font_dirty && let Some(layers) = expanded_input::drag_layers(runtime).or_else(|| scroll_layers(runtime))
         {
             runtime.frames.invalidate();
             let outcome = runtime.host.submit_layers(host_geometry, painter, devices, &layers)?;
@@ -1044,6 +1046,7 @@ impl IslandWindow
             let viewport = Rect::new(0., 0., runtime.geometry.window.width, runtime.geometry.window.height);
             runtime.frames.flush_regions(host_geometry, list, viewport, |list, region| runtime.host.submit_regions(host_geometry, painter, devices, list, region))?
         };
+        runtime.font_dirty = false;
         let Some(outcome) = outcome else
         {
             accessibility::announce(self.hwnd, runtime);
@@ -1559,6 +1562,14 @@ impl IslandWindow
         if resized && rt.hover.current == IslandState::Expanded { return self.refresh_geometry(); }
         if changed && rt.geometry.state == IslandState::Expanded && rt.motion.is_none() && unsafe { IsWindowVisible(self.hwnd).as_bool() } { self.publish_card("official.music-control")?; }
         Ok(())
+    }
+
+    /// 绘制器字体族变化时，上一帧即使命令相等也不能继续复用。
+    pub(crate) fn invalidate_font(&self)
+    {
+        let runtime = unsafe { &mut *self.runtime };
+        runtime.font_dirty = true;
+        runtime.frames.invalidate();
     }
 
     /// 用最新权威投影原位替换配置和主题，保留当前三态与 HWND。

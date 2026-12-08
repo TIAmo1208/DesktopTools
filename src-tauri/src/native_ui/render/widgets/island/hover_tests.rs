@@ -59,6 +59,20 @@ fn hover_measures_reading_anchors_before_transition_without_extending_capsule()
 }
 
 #[test]
+fn saved_font_size_changes_capsule_measurement_and_hover_text()
+{
+    let input = CapsuleInput { clock: "13:21".into(), ..Default::default() };
+    let mut hover = Hover::new(input, vec![], String::new(), String::new());
+    let before = hover.refresh(false, measure).unwrap().length;
+    hover.font_size = 18.;
+    assert!(hover.refresh(false, measure).unwrap().length > before);
+    let card = Rect::new(0., 0., hover.width, hover.height());
+    let mut list = DrawList::new();
+    hover.paint(&mut list, card, Color(0xffffffff), Color(0x000000ff), 1.);
+    assert!(list.commands().iter().any(|cmd| matches!(cmd, DrawCommand::Caption { text, size, .. } if text == "13:21" && *size == 18.)));
+}
+
+#[test]
 fn notice_text_is_centered_in_the_close_button_rail()
 {
     let input = CapsuleInput { messages: MessageInput { count: 1, text: Some("消息".into()) }, ..Default::default() };

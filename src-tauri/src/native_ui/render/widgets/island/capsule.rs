@@ -90,7 +90,13 @@ pub struct Capsule
 }
 impl Capsule
 {
-    pub fn new(content: CapsuleContent, vertical: bool, mut measure: impl FnMut(&str, f32) -> Result<f32>) -> Result<Self>
+    pub fn new(content: CapsuleContent, vertical: bool, measure: impl FnMut(&str, f32) -> Result<f32>) -> Result<Self>
+    {
+        Self::with_font(content, vertical, 13., measure)
+    }
+
+    /// 正文字号影响同一条胶囊文本的排版与绘制，不改变锚点尺寸。
+    pub(super) fn with_font(content: CapsuleContent, vertical: bool, font: f32, mut measure: impl FnMut(&str, f32) -> Result<f32>) -> Result<Self>
     {
         let owner = match content.main.source
         {
@@ -108,7 +114,7 @@ impl Capsule
             String::new()
         };
         let count = owner.and_then(|i| content.anchors.get(i)).and_then(|a| a.count).filter(|_| !label.is_empty()).map(|n| if n > 99 { "99+".into() } else { n.to_string() });
-        let size = if content.main.source == MainLineSource::Music { 11.0 } else { 13.0 };
+        let size = if content.main.source == MainLineSource::Music { font * (11. / 13.) } else { font };
         let count_extent = match &count
         {
             Some(s) if !vertical => measure(s, 12.0)?.ceil(),

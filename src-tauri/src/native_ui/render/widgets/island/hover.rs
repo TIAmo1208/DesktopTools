@@ -46,11 +46,12 @@ pub struct Hover
     pub(crate) notice_links: Vec<bool>,
     /// 正式态胶囊按自己的期限过滤；hover 使用完整阅读集合定宽。
     pub(crate) capsule_messages: Option<MessageInput>,
+    pub(crate) font_size: f32,
     pub(super) receiving: Option<bool>,
 }
 impl Hover
 {
-    pub(crate) fn new(input: CapsuleInput, notices: Vec<(String, String, String)>, artist: String, app: String) -> Self { Self { input, notices, artist, app, anchors: vec![], plugin_ids: vec![], selected: None, width: 0., media_controls: [false, true, false], media_session: String::new(), notice_ids: vec![], notice_links: vec![], capsule_messages: None, receiving: None } }
+    pub(crate) fn new(input: CapsuleInput, notices: Vec<(String, String, String)>, artist: String, app: String) -> Self { Self { input, notices, artist, app, anchors: vec![], plugin_ids: vec![], selected: None, width: 0., media_controls: [false, true, false], media_session: String::new(), notice_ids: vec![], notice_links: vec![], capsule_messages: None, font_size: 13., receiving: None } }
     /// 删除最长项后重新实测，不保留历史峰值；只切选中项不测宽。
     pub(crate) fn refresh(&mut self, vertical: bool, mut measure: impl FnMut(&str, f32) -> Result<f32>) -> Result<Capsule>
     {
@@ -61,7 +62,8 @@ impl Hover
         let present = island_content::present_kinds(&self.input);
         self.anchors = island_content::ordered_anchors(&present, &self.input.order);
         self.selected = previous.and_then(|a| self.anchors.iter().position(|e| *e == a)).or_else(|| (!self.anchors.is_empty()).then_some(0));
-        let mut capsule = Capsule::new(content, vertical, &mut measure)?;
+        let mut capsule = Capsule::with_font(content, vertical, self.font_size, &mut measure)?;
+        let font = self.font_size;
         capsule.artwork = self.input.music.anchor_artwork.clone();
         let mut natural = ((self.anchors.len() + usize::from(self.receiving.is_some())).max(1) as f32 * STEP - 4.).min(MAX - 2. * PAD);
         for a in &self.anchors
@@ -71,7 +73,7 @@ impl Hover
                 AnchorKind::Music =>
                 {
                     let mut w = 0f32;
-                    for (s, n) in [(self.input.music.title.as_deref().unwrap_or("音乐"), 13.), (&self.artist, 12.), (&self.app, 11.)]
+                    for (s, n) in [(self.input.music.title.as_deref().unwrap_or("音乐"), font), (&self.artist, font - 1.), (&self.app, font - 2.)]
                     {
                         w = w.max(measure(s, n)?);
                     }
@@ -82,21 +84,21 @@ impl Hover
                     let mut w = 0f32;
                     for (source, msg, time) in self.notices.iter().take(5)
                     {
-                        w = w.max(measure(&format!("{source} · {msg} · {time}"), 13.)?);
+                        w = w.max(measure(&format!("{source} · {msg} · {time}"), font)?);
                     }
                     w + 8. + BUTTON
                 }
-                AnchorKind::Plugin(s) => measure(s, 13.)?,
+                AnchorKind::Plugin(s) => measure(s, font)?,
             };
             natural = natural.max(width);
         }
         if self.anchors.is_empty()
         {
-            natural = natural.max(measure(&self.input.clock, 13.)?);
+            natural = natural.max(measure(&self.input.clock, font)?);
         }
         if let Some(accept) = self.receiving
         {
-            natural = natural.max(measure(if accept { "松开加入收集箱" } else { "无法接收" }, 13.)?);
+            natural = natural.max(measure(if accept { "松开加入收集箱" } else { "无法接收" }, font)?);
         }
         self.width = (natural.ceil() + 2. * PAD).max(if vertical { 44. } else { capsule.length }).clamp(76., MAX);
         Ok(capsule)
@@ -267,12 +269,13 @@ impl Hover
             }
         }
         let d = Rect::new(r.x + PAD, r.y + self.detail_y(), r.width - 2. * PAD, self.height() - self.detail_y() - PAD);
+        let font = self.font_size;
         let label = |l: &mut DrawList, r: Rect, s: &str, size| capsule::caption(l, r, s.into(), size, text, TextAlign::Start);
         if let Some(accept) = self.receiving
         {
             const RELEASE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><path fill="none" stroke="currentColor" stroke-width="1.75" d="M10 2v10m-4-4 4 4 4-4M3 12v5h14v-5"/></svg>"#;
             image(list, inset(self.anchor_rect(r, 0), 4.), RELEASE, text);
-            label(list, d, if accept { "松开加入收集箱" } else { "无法接收" }, 13.);
+            label(list, d, if accept { "松开加入收集箱" } else { "无法接收" }, font);
             return;
         }
         match self.selected.and_then(|i| self.anchors.get(i))
@@ -295,7 +298,7 @@ impl Hover
                     }
                 }
                 let width = (d.width - 48. - 16. - 3. * BUTTON).max(0.);
-                for (i, (s, size)) in [(self.input.music.title.as_deref().unwrap_or("音乐"), 13.), (&self.artist, 12.), (&self.app, 11.)].into_iter().enumerate()
+                for (i, (s, size)) in [(self.input.music.title.as_deref().unwrap_or("音乐"), font), (&self.artist, font - 1.), (&self.app, font - 2.)].into_iter().enumerate()
                 {
                     label(list, Rect::new(d.x + 56., d.y + i as f32 * 16., width, 16.), s, size);
                 }
@@ -323,16 +326,16 @@ impl Hover
                 {
                     let close = self.control(r, i, false);
                     // Caption 自上沿绘制；用单行行高在正文轨内和关闭按钮垂直对齐。
-                    let height = 19.;
-                    label(list, Rect::new(d.x, close.y + (close.height - height) / 2., d.width - BUTTON - 8., height), &format!("{source} · {msg} · {time}"), 13.);
+                    let height = (font * (19. / 13.)).round().min(close.height);
+                    label(list, Rect::new(d.x, close.y + (close.height - height) / 2., d.width - BUTTON - 8., height), &format!("{source} · {msg} · {time}"), font);
                     image(list, inset(close, 6.), include_str!("../../../../../../resources/editor-x.svg"), text);
                 }
             }
-            Some(AnchorKind::Plugin(s)) => label(list, d, s, 13.),
+            Some(AnchorKind::Plugin(s)) => label(list, d, s, font),
             None =>
             {
                 image(list, inset(self.anchor_rect(r, 0), 4.), capsule::CLOCK, text);
-                label(list, d, &self.input.clock, 13.);
+                label(list, d, &self.input.clock, font);
             }
         }
     }
