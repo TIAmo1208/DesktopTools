@@ -659,7 +659,7 @@ mod tests
 
     /// 真实回环采集依赖本机音频设备，默认忽略，手动执行验证设备链路可用。
     #[test]
-    #[ignore]
+    #[ignore = "打开本机真实音频回环采集设备，依赖具体硬件；手动执行验证设备链路"]
     fn loopback_device_opens()
     {
         let host = cpal::default_host();
