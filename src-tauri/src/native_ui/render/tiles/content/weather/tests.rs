@@ -35,7 +35,7 @@ fn compact_weather_preserves_status_and_bounds()
 {
     for width in [164., 649.]
     {
-        let weather = Weather { font: 13., source: Source::Qweather, last_mode: std::cell::Cell::new(WeatherMode::Summary), fixed: None, title:None,detail:None,footer:None,failure:None,temperature: "23°".into(), condition: "仅供测试的长天气描述".into(), code: Some("100".to_string()), today_range: Some("今天 10° – 20°".into()), hours: Vec::new(), days: Vec::new(), hourly_error: None, daily_error: None };
+        let weather = Weather { font: 13., source: Source::Qweather, last_mode: std::cell::Cell::new(WeatherMode::Summary), presented: Default::default(), fixed: None, title:None,detail:None,footer:None,failure:None,temperature: "23°".into(), condition: "仅供测试的长天气描述".into(), code: Some("100".to_string()), today_range: Some("今天 10° – 20°".into()), hours: Vec::new(), days: Vec::new(), hourly_error: None, daily_error: None };
         let content = Content { clock: String::new().into(), collect: Vec::new(), collect_meta: Vec::new(), collect_note: None, collect_image_width: 78., weather: HashMap::from([("id".to_string(), weather)]), ..Default::default() };
         let r = Rect::new(0., 0., width, 120.);
         let mut l = DrawList::new();
@@ -271,7 +271,7 @@ fn hourly_bar_drag_keeps_the_grab_point_and_follows_the_pointer()
 #[test]
 fn weather_module_errors_replace_generic_placeholders()
 {
-    let weather = Weather { font: 13., source: Source::Qweather, last_mode: std::cell::Cell::new(WeatherMode::Summary), fixed: None, title:None,detail:None,footer:None,failure:None,temperature: "--".into(), condition: "当前天气暂不可用".into(), code: None, today_range: None, hours: Vec::new(), days: Vec::new(), hourly_error: Some("小时接口限流".into()), daily_error: Some("日预报暂缺".into()) };
+    let weather = Weather { font: 13., source: Source::Qweather, last_mode: std::cell::Cell::new(WeatherMode::Summary), presented: Default::default(), fixed: None, title:None,detail:None,footer:None,failure:None,temperature: "--".into(), condition: "当前天气暂不可用".into(), code: None, today_range: None, hours: Vec::new(), days: Vec::new(), hourly_error: Some("小时接口限流".into()), daily_error: Some("日预报暂缺".into()) };
     let content = Content { clock: String::new().into(), collect: Vec::new(), collect_meta: Vec::new(), collect_note: None, collect_image_width: 78., weather: HashMap::from([("id".to_string(), weather)]), ..Default::default() };
     let captions = |area: Rect| {
         let mut list = DrawList::new();
@@ -298,14 +298,14 @@ fn weather_module_errors_replace_generic_placeholders()
 /// 空天气（无任何模块）的字段默认值，供上面的用例复用。
 fn weather_fields() -> Weather
 {
-    Weather { font: 13., source: Source::Qweather, last_mode: std::cell::Cell::new(WeatherMode::Summary), fixed: None, title:None,detail:None,footer:None,failure:None,temperature: "--".into(), condition: "当前天气暂不可用".into(), code: None, today_range: None, hours: Vec::new(), days: Vec::new(), hourly_error: None, daily_error: None }
+    Weather { font: 13., source: Source::Qweather, last_mode: std::cell::Cell::new(WeatherMode::Summary), presented: Default::default(), fixed: None, title:None,detail:None,footer:None,failure:None,temperature: "--".into(), condition: "当前天气暂不可用".into(), code: None, today_range: None, hours: Vec::new(), days: Vec::new(), hourly_error: None, daily_error: None }
 }
 
 /// 日预报把今天标成「今天」；完整预报带小时预报与 7 天预报两个模块标题。
 #[test]
 fn weather_daily_marks_today_and_full_has_module_titles()
 {
-    let weather = Weather { font: 13., source: Source::Qweather, last_mode: std::cell::Cell::new(WeatherMode::Summary), fixed: None, title:None,detail:None,footer:None,failure:None,temperature: "23°".into(), condition: "多云".into(), code: Some("100".into()), today_range: Some("今天 10°–21°".into()), hours: vec![WeatherHour { time: "14:00".into(), code: Some("100".into()), temperature: "25°".into() }], days: vec![WeatherDay { description:"多云".into(),weekday: "周三".into(), is_today: true, code: Some("100".into()), range: "10° / 21°".into() }, WeatherDay { description:"多云".into(),weekday: "周四".into(), is_today: false, code: Some("101".into()), range: "9° – 19°".into() }], hourly_error: None, daily_error: None };
+    let weather = Weather { font: 13., source: Source::Qweather, last_mode: std::cell::Cell::new(WeatherMode::Summary), presented: Default::default(), fixed: None, title:None,detail:None,footer:None,failure:None,temperature: "23°".into(), condition: "多云".into(), code: Some("100".into()), today_range: Some("今天 10°–21°".into()), hours: vec![WeatherHour { time: "14:00".into(), code: Some("100".into()), temperature: "25°".into() }], days: vec![WeatherDay { description:"多云".into(),weekday: "周三".into(), is_today: true, code: Some("100".into()), range: "10° / 21°".into() }, WeatherDay { description:"多云".into(),weekday: "周四".into(), is_today: false, code: Some("101".into()), range: "9° – 19°".into() }], hourly_error: None, daily_error: None };
     let content = Content { clock: String::new().into(), collect: Vec::new(), collect_meta: Vec::new(), collect_note: None, collect_image_width: 78., weather: HashMap::from([("id".to_string(), weather)]), ..Default::default() };
     let mut daily = DrawList::new();
     content.draw(&mut daily, "official.weather", "id", Rect::new(0., 0., 224., 360.), 28., Color::TRANSPARENT);
@@ -400,7 +400,7 @@ fn summary_mode_fills_hourly_and_seven_day_at_default_tile_size()
     let weather = Weather {
         font: 13.,
         source: Source::Qweather,
-        last_mode: std::cell::Cell::new(WeatherMode::Summary),
+        last_mode: std::cell::Cell::new(WeatherMode::Summary), presented: Default::default(),
         fixed: None,
         title: None,
         detail: None,
@@ -440,7 +440,7 @@ fn fixed_summary_stays_summary_even_with_room()
     let weather = Weather {
         font: 13.,
         source: Source::Qweather,
-        last_mode: std::cell::Cell::new(WeatherMode::Summary),
+        last_mode: std::cell::Cell::new(WeatherMode::Summary), presented: Default::default(),
         fixed: Some(WeatherMode::Summary),
         title: None,
         detail: None,
@@ -544,12 +544,53 @@ fn hourly_strip_is_a_draggable_scroll_surface_not_only_the_thin_bar()
     assert_eq!(component_control_at(&scene, &p, g, component, &few_content, row_press).as_deref(), None, "没有溢出时不接管拖动");
 }
 
+/// 同一实例调大再还原：真实绘制结果与小时条命中一起重新排版，不沿用低档。
+#[test]
+fn weather_reflows_tuned_fonts_and_restores_auto_mode()
+{
+    use crate::native_ui::render::ui_params::UiParams;
+    use std::collections::BTreeMap;
+    let content = Content { weather: HashMap::from([("id".into(), geometry_weather("就绪"))]), ..Default::default() };
+    let area = Rect::new(0., 0., 430., 320.);
+    let draw = |params: &UiParams| {
+        let mut list = DrawList::new();
+        content.draw_weather(&mut list, area, "id", Color::TRANSPARENT, params);
+        list
+    };
+    let baseline = UiParams::baseline();
+    let base = draw(&baseline);
+    assert_eq!(content.weather_display_mode("id"), Some((false, "full")));
+    let base_bar = content.weather_scrollbar("id", area).unwrap();
+    let large = UiParams::build(&BTreeMap::new(), &BTreeMap::new(), &BTreeMap::from([
+        ("official.weather.summary.temp.fontSize".into(), 64.),
+        ("official.weather.summary.detail.fontSize".into(), 32.),
+        ("official.weather.hourly.time.fontSize".into(), 32.),
+        ("official.weather.hourly.temp.fontSize".into(), 32.),
+        ("official.weather.daily.date.fontSize".into(), 32.),
+        ("official.weather.daily.tempFontSize".into(), 32.),
+    ]));
+    let large_frame = draw(&large);
+    assert_ne!(content.weather_display_mode("id"), Some((false, "full")), "当前模块装不下时自动退档");
+    let time = large_frame.commands().iter().find_map(|command| match command {
+        DrawCommand::Caption { text, rect, size, .. } if text == "00:00" => Some((rect, size)),
+        _ => None,
+    }).unwrap();
+    assert!(*time.1 == 32. && time.0.width >= caption_width("00:00", 32., 400), "时间列必须按实际字号量宽");
+    let large_bar = content.weather_scrollbar("id", area).expect("使用实际布局的滚动条");
+    assert_ne!(large_bar, base_bar);
+    assert!(content.weather_hourly_contains("id", area, (time.0.x + 1., time.0.y + 1.)));
+    assert_eq!(draw(&baseline).commands(), base.commands(), "调小后完整恢复同尺寸与内容");
+    assert_eq!(content.weather_display_mode("id"), Some((false, "full")));
+    assert_eq!(content.weather_scrollbar("id", area), Some(base_bar));
+}
+
 /// 元素键只改指定文字尺寸：小时时间用覆盖值，其它文字保持默认；读取记录供浮层清单使用。
 #[test]
 fn element_font_sizes_are_scoped()
 {
     let content = Content { weather: HashMap::from([("id".into(), geometry_weather("就绪"))]), ..Default::default() };
-    let area = Rect::new(0., 0., 454., 372.);
+    // 留足高度，让本测试只核对键的作用范围，不触发自动退档（另有退档测试）。
+    let area = Rect::new(0., 0., 454., 440.);
     let mut base = DrawList::new();
     content.draw(&mut base, "official.weather", "id", area, 28., Color::TRANSPARENT);
     let key = "official.weather.hourly.time.fontSize";
