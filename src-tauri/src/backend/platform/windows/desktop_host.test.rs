@@ -1,4 +1,4 @@
-use super::{DeliveryFacts, SHELL_HIDE_ICONS_BIT, component_host_event_needs_time_consumers, event_reaches_monitor, host_event_kind, is_pixel_probe_region, match_desktop_item_monitor_assignments, shell_flag_state_icons_visible};
+use super::{SHELL_HIDE_ICONS_BIT, is_pixel_probe_region, match_desktop_item_monitor_assignments, shell_flag_state_icons_visible};
 use crate::contracts::{DesktopHostMonitor, DesktopItem, DesktopItemAvailability, HitRegion};
 use std::collections::HashMap;
 use windows::Win32::Foundation::POINT;
@@ -31,32 +31,18 @@ fn explorer_positions_assign_items_to_monitors()
     assert_eq!(match_desktop_item_monitor_assignments(&items, &monitors, &positions), [(items[0].stable_reference.clone(), "DISPLAY2".to_string(), crate::contracts::WorkspacePoint { left: 704.0, top: 96.0 })]);
 }
 
-/// 验证 loopback 数据通知不依赖时间消费者，时间滴答仍按时间消费者过滤。
+/// 浮岛消息事件必须由注入桥映射到只读投影命令，否则订阅方收不到。
 #[test]
-fn loopback_host_events_do_not_require_time_consumers()
+fn island_message_event_maps_to_the_read_command()
 {
-    let loopback = r#"{"sequence":3,"kind":"loopback-data:astrbot-push","unixMillis":1700000000000}"#;
-    let tick = r#"{"sequence":4,"kind":"time-tick","unixMillis":1700000000000}"#;
-    assert_eq!(host_event_kind(loopback).as_deref(), Some("loopback-data:astrbot-push"));
-    assert!(!component_host_event_needs_time_consumers(loopback));
-    assert!(component_host_event_needs_time_consumers(tick));
-    assert!(component_host_event_needs_time_consumers("{"));
-}
-
-/// 浮岛消息事件必须同时进入 Rust 转发白名单与注入桥的事件映射，否则订阅方收不到。
-#[test]
-fn island_message_event_is_forwarded_and_mapped_to_the_read_command()
-{
-    assert!(super::FORWARDED_EVENTS.contains(&"island-messages-changed"), "事件必须由宿主转发到原生 WebView");
     let script = super::native_bridge_script("http://desktop-tools-host-0.localhost");
     assert!(script.contains(r#""island-messages-changed": "get_island_messages""#), "注入桥必须把事件映射到只读投影命令");
 }
 
-/// 插件消息是一次性真事件：进转发白名单与真投递分支，不借原生消息快照恢复。
+/// 插件消息是一次性真事件：走注入桥的真投递分支，不借原生消息快照恢复。
 #[test]
 fn plugin_message_event_uses_the_true_delivery_path()
 {
-    assert!(super::FORWARDED_EVENTS.contains(&crate::contracts::ISLAND_PLUGIN_MESSAGE_EVENT), "插件消息事件必须由宿主转发");
     let script = super::native_bridge_script("http://desktop-tools-host-0.localhost");
     assert!(script.contains(r#""island-plugin-message""#), "注入桥必须认识该事件");
     assert!(!script.contains(r#""island-plugin-message": "get_island_messages""#), "插件消息不得走快照恢复命令");
@@ -123,43 +109,6 @@ fn ui_overrides_projection_maps_known_tokens_only()
     assert_eq!(super::ui_css_from(&overrides).as_deref(), Some(":root{--interface-font-size:15px !important;--surface-radius:10px !important;}"));
     assert_eq!(super::ui_css_from(&std::collections::BTreeMap::new()), None);
     assert_eq!(super::ui_css_from(&std::collections::BTreeMap::from([("unknown.key".to_string(), 1.)])), None);
-}
-
-/// 暂停只挡非豁免事件；门户监听故障仍需投递以免丢重连信号。
-#[test]
-fn paused_screens_skip_only_non_exempt_events()
-{
-    let paused = DeliveryFacts { paused: true, ..Default::default() };
-    assert!(event_reaches_monitor("preferences-changed", &paused), "偏好变化不因暂停丢弃");
-    assert!(event_reaches_monitor("desktop-refresh-policy-changed", &paused), "策略事件本身要能改变暂停状态");
-    assert!(event_reaches_monitor("collect-items-changed", &paused));
-    assert!(!event_reaches_monitor("music-session-changed", &paused), "普通事件在暂停时跳过");
-    assert!(event_reaches_monitor("music-session-changed", &DeliveryFacts { watcher_failed: true, ..paused }), "门户监听故障仍要投递");
-    assert!(event_reaches_monitor("music-session-changed", &DeliveryFacts { paused: false, ..Default::default() }), "未暂停时正常投递");
-}
-
-/// 频谱事件只投给「音乐控件与频谱都开启且该屏有音乐控件」的显示器。
-#[test]
-fn spectrum_events_follow_monitor_ownership()
-{
-    let off = DeliveryFacts { spectrum_event: true, spectrum_active: false, has_music_control: true, ..Default::default() };
-    assert!(!event_reaches_monitor("audio-spectrum-changed", &off), "频谱未开启时没有订阅者");
-    let elsewhere = DeliveryFacts { spectrum_event: true, spectrum_active: true, has_music_control: false, ..Default::default() };
-    assert!(!event_reaches_monitor("audio-spectrum-changed", &elsewhere), "该屏没有音乐控件");
-    let owned = DeliveryFacts { spectrum_event: true, spectrum_active: true, has_music_control: true, ..Default::default() };
-    assert!(event_reaches_monitor("audio-spectrum-changed", &owned));
-    assert!(event_reaches_monitor("preferences-changed", &DeliveryFacts { has_music_control: false, ..Default::default() }), "非频谱事件不受归属判定影响");
-}
-
-/// 组件宿主事件按时间消费者投递；loopback 数据通知不需要消费者。
-#[test]
-fn component_host_events_need_time_consumers_unless_loopback()
-{
-    let none = DeliveryFacts { has_time_consumers: false, loopback_event: false, ..Default::default() };
-    assert!(!event_reaches_monitor(crate::contracts::COMPONENT_HOST_EVENT, &none), "没有时间消费者就不投递时间事件");
-    assert!(event_reaches_monitor(crate::contracts::COMPONENT_HOST_EVENT, &DeliveryFacts { has_time_consumers: true, ..none }), "有时间消费者时投递");
-    assert!(event_reaches_monitor(crate::contracts::COMPONENT_HOST_EVENT, &DeliveryFacts { loopback_event: true, ..none }), "通道数据通知按通道订阅投递");
-    assert!(event_reaches_monitor("preferences-changed", &none), "其它事件与时间消费者无关");
 }
 
 /// 拖动预览的源框相对锚点计算；缺可见节点时按下标紧凑排列并给默认尺寸。

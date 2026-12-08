@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tauri::{AppHandle, Listener, Manager};
+use tauri::{AppHandle, Manager};
 use webview2_com::Microsoft::Web::WebView2::Win32::{COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS, ICoreWebView2Controller3, ICoreWebView2Settings3};
 use windows::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, CombineRgn, CreateCompatibleDC, CreateDIBSection, CreateRectRgn, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, HDC, HGDIOBJ, HMONITOR, MONITORINFO, MONITORINFOEXW, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, RGN_OR, RedrawWindow, ScreenToClient, SelectObject, SetWindowRgn};
@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{CS_HREDRAW, CS_VREDRAW, CreateWind
 use windows::core::{BOOL, Interface, PCWSTR, w};
 use wry::http::{Request, Response, StatusCode};
 use wry::raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
-use wry::{MemoryUsageLevel, PageLoadEvent, Rect as WryRect, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows, dpi};
+use wry::{PageLoadEvent, Rect as WryRect, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows, dpi};
 
 use crate::contracts::{DesktopHostMonitor, DesktopItem, HitRegion};
 
@@ -357,52 +357,6 @@ pub(crate) fn native_bridge_script(origin: &str) -> String { NATIVE_BRIDGE_SCRIP
 /// 将保存的原始整数恢复为 HWND。
 fn raw_hwnd(raw: isize) -> HWND { HWND(raw as *mut c_void) }
 
-/// 从序列化的宿主事件载荷里取事件种类。
-fn host_event_kind(payload: &str) -> Option<String> { serde_json::from_str::<Value>(payload).ok()?.get("kind")?.as_str().map(str::to_string) }
-
-/// loopback 数据通知由通道订阅驱动，不要求该屏存在时间消费者；其它组件宿主事件仍按时间消费者过滤。
-fn component_host_event_needs_time_consumers(payload: &str) -> bool { !host_event_kind(payload).is_some_and(|kind| crate::backend::features::component_runtime::loopback::is_event_kind(&kind)) }
-
-/// 逐屏 WebView 订阅的事件；原生浮岛直接订阅应用事件。
-const FORWARDED_EVENTS: &[&str] = &[crate::contracts::DESKTOP_HOST_SNAPSHOT_CHANGED_EVENT, crate::contracts::WORKSPACE_SNAPSHOT_CHANGED_EVENT, crate::contracts::DESKTOP_ITEM_SNAPSHOT_CHANGED_EVENT, crate::contracts::COMPONENT_RUNTIME_SNAPSHOT_CHANGED_EVENT, crate::contracts::ISLAND_PLUGIN_MESSAGE_EVENT, "music-session-changed", "music-timeline-changed", "preferences-changed", "windows-accent-color-changed", "component-host-event", "desktop-refresh-policy-changed", "folder-portal-changed", "collect-items-changed", "weather-configuration-changed", "weather-forecast-changed", "audio-spectrum-changed", "audio-spectrum-device-changed", "island-messages-changed", "island-drop-active", super::popup_layer::POPUP_RESULT_EVENT, crate::contracts::PLUGIN_SETTINGS_CHANGED_EVENT, crate::contracts::PLUGIN_EVENT_CHANNEL];
-
-/// 一条宿主事件投递给某一屏所需的事实；不含 HWND，便于纯函数判定。
-#[derive(Clone, Copy, Default)]
-struct DeliveryFacts
-{
-    /// 本事件是频谱帧事件。
-    spectrum_event: bool,
-    /// 音乐控件与频谱都开启。
-    spectrum_active: bool,
-    /// 该屏有音乐控件（只在频谱事件时取值）。
-    has_music_control: bool,
-    /// 这是 loopback 通道数据通知（不依赖时间消费者）。
-    loopback_event: bool,
-    /// 该屏有时间消费者（只在组件宿主事件时取值）。
-    has_time_consumers: bool,
-    /// 该屏处于刷新暂停。
-    paused: bool,
-    /// 门户监听故障仍需投递。
-    watcher_failed: bool,
-}
-
-/// 暂停期间仍然投递的事件：策略、偏好、收录与弹层结果不因暂停被丢弃。
-fn delivers_while_paused(name: &str) -> bool { matches!(name, "desktop-refresh-policy-changed" | "preferences-changed" | "collect-items-changed" | "weather-configuration-changed" | super::popup_layer::POPUP_RESULT_EVENT) }
-
-/// 这条事件是否投递给这一屏：频谱按归属、loopback 按时间消费者、暂停按豁免清单。
-fn event_reaches_monitor(name: &str, facts: &DeliveryFacts) -> bool
-{
-    if facts.spectrum_event && (!facts.spectrum_active || !facts.has_music_control)
-    {
-        return false; // 该屏没有正在显示频谱的音乐控件。
-    }
-    if name == crate::contracts::COMPONENT_HOST_EVENT && !facts.loopback_event && !facts.has_time_consumers
-    {
-        return false;
-    }
-    delivers_while_paused(name) || facts.watcher_failed || !facts.paused
-}
-
 /// 拖动预览的源框：相对锚点（第一个条目）的位置与尺寸；缺失可见节点时按紧凑组 12 DIP 排列。
 ///
 /// 只做取景算术，不决定数据从哪来——命中图与拖动会话都必须给出同形的矩形。
@@ -419,73 +373,6 @@ fn drag_preview_visuals(item_ids: &[String], regions: &[&HitRegion], pointer_off
             serde_json::json!({"itemId": id, "bounds": {"left": left, "top": top, "width": bounds.map(|region| region.width).unwrap_or(78.0), "height": bounds.map(|region| region.height).unwrap_or(98.0)}})
         })
         .collect()
-}
-
-/// 将现有宿主事件转交 UI 线程的原生 WebView，页面重载后自动使用新的订阅入口。
-pub(crate) fn install_host_events(app: &AppHandle, read_preferences: crate::preferences::PreferencesReader)
-{
-    super::refresh_policy::start_events(app);
-    for name in FORWARDED_EVENTS.iter().copied()
-    {
-        let handle = app.clone(); // 原生窗口所属的 UI 调度器。
-        let read_preferences = read_preferences.clone(); // 每个事件共用同一读取器。
-        app.listen(name, move |event| {
-            let payload = event.payload().to_string(); // Tauri 已序列化的结构化快照。
-            let watcher_failed = name == "folder-portal-changed" && serde_json::from_str::<Value>(&payload).is_ok_and(|value| value.get("error").is_some()); // 暂停仍保留监听故障恢复通道。
-            let spectrum_event = name == crate::backend::platform::windows::audio::SPECTRUM_EVENT || name == crate::backend::platform::windows::audio::SPECTRUM_DEVICE_EVENT; // 唯一按帧发布的高频事件。
-            let loopback_event = name == crate::contracts::COMPONENT_HOST_EVENT && !component_host_event_needs_time_consumers(&payload); // 通道数据通知按通道订阅投递，不依赖时间消费者。
-            let task_handle = handle.clone(); // 主线任务持有独立句柄，监听回调仍可重复执行。
-            let read_preferences = read_preferences.clone(); // 每次投递独立持有读取器。
-            if let Err(error) = handle.run_on_main_thread(move || {
-                let script = format!("window.__DESKTOP_TOOLS_NATIVE__?.dispatch('{name}', {payload});"); // 内部白名单事件名，不执行外部脚本输入。
-                // 频谱只在同时开启音乐控件与频谱时才有订阅者，每帧读一次设置即可。
-                let spectrum_active = spectrum_event && read_preferences().is_ok_and(|preferences| preferences.music_enabled && preferences.music_spectrum_enabled);
-                let workspace = task_handle.state::<crate::backend::features::workspace::WorkspaceState>(); // 按显示器判断音乐控件归属，避免整份快照拷贝。
-                NATIVE_HOSTS.with(|hosts| {
-                    for host in hosts.borrow().iter()
-                    {
-                        // 只在需要时取昂贵事实：频谱事件才查音乐控件归属，组件宿主事件才查时间消费者。
-                        let facts = DeliveryFacts
-                        {
-                            spectrum_event,
-                            spectrum_active,
-                            has_music_control: spectrum_event && workspace.has_component_on_monitor(&host.monitor_id, "official.music-control"),
-                            loopback_event,
-                            has_time_consumers: name == crate::contracts::COMPONENT_HOST_EVENT && crate::backend::features::component_runtime::ComponentRuntimeState::has_time_consumers(&host.monitor_id),
-                            paused: super::refresh_policy::is_paused(&host.monitor_id),
-                            watcher_failed,
-                        };
-                        if !event_reaches_monitor(name, &facts)
-                        {
-                            continue;
-                        }
-                        if name == "desktop-refresh-policy-changed"
-                        {
-                            let level = if super::refresh_policy::is_paused(&host.monitor_id)
-                            {
-                                MemoryUsageLevel::Low
-                            }
-                            else
-                            {
-                                MemoryUsageLevel::Normal
-                            };
-                            if let Err(error) = host.webview.set_memory_usage_level(level)
-                            {
-                                crate::log_warn!("宿主：设置 WebView2 内存目标失败，显示器={}，错误={error}", host.monitor_id);
-                            }
-                        }
-                        if let Err(error) = host.webview.evaluate_script(&script)
-                        {
-                            crate::log_warn!("宿主：事件投递失败，显示器={}，错误={error}", host.monitor_id);
-                        }
-                    }
-                });
-            })
-            {
-                crate::log_warn!("宿主：事件调度失败，错误={error}");
-            }
-        });
-    }
 }
 
 /// 为正式宿主和 WebView2 子窗口注册 Shell 桌面 IDropTarget。
