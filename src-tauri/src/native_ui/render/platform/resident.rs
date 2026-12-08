@@ -1356,7 +1356,7 @@ struct TileTarget
 fn tile_target_at(shared: &Shared, screen: &Screen, point: (f32, f32), control: Option<&(String, String)>) -> Option<TileTarget>
 {
     // 门户有自己的按钮/导航/行命中，不在组件 hovered_control 里；必须先于标题与手柄。
-    if control.is_some() || shared.portal_collapse_at(screen, point).is_some() || shared.portal_under(screen, point).is_some()
+    if control.is_some() || shared.portal_collapse_at(screen, point).is_some() || shared.portal_layout_at(screen, point).is_some() || shared.portal_under(screen, point).is_some()
     {
         return None;
     }
@@ -1793,6 +1793,23 @@ impl Shared
         button.contains(point.0, point.1).then(|| hit.id.clone())
     }
 
+    /// 只让顶层门户的标题切换键接管指针和点击。
+    fn portal_layout_at(&self, screen: &Screen, point: (f32, f32)) -> Option<String>
+    {
+        if !self.p.folder_portal_enabled { return None; }
+        let hit = screen.hits.hit(point.0, point.1)?;
+        if hit.kind != TargetKind::Portal { return None; }
+        let button = super::workspace_scene::portal_layout_button(&self.s, screen.desktop, &hit.id)?;
+        button.contains(point.0, point.1).then_some(hit.id)
+    }
+
+    /// 标题按钮和右键菜单共用视图切换与命中刷新。
+    fn toggle_portal_view(&mut self, instance: &str)
+    {
+        if let Some(content) = self.session.content.as_mut() { content.portals_mut().toggle_view(instance); }
+        self.hits_request = true;
+    }
+
     /// 指针落在哪个门户的哪个目标：返回门户实例、只读视图、布局与命中。
     fn portal_under(&self, screen: &Screen, point: (f32, f32)) -> Option<(String, super::portal_tile::PortalView, super::portal_tile::PortalLayout, super::portal_tile::PortalHit)>
     {
@@ -2002,15 +2019,7 @@ impl Shared
                     self.portal_paste(&instance);
                     self.hits_request = true;
                 }
-                "portal-layout" =>
-                {
-                    if let Some(content) = self.session.content.as_mut()
-                    {
-                        content.portals_mut().toggle_view(&instance);
-                    }
-                    // 行盒随布局变化：命中图必须按新布局重建，否则双击仍打在旧行上。
-                    self.hits_request = true;
-                }
+                "portal-layout" => self.toggle_portal_view(&instance),
                 "tile-collect-restore" => self.restore_latest_collect(),
                 "tile-collect-create" =>
                 {
@@ -4471,6 +4480,12 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     if let Some(portal_id) = shared.portal_collapse_at(screen, (x, y))
                     {
                         shared.toggle_tile_collapsed(&portal_id);
+                        screen.dirty = true;
+                        continue;
+                    }
+                    if let Some(portal_id) = shared.portal_layout_at(screen, (x, y))
+                    {
+                        shared.toggle_portal_view(&portal_id);
                         screen.dirty = true;
                         continue;
                     }
@@ -6989,6 +7004,12 @@ mod hover_expand_tests
         collapsed.folder_portals[0].appearance.collapsed = true;
         let collapsed_drawn = painted(&collapsed).expect("折叠态仍画折叠按钮用来展开");
         assert_eq!(crate::native_ui::render::workspace_scene::portal_collapse_button(&collapsed, g, "p1"), Some(collapsed_drawn));
+        let blocks = scene_blocks(&scene, &p, "A", g, None, None, None, None);
+        let layout = blocks.iter().find(|block| block.id == "p1").unwrap().list.boxes().iter().find(|(key, _, _)| *key == "portal.layout-toggle").unwrap().1;
+        assert_eq!(super::super::workspace_scene::portal_layout_button(&scene, g, "p1"), Some(layout));
+        assert_eq!(drawn.x - layout.right(), 2.);
+        assert_eq!(super::super::workspace_scene::portal_layout_button(&hover, g, "p1"), None);
+        assert_eq!(super::super::workspace_scene::portal_layout_button(&collapsed, g, "p1"), None);
         // 与组件同一枚按钮几何：贴右内缩 30、标题带内 24×24。
         assert!((drawn.x - (480. - 30.)).abs() < 0.01 && (drawn.width - 24.).abs() < 0.01 && (drawn.y - 4.).abs() < 0.01, "按钮几何：{drawn:?}");
     }

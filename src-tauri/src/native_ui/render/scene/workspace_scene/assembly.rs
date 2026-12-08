@@ -470,8 +470,7 @@ fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str
         if p.folder_portal_enabled && portal.monitor_id == id
         {
             let label = Path::new(&portal.root_path).file_name().and_then(|v| v.to_str()).unwrap_or("文件夹门户");
-            // 标题栏右侧功能区：旧的共享格子标题只有公共折叠按钮，门户同样给出这一枚；
-            // 专属动作（刷新目录、返回根目录、切换列表/平铺、移除门户）在右键菜单里，不占标题栏。
+            // 展开门户标题显示切换视图与公共折叠键，折叠后只显示后者。
             let (mut l, r, header) = shell_with_commands(
                 p,
                 g,
@@ -483,7 +482,7 @@ fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str
                 None,
                 Some(1.0),
                 None,
-                24.0,
+                if portal.appearance.collapsed { 24. } else { 50. },
                 None,
                 false,
                 focus == Some(portal.id.as_str()),
@@ -495,6 +494,20 @@ fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str
             if !portal.appearance.collapsed
             {
                 let area = crate::native_ui::render::portal_tile::content_box(r, header);
+                if header > 0.
+                {
+                    let button = super::shell::portal_layout_button_rect(super::shell::collapse_button(r));
+                    let tiled = content.and_then(|content| content.portal_view(&portal.id)).is_some_and(|view| view.view == crate::native_ui::render::portal_tile::PortalViewMode::Tile);
+                    let color = portal_style(p).text;
+                    l.note_box("portal.layout-toggle", button);
+                    // 图标显示将切到的形态；24 DIP 命中盒中只画居中的 16 DIP 图标。
+                    let (x, y) = (button.x + 4., button.y + 4.);
+                    if tiled {
+                        for dy in [1., 7., 13.] { l.push(DrawCommand::FillRoundRect { rect: Rect::new(x, y + dy, 16., 2.), radius: 1., color }); }
+                    } else {
+                        for (dx, dy) in [(0., 0.), (9., 0.), (0., 9.), (9., 9.)] { l.push(DrawCommand::StrokeRoundRect { rect: Rect::new(x + dx + 0.5, y + dy + 0.5, 6., 6.), radius: 1., width: 1., color }); }
+                    }
+                }
                 if area.width > 0. && area.height > 0.
                 {
                     if let Some(content) = content

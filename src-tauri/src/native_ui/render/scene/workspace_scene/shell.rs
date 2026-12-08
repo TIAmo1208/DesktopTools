@@ -115,6 +115,17 @@ pub(in crate::native_ui::render) fn portal_collapse_button(s: &WorkspaceSnapshot
     (header > 0.).then(|| collapse_button(r))
 }
 
+/// 展开门户的视图切换键，紧贴公共折叠键左侧，标题隐藏时不提供。
+pub(in crate::native_ui::render) fn portal_layout_button(s: &WorkspaceSnapshot, g: HostGeometry, portal_id: &str) -> Option<Rect>
+{
+    let portal = s.folder_portals.iter().find(|portal| portal.id == portal_id && !portal.appearance.collapsed)?;
+    let collapse = portal_collapse_button(s, g, &portal.id)?;
+    Some(portal_layout_button_rect(collapse))
+}
+
+/// 视图按钮保留 24 DIP 外框和 2 DIP 间距。
+pub(super) fn portal_layout_button_rect(collapse: Rect) -> Rect { Rect::new(collapse.x - 26., collapse.y, collapse.width, collapse.height) }
+
 /// 门户绘制颜色：表面文字与强调色都取主题令牌，深浅由桌面主题决定。
 pub(super) fn portal_style(p: &ApplicationPreferences) -> crate::native_ui::render::portal_tile::PortalStyle
 {
