@@ -536,7 +536,7 @@ mod assembly;
 #[path = "workspace_scene/hit.rs"]
 mod hit;
 use shell::{local_rect, component_bounds, portal_style, collapse_button, header_buttons, component_view, shell_rects, shell_with_commands, draw_component_header, draw_fence_header, FenceHeaderStyle};
-pub(super) use shell::{component_bounds_live, content_area, component_area, component_content_box, component_minimum, fence_minimum, weather_mode_size, portal_content_box, portal_collapse_button, portal_layout_button, fence_commands_rect, fence_header_buttons, fence_header_button_at, fence_title_rect, collect_header_layout, collect_sort_button, component_closed_height};
+pub(super) use shell::{component_bounds_live, content_area, component_area, component_content_box, component_minimum, fence_minimum, weather_mode_size, portal_content_box, portal_header_command_at, HeaderCommand, fence_commands_rect, fence_header_buttons, fence_header_button_at, fence_title_rect, collect_header_layout, collect_sort_button, component_closed_height};
 pub(super) use assembly::{draw_snapshot, draw_snapshot_with_plugins, Block, scene_blocks, draw_with_content, draw_with_focus_content_and_plugins, draw_with_focus, draw_with_focus_content_thumbs_plugins_selected, draw_with_focus_content_thumbs_plugins_selected_cached, focus_border_hex, BlockKeys, SceneCache, fence_grid, tile_frame};
 pub(super) use hit::{control_at, component_control_at, component_hover_control_at, music_control_at, scene_hits, intersect};
 

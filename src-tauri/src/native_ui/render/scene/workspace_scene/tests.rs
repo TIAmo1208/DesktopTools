@@ -2,6 +2,22 @@ use super::super::geometry::{DpiScale, PixelRect};
 use super::assembly::draw_with_focus_and_plugins;
 use super::*;
 
+/// 门户与天气共享双槽外框，只交换功能顺序；绘制不得另算按钮矩形。
+#[test]
+fn portal_header_uses_the_shared_two_button_slots()
+{
+    use super::shell::Companion;
+    use crate::native_ui::render::{geometry_dump::keys, portal_tile::PortalViewMode};
+    let r = Rect::new(20., 35., 350., 160.);
+    let (left, right) = header_buttons(r, true);
+    let mut list = DrawList::new();
+    draw_component_header(&mut list, r, 28., "门户".into(), 13., 650, Color(0xffffffff), 0.5, 1., false, 1., Some(Companion::View(PortalViewMode::List)));
+    let drawn = |tag: &str| list.boxes().iter().find(|(key, _, _)| *key == tag).map(|(_, rect, _)| *rect);
+    assert_eq!(drawn("portal.layout-toggle"), Some(left));
+    assert_eq!(drawn(keys::FRAME_HEADER_COLLAPSE), right);
+    assert!(list.commands().iter().any(|command| matches!(command, DrawCommand::PushOpacity { opacity } if *opacity == 0.5)));
+}
+
 /// 围栏外框下限：内容视口 164×110 + 每侧 1 DIP 边框与留白（+4），固定标题再 +28。
 /// 也就是文档里的 168×142 / 悬浮标题 168×114；这一条与组件的下限互不参与对方的 max。
 #[test]
@@ -676,10 +692,9 @@ fn fence_title_stops_before_the_hover_commands()
     assert!(list.boxes().iter().any(|(key, rect, _)| key == "frame.header.layout" && *rect == Rect::new(424., 4., 24., 24.)));
 }
 
-/// 门户外壳没有标题工具列（契约 4.2：`frame.header.commands` 与 `frame.header.collapse` 旧 UI 无此元素），
-/// 但标题栏的两列网格与 2 DIP 间距仍在：标题文本是 6,6.5·466×19，不是把间距也吞掉的 468。
+/// 门户标题为共享双槽工具组保留空间，即使当前透明度为零。
 #[test]
-fn portal_title_keeps_the_header_grid_gap_without_commands()
+fn portal_title_reserves_the_shared_command_group()
 {
     let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
         "schemaVersion": 1, "revision": 3,
@@ -692,10 +707,15 @@ fn portal_title_keeps_the_header_grid_gap_without_commands()
         DrawCommand::Text { rect, text, .. } if text == "资料" => Some(*rect),
         _ => None,
     }).expect("门户标题应绘制");
-    // 新契约：门户标题栏有公开折叠按钮，标题文本盒止于按钮左侧（442），网格间距仍在。
-    assert_eq!(title, Rect::new(6., 6.5, 442., 19.), "标题文本盒与契约一致：{}", title.x);
-    assert!(!list.boxes().iter().any(|(key, _, _)| key == keys::FRAME_HEADER_COMMANDS), "门户外壳没有标题工具列");
-    assert!(list.boxes().iter().any(|(key, _, _)| key == keys::FRAME_HEADER_COLLAPSE), "门户标题有折叠按钮");
+    let (left, right) = header_buttons(Rect::new(0., 0., 480., 360.), true);
+    assert_eq!((title.x, title.y, title.height), (6., 6.5, 19.));
+    assert_eq!(left.x - title.right(), 2., "不能让标题伸进新增的第二个按钮槽");
+    let group = list.commands().iter().enumerate().find_map(|(index, command)| match command {
+        DrawCommand::PushClip { rect } if list.tag_at(index) == Some(keys::FRAME_HEADER_COMMANDS) => Some(*rect),
+        _ => None,
+    }).expect("门户应有共享标题工具列");
+    assert_eq!((group.x, group.right()), (left.x, right.unwrap().right()));
+    assert!(list.commands().iter().any(|command| matches!(command, DrawCommand::PushOpacity { opacity } if *opacity == 0.)), "待机仍预留工具组而非显示");
 }
 
 /// 主题投影位图本身：中心不透明度就是主题色 alpha，向外单调衰减，边缘已衰减到看不见。

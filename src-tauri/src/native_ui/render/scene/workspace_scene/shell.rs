@@ -106,25 +106,32 @@ pub(in crate::native_ui::render) fn portal_content_box(s: &WorkspaceSnapshot, _p
     Some(crate::native_ui::render::portal_tile::content_box(r, header))
 }
 
-/// 门窗标题右侧的公共折叠按钮：与组件标题同一枚按钮几何，折叠态也保留（用来重新展开）。
-/// 悬浮标题没有标题轨道，按钮不呈现也不可点，命中与绘制同一条判断。
-pub(in crate::native_ui::render) fn portal_collapse_button(s: &WorkspaceSnapshot, g: HostGeometry, portal_id: &str) -> Option<Rect>
+/// 折叠键旁的可选命令；外壳决定槽位，业务层只提供图标状态。
+#[derive(Clone, Copy)]
+pub(super) enum Companion { Detail(bool), View(crate::native_ui::render::portal_tile::PortalViewMode) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::native_ui::render) enum HeaderCommand { Collapse, SwitchView }
+
+/// 门户命中由共享命令槽计算；只有可见标题工具列接管输入。
+pub(in crate::native_ui::render) fn portal_header_command_at(s: &WorkspaceSnapshot, g: HostGeometry, portal_id: &str, point: (f32, f32), opacity: f32) -> Option<HeaderCommand>
 {
     let portal = s.folder_portals.iter().find(|portal| portal.id == portal_id)?;
-    let (r, header) = shell_rects(portal.bounds, g, Some(&portal.appearance), portal.appearance.collapsed, HEADER);
-    (header > 0.).then(|| collapse_button(r))
+    let a = &portal.appearance;
+    let (r, header) = shell_rects(portal.bounds, g, Some(a), a.collapsed, HEADER);
+    let floating = header <= 0. && a.title_mode == crate::contracts::TileTitleMode::Hover;
+    if (header <= 0. && !floating) || header_commands_opacity(a, floating, opacity) <= 0. { return None; }
+    let companion = (!a.collapsed).then_some(Companion::View(crate::native_ui::render::portal_tile::PortalViewMode::List));
+    let (collapse, primary) = command_slots(r, companion);
+    [(HeaderCommand::Collapse, Some(collapse)), (HeaderCommand::SwitchView, primary)].into_iter()
+        .find_map(|(command, rect)| rect.filter(|rect| rect.contains(point.0, point.1)).map(|_| command))
 }
 
-/// 展开门户的视图切换键，紧贴公共折叠键左侧，标题隐藏时不提供。
-pub(in crate::native_ui::render) fn portal_layout_button(s: &WorkspaceSnapshot, g: HostGeometry, portal_id: &str) -> Option<Rect>
+/// 固定按钮直接显示；悬浮标题和悬停工具组都使用已有动画采样。
+pub(super) fn header_commands_opacity(appearance: &TileAppearance, floating: bool, opacity: f32) -> f32
 {
-    let portal = s.folder_portals.iter().find(|portal| portal.id == portal_id && !portal.appearance.collapsed)?;
-    let collapse = portal_collapse_button(s, g, &portal.id)?;
-    Some(portal_layout_button_rect(collapse))
+    if !floating && appearance.button_mode != Default::default() { 1. } else { opacity }
 }
-
-/// 视图按钮保留 24 DIP 外框和 2 DIP 间距。
-pub(super) fn portal_layout_button_rect(collapse: Rect) -> Rect { Rect::new(collapse.x - 26., collapse.y, collapse.width, collapse.height) }
 
 /// 门户绘制颜色：表面文字与强调色都取主题令牌，深浅由桌面主题决定。
 pub(super) fn portal_style(p: &ApplicationPreferences) -> crate::native_ui::render::portal_tile::PortalStyle
@@ -161,6 +168,16 @@ pub(super) fn header_buttons(r: Rect, has_details: bool) -> (Rect, Option<Rect>)
     else
     {
         (last, None)
+    }
+}
+
+/// 按同一双槽几何排布；天气保留详情在右，门户保留折叠在右。
+fn command_slots(r: Rect, companion: Option<Companion>) -> (Rect, Option<Rect>)
+{
+    let (first, last) = header_buttons(r, companion.is_some());
+    match (companion, last) {
+        (Some(Companion::View(_)), Some(last)) => (last, Some(first)),
+        _ => (first, last),
     }
 }
 
@@ -297,7 +314,7 @@ pub(super) fn shell_rects(bounds: WorkspaceRect, g: HostGeometry, appearance: Op
 /// 扣掉「右内边距 4 + 间距 2 + 工具列宽」，门户外壳因此拿到 6,6.5·466×19 的文本盒。
 /// `fence_header` 为 `Some` 时画围栏的三枚按钮，否则画音乐/天气的一枚折叠（天气另有详情）；
 /// `collect_header` 为真时改用收集箱的两行标题与 76 DIP 工具列（只有折叠按钮）。
-pub(super) fn shell_with_commands(p: &ApplicationPreferences, g: HostGeometry, bounds: WorkspaceRect, title: &str, appearance: Option<&TileAppearance>, collapsed: bool, closed_h: f32, subtitle: Option<&str>, commands_opacity: Option<f32>, detail_enabled: Option<bool>, commands_width: f32, fence_header: Option<FenceHeaderStyle>, collect_header: bool, focused: bool, title_key: &str, params: &UiParams) -> (DrawList, Rect, f32)
+pub(super) fn shell_with_commands(p: &ApplicationPreferences, g: HostGeometry, bounds: WorkspaceRect, title: &str, appearance: Option<&TileAppearance>, collapsed: bool, closed_h: f32, subtitle: Option<&str>, commands_opacity: Option<f32>, companion: Option<Companion>, commands_width: f32, fence_header: Option<FenceHeaderStyle>, collect_header: bool, focused: bool, title_key: &str, params: &UiParams) -> (DrawList, Rect, f32)
 {
     // 原生主题：外壳三色与装饰都取自主题数据（令牌覆盖内置值）。
     let theme = crate::native_ui::render::theme::resolve(p);
@@ -397,7 +414,7 @@ pub(super) fn shell_with_commands(p: &ApplicationPreferences, g: HostGeometry, b
                 match fence_header
                 {
                     Some(style) => draw_fence_header(&mut l, r, track, label, size, weight, text, commands_opacity.unwrap_or(0.), 1.0, style, g.dpi.scale()),
-                    None => draw_component_header(&mut l, r, track, label, size, weight, text, commands_opacity.unwrap_or(0.), 1.0, collapsed, g.dpi.scale(), detail_enabled),
+                    None => draw_component_header(&mut l, r, track, label, size, weight, text, commands_opacity.unwrap_or(0.), 1.0, collapsed, g.dpi.scale(), companion),
                 }
             }
             _ =>
@@ -436,7 +453,7 @@ pub(super) fn shell_with_commands(p: &ApplicationPreferences, g: HostGeometry, b
 /// 标题文本盒的兜底公式：左内边距 4 起、右侧扣「内边距 4 + 标题栏 gap 2 + 工具列」，垂直按行高居中。
 ///
 /// gap 恒占位：页面标题栏是 `grid-template-columns: minmax(0, 1fr) auto; gap: 2px`，两列轨道与间距
-/// 不因没有工具列而消失，门户外壳的标题文本因此是 466×19（契约 `frame.header.title`）而不是 468×19。
+/// 不因没有工具列而消失，标题文本的右界仍留出列间距。
 fn default_title_rect(inset: Rect, track: f32, line: f32, commands_width: f32) -> Rect
 {
     let x = inset.x + 4.;
@@ -449,9 +466,11 @@ fn default_title_rect(inset: Rect, track: f32, line: f32, commands_width: f32) -
 ///
 /// 标题与命令组各走一条透明度轨道，不能共用一层：固定标题未悬停时命令组是 0，把标题塞进同一个层会让标题整条消失。
 /// `title_opacity` 固定标题恒传 1（不建层，绘制结果与旧实现逐像素一致），悬浮浮现路径传命令组同一条 200ms 轨道的当前值。
-pub(super) fn draw_component_header(l: &mut DrawList, r: Rect, track: f32, label: String, size: f32, weight: u16, text: Color, commands_opacity: f32, title_opacity: f32, collapsed: bool, scale: f32, detail_enabled: Option<bool>)
+pub(super) fn draw_component_header(l: &mut DrawList, r: Rect, track: f32, label: String, size: f32, weight: u16, text: Color, commands_opacity: f32, title_opacity: f32, collapsed: bool, scale: f32, companion: Option<Companion>)
 {
-    let (button, detail) = header_buttons(r, detail_enabled.is_some());
+    let (button, extra) = command_slots(r, companion);
+    let left = extra.map_or(button.x, |extra| extra.x.min(button.x));
+    let right = extra.map_or(button.right(), |extra| extra.right().max(button.right()));
     let height = (size * 1.45).round();
     let style = LabelStyle { size, weight, color: text, line_height: height, max_lines: 1, ellipsis: false, align: TextAlign::Start };
     // 只在淡入/淡出的中间帧给标题建层：终态 1 与不建层同像素，固定标题因此不会出现回归差异。
@@ -460,21 +479,33 @@ pub(super) fn draw_component_header(l: &mut DrawList, r: Rect, track: f32, label
     {
         l.push(DrawCommand::PushOpacity { opacity: title_opacity.clamp(0., 1.) });
     }
-    draw_label(Rect::new(r.x + 6., r.y + 2. + (track - height) / 2., (button.x - r.x - 8.).max(0.), height), &label, &style, Some(crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_TITLE), &caption_width).emit(l);
+    draw_label(Rect::new(r.x + 6., r.y + 2. + (track - height) / 2., (left - r.x - 8.).max(0.), height), &label, &style, Some(crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_TITLE), &caption_width).emit(l);
     if fade_title
     {
         l.push(DrawCommand::PopOpacity);
     }
     l.push(DrawCommand::PushOpacity { opacity: commands_opacity });
-    let commands = Rect::new(button.x, button.y, if detail.is_some() { 50. } else { 24. }, button.height);
+    let commands = Rect::new(left, button.y, right - left, button.height);
     l.push_tagged(crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_COMMANDS, DrawCommand::PushClip { rect: commands });
-    if let Some(detail) = detail
-    {
-        let color = if detail_enabled == Some(true) { text } else { text.with_alpha(0.5) };
-        l.push(DrawCommand::Image { rect: Rect::new(detail.x + 4., detail.y + 4., 16., 16.), image: crate::native_ui::render::music_tile::detail_icon(color, scale) });
+    let icon = |slot: Rect| Rect::new(slot.x + (slot.width - 16.) / 2., slot.y + (slot.height - 16.) / 2., 16., 16.);
+    match (companion, extra) {
+        (Some(Companion::Detail(enabled)), Some(slot)) => {
+            let color = if enabled { text } else { text.with_alpha(0.5) };
+            l.push(DrawCommand::Image { rect: icon(slot), image: crate::native_ui::render::music_tile::detail_icon(color, scale) });
+        }
+        (Some(Companion::View(view)), Some(slot)) => {
+            l.note_box("portal.layout-toggle", slot);
+            let Rect { x, y, width, .. } = icon(slot);
+            if view == crate::native_ui::render::portal_tile::PortalViewMode::Tile {
+                for dy in [1., 7., 13.] { l.push(DrawCommand::FillRoundRect { rect: Rect::new(x, y + dy, width, 2.), radius: 1., color: text }); }
+            } else {
+                for (dx, dy) in [(0., 0.), (9., 0.), (0., 9.), (9., 9.)] { l.push(DrawCommand::StrokeRoundRect { rect: Rect::new(x + dx + 0.5, y + dy + 0.5, 6., 6.), radius: 1., width: 1., color: text }); }
+            }
+        }
+        _ => {}
     }
     l.note_rounded_box(crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_COLLAPSE, button, 3.);
-    l.push(DrawCommand::Image { rect: Rect::new(button.x + 4., button.y + 4., 16., 16.), image: crate::native_ui::render::music_tile::collapse_icon(collapsed, text, scale) });
+    l.push(DrawCommand::Image { rect: icon(button), image: crate::native_ui::render::music_tile::collapse_icon(collapsed, text, scale) });
     l.push(DrawCommand::PopClip);
     l.push(DrawCommand::PopOpacity);
 }

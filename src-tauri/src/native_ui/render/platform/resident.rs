@@ -704,6 +704,9 @@ fn header_hot(s: &WorkspaceSnapshot, scene: &HitScene, id: &str, y: f32) -> bool
     match entry.kind
     {
         TargetKind::Fence => y <= entry.rect.y + entry.header.max(FENCE_HEADER_BAND),
+        TargetKind::Portal => s.folder_portals.iter().any(|portal| portal.id == id
+            && (entry.header > 0. || portal.appearance.title_mode == crate::contracts::TileTitleMode::Hover)
+            && y <= entry.rect.y + entry.header.max(FENCE_HEADER_BAND)),
         TargetKind::Component =>
         {
             s.components.iter().any(|component| component.instance_id == id && matches!(component.component_id.as_str(), "official.music-control" | "official.weather" | "official.collect-box"))
@@ -1360,7 +1363,7 @@ struct TileTarget
 fn tile_target_at(shared: &Shared, screen: &Screen, point: (f32, f32), control: Option<&(String, String)>) -> Option<TileTarget>
 {
     // 门户有自己的按钮/导航/行命中，不在组件 hovered_control 里；必须先于标题与手柄。
-    if control.is_some() || shared.portal_collapse_at(screen, point).is_some() || shared.portal_layout_at(screen, point).is_some() || shared.portal_under(screen, point).is_some()
+    if control.is_some() || shared.portal_header_command(screen, point).is_some() || shared.portal_under(screen, point).is_some()
     {
         return None;
     }
@@ -1781,30 +1784,14 @@ impl Shared
     /// 指针落在哪个收集箱条目上：只要行号（预览按行号取内容，与绘制同一份布局）。
     fn collect_row_under(&self, screen: &Screen, point: (f32, f32)) -> Option<usize> { self.collect_row_hit(screen, point).map(|(_, row)| row) }
 
-    /// 指针是否落在某个门户标题的公共折叠按钮上：与绘制同一枚按钮几何，折叠态也能命中。
-    fn portal_collapse_at(&self, screen: &Screen, point: (f32, f32)) -> Option<String>
+    /// 顶层门户的标题动作与光标共用外壳的命中，不在消息泵里重算按钮盒。
+    fn portal_header_command(&self, screen: &Screen, point: (f32, f32)) -> Option<(String, super::workspace_scene::HeaderCommand)>
     {
-        if !self.p.folder_portal_enabled
-        {
-            return None;
-        }
-        let hit = screen.hits.hit(point.0, point.1)?;
-        if hit.kind != TargetKind::Portal
-        {
-            return None;
-        }
-        let button = super::workspace_scene::portal_collapse_button(&self.s, screen.desktop, &hit.id)?;
-        button.contains(point.0, point.1).then(|| hit.id.clone())
-    }
-
-    /// 只让顶层门户的标题切换键接管指针和点击。
-    fn portal_layout_at(&self, screen: &Screen, point: (f32, f32)) -> Option<String>
-    {
-        if !self.p.folder_portal_enabled { return None; }
         let hit = screen.hits.hit(point.0, point.1)?;
         if hit.kind != TargetKind::Portal { return None; }
-        let button = super::workspace_scene::portal_layout_button(&self.s, screen.desktop, &hit.id)?;
-        button.contains(point.0, point.1).then_some(hit.id)
+        let opacity = self.session.content.as_ref().map_or(0., |content| content.header_commands.opacity(&hit.id));
+        let command = super::workspace_scene::portal_header_command_at(&self.s, screen.desktop, &hit.id, point, opacity)?;
+        Some((hit.id, command))
     }
 
     /// 标题按钮和右键菜单共用视图切换与命中刷新。
@@ -3312,7 +3299,8 @@ fn block_keys(shared: &Shared, content: Option<&crate::native_ui::render::conten
         }
         for portal in &shared.s.folder_portals
         {
-            keys.portal.insert(portal.id.clone(), content.portal_key(&portal.id));
+            let opacity = content.header_commands.opacity(&portal.id).to_bits() as u64;
+            keys.portal.insert(portal.id.clone(), content.portal_key(&portal.id) ^ opacity.rotate_left(32));
         }
     }
     keys
@@ -4482,15 +4470,12 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     let _ = unsafe { SetCapture(screen.hwnd) };
                     // 门户标题右侧折叠按钮：与组件共用同一枚公共按钮，折叠态仍可点开。
                     // 只改格子层级折叠与焦点，不激活 OS 窗口。
-                    if let Some(portal_id) = shared.portal_collapse_at(screen, (x, y))
+                    if let Some((portal_id, command)) = shared.portal_header_command(screen, (x, y))
                     {
-                        shared.toggle_tile_collapsed(&portal_id);
-                        screen.dirty = true;
-                        continue;
-                    }
-                    if let Some(portal_id) = shared.portal_layout_at(screen, (x, y))
-                    {
-                        shared.toggle_portal_view(&portal_id);
+                        match command {
+                            super::workspace_scene::HeaderCommand::Collapse => shared.toggle_tile_collapsed(&portal_id),
+                            super::workspace_scene::HeaderCommand::SwitchView => shared.toggle_portal_view(&portal_id),
+                        }
                         screen.dirty = true;
                         continue;
                     }
@@ -6999,21 +6984,28 @@ mod hover_expand_tests
         };
         // 命中与绘制同一枚按钮：以画面输出的矩形为准，不写死常数。
         let drawn = painted(&scene).expect("展开态标题应画折叠按钮");
-        assert_eq!(crate::native_ui::render::workspace_scene::portal_collapse_button(&scene, g, "p1"), Some(drawn), "命中盒与绘制盒同源");
+        use crate::native_ui::render::workspace_scene::{HeaderCommand, portal_header_command_at};
+        let at = |scene: &WorkspaceSnapshot, rect: super::super::draw::Rect, opacity| portal_header_command_at(scene, g, "p1", (rect.x + 1., rect.y + 1.), opacity);
+        assert_eq!(at(&scene, drawn, 0.), None, "悬停按钮在淡入前不可点");
+        assert_eq!(at(&scene, drawn, 0.5), Some(HeaderCommand::Collapse), "命中盒与绘制盒同源");
+        let mut fixed = scene.clone();
+        fixed.folder_portals[0].appearance.button_mode = crate::contracts::TileButtonMode::Fixed;
+        assert_eq!(at(&fixed, drawn, 0.), Some(HeaderCommand::Collapse), "固定按钮不等悬停");
         let mut hover = scene.clone();
         hover.folder_portals[0].appearance.title_mode = crate::contracts::TileTitleMode::Hover;
-        assert_eq!(painted(&hover), None, "悬浮标题没有标题轨道，按钮不画");
-        assert_eq!(crate::native_ui::render::workspace_scene::portal_collapse_button(&hover, g, "p1"), None, "不画就不可点");
+        assert_eq!(painted(&hover), None, "尚未悬停时不画浮起的标题");
+        assert_eq!(at(&hover, drawn, 0.), None, "不画就不可点");
+        assert_eq!(at(&hover, drawn, 0.5), Some(HeaderCommand::Collapse));
         let mut collapsed = scene.clone();
         collapsed.folder_portals[0].appearance.collapsed = true;
         let collapsed_drawn = painted(&collapsed).expect("折叠态仍画折叠按钮用来展开");
-        assert_eq!(crate::native_ui::render::workspace_scene::portal_collapse_button(&collapsed, g, "p1"), Some(collapsed_drawn));
+        assert_eq!(at(&collapsed, collapsed_drawn, 0.5), Some(HeaderCommand::Collapse));
         let blocks = scene_blocks(&scene, &p, "A", g, None, None, None, None);
         let layout = blocks.iter().find(|block| block.id == "p1").unwrap().list.boxes().iter().find(|(key, _, _)| *key == "portal.layout-toggle").unwrap().1;
-        assert_eq!(super::super::workspace_scene::portal_layout_button(&scene, g, "p1"), Some(layout));
+        assert_eq!(at(&scene, layout, 0.), None);
+        assert_eq!(at(&scene, layout, 0.5), Some(HeaderCommand::SwitchView));
         assert_eq!(drawn.x - layout.right(), 2.);
-        assert_eq!(super::super::workspace_scene::portal_layout_button(&hover, g, "p1"), None);
-        assert_eq!(super::super::workspace_scene::portal_layout_button(&collapsed, g, "p1"), None);
+        assert_eq!(at(&collapsed, layout, 0.5), None);
         // 与组件同一枚按钮几何：贴右内缩 30、标题带内 24×24。
         assert!((drawn.x - (480. - 30.)).abs() < 0.01 && (drawn.width - 24.).abs() < 0.01 && (drawn.y - 4.).abs() < 0.01, "按钮几何：{drawn:?}");
     }

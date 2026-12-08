@@ -1,4 +1,5 @@
 use super::*;
+use super::shell::{Companion, header_commands_opacity};
 use crate::native_ui::render::ui_params::UiParams;
 
 pub(in crate::native_ui::render) fn draw_snapshot(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry) -> DrawList { draw_with_content(s, p, id, g, None, None) }
@@ -376,7 +377,7 @@ fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str
             component_closed_height(&c.component_id),
             subtitle,
             commands_opacity,
-            detail_enabled,
+            detail_enabled.map(Companion::Detail),
             if music
             {
                 24.0
@@ -456,7 +457,7 @@ fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str
             let title_opacity = content.map_or(0., |data| data.header_commands.opacity(&c.instance_id));
             let title_size = params.len_scoped(&c.component_id, "title.fontSize", super::title_size_base(&c.component_id, p), 6., 32.);
             let title_weight = params.len_scoped(&c.component_id, "title.fontWeight", theme.decor.title_weight.unwrap_or(650) as f32, 100., 900.) as u16;
-            draw_component_header(&mut l, r, HEADER, a.and_then(|a| a.title.as_deref()).unwrap_or(title_text).to_string(), title_size, title_weight, text, commands_opacity.unwrap_or(0.), title_opacity, false, g.dpi.scale(), detail_enabled);
+            draw_component_header(&mut l, r, HEADER, a.and_then(|a| a.title.as_deref()).unwrap_or(title_text).to_string(), title_size, title_weight, text, commands_opacity.unwrap_or(0.), title_opacity, false, g.dpi.scale(), detail_enabled.map(Companion::Detail));
         }
         // 组件本体是 `data-hit-kind="component"`、优先级 60；顶层组件没有自己的 z-index，按 0 计。
         let block = Block { id: c.instance_id.clone(), kind: TargetKind::Component, rect: r, header, members: Vec::new(), actions, content_clip, priority: 60, z: 0, list: l, component_id: Some(c.component_id.clone()) };
@@ -483,7 +484,11 @@ fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str
         if p.folder_portal_enabled && portal.monitor_id == id
         {
             let label = Path::new(&portal.root_path).file_name().and_then(|v| v.to_str()).unwrap_or("文件夹门户");
-            // 展开门户标题显示切换视图与公共折叠键，折叠后只显示后者。
+            let appearance = &portal.appearance;
+            let sampled = content.map_or(0., |data| data.header_commands.opacity(&portal.id));
+            let view = content.and_then(|data| data.portal_view(&portal.id));
+            let companion = (!appearance.collapsed).then(|| Companion::View(view.as_ref().map_or(crate::native_ui::render::portal_tile::PortalViewMode::List, |view| view.view)));
+            // 和其它格子共用标题外壳与工具组，仅提供视图切换动作。
             let (mut l, r, header) = shell_with_commands(
                 p,
                 g,
@@ -493,9 +498,9 @@ fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str
                 portal.appearance.collapsed,
                 HEADER,
                 None,
-                Some(1.0),
-                None,
-                if portal.appearance.collapsed { 24. } else { 50. },
+                Some(header_commands_opacity(appearance, false, sampled)),
+                companion,
+                0., // 共用组件标题按命令槽预留宽度。
                 None,
                 false,
                 focus == Some(portal.id.as_str()),
@@ -507,31 +512,26 @@ fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str
             if !portal.appearance.collapsed
             {
                 let area = crate::native_ui::render::portal_tile::content_box(r, header);
-                if header > 0.
-                {
-                    let button = super::shell::portal_layout_button_rect(super::shell::collapse_button(r));
-                    let tiled = content.and_then(|content| content.portal_view(&portal.id)).is_some_and(|view| view.view == crate::native_ui::render::portal_tile::PortalViewMode::Tile);
-                    let color = portal_style(p).text;
-                    l.note_box("portal.layout-toggle", button);
-                    // 图标显示将切到的形态；24 DIP 命中盒中只画居中的 16 DIP 图标。
-                    let (x, y) = (button.x + 4., button.y + 4.);
-                    if tiled {
-                        for dy in [1., 7., 13.] { l.push(DrawCommand::FillRoundRect { rect: Rect::new(x, y + dy, 16., 2.), radius: 1., color }); }
-                    } else {
-                        for (dx, dy) in [(0., 0.), (9., 0.), (0., 9.), (9., 9.)] { l.push(DrawCommand::StrokeRoundRect { rect: Rect::new(x + dx + 0.5, y + dy + 0.5, 6., 6.), radius: 1., width: 1., color }); }
-                    }
-                }
                 if area.width > 0. && area.height > 0.
                 {
-                    if let Some(content) = content
-                        && let Some(view) = content.portal_view(&portal.id)
+                    if let (Some(content), Some(view)) = (content, view.as_ref())
                     {
-                        let layout = crate::native_ui::render::portal_tile::layout(&view, area, content.portal_scroll(&portal.id), p.font_size as f32);
+                        let layout = crate::native_ui::render::portal_tile::layout(view, area, content.portal_scroll(&portal.id), p.font_size as f32);
                         let folder_icon = thumbs.and_then(Thumbs::folder_icon);
-                        crate::native_ui::render::portal_tile::draw_with_folder_icon(&mut l, &view, &layout, &portal_style(p), folder_icon.as_ref());
+                        crate::native_ui::render::portal_tile::draw_with_folder_icon(&mut l, view, &layout, &portal_style(p), folder_icon.as_ref());
                     }
                     content_clip = Some(area);
                 }
+            }
+            if header <= 0. && appearance.title_mode == crate::contracts::TileTitleMode::Hover && sampled > 0. {
+                let radius = params.len_scoped("portal", "card.radius", super::card_radius_base("portal", p), 0., CARD_RADIUS_MAX);
+                let band = super::shell::header_band(r, HEADER, radius, theme.decor.bevel, theme.palette.resolve_name("--fence-surface").unwrap_or(Color(0x20262894)));
+                l.push(DrawCommand::PushOpacity { opacity: sampled });
+                l.append(&band);
+                l.push(DrawCommand::PopOpacity);
+                let size = params.len_scoped("portal", "title.fontSize", super::title_size_base("portal", p), 6., 32.);
+                let weight = params.len_scoped("portal", "title.fontWeight", theme.decor.title_weight.unwrap_or(650) as f32, 100., 900.) as u16;
+                draw_component_header(&mut l, r, HEADER, appearance.title.as_deref().unwrap_or(label).to_owned(), size, weight, text, header_commands_opacity(appearance, true, sampled), sampled, appearance.collapsed, g.dpi.scale(), companion);
             }
             // 门户同样是 `1000 + 持久 z`、优先级 60（与组件同优先级，靠插入顺序决定先后：门户在后）。
             let block = Block { id: portal.id.clone(), kind: TargetKind::Portal, rect: r, header, members: Vec::new(), actions: Vec::new(), content_clip, priority: 60, z: TILE_Z_BASE + portal.z_index as i32, list: l, component_id: None };
