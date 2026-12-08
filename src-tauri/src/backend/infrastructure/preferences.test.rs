@@ -590,6 +590,8 @@ fn missing_entry_script_can_still_be_prepared()
 fn island_landing_writes_through_port_and_skips_closed_island()
 {
     let directory = std::env::temp_dir().join(format!("desktop-tools-island-landing-{}", std::process::id())); // 本测试独占配置。
+    // 进程号会被系统复用：上一次同名目录里留着已保存的落点，断言「默认空边」就会假失败。
+    let _ = std::fs::remove_dir_all(&directory);
     let path = directory.join("settings.json");
     let state = SettingsState::load(path.clone()).unwrap();
     state.update(|preferences| { preferences.island_enabled = true; Ok(()) }).unwrap(); // 落点只在岛开启时写入。
