@@ -1,14 +1,7 @@
 //! 布局阶段的文本宽度测量：只算布局盒，不参与绘制。
 //!
-//! 旧页面的布局由 DirectWrite 在 WebView2 里完成，字体栈是
-//! `"Segoe UI Variable", "Segoe UI", sans-serif`；原生侧若按字数估算，
-//! 名称与面包屑的盒子会和页面差出整数 DIP。这里用同一套字体栈建一个
-//! 线程内的 DirectWrite 工厂，按缓存测量单行固有宽度与换行后的高度。
-//!
-//! 边界：
-//! - 只读测量，不建窗口、不碰 Direct2D；字体不可用时退回按字符类别估算并只记一次日志；
-//! - 缓存按（文本、字号×10、字重）键控且有上界，目录刷新不会无界增长；
-//! - 绘制仍走 [`super::painter`] 自己的字体解析（中文优先雅黑），两者职责分开。
+//! 线程内的 DirectWrite 测量器使用绘制器公布的已解析字体族；未创建绘制器时沿用偏好与系统回退链。
+//! 创建失败才按字符类别估算。换族即丢弃旧测量器；同族的宽度缓存按（文本、字号×10、字重）键控且有上界。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -44,6 +37,20 @@ struct Metrics
 
 thread_local! {
     static SLOT: RefCell<Slot> = const { RefCell::new(Slot::Uninit) };
+    // 各原生表面在线程上独立采纳偏好；不能用一个全局族覆盖尚未采纳新设置的线程。
+    static PAINT_FAMILY: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// 同线程绘制器发布已解析的有效字族；只有族真正变化时丢弃测量结果。
+pub(super) fn adopt_paint_family(family: &str)
+{
+    PAINT_FAMILY.with_borrow_mut(|current| {
+        if current.as_deref() != Some(family)
+        {
+            *current = Some(family.to_owned());
+            SLOT.with_borrow_mut(|slot| *slot = Slot::Uninit);
+        }
+    });
 }
 
 /// 单行文本的实际固有宽度（DIP）；失败或空文本时退化为按字符估算。
@@ -96,7 +103,7 @@ impl Metrics
     fn new() -> Option<Self>
     {
         let write: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.ok()?;
-        let family = resolve_family(&write)?;
+        let family = PAINT_FAMILY.with_borrow(Clone::clone).or_else(|| resolve_family(&write))?;
         Some(Self { write, family, formats: HashMap::new(), widths: HashMap::new() })
     }
 
@@ -233,6 +240,34 @@ fn round_tenth(size: f32) -> f32 { (size * 10.0).round() / 10.0 }
 mod tests
 {
     use super::*;
+
+    /// 用真实绘制器切族；同线程应同时换量宽与换行所用的格式。
+    #[test]
+    fn painting_family_change_rekeys_measurements_on_the_same_thread()
+    {
+        use crate::native_ui::render::painter::Painter;
+        const TEXT: &str = "iiiiiiiiiiiiiiii";
+        let mut painter = Painter::with_family(Some("Consolas")).unwrap();
+        let mono = caption_width(TEXT, 18., 400);
+        assert!((mono - painter.measure_caption_width(TEXT, 18., 400).unwrap()).abs() < 0.1);
+        assert!(painter.set_family("Segoe UI").unwrap());
+        let proportional = caption_width(TEXT, 18., 400);
+        assert!((mono - proportional).abs() > 10., "等宽和比例字族实测应明显不同");
+        assert!((proportional - painter.measure_caption_width(TEXT, 18., 400).unwrap()).abs() < 0.1);
+        assert!(caption_width(TEXT, 24., 400) > proportional);
+        assert!(!painter.set_family("Segoe UI").unwrap());
+        SLOT.with_borrow_mut(|slot| {
+            let Slot::Ready(metrics) = slot else { panic!("同族不应清缓存") };
+            assert_eq!(metrics.family, "Segoe UI");
+            assert_eq!((metrics.widths.len(), metrics.formats.len()), (2, 2));
+            // 写入哨兵后再测：如果是重新测量而非命中，两项结果都不会等于哨兵。
+            *metrics.widths.get_mut(&(TEXT.into(), 400, 180)).unwrap() = 101.;
+            *metrics.widths.get_mut(&(TEXT.into(), 400, 240)).unwrap() = 202.;
+        });
+        assert_eq!((caption_width(TEXT, 18., 400), caption_width(TEXT, 24., 400)), (101., 202.));
+        assert!(painter.set_family("Consolas").unwrap());
+        assert_eq!(caption_width(TEXT, 18., 400), mono);
+    }
 
     /// 估算器只做兜底：全角按 1em、ASCII 更窄，且换行高度随宽度增大而减少。
     #[test]

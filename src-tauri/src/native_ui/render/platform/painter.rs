@@ -88,6 +88,7 @@ impl Painter
             }
             None => resolve_ui_family(&write)?,
         };
+        super::text_metrics::adopt_paint_family(&family);
         Ok(Self { #[cfg(test)] layout_requests: 0, write, family, formats: HashMap::new(), brushes: HashMap::new(), bitmap_use: 0, bitmaps: HashMap::new(), layers: Vec::new(), layouts: HashMap::new(), tabular: None })
     }
 
@@ -109,6 +110,7 @@ impl Painter
             }
             None => resolve_ui_family(&self.write)?,
         };
+        super::text_metrics::adopt_paint_family(&family);
         if family == self.family
         {
             return Ok(false);
