@@ -3,9 +3,12 @@ use std::ptr::null_mut;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use windows::Win32::Foundation::SIZE;
-use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDIBits, GetObjectW, HBITMAP};
-use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_THUMBNAILONLY};
+use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDIBits, GetObjectW, HGDIOBJ, HBITMAP, SelectObject};
+use windows::Win32::UI::Controls::{ILD_TRANSPARENT, IImageList};
+use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_THUMBNAILONLY, SHGFI_OPENICON, SHGFI_SYSICONINDEX, SHGetFileInfoW, SHGetImageList, SHFILEINFOW, SHIL_EXTRALARGE};
+use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DestroyIcon, DrawIconEx, HICON};
 use windows::core::HSTRING;
+use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 
 /// 跨线程只传递复制后的像素和 PNG，不共享 COM 或 GDI 对象。
 pub(crate) struct ShellImage
@@ -157,6 +160,93 @@ pub(crate) fn extract_thumbnail(reference: &str, pixels: u32) -> Result<Option<S
         encoder.write_header().map_err(|error| error.to_string())?.write_image_data(&rgba).map_err(|error| error.to_string())?;
     }
     Ok(Some(ShellImage { width, height, bgra, data_url: format!("data:image/png;base64,{}", STANDARD.encode(encoded)) }))
+}
+
+/// 读取一个路径的系统图标（文件关联图标 / 文件夹图标），返回 48 像素预乘 BGRA 与 PNG。
+///
+/// `open_folder` 只对目录有意义：有内容的目录用系统“打开”状态图标，空目录用普通文件夹图标。
+/// 调用线程需要 Shell COM 公寓（由 `Thumbs` 的收集线程初始化），本函数不新建线程；
+/// 路径不存在、没有关联图标或 Shell 查询失败时返回 `None`，由调用方回退通用图标。
+pub(crate) fn extract_system_icon(path: &str, open_folder: bool) -> Option<ShellImage>
+{
+    const ICON_PIXELS: i32 = 48;
+    let path = HSTRING::from(path);
+    let mut file_info = SHFILEINFOW::default();
+    let flags = if open_folder { SHGFI_SYSICONINDEX | SHGFI_OPENICON } else { SHGFI_SYSICONINDEX };
+    let query = unsafe { SHGetFileInfoW(&path, FILE_FLAGS_AND_ATTRIBUTES(0), Some(&mut file_info), size_of::<SHFILEINFOW>() as u32, flags) };
+    if query == 0
+    {
+        return None;
+    }
+    let icon = unsafe { SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32).ok()?.GetIcon(file_info.iIcon, ILD_TRANSPARENT.0).ok()? };
+    let image = unsafe { icon_shell_image(icon, ICON_PIXELS) };
+    unsafe {
+        let _ = DestroyIcon(icon);
+    }
+    image
+}
+
+/// 把 HICON 画进 48×48 的 32 位 DIB：`ShellImage.bgra` 保持预乘，PNG 用直通 Alpha 供页面/拖动。
+unsafe fn icon_shell_image(icon: HICON, size: i32) -> Option<ShellImage>
+{
+    let device = unsafe { CreateCompatibleDC(None) };
+    if device.is_invalid()
+    {
+        return None;
+    }
+    let bitmap_info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: size, biHeight: -size, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let Ok(bitmap) = (unsafe { CreateDIBSection(Some(device), &bitmap_info, DIB_RGB_COLORS, &mut bits, None, 0) })
+    else
+    {
+        let _ = unsafe { DeleteDC(device) };
+        return None;
+    };
+    let previous = unsafe { SelectObject(device, HGDIOBJ(bitmap.0)) };
+    let length = (size * size * 4) as usize;
+    unsafe { std::ptr::write_bytes(bits, 0, length) };
+    let drawn = unsafe { DrawIconEx(device, 0, 0, icon, size, size, 0, None, DI_NORMAL) };
+    let source = unsafe { std::slice::from_raw_parts(bits.cast::<u8>(), length) };
+    let has_alpha = source.chunks_exact(4).any(|pixel| pixel[3] != 0);
+    let mut bgra = vec![0u8; length];
+    let mut rgba = Vec::with_capacity(length);
+    for (target, pixel) in bgra.chunks_exact_mut(4).zip(source.chunks_exact(4))
+    {
+        let alpha = if has_alpha
+        {
+            pixel[3]
+        }
+        else if pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0
+        {
+            255
+        }
+        else
+        {
+            0
+        };
+        // GDI 绘制结果按预乘 Alpha 处理：编码前还原直通颜色，避免半透明边缘被重复压暗。
+        let straight = |value: u8| if has_alpha && alpha > 0 && alpha < 255 { ((u32::from(value) * 255 + u32::from(alpha) / 2) / u32::from(alpha)).min(255) as u8 } else { value };
+        let (blue, green, red) = (straight(pixel[0]), straight(pixel[1]), straight(pixel[2]));
+        target.copy_from_slice(&[pixel[0], pixel[1], pixel[2], alpha]); // ShellImage 继续存预乘 BGRA。
+        rgba.extend_from_slice(&[red, green, blue, alpha]);
+    }
+    unsafe {
+        SelectObject(device, previous);
+        let _ = DeleteObject(HGDIOBJ(bitmap.0));
+        let _ = DeleteDC(device);
+    }
+    if drawn.is_err()
+    {
+        return None;
+    }
+    let mut encoded = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut encoded, size as u32, size as u32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header().ok()?.write_image_data(&rgba).ok()?;
+    }
+    Some(ShellImage { width: size, height: size, bgra, data_url: format!("data:image/png;base64,{}", STANDARD.encode(encoded)) })
 }
 
 #[cfg(test)]

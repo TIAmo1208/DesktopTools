@@ -10,7 +10,8 @@
 //!   图标槽 16、名称 13、图标与名称间距 8；
 //! - 状态行字号 13、左右外边距 8、上下外边距 28；错误态附「重试」行内动作。
 //!
-//! 规范未规定、由本实现自定的值标「自定」。图标是旧 CSS 的 folder/file 图形（不是 Shell 图像）。
+//! 规范未规定、由本实现自定的值标「自定」。条目图标按内容取系统事实：文件夹区分空/非空系统图标，
+//! 图片/音视频走 Shell 缩略图，其它文件取路径关联的系统图标；列表与平铺共用同一份缓存。
 
 use super::{
     draw::{Color, DrawCommand, DrawList, Rect, TextAlign},
@@ -106,6 +107,16 @@ impl PortalState
     }
 }
 
+/// 一个目录条目的图标事实：绝对路径与修改时间，供系统图标/预览缓存按文件身份取图。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PortalIconFact
+{
+    /// 条目绝对路径（当前目录 + 名称）。
+    pub path: String,
+    /// 文件修改时间（秒）；目录内容变化会更新它，作为图标缓存键的一部分。
+    pub modified_unix: Option<u64>,
+}
+
 /// 一个目录条目（名称 + 是否目录）；排序由目录读取侧保证（目录优先、名称升序）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PortalItem
@@ -143,6 +154,8 @@ pub struct PortalView
     pub breadcrumb: Vec<Breadcrumb>,
     /// 当前目录条目（目录读取侧已排序）。
     pub items: Vec<PortalItem>,
+    /// 与 `items` 一一对应的图标事实；列表与平铺都从这里取路径与修改时间。
+    pub icon_facts: Vec<PortalIconFact>,
     pub state: PortalState,
     /// 错误正文（仅错误态）。
     pub error: Option<String>,

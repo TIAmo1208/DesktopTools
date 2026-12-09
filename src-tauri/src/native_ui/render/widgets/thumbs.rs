@@ -58,6 +58,76 @@ pub struct ThumbStats
     pub misses: usize,
     /// 已落定（成功或失败）的结果数。
     pub settled: u64,
+    /// 门户条目图标真正排队提取的次数（列表与平铺共用，换视图不重复）。
+    pub portal_requested: usize,
+}
+
+/// 门户条目图标的缓存键：文件身份 + 修改时间 + 目录种类 + 缓存代次（Shell 变化后失效）。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PortalIconKey
+{
+    path: String,
+    modified_unix: Option<u64>,
+    is_dir: bool,
+    generation: u64,
+}
+
+/// 门户条目图标缓存：同一次 Thumbs 生命周期内列表与平铺共用；`None` 也是结果（失败回退）。
+#[derive(Default)]
+struct PortalIconCache
+{
+    generation: u64,
+    entries: HashMap<PortalIconKey, Option<Arc<ShellImage>>>,
+    requested: HashSet<PortalIconKey>,
+    /// 每个路径最近一次请求预览时的修改时间：文件变了就整体失效一次，避免陈旧封面。
+    thumbnail_mtimes: HashMap<String, Option<u64>>,
+}
+
+/// 交给收集线程的图标任务；沿用现有线程，不再新建 STA。
+struct PortalIconJob
+{
+    key: PortalIconKey,
+    path: String,
+    is_dir: bool,
+}
+
+/// 收集线程的工作项：缩略图等待既有图像 STA，系统图标直接在收集线程读取。
+enum Job
+{
+    Thumbnail(String, ThumbReply, bool),
+    Icon(PortalIconJob),
+}
+
+/// 门户图标落定代次：内容层把它并入门户块指纹，异步图标到达后触发该块重建。
+static PORTAL_ICON_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// 当前门户图标落定代次（只用于块指纹，不参与绘制）。
+pub(in crate::native_ui::render) fn icon_epoch() -> u64 { PORTAL_ICON_EPOCH.load(Ordering::Acquire) }
+
+/// 门户绘制可用的图标入口：借用同一个 `Thumbs`，列表/平铺共享缩略图与系统图标缓存。
+pub(in crate::native_ui::render) struct PortalIcons<'a>
+{
+    thumbs: &'a Thumbs,
+}
+
+/// 门户图标提供者：生产用 [`PortalIcons`]；几何夹具可继续传单张文件夹位图。
+pub(in crate::native_ui::render) trait PortalIconProvider
+{
+    /// 一项的图标：目录按空/非空选系统文件夹图标，文件走系统图标或预览缩略图；未就绪返回 `None`。
+    fn item_icon(&self, path: &str, is_dir: bool, modified_unix: Option<u64>) -> Option<super::draw::ImageRef>;
+}
+
+impl PortalIconProvider for PortalIcons<'_>
+{
+    fn item_icon(&self, path: &str, is_dir: bool, modified_unix: Option<u64>) -> Option<super::draw::ImageRef>
+    {
+        self.thumbs.portal_image(path, is_dir, modified_unix).map(super::draw::ImageRef::new)
+    }
+}
+
+impl PortalIconProvider for super::draw::ImageRef
+{
+    fn item_icon(&self, _path: &str, is_dir: bool, _modified_unix: Option<u64>) -> Option<super::draw::ImageRef> { is_dir.then(|| self.clone()) }
 }
 
 /// 位图来源：绘制线程只读缓存，提取在既有 Shell 图像 STA 上完成。
@@ -66,12 +136,13 @@ pub struct Thumbs
     runtime: ImageRuntime,                                 // 既有 Shell 图像 STA（不重写提取）。
     facts: HashMap<String, ItemFact>,                      // 系统显示名与图标（载入后只读）。
     event: isize,                                          // 自动复位唤醒事件（结果落定时置位）。
-    inbox: Option<mpsc::Sender<(String, ThumbReply)>>,     // 交给收集线程等待的结果通道。
+    inbox: Option<mpsc::Sender<Job>>,                       // 交给收集线程的工作项（缩略图或门户图标）。
     collector: Option<JoinHandle<()>>,                     // 串行等待结果并累加代次。
     requested: Mutex<HashSet<String>>,                     // 已排队的引用，避免同一项重复提取。
     failed: Arc<Mutex<HashSet<String>>>,                   // 提取失败（含无缩略图）的引用：回退系统图标。
     settled: Arc<AtomicU64>,                               // 落定结果数（代次）。
     stats: Mutex<ThumbStats>,                              // 只做诊断计数。
+    portal_icons: Arc<Mutex<PortalIconCache>>,             // 门户逐项系统图标 / 预览：列表与平铺共用。
     generic_file: Option<Arc<ShellImage>>,                 // 系统通用文件图标：关联图标缺失时的兜底。
     generic_folder: Option<Arc<ShellImage>>,               // 系统通用文件夹图标：同上。
     folders: HashSet<String>,                              // 枚举时就确认的目录引用：绘制路径不再查盘。
@@ -79,10 +150,10 @@ pub struct Thumbs
 
 impl Thumbs
 {
-    /// 复用已解码的系统通用目录图标，不对门户的每一行发起查盘或取图。
-    pub(in crate::native_ui::render) fn folder_icon(&self) -> Option<super::draw::ImageRef>
+    /// 门户逐项图标的共享入口（沿用调用点名称）：列表与平铺都从同一个 `Thumbs` 缓存取图。
+    pub(in crate::native_ui::render) fn folder_icon(&self) -> Option<PortalIcons<'_>>
     {
-        self.generic_folder.clone().map(super::draw::ImageRef::new)
+        Some(PortalIcons { thumbs: self })
     }
 
     /// 载入系统显示名与图标：直接读既有 Shell 枚举结果，不新开目录扫描。
@@ -120,28 +191,61 @@ impl Thumbs
         }; // 复用既有 STA，失败按环境问题上报。
         let settled = Arc::new(AtomicU64::new(0)); // 与收集线程共享的代次。
         let failed = Arc::new(Mutex::new(HashSet::new())); // 失败引用由收集线程登记。
+        let portal_icons = Arc::new(Mutex::new(PortalIconCache::default())); // 门户缩略图与系统图标共用。
         let counter = Arc::clone(&settled);
         let failures = Arc::clone(&failed);
-        let (inbox, jobs) = mpsc::channel::<(String, ThumbReply)>();
+        let portal = Arc::clone(&portal_icons);
+        let (inbox, jobs) = mpsc::channel::<Job>();
         let collector = std::thread::Builder::new().name("desktop-tools-thumb-wake".into()).spawn(move || {
-            // 图像 STA 本来就串行提取，这里按 FIFO 等下一条结果即可，不需要并发。
-            for (reference, job) in jobs
+            // 图标提取要问 Shell；沿用本线程做 STA，不为门户再开线程。失败时缩略图路径仍可用。
+            let shell = crate::backend::platform::windows::initialize_shell_apartment().is_ok();
+            if !shell
             {
-                match job.recv()
+                crate::log_warn!("系统图标：收集线程未能初始化 Shell 公寓，门户图标回退通用图标");
+            }
+            // 图像 STA 本来就串行提取，这里按 FIFO 处理工作项，不需要并发。
+            for job in jobs
+            {
+                match job
                 {
-                    Ok(Some(_)) => {} // 成功结果已在既有缓存里，绘制时按缓存命中取。
-                    Ok(None) =>
+                    Job::Thumbnail(reference, reply, portal_thumbnail) =>
                     {
-                        if let Ok(mut failed) = failures.lock()
+                        match reply.recv()
                         {
-                            failed.insert(reference);
+                            Ok(Some(_)) => {} // 成功结果已在既有缓存里，绘制时按缓存命中取。
+                            Ok(None) =>
+                            {
+                                if let Ok(mut failed) = failures.lock()
+                                {
+                                    failed.insert(reference);
+                                }
+                            }
+                            // 发送端在 STA 退出时一并释放：没有结果可报，直接结束。
+                            Err(_) => break,
+                        }
+                        if portal_thumbnail
+                        {
+                            PORTAL_ICON_EPOCH.fetch_add(1, Ordering::AcqRel); // 预览落定后重建门户块。
                         }
                     }
-                    // 发送端在 STA 退出时一并释放：没有结果可报，直接结束。
-                    Err(_) => break,
+                    Job::Icon(job) =>
+                    {
+                        let image = extract_portal_icon(&job.path, job.is_dir);
+                        if let Ok(mut cache) = portal.lock()
+                            && cache.generation == job.key.generation
+                        {
+                            cache.requested.remove(&job.key);
+                            cache.entries.insert(job.key, image);
+                        }
+                        PORTAL_ICON_EPOCH.fetch_add(1, Ordering::AcqRel); // 图标落定后重建门户块。
+                    }
                 }
                 counter.fetch_add(1, Ordering::AcqRel);
                 signal();
+            }
+            if shell
+            {
+                crate::backend::platform::windows::uninitialize_shell_apartment();
             }
         });
         let collector = match collector
@@ -158,7 +262,7 @@ impl Thumbs
         let generic_folder = crate::backend::platform::windows::generic_system_image(true).as_deref().and_then(decode_icon);
         // 目录事实同样只取一次（加载阶段允许查盘），绘制时按集合判断用哪种通用图标。
         let folders = facts.keys().filter(|reference| std::path::Path::new(reference).is_dir()).cloned().collect::<HashSet<_>>();
-        Ok(Self { runtime, facts, event: handle, inbox: Some(inbox), collector: Some(collector), requested: Mutex::new(HashSet::new()), failed, settled, stats: Mutex::new(ThumbStats::default()), generic_file, generic_folder, folders })
+        Ok(Self { runtime, facts, event: handle, inbox: Some(inbox), collector: Some(collector), requested: Mutex::new(HashSet::new()), failed, settled, stats: Mutex::new(ThumbStats::default()), portal_icons, generic_file, generic_folder, folders })
     }
 
     /// 唤醒事件的原始句柄值：绘制线程用它和消息一起等，**不新开轮询**。
@@ -201,7 +305,7 @@ impl Thumbs
         }
         else if !self.folders.contains(reference) && wants_thumbnail(reference)
         {
-            self.request(reference);
+            self.request(reference.to_string(), false);
             // 缩略图还在异步提取：先画系统图标（旧页面同样先显示图标、落定后换缩略图），不留空白方块。
             self.icon(reference)
         }
@@ -217,6 +321,79 @@ impl Thumbs
             _ => {}
         }
         image
+    }
+
+    /// 门户条目图标：目录按空/非空取系统文件夹图标；图片/音视频先取已有预览缩略图；其它文件取系统图标。
+    ///
+    /// 未就绪时立即回退通用文件/文件夹图标，不留空白；结果按（路径 + 修改时间 + 目录种类 + 代次）缓存，
+    /// 列表与平铺查询同一份缓存，换视图不重复排队，也不重复请求 Shell 图标。
+    fn portal_image(&self, path: &str, is_dir: bool, modified_unix: Option<u64>) -> Option<Arc<ShellImage>>
+    {
+        // 同一路径换了修改时间：先让既有缩略图缓存整体失效一次，再按新身份取图，避免陈旧封面。
+        let previous = self.portal_icons.lock().ok().and_then(|cache| cache.thumbnail_mtimes.get(path).copied());
+        if previous.is_some_and(|previous| previous != modified_unix)
+        {
+            self.invalidate();
+        }
+        if let Ok(mut cache) = self.portal_icons.lock()
+        {
+            cache.thumbnail_mtimes.insert(path.to_string(), modified_unix);
+        }
+        let generation = self.portal_icons.lock().map(|cache| cache.generation).unwrap_or_default();
+        let key = PortalIconKey { path: path.to_string(), modified_unix, is_dir, generation };
+        // 图片 / 音视频优先走既有缩略图缓存；失败或仍在提取时继续用系统图标兜底。
+        if !is_dir && portal_preview_kind(path).is_some()
+        {
+            if let Some(thumbnail) = self.runtime.cached(path)
+            {
+                return Some(thumbnail);
+            }
+            // 排队本身按路径去重；失败后同一路径不再重复排队（缩略图缓存也会给出否定结果）。
+            self.request(path.to_string(), true);
+        }
+        if let Some(entry) = self.cached_portal_icon(&key)
+        {
+            return entry.or_else(|| self.portal_fallback(is_dir));
+        }
+        self.request_portal_icon(key.clone(), path, is_dir);
+        self.cached_portal_icon(&key).flatten().or_else(|| self.portal_fallback(is_dir))
+    }
+
+    /// 已落定的门户图标；`Some(None)` 表示提取失败，调用方回退通用图标而不是重复请求。
+    fn cached_portal_icon(&self, key: &PortalIconKey) -> Option<Option<Arc<ShellImage>>>
+    {
+        self.portal_icons.lock().ok()?.entries.get(key).cloned()
+    }
+
+    /// 门户通用回退：目录用通用文件夹图标，文件用通用文件图标；只读内存，不查盘。
+    fn portal_fallback(&self, is_dir: bool) -> Option<Arc<ShellImage>>
+    {
+        if is_dir { self.generic_folder.clone() } else { self.generic_file.clone() }
+    }
+
+    /// 排队一次门户图标提取；同一个键在结果落定前只排一次。
+    fn request_portal_icon(&self, key: PortalIconKey, path: &str, is_dir: bool)
+    {
+        let Ok(mut cache) = self.portal_icons.lock()
+        else
+        {
+            return;
+        };
+        if cache.entries.contains_key(&key) || !cache.requested.insert(key.clone())
+        {
+            return;
+        }
+        let job = Job::Icon(PortalIconJob { key: key.clone(), path: path.to_string(), is_dir });
+        let queued = self.inbox.as_ref().is_some_and(|inbox| inbox.send(job).is_ok());
+        if !queued
+        {
+            cache.requested.remove(&key);
+            return;
+        }
+        if let Ok(mut stats) = self.stats.lock()
+        {
+            stats.portal_requested += 1;
+        }
     }
 
     /// 系统图标；关联图标缺失时退回系统通用文件/文件夹图标，只有连通用图标都没有才画占位。
@@ -254,21 +431,27 @@ impl Thumbs
         {
             failed.clear();
         }
+        if let Ok(mut cache) = self.portal_icons.lock()
+        {
+            cache.generation = cache.generation.wrapping_add(1); // 在途图标结果按旧代次丢弃。
+            cache.entries.clear();
+            cache.requested.clear();
+        }
     }
 
     /// 只排队一次；排队或通道失败时回滚集合，下次绘制还会再试。
-    fn request(&self, reference: &str)
+    fn request(&self, reference: String, portal: bool)
     {
         let Ok(mut requested) = self.requested.lock()
         else
         {
             return;
         };
-        if !requested.insert(reference.to_string())
+        if !requested.insert(reference.clone())
         {
             return;
         }
-        let queued = self.runtime.request(reference.to_string(), THUMB_PIXELS).ok().and_then(|receiver| self.inbox.as_ref().map(|inbox| inbox.send((reference.to_string(), receiver)).is_ok()));
+        let queued = self.runtime.request(reference.clone(), THUMB_PIXELS).ok().and_then(|receiver| self.inbox.as_ref().map(|inbox| inbox.send(Job::Thumbnail(reference.clone(), receiver, portal)).is_ok()));
         if queued == Some(true)
         {
             if let Ok(mut stats) = self.stats.lock()
@@ -277,7 +460,42 @@ impl Thumbs
             }
             return;
         }
-        requested.remove(reference);
+        requested.remove(&reference);
+    }
+}
+
+/// 门户图标提取：目录先看是否有内容再选系统文件夹图标；文件按关联类型取系统图标。
+fn extract_portal_icon(path: &str, is_dir: bool) -> Option<Arc<ShellImage>>
+{
+    let open = is_dir && folder_has_entries(path).unwrap_or(false);
+    crate::backend::platform::windows::shell_image::extract_system_icon(path, open).map(Arc::new)
+}
+
+/// 目录是否有内容：读一次目录即可；不可读时按空目录处理，图标仍走系统通用文件夹。
+fn folder_has_entries(path: &str) -> Option<bool>
+{
+    std::fs::read_dir(path).ok().map(|mut entries| entries.next().is_some())
+}
+
+/// 门户预览种类：图片、音频、视频优先用 Shell 缩略图，其余文件只用系统图标。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PortalPreviewKind
+{
+    Image,
+    Audio,
+    Video,
+}
+
+/// 按扩展名判断是否有内容预览；无法判断时返回 `None`，走系统图标。
+fn portal_preview_kind(path: &str) -> Option<PortalPreviewKind>
+{
+    let extension = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str()
+    {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "avif" => Some(PortalPreviewKind::Image),
+        "mp4" | "mkv" | "mov" | "avi" | "wmv" | "webm" | "m4v" | "flv" => Some(PortalPreviewKind::Video),
+        "mp3" | "flac" | "wav" | "m4a" | "aac" | "ogg" | "opus" | "wma" | "mid" | "midi" => Some(PortalPreviewKind::Audio),
+        _ => None,
     }
 }
 
@@ -489,5 +707,56 @@ mod tests
         let oversized = format!("data:image/png;base64,{}", "A".repeat(ICON_DATA_URL_LIMIT));
         let (facts, _) = prepare_facts(&[item("C:\\Users\\me\\Desktop\\c.pdf", Some(oversized.as_str()))]);
         assert!(facts["C:\\Users\\me\\Desktop\\c.pdf"].icon.is_none(), "超上限载荷不解码");
+    }
+
+    /// 门户图标缓存键包含文件身份、修改时间、目录种类与 Shell 变化代次，陈旧封面不会命中。
+    #[test]
+    fn portal_icon_key_includes_file_identity_and_modified_time()
+    {
+        let base = PortalIconKey { path: "C:/资料/图.png".into(), modified_unix: Some(10), is_dir: false, generation: 3 };
+        assert_eq!(base.clone(), PortalIconKey { ..base.clone() });
+        assert_ne!(base, PortalIconKey { modified_unix: Some(11), ..base.clone() }, "修改时间进入缓存键");
+        assert_ne!(base, PortalIconKey { path: "C:/资料/其它.png".into(), ..base.clone() }, "文件身份进入缓存键");
+        assert_ne!(base, PortalIconKey { generation: 4, ..base.clone() }, "Shell 变化代次进入缓存键");
+    }
+
+    /// 空目录与非空目录用不同的系统文件夹状态：空目录普通图标，有内容用打开状态图标。
+    #[test]
+    fn empty_and_non_empty_folders_choose_different_system_folder_state()
+    {
+        let root = std::env::temp_dir().join(format!("desktop-tools-portal-folders-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let empty = root.join("empty");
+        let full = root.join("full");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&full).unwrap();
+        std::fs::write(full.join("child.txt"), b"x").unwrap();
+        assert_eq!(folder_has_entries(empty.to_str().unwrap()), Some(false));
+        assert_eq!(folder_has_entries(full.to_str().unwrap()), Some(true), "有内容的文件夹走系统打开状态图标");
+        crate::backend::platform::windows::initialize_shell_apartment().unwrap();
+        assert!(crate::backend::platform::windows::shell_image::extract_system_icon(empty.to_str().unwrap(), false).is_some(), "空目录仍有系统文件夹图标");
+        assert!(crate::backend::platform::windows::shell_image::extract_system_icon(full.to_str().unwrap(), true).is_some(), "非空目录能取到系统打开状态图标");
+        crate::backend::platform::windows::uninitialize_shell_apartment();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 图片/音视频按内容预览，未就绪或失败回退通用文件图标；列表与平铺共用缓存，换视图不重复排队。
+    #[test]
+    fn portal_preview_falls_back_and_view_switch_reuses_the_same_request()
+    {
+        assert_eq!(portal_preview_kind("a.PNG"), Some(PortalPreviewKind::Image));
+        assert_eq!(portal_preview_kind("a.mp4"), Some(PortalPreviewKind::Video));
+        assert_eq!(portal_preview_kind("a.mp3"), Some(PortalPreviewKind::Audio));
+        assert_eq!(portal_preview_kind("a.txt"), None, "其它文件只取系统图标");
+        let thumbs = Thumbs::start(HashMap::new()).expect("图像 STA 应可启动");
+        let missing = std::env::temp_dir().join(format!("desktop-tools-portal-missing-{}.mp4", std::process::id())).to_string_lossy().into_owned();
+        assert!(thumbs.portal_image(&missing, false, Some(1)).is_some(), "预览未就绪回落通用文件图标，不留空白");
+        assert!(thumbs.portal_image(&missing, false, Some(1)).is_some(), "列表/平铺查询同一份缓存");
+        let queued = thumbs.stats().portal_requested;
+        assert_eq!(queued, 1, "同一文件身份换视图只排队一次");
+        let previews = thumbs.stats().requested;
+        let _ = thumbs.portal_image(&missing, false, Some(2));
+        assert_eq!(thumbs.stats().portal_requested, queued + 1, "修改时间变化按新身份取图，避免陈旧封面");
+        assert!(thumbs.stats().requested > previews, "修改时间变化会重新请求预览，不命中陈旧缩略图");
     }
 }

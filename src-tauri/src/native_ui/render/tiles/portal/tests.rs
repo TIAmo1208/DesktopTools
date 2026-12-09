@@ -3,7 +3,7 @@ use super::*;
 /// 固定测量：全角 1em、ASCII 0.55em，避免单测依赖系统字体。
 fn measure(text: &str, size: f32, _weight: u16) -> f32 { text.chars().map(|character| if (character as u32) > 0x2E80 { size } else { size * 0.55 }).sum() }
 
-fn view(state: PortalState, items: usize) -> PortalView { PortalView { root: "C:\\资料".into(), current: "C:\\资料".into(), breadcrumb: vec![Breadcrumb { label: "资料".into(), path: "C:\\资料".into() }], items: (0..items).map(|index| PortalItem { name: format!("素材文件 {index}.pdf"), is_dir: index % 4 == 0 }).collect(), state, error: None, selected: None, hover: None, view: PortalViewMode::List } }
+fn view(state: PortalState, items: usize) -> PortalView { let items = (0..items).map(|index| PortalItem { name: format!("素材文件 {index}.pdf"), is_dir: index % 4 == 0 }).collect::<Vec<_>>(); let icon_facts = items.iter().map(|item| PortalIconFact { path: format!("C:\\资料\\{}", item.name), modified_unix: Some(item.name.len() as u64) }).collect(); PortalView { root: "C:\\资料".into(), current: "C:\\资料".into(), breadcrumb: vec![Breadcrumb { label: "资料".into(), path: "C:\\资料".into() }], items, icon_facts, state, error: None, selected: None, hover: None, view: PortalViewMode::List } }
 
 /// 同一图标槽优先使用 Shell 位图，无位图时仍绘制内置文件夹；文件行保持不变。
 #[test]
@@ -22,8 +22,53 @@ fn folders_use_shell_icon_without_changing_file_rows_or_geometry()
     let fallback = icons(None);
     let shell = icons(Some(&image));
     assert!(matches!(fallback[0], DrawCommand::FillRoundRect { rect, .. } if rect == layout.rows[0].icon));
-    assert!(matches!(shell[0], DrawCommand::Image { rect, .. } if rect == layout.rows[0].icon));
+    assert!(matches!(shell[0], DrawCommand::Image { rect, .. } if rect == Rect::new(layout.rows[0].icon.x, layout.rows[0].icon.y - 2., 16., 16.)), "系统文件夹图标按 16 DIP 方形居中");
     assert_eq!(fallback[1], shell[1]);
+}
+
+/// 列表与平铺读同一份图标事实：两次绘制传给提供者的路径、类型与修改时间一致，不各造一份。
+#[test]
+fn list_and_tile_views_read_the_same_icon_facts()
+{
+    use crate::native_ui::render::draw::ImageRef;
+    struct Counting
+    {
+        calls: std::cell::RefCell<Vec<(String, bool, Option<u64>)>>,
+        image: ImageRef,
+    }
+    impl crate::native_ui::render::thumbs::PortalIconProvider for Counting
+    {
+        fn item_icon(&self, path: &str, is_dir: bool, modified_unix: Option<u64>) -> Option<ImageRef>
+        {
+            self.calls.borrow_mut().push((path.to_string(), is_dir, modified_unix));
+            Some(self.image.clone())
+        }
+    }
+    let style = PortalStyle { text: Color(0xffffffff), accent: Color(0x2266ffff), dark: true };
+    let image = ImageRef::new(std::sync::Arc::new(crate::backend::platform::windows::shell_image::ShellImage { width: 1, height: 1, bgra: vec![0, 0, 0, 255], data_url: String::new() }));
+    let mut seen = Vec::new();
+    for mode in [PortalViewMode::List, PortalViewMode::Tile]
+    {
+        let mut view = view(PortalState::Ready, 6);
+        view.view = mode;
+        let layout = layout_with(&view, Rect::new(0., 0., 300., 280.), 0., 13., measure);
+        let provider = Counting { calls: std::cell::RefCell::new(Vec::new()), image: image.clone() };
+        let mut list = DrawList::new();
+        draw_with_folder_icon(&mut list, &view, &layout, &style, Some(&provider));
+        let calls = provider.calls.into_inner();
+        assert!(!calls.is_empty(), "两种视图都应取图标");
+        for (path, is_dir, modified) in &calls
+        {
+            let fact = view.icon_facts.iter().find(|fact| &fact.path == path).expect("图标路径必须来自视图的图标事实");
+            assert_eq!(*modified, fact.modified_unix);
+            assert!(view.items.iter().any(|item| item.is_dir == *is_dir));
+        }
+        seen.push(calls);
+    }
+    for (path, is_dir, modified) in &seen[0]
+    {
+        assert!(seen[1].iter().any(|call| call.0 == *path && call.1 == *is_dir && call.2 == *modified), "平铺与列表对同一条目使用同一份路径/修改时间");
+    }
 }
 
 /// 内容盒与导航按旧视口几何：480×360 的格子 → 内容 476×328、导航 3,31·474×28。

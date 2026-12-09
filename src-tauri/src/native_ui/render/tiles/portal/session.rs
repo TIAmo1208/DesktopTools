@@ -14,7 +14,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use super::portal_tile::{Breadcrumb, PortalItem, PortalState, PortalView, content_box, layout};
+use super::portal_tile::{Breadcrumb, PortalIconFact, PortalItem, PortalState, PortalView, content_box, layout};
 use crate::contracts::FolderPortalInstance;
 
 #[path = "diagnostics.rs"]
@@ -41,6 +41,8 @@ struct Session
     root: String,
     current: String,
     items: Vec<PortalItem>,
+    /// 与 `items` 同序的图标事实：绘制时按它取系统图标/预览，不另查盘。
+    icon_facts: Vec<PortalIconFact>,
     state: PortalState,
     error: Option<String>,
     scroll: f32,
@@ -54,7 +56,7 @@ impl Session
     /// 从绑定根目录起步读取一次；失败时保留绑定路径并进入错误态。
     fn read(root: &str) -> Self
     {
-        let mut session = Self { root: root.to_string(), current: root.to_string(), items: Vec::new(), state: PortalState::Loading, error: None, scroll: 0.0, selected: None, hover: None, view: Default::default() };
+        let mut session = Self { root: root.to_string(), current: root.to_string(), items: Vec::new(), icon_facts: Vec::new(), state: PortalState::Loading, error: None, scroll: 0.0, selected: None, hover: None, view: Default::default() };
         session.reload();
         session
     }
@@ -67,10 +69,13 @@ impl Session
     {
         let snapshot = crate::backend::commands::folder_portal::read_snapshot(&self.root, &self.current);
         self.items.clear();
+        self.icon_facts.clear();
         if snapshot.accessible
         {
             self.root = snapshot.root_path;
             self.current = snapshot.current_path;
+            // 图标事实与条目同序：绝对路径 + 修改时间，供列表/平铺共用的图标缓存使用。
+            self.icon_facts = snapshot.items.iter().map(|item| PortalIconFact { path: std::path::Path::new(&self.current).join(&item.name).to_string_lossy().into_owned(), modified_unix: item.modified_unix }).collect();
             self.items = snapshot.items.into_iter().map(|item| PortalItem { name: item.name, is_dir: item.is_directory }).collect();
             self.state = if self.items.is_empty() { PortalState::Empty } else { PortalState::Ready };
             self.error = None;
@@ -111,7 +116,7 @@ impl Session
     }
 
     /// 只读视图：面包屑 + 条目 + 状态与交互。
-    fn view(&self) -> PortalView { PortalView { root: self.root.clone(), current: self.current.clone(), breadcrumb: breadcrumb(&self.root, &self.current), items: self.items.clone(), state: self.state, error: self.error.clone(), selected: self.selected, hover: self.hover, view: self.view } }
+    fn view(&self) -> PortalView { PortalView { root: self.root.clone(), current: self.current.clone(), breadcrumb: breadcrumb(&self.root, &self.current), items: self.items.clone(), icon_facts: self.icon_facts.clone(), state: self.state, error: self.error.clone(), selected: self.selected, hover: self.hover, view: self.view } }
 }
 
 impl PortalSessions
@@ -159,8 +164,9 @@ impl PortalSessions
     /// 几何导出用的自包含会话：不读盘，状态与条目都由调用方给出。
     pub(super) fn fixture(id: &str, root: &str, items: Vec<PortalItem>, state: PortalState, error: Option<String>) -> Self
     {
+        let icon_facts = items.iter().map(|item| PortalIconFact { path: std::path::Path::new(root).join(&item.name).to_string_lossy().into_owned(), modified_unix: None }).collect();
         let mut sessions = Self::default();
-        sessions.sessions.insert(id.to_string(), Session { root: root.to_string(), current: root.to_string(), items, state, error, scroll: 0.0, selected: None, hover: None, view: Default::default() });
+        sessions.sessions.insert(id.to_string(), Session { root: root.to_string(), current: root.to_string(), items, icon_facts, state, error, scroll: 0.0, selected: None, hover: None, view: Default::default() });
         sessions
     }
 
@@ -194,6 +200,7 @@ impl PortalSessions
         session.root.hash(&mut hasher);
         session.current.hash(&mut hasher);
         for item in &session.items { (item.name.as_str(), item.is_dir).hash(&mut hasher); }
+        for fact in &session.icon_facts { (fact.path.as_str(), fact.modified_unix).hash(&mut hasher); }
         session.scroll.to_bits().hash(&mut hasher);
         session.selected.hash(&mut hasher);
         session.hover.hash(&mut hasher);
@@ -255,7 +262,11 @@ impl PortalSessions
     }
 
     /// 会话内部代数（导航/滚动/选中/悬停/视图变化都会推进）。
-    pub(super) fn generation(&self) -> u64 { self.generation }
+    pub(super) fn generation(&self) -> u64 { self.generation ^ crate::native_ui::render::thumbs::icon_epoch() }
+
+    /// 不含图标落定代次的会话代数：状态迁移单测用它核对精确增量，避免并行取图干扰。
+    #[cfg(test)]
+    pub(super) fn base_generation(&self) -> u64 { self.generation }
 
     /// 推进会话代数：内容块的缓存键据此变化。
     fn touch(&mut self) { self.generation = self.generation.wrapping_add(1); }

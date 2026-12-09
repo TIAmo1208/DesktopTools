@@ -1,14 +1,15 @@
 //! 将门户布局绘制成带几何键的指令。
 use super::*;
+use crate::native_ui::render::{draw::fit_center, thumbs::PortalIconProvider};
 
 /// 绘制：导航、滚动列表或状态行；所有会进几何契约的元素就地打清单键。
 pub fn draw(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle)
 {
-    draw_with_folder_icon(list, view, layout, style, None);
+    draw_with_folder_icon(list, view, layout, style, None::<&crate::native_ui::render::draw::ImageRef>);
 }
 
-/// 常驻复用已缓存的 Shell 文件夹图标，独立诊断和失败路径仍画内置图形。
-pub(in crate::native_ui::render) fn draw_with_folder_icon(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle, folder_icon: Option<&crate::native_ui::render::draw::ImageRef>)
+/// 生产入口：图标提供者在列表与平铺共用同一个缓存；独立诊断和失败路径仍画内置图形。
+pub(in crate::native_ui::render) fn draw_with_folder_icon<P: PortalIconProvider + ?Sized>(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle, folder_icon: Option<&P>)
 {
     if layout.content.width <= 0.0 || layout.content.height <= 0.0
     {
@@ -65,7 +66,7 @@ fn draw_nav(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style
 }
 
 /// 列表：行底色（悬停 / 选中）、图标槽、名称；行盒与名称盒都按布局导出。
-fn draw_items(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle, folder_icon: Option<&crate::native_ui::render::draw::ImageRef>)
+fn draw_items<P: PortalIconProvider + ?Sized>(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle, icons: Option<&P>)
 {
     let Some(items) = layout.items
     else
@@ -89,15 +90,25 @@ fn draw_items(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, sty
             list.push(DrawCommand::FillRoundRect { rect: row.rect, radius: ITEM_RADIUS, color: style.accent.with_alpha(0.18) });
         }
         let item = &view.items[row.index];
-        if item.is_dir && let Some(image) = folder_icon
+        // 图标事实与条目同序：列表与平铺共用同一个提供者/缓存，不按视图分支各取一次。
+        let icon = view.icon_facts.get(row.index).and_then(|fact| icons.and_then(|icons| icons.item_icon(&fact.path, item.is_dir, fact.modified_unix)));
+        match icon
         {
-            list.push_tagged(crate::native_ui::render::geometry_dump::keys::PORTAL_ITEM_ICON, DrawCommand::Image { rect: row.icon, image: image.clone() });
-        }
-        else
-        {
-            let (fill, stroke) = if item.is_dir { (FOLDER_FILL, FOLDER_STROKE) } else { (FILE_FILL, FILE_STROKE) };
-            list.push_tagged(crate::native_ui::render::geometry_dump::keys::PORTAL_ITEM_ICON, DrawCommand::FillRoundRect { rect: row.icon, radius: 0.0, color: fill });
-            list.push(DrawCommand::StrokeRoundRect { rect: Rect::new(row.icon.x + 0.5, row.icon.y + 0.5, (row.icon.width - 1.0).max(0.0), (row.icon.height - 1.0).max(0.0)), radius: 0.0, width: 1.0, color: stroke });
+            Some(image) if image.width() > 0 && image.height() > 0 =>
+            {
+                // 文件夹图形槽比文件矮（12 vs 16），统一按 16 DIP 方形居中，系统图标本身是方形。
+                let cell = Rect::new(row.icon.x, row.icon.y + (row.icon.height - row.icon.width) / 2., row.icon.width, row.icon.width);
+                let rect = fit_center((image.width(), image.height()), cell);
+                if rect.width > 0.0
+                {
+                    list.push_tagged(crate::native_ui::render::geometry_dump::keys::PORTAL_ITEM_ICON, DrawCommand::Image { rect, image: image.clone() });
+                }
+                else
+                {
+                    draw_item_fallback(list, row.icon, item.is_dir);
+                }
+            }
+            _ => draw_item_fallback(list, row.icon, item.is_dir),
         }
         // 名称单行：旧列表是 span 自适应宽度、不换行。绘制用整行可用宽（页面不会在空格处提前断行），
         // 布局盒另记一条空文本注释：宽度是页面 span 的固有宽度，供几何契约逐项对账。
@@ -113,6 +124,14 @@ fn draw_items(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, sty
             list.push_tagged(crate::native_ui::render::geometry_dump::keys::PORTAL_ITEM_NAME, DrawCommand::Text { rect: row.name, text: String::new(), size: layout.font_size, weight: 400, color: style.text, align: TextAlign::Start, max_lines: 1 });
         }
     }
+}
+
+/// 没有任何可用位图时的内置图形：目录仍是黄色文件夹轮廓，文件仍是浅色文件轮廓。
+fn draw_item_fallback(list: &mut DrawList, icon: Rect, is_dir: bool)
+{
+    let (fill, stroke) = if is_dir { (FOLDER_FILL, FOLDER_STROKE) } else { (FILE_FILL, FILE_STROKE) };
+    list.push_tagged(crate::native_ui::render::geometry_dump::keys::PORTAL_ITEM_ICON, DrawCommand::FillRoundRect { rect: icon, radius: 0.0, color: fill });
+    list.push(DrawCommand::StrokeRoundRect { rect: Rect::new(icon.x + 0.5, icon.y + 0.5, (icon.width - 1.0).max(0.0), (icon.height - 1.0).max(0.0)), radius: 0.0, width: 1.0, color: stroke });
 }
 
 /// 状态：加载 / 空 / 错误。错误态整块打状态键（含正文与重试按钮的容器），并画行内「重试」。
