@@ -32,6 +32,7 @@ use std::sync::OnceLock;
 use windows::{
     Win32::{
         Foundation::{E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Graphics::Dwm::DwmFlush,
         System::LibraryLoader::GetModuleHandleW,
         UI::{HiDpi::*, WindowsAndMessaging::*},
     },
@@ -771,6 +772,8 @@ static ISLAND_POLLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 static ISLAND_SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// 真实几何定位次数（改窗口位置/尺寸的 `SetWindowPos`）；探针用来对比重复定位。
 static ISLAND_REPOSITIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// 并集边界移窗前与合成器收口的次数；探针与测试用来证明「先发布内容、再移窗」仍成立。
+static ISLAND_FLUSHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// 轮询调用次数。
 pub fn poll_calls() -> usize { ISLAND_POLLS.load(std::sync::atomic::Ordering::SeqCst) }
@@ -780,6 +783,9 @@ pub fn skipped_frames() -> usize { ISLAND_SKIPPED.load(std::sync::atomic::Orderi
 
 /// 真实几何定位次数。
 pub fn reposition_calls() -> usize { ISLAND_REPOSITIONS.load(std::sync::atomic::Ordering::SeqCst) }
+
+/// 并集边界移窗前的合成器收口次数。
+pub fn flush_calls() -> usize { ISLAND_FLUSHES.load(std::sync::atomic::Ordering::SeqCst) }
 
 /// 存活的浮岛运行时数量（测试用来断言失败路径把 Box 释放了）。
 static ISLAND_LIVE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -1256,7 +1262,14 @@ impl IslandWindow
         let key = HostGeometry::for_work_area(PixelRect::from_xywh(x,y,width,height),runtime.dpi);
         runtime.frames.invalidate();
         let viewport = Rect::new(0.,0.,start.window.width,start.window.height);
-        let submitted = runtime.frames.flush(key,list,viewport,|list,_| runtime.host.submit_prepared(key,unsafe { &mut *runtime.painter },unsafe { &*runtime.devices },list,None,|| Ok(())));
+        let submitted = runtime.frames.flush(key,list,viewport,|list,_| runtime.host.submit_prepared(key,unsafe { &mut *runtime.painter },unsafe { &*runtime.devices },list,None,|| {
+            // 光栅已就绪、即将发布：先与合成器收口到当前帧，再换内容并紧接着移窗。
+            // 窗口矩形是同步生效的，合成内容要到下一次合成才可见；两者落进不同合成帧时，
+            // 并集窗口左上角会露出一帧旧表面（表现为画面缩到屏幕左上角闪一下）。
+            ISLAND_FLUSHES.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+            let _ = unsafe { DwmFlush() };
+            Ok(())
+        }));
         if let Err(error) = submitted
         {
             let (x,y,w,h) = current;
@@ -2648,8 +2661,10 @@ mod tests
             (window_rect.left + card.x.round() as i32, window_rect.top + card.y.round() as i32)
         };
         let before = absolute_card();
+        let flushes = flush_calls();
         window.switch(IslandState::Expanded, "定向验证").unwrap();
         assert_eq!(absolute_card(), before, "并集 HWND 首帧必须保留胶囊的屏幕绝对位置");
+        assert_eq!(flush_calls(), flushes + 1, "并集移窗前必须先与合成器收口，避免窗口先到、内容后到");
         let start = rt().motion.as_ref().unwrap().start;
         let expected = rt().motion.as_ref().unwrap().at(start + 100);
         window.advance_motion(start + 100).unwrap();
