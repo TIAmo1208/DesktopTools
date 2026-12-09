@@ -362,11 +362,6 @@ fn create_window(app: &AppHandle, kind: PopupLayerKind, read_preferences: &crate
         .visible(false)
         .inner_size(work_width, work_height) // 占位视口足够大，页面按真实内容再收敛。
         .position(f64::from(monitor.work_x) / scale, f64::from(monitor.work_y) / scale);
-    // 复用宿主的 WebView2 环境：共享渲染进程与调试端口，也避免每屏多开一个环境。
-    if let Some(environment) = super::desktop_host::shared_webview_environment()
-    {
-        builder = builder.with_environment(environment);
-    }
     let window = builder.build().map_err(|error| format!("创建弹层窗口失败：{error}"))?;
     // 让 tao 的窗口状态记录“无边框”：显示时它会按记录重新套用样式，状态不对就会闪一帧标题栏。
     if let Err(error) = window.set_decorations(false)

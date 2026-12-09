@@ -4,8 +4,6 @@ pub(crate) mod credentials;
 mod desktop_host;
 pub(crate) mod directory_watch;
 pub(crate) mod refresh_policy;
-pub(crate) use desktop_host::cache_host_hit_regions;
-pub(crate) use desktop_host::drag_payload_limit;
 pub(crate) use desktop_host::{SETTINGS_PROTOCOL, active_theme_stylesheet, dispatch_settings_protocol, frontend_asset_response, settings_page_url, ui_overrides_css};
 mod desktop_sources;
 pub(crate) mod drop_content;
@@ -43,12 +41,7 @@ pub(crate) fn drag_test_lock() -> std::sync::MutexGuard<'static, ()>
     LOCK.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-pub(crate) use desktop_host::NativeCommandHandler;
-pub use desktop_host::{monitor_stable_id, monitor_stable_ids, NativeDesktopHost, ShellDesktopState, apply_host_hit_regions, create_desktop_hosts, desktop_item_monitor_assignments, desktop_items_setting_visible, desktop_items_visible, destroy_desktop_hosts, discover_shell_desktop, enumerate_desktop_monitors, load_desktop_hosts, page_load_finished_at, probe_host_pixels, reconcile_desktop_hosts, redraw_shell_desktop, reload_desktop_host, set_desktop_items_visible, set_host_visible, suspend_host_hit_regions};
-
-pub use desktop_host::relay_workspace_drag;
-#[cfg(test)]
-pub(crate) use desktop_host::{clear_page_load_finished, mark_page_load_finished};
+pub use desktop_host::{monitor_stable_id, monitor_stable_ids, ShellDesktopState, desktop_item_monitor_assignments, desktop_items_setting_visible, desktop_items_visible, discover_shell_desktop, enumerate_desktop_monitors, redraw_shell_desktop, set_desktop_items_visible};
 
 pub(crate) use file_system::move_resource_file;
 pub use file_system::replace_file_atomic;

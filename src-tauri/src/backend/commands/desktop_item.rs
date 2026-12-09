@@ -262,16 +262,6 @@ pub fn start_desktop_item_change_monitor(app: AppHandle, changes: Receiver<Shell
                 crate::log_warn!("Shell：桌面宿主未启动，跳过本次变化协调");
                 continue;
             };
-            // 拖动期间到达的变化等待布局事务完成或取消。
-            while host.is_input_drag_active()
-            {
-                thread::sleep(Duration::from_millis(25));
-                for change in changes.try_iter()
-                {
-                    collect_shell_change(change, &mut renames);
-                }
-            }
-
             // Shell 最终事实重新枚举后的桌面项目快照。
             app.state::<DesktopItemState>().images.invalidate(); // 合并窗口内的新变化也必须使缓存失效。
             let item_snapshot = match app.state::<DesktopItemState>().refresh()

@@ -6,12 +6,12 @@ use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::backend::features::component_runtime::ComponentRuntimeState;
-use crate::contracts::{ComponentCapability, DesktopHostError, FrontendHostReadiness, HitRegion, WorkspaceCommand, WorkspaceContextMenuTarget, WorkspaceInteractionCommand};
+use crate::contracts::{ComponentCapability, DesktopHostError, WorkspaceCommand, WorkspaceContextMenuTarget, WorkspaceInteractionCommand};
 use crate::backend::app::host::DesktopHostRuntime;
 use crate::backend::platform::shell::DesktopItemState;
 use crate::backend::features::workspace::WorkspaceState;
 
-use super::{STARTED_EVENT_SENT, add_weather_city, command_argument, create_collect_box, create_tile_to_desktop, enable_feature, open_settings_window, remove_weather_city, serialize_error, serialize_result};
+use super::{add_weather_city, command_argument, create_collect_box, create_tile_to_desktop, enable_feature, open_settings_window, remove_weather_city, serialize_error, serialize_result};
 use super::{audio, collect, component, desktop_host, desktop_item, folder_portal, island, loopback, music, notifications, plugin, plugin_settings, weather, workspace};
 
 /// island 领域命令。
@@ -314,16 +314,6 @@ pub(crate) fn route_collect(command: &str, app: &AppHandle, runtime: &DesktopHos
             let name: String = command_argument(&arguments, "name", "收集项名称无效").map_err(serialize_error)?;
             collect::execute_open_collect_editor(app.clone(), name).map_err(serialize_error).and_then(serialize_result)
         })()),
-        "record_renderer_diagnostic" => Some((|| -> Result<Value, Value> {
-            let fields = ["origin", "url", "stage", "message"].map(|key| arguments.get(key).and_then(Value::as_str).unwrap_or("").chars().take(4096).collect::<String>().replace(['\r', '\n'], " ")); // 有界单行诊断，不执行页面内容。
-            crate::log_error!("宿主前端：来源={}，页面={}，阶段={}，错误={}", fields[0], fields[1], fields[2], fields[3]);
-            // 页面脚本或资源加载失败时标记未就绪宿主，由恢复线程按退避重载，避免接管一直等待该页。
-            if matches!(fields[2].as_str(), "资源加载失败" | "脚本异常")
-            {
-                runtime.report_renderer_failure();
-            }
-            serialize_result(())
-        })()),
         "create_collect_box" => Some(create_collect_box(app.clone()).map_err(serialize_error).and_then(serialize_result)),
         _ => None,
     }
@@ -595,61 +585,7 @@ pub(crate) fn route_desktop_host(command: &str, app: &AppHandle, runtime: &Deskt
 {
     match command
     {
-        "get_desktop_refresh_policy" => Some((|| -> Result<Value, Value> {
-            let monitor_id: String = command_argument(&arguments, "monitorId", "显示器标识无效").map_err(serialize_error)?; // 当前页面的显示器身份。
-            let snapshot = runtime.snapshot().map_err(serialize_error)?; // 暂停只适用于已完成接管的宿主。
-            runtime.validate_monitor_id(&monitor_id).map_err(serialize_error)?;
-            let preferences = app.state::<crate::preferences::SettingsState>().preferences().map_err(serialize_error)?; // 每次读取已保存的开关。
-            let foreground = crate::backend::platform::windows::refresh_policy::foreground_snapshot(); // 页面与原生消息共享同一前台事实。
-            serialize_result(serde_json::json!({ "snapshot": foreground, "committed": snapshot.committed, "pauseOnFocus": preferences.pause_on_focus, "pauseOnFullscreen": preferences.pause_on_fullscreen }))
-        })()),
-        "refresh_foreground_snapshot" => Some((|| -> Result<Value, Value> {
-            crate::backend::platform::windows::refresh_policy::request_sample();
-            serialize_result(())
-        })()),
-        "record_desktop_refresh_state" => Some((|| -> Result<Value, Value> {
-            let monitor_id: String = command_argument(&arguments, "monitorId", "显示器标识无效").map_err(serialize_error)?; // 已校验显示器身份。
-            let paused: bool = command_argument(&arguments, "paused", "暂停状态无效").map_err(serialize_error)?; // 页面实际应用的暂停状态。
-            runtime.validate_monitor_id(&monitor_id).map_err(serialize_error)?;
-            crate::backend::platform::windows::refresh_policy::set_paused(&monitor_id, paused);
-            ComponentRuntimeState::wake_time_source();
-            let _ = app.emit("desktop-refresh-policy-changed", ());
-            crate::log_debug!("桌面刷新：显示器={}，状态={}", monitor_id, if paused { "已暂停" } else { "已恢复" });
-            serialize_result(())
-        })()),
         "get_desktop_host_snapshot" => Some(desktop_host::read_desktop_host_snapshot(runtime).map_err(serialize_error).and_then(serialize_result)),
-        "exit_desktop_tools" => Some((|| -> Result<Value, Value> {
-            desktop_host::request_exit(app);
-            serialize_result(())
-        })()),
-        "record_desktop_host_renderer_heartbeat" => Some(command_argument(&arguments, "monitorId", "显示器标识无效").map_err(serialize_error).and_then(|monitor_id: String| desktop_host::record_renderer_heartbeat(runtime, &monitor_id).map_err(serialize_error)).and_then(serialize_result)),
-        "publish_desktop_host_readiness" => Some((|| -> Result<Value, Value> {
-            let report: FrontendHostReadiness = command_argument(&arguments, "report", "宿主参数无效").map_err(serialize_error)?; // 已校验参数。
-            let ready = desktop_host::execute_publish_desktop_host_readiness(app, runtime, report).map_err(serialize_error);
-            if ready.is_ok() && !STARTED_EVENT_SENT.swap(true, std::sync::atomic::Ordering::AcqRel)
-            {
-                crate::contracts::emit_plugin_event(&app, "app-started", serde_json::json!({})); // 首批宿主就绪即视为程序进入可用状态，只发一次。
-            }
-            ready.and_then(serialize_result)
-        })()),
-        "update_desktop_host_hit_map" => Some((|| -> Result<Value, Value> {
-            let monitor_id: String = command_argument(&arguments, "monitorId", "宿主参数无效").map_err(serialize_error)?; // 已校验参数。
-            let hit_regions: Vec<HitRegion> = command_argument(&arguments, "hitRegions", "宿主参数无效").map_err(serialize_error)?; // 已校验参数。
-            desktop_host::execute_update_desktop_host_hit_map(app, runtime, monitor_id, hit_regions).map_err(serialize_error).and_then(serialize_result)
-        })()),
-        "record_desktop_host_input_probe" => Some((|| -> Result<Value, Value> {
-            let monitor_id: String = command_argument(&arguments, "monitorId", "宿主参数无效").map_err(serialize_error)?; // 已校验参数。
-            let item_id: String = command_argument(&arguments, "itemId", "宿主参数无效").map_err(serialize_error)?; // 已校验参数。
-            desktop_host::execute_record_desktop_host_input_probe(app, runtime, monitor_id, item_id).map_err(serialize_error).and_then(serialize_result)
-        })()),
-        "begin_desktop_host_input_drag" => Some((|| -> Result<Value, Value> {
-            let monitor_id: String = command_argument(&arguments, "monitorId", "宿主参数无效").map_err(serialize_error)?; // 已校验参数。
-            desktop_host::execute_begin_desktop_host_input_drag(app, runtime, monitor_id).map_err(serialize_error).and_then(serialize_result)
-        })()),
-        "end_desktop_host_input_drag" => Some((|| -> Result<Value, Value> {
-            let monitor_id: String = command_argument(&arguments, "monitorId", "宿主参数无效").map_err(serialize_error)?; // 已校验参数。
-            desktop_host::execute_end_desktop_host_input_drag(app, runtime, monitor_id).map_err(serialize_error).and_then(serialize_result)
-        })()),
         _ => None,
     }
 }
@@ -660,27 +596,6 @@ pub(crate) fn route_workspace(command: &str, app: &AppHandle, runtime: &DesktopH
 {
     match command
     {
-        "relay_workspace_drag" => Some((|| -> Result<Value, Value> {
-            let payload: Value = command_argument(&arguments, "payload", "跨屏拖动参数无效").map_err(serialize_error)?; // 仅允许有界对象消息。
-            let maximum_bytes = crate::backend::platform::windows::drag_payload_limit(&payload); // 完整格子与几何确认在两层使用同一预算。
-            if !payload.is_object() || payload.to_string().len() > maximum_bytes
-            {
-                return Err(serialize_error(DesktopHostError::invalid_readiness("跨屏拖动消息无效")));
-            }
-            if payload.get("phase").and_then(Value::as_str) == Some("ole-preview")
-            {
-                // 渲染确认只更新受锁保护的几何数据，不排到正在运行 DoDragDrop 的 UI 事件队列后面。
-                return crate::backend::platform::windows::relay_workspace_drag(payload).map_err(|error| serialize_error(DesktopHostError::invalid_readiness(error))).and_then(serialize_result);
-            }
-            app.run_on_main_thread(move || {
-                if let Err(error) = crate::backend::platform::windows::relay_workspace_drag(payload)
-                {
-                    crate::log_warn!("宿主：转发跨屏拖动失败，错误={error}");
-                }
-            })
-            .map_err(|error| serialize_error(DesktopHostError::platform_failed(&error)))?;
-            serialize_result(())
-        })()),
         "get_workspace_snapshot" | "get_current_workspace_snapshot" => Some(workspace::read_workspace_snapshot(&app.state::<WorkspaceState>()).map_err(serialize_error).and_then(serialize_result)),
         "write_workspace_backup" => Some(command_argument(&arguments, "path", "工作区备份路径无效").map_err(serialize_error).and_then(|path: String| app.state::<WorkspaceState>().write_manual_backup(&PathBuf::from(path)).map_err(serialize_error)).and_then(serialize_result)),
         "inspect_workspace_backup" => Some(command_argument(&arguments, "path", "工作区备份路径无效").map_err(serialize_error).and_then(|path: String| app.state::<WorkspaceState>().inspect_backup(&PathBuf::from(path)).map_err(serialize_error)).and_then(serialize_result)),

@@ -21,8 +21,6 @@ pub(crate) mod workspace;
 pub(crate) mod workspace_menu;
 pub use music::{execute_music_action, get_current_music_session, seek_music_position};
 
-/// 程序启动事件是否已外发：首批宿主就绪只发一次。
-static STARTED_EVENT_SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 新增格子共用的默认展开尺寸。
 const DEFAULT_TILE_WIDTH: f64 = 360.0;
@@ -345,7 +343,8 @@ use crate::backend::features::workspace::WorkspaceState;
 
 pub use application::{get_application_snapshot, set_application_status};
 pub use component::{get_component_runtime_snapshot, invoke_component_capability};
-pub use desktop_host::{begin_desktop_host_input_drag, end_desktop_host_input_drag, exit_desktop_tools, get_desktop_host_snapshot, publish_desktop_host_readiness, record_desktop_host_input_probe, record_desktop_host_renderer_heartbeat, update_desktop_host_hit_map};
+pub(crate) use desktop_host::exit_desktop_tools;
+pub use desktop_host::get_desktop_host_snapshot;
 pub(crate) use desktop_item::refresh_desktop_item_snapshot;
 pub use desktop_item::{delete_desktop_items, get_desktop_item_snapshot, open_desktop_items, paste_desktop_items, rename_desktop_item, set_desktop_item_clipboard, show_workspace_context_menu, start_desktop_item_change_monitor, start_desktop_item_drag};
 pub use notifications::{dismiss_island_message, get_island_messages, publish_message_notification, sync_message_appearance};
