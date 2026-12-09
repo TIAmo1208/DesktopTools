@@ -57,7 +57,7 @@ fn clock_matches_shared_intl_fixture()
         zone: String,
         expected: String,
     }
-    let cases: Vec<Case> = serde_json::from_str(include_str!("../../../../../../src/features/tile-content/clock/clockText.golden.json")).unwrap();
+    let cases: Vec<Case> = serde_json::from_str(include_str!("clock_text_golden.json")).unwrap();
     for c in cases
     {
         let zone = c.zone.parse::<chrono_tz::Tz>().unwrap();
