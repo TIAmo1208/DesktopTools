@@ -561,7 +561,7 @@ fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str
                 None,
                 Some(header_commands_opacity(appearance, false, sampled)),
                 companion,
-                0., // 共用组件标题按命令槽预留宽度。
+                super::shell::portal_commands_width(appearance.collapsed), // 与门户实际画出的命令组等宽。
                 None,
                 false,
                 focus == Some(portal.id.as_str()),

@@ -181,6 +181,16 @@ fn command_slots(r: Rect, companion: Option<Companion>) -> (Rect, Option<Rect>)
     }
 }
 
+/// 门户标题工具列宽：展开态是视图按钮 + 折叠按钮，折叠态只剩折叠按钮。
+///
+/// 直接从 [`header_buttons`] 的按钮几何推导，避免门户另写一套 24 / 2 的数值；
+/// 传给共享外壳的 `commands_width` 必须与这里相等，标题文本盒才按同一网格扣减。
+pub(super) fn portal_commands_width(collapsed: bool) -> f32
+{
+    let (first, last) = header_buttons(Rect::new(0., 0., 100., 100.), !collapsed);
+    last.map_or(first.width, |last| last.right() - first.x)
+}
+
 /// 围栏标题工具列绘制需要的布局与排序状态；`None` 表示音乐/天气的组件标题。
 pub(super) struct FenceHeaderStyle
 {
@@ -310,10 +320,10 @@ pub(super) fn shell_rects(bounds: WorkspaceRect, g: HostGeometry, appearance: Op
 
 /// 只有已接入标题命令的格子预留按钮位（围栏 / 音乐 / 天气 / 收集箱）；默认透明与悬停显形共享同一绘制对象。
 ///
-/// `commands_width` 是标题工具列占用的宽度（0 表示没有工具列）：标题文本盒按页面同一网格
-/// 扣掉「右内边距 4 + 间距 2 + 工具列宽」，门户外壳因此拿到 6,6.5·466×19 的文本盒。
+/// `commands_width` 是标题工具列占用的宽度（0 表示没有工具列），必须和实际画出的命令组等宽
+/// （门户由 [`portal_commands_width`] 给出）：标题文本盒按页面同一网格扣掉「右内边距 4 + 间距 2 + 工具列宽」。
 /// `fence_header` 为 `Some` 时画围栏的三枚按钮，否则画音乐/天气的一枚折叠（天气另有详情）；
-/// `collect_header` 为真时改用收集箱的两行标题与 76 DIP 工具列（只有折叠按钮）。
+/// `collect_header` 为真时改用收集箱的两行标题与 76 DIP 工具列（只画折叠按钮）。
 pub(super) fn shell_with_commands(p: &ApplicationPreferences, g: HostGeometry, bounds: WorkspaceRect, title: &str, appearance: Option<&TileAppearance>, collapsed: bool, closed_h: f32, subtitle: Option<&str>, commands_opacity: Option<f32>, companion: Option<Companion>, commands_width: f32, fence_header: Option<FenceHeaderStyle>, collect_header: bool, focused: bool, title_key: &str, params: &UiParams) -> (DrawList, Rect, f32)
 {
     // 原生主题：外壳三色与装饰都取自主题数据（令牌覆盖内置值）。

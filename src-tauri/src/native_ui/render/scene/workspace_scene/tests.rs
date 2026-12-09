@@ -751,6 +751,45 @@ fn portal_view_button_shares_the_toolbar_geometry()
     assert!(list.commands().iter().any(|command| matches!(command, DrawCommand::FillRoundRect { rect, .. } if rect.width == 16. && rect.x == view.x + 4.)), "平铺图标宽 16 DIP，居中于 24 DIP 按钮");
 }
 
+/// 长标题门户：标题盒按实际命令组宽度收窄、止于视图按钮左缘；折叠态没有视图按钮时不额外预留。
+#[test]
+fn portal_long_title_stops_at_the_actual_command_width()
+{
+    let title = "这是一个特别长的文件夹门户标题会在按钮前压缩";
+    let scene = |collapsed: bool| -> WorkspaceSnapshot {
+        serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "revision": 3,
+            "fences": [], "unclassifiedItems": [],
+            "folderPortals": [{ "id": "p", "rootPath": "C:\\资料", "monitorId": "A", "bounds": {"left":0,"top":0,"width":480,"height":360}, "zIndex": 1, "appearance": { "title": title, "titleMode": "fixed", "buttonMode": "hover", "collapsed": collapsed, "autoExpand": false } }]
+        })).expect("门户外壳场景应可反序列化")
+    };
+    let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 1920, 1080), DpiScale::new(96));
+    let draw = |collapsed: bool| draw_snapshot(&scene(collapsed), &ApplicationPreferences::default(), "A", g);
+    let title_box = |list: &DrawList| list.commands().iter().find_map(|command| match command {
+        DrawCommand::Text { rect, text, .. } if text == title => Some(*rect),
+        _ => None,
+    }).expect("长标题应绘制");
+    let group = |list: &DrawList| list.commands().iter().enumerate().find_map(|(index, command)| match command {
+        DrawCommand::PushClip { rect } if list.tag_at(index) == Some(keys::FRAME_HEADER_COMMANDS) => Some(*rect),
+        _ => None,
+    }).expect("门户应有共享标题工具列");
+    let expanded = draw(false);
+    let (view, _collapse) = header_buttons(Rect::new(0., 0., 480., 360.), true);
+    let commands = group(&expanded);
+    let box_rect = title_box(&expanded);
+    assert!(box_rect.right() <= commands.x, "标题不得压到视图按钮：{} > {}", box_rect.right(), commands.x);
+    assert_eq!(commands.x, view.x, "命令组左缘就是视图按钮左缘");
+    assert_eq!(commands.width, super::shell::portal_commands_width(false), "共享外壳收到的命令组宽度与实际绘制一致");
+    assert!(box_rect.width < commands.x - box_rect.x, "长标题被压到预留宽度内，而不是撑满整条轨道");
+    let folded = draw(true);
+    let (folded_collapse, view_slot) = header_buttons(Rect::new(0., 0., 480., 28.), false);
+    assert!(view_slot.is_none(), "折叠态没有视图按钮");
+    let commands = group(&folded);
+    assert_eq!(commands.width, super::shell::portal_commands_width(true), "折叠态只按折叠按钮预留");
+    assert_eq!(commands.width, folded_collapse.width, "只占一枚按钮，不额外预留视图槽");
+    assert_eq!(title_box(&folded).right(), folded_collapse.x - 2., "折叠态标题只让出折叠按钮与 2 DIP 间距");
+}
+
 /// 主题投影位图本身：中心不透明度就是主题色 alpha，向外单调衰减，边缘已衰减到看不见。
 ///
 /// 这一条守住「真高斯」而不是叠层近似：位图只有一张，衰减必须连续。
