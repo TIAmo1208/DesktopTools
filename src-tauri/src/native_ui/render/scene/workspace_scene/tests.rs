@@ -726,6 +726,31 @@ fn portal_title_reserves_the_shared_command_group()
     assert!(list.commands().iter().any(|command| matches!(command, DrawCommand::PushOpacity { opacity } if *opacity == 0.)), "待机仍预留工具组而非显示");
 }
 
+/// 门户视图按钮与围栏三按钮、收集箱折叠按钮同一份 24×24 盒、16 DIP 图标与 4 DIP 内距。
+///
+/// 用户体感「平铺按钮偏大」时先锁定几何来源：门户不单独调按钮盒，差异只可能来自图标墨迹。
+#[test]
+fn portal_view_button_shares_the_toolbar_geometry()
+{
+    let r = Rect::new(20., 35., 350., 160.);
+    let (view, collapse) = header_buttons(r, true);
+    let collapse = collapse.expect("展开门户应有折叠按钮");
+    let fence = fence_header_buttons(r);
+    let collect = super::shell::collect_header_buttons(fence_commands_rect(r));
+    for button in [view, collapse, fence[0], fence[1], fence[2], collect[0], collect[1], collect[2]]
+    {
+        assert_eq!((button.width, button.height), (24., 24.), "公共标题按钮统一 24 DIP 命中盒：{button:?}");
+    }
+    assert_eq!(collapse, Rect::new(r.right() - 30., r.y + 4., 24., 24.), "折叠按钮贴右内缩 4");
+    assert_eq!(view.x, collapse.x - 26., "视图按钮在折叠按钮左侧，间距 2 DIP");
+    let icon = |button: Rect| Rect::new(button.x + 4., button.y + 4., 16., 16.);
+    assert_eq!(icon(view), Rect::new(view.x + (view.width - 16.) / 2., view.y + (view.height - 16.) / 2., 16., 16.), "图标 16 DIP 居中，四边各留 4");
+    // 绘制同样落在 16 DIP 图标位：平铺图标以 16 宽横条画在视图按钮内。
+    let mut list = DrawList::new();
+    draw_component_header(&mut list, r, 28., "门户".into(), 13., 650, Color(0xffffffff), 1., 1., false, 1., Some(super::shell::Companion::View(crate::native_ui::render::portal_tile::PortalViewMode::Tile)));
+    assert!(list.commands().iter().any(|command| matches!(command, DrawCommand::FillRoundRect { rect, .. } if rect.width == 16. && rect.x == view.x + 4.)), "平铺图标宽 16 DIP，居中于 24 DIP 按钮");
+}
+
 /// 主题投影位图本身：中心不透明度就是主题色 alpha，向外单调衰减，边缘已衰减到看不见。
 ///
 /// 这一条守住「真高斯」而不是叠层近似：位图只有一张，衰减必须连续。
