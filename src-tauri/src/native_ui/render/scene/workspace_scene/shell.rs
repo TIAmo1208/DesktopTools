@@ -504,13 +504,10 @@ pub(super) fn draw_component_header(l: &mut DrawList, r: Rect, track: f32, label
             l.push(DrawCommand::Image { rect: icon(slot), image: crate::native_ui::render::music_tile::detail_icon(color, scale) });
         }
         (Some(Companion::View(view)), Some(slot)) => {
+            // 与围栏工具栏共用同一份 16 DIP SVG 图标：程序化画格会顶满按钮、显得比围栏大一圈。
             l.note_box("portal.layout-toggle", slot);
-            let Rect { x, y, width, .. } = icon(slot);
-            if view == crate::native_ui::render::portal_tile::PortalViewMode::Tile {
-                for dy in [1., 7., 13.] { l.push(DrawCommand::FillRoundRect { rect: Rect::new(x, y + dy, width, 2.), radius: 1., color: text }); }
-            } else {
-                for (dx, dy) in [(0., 0.), (9., 0.), (0., 9.), (9., 9.)] { l.push(DrawCommand::StrokeRoundRect { rect: Rect::new(x + dx + 0.5, y + dy + 0.5, 6., 6.), radius: 1., width: 1., color: text }); }
-            }
+            let list_layout = view == crate::native_ui::render::portal_tile::PortalViewMode::Tile;
+            l.push(DrawCommand::Image { rect: icon(slot), image: crate::native_ui::render::music_tile::fence_layout_icon(list_layout, text, scale) });
         }
         _ => {}
     }

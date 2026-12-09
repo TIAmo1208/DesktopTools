@@ -745,10 +745,10 @@ fn portal_view_button_shares_the_toolbar_geometry()
     assert_eq!(view.x, collapse.x - 26., "视图按钮在折叠按钮左侧，间距 2 DIP");
     let icon = |button: Rect| Rect::new(button.x + 4., button.y + 4., 16., 16.);
     assert_eq!(icon(view), Rect::new(view.x + (view.width - 16.) / 2., view.y + (view.height - 16.) / 2., 16., 16.), "图标 16 DIP 居中，四边各留 4");
-    // 绘制同样落在 16 DIP 图标位：平铺图标以 16 宽横条画在视图按钮内。
+    // 绘制同样落在 16 DIP 图标位：与围栏工具栏共用同一张 16 DIP 图标，不再用程序化横条顶满按钮。
     let mut list = DrawList::new();
     draw_component_header(&mut list, r, 28., "门户".into(), 13., 650, Color(0xffffffff), 1., 1., false, 1., Some(super::shell::Companion::View(crate::native_ui::render::portal_tile::PortalViewMode::Tile)));
-    assert!(list.commands().iter().any(|command| matches!(command, DrawCommand::FillRoundRect { rect, .. } if rect.width == 16. && rect.x == view.x + 4.)), "平铺图标宽 16 DIP，居中于 24 DIP 按钮");
+    assert!(list.commands().iter().any(|command| matches!(command, DrawCommand::Image { rect, .. } if *rect == icon(view))), "视图图标与围栏共用 16 DIP 图标位，居中于 24 DIP 按钮");
 }
 
 /// 长标题门户：标题盒按实际命令组宽度收窄、止于视图按钮左缘；折叠态没有视图按钮时不额外预留。

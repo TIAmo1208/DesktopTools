@@ -5,7 +5,7 @@
 }
 
 /* 一级页借用外壳 h1，添加按钮排到同一行右侧。行高只跟标题和按钮走，多余空间不摊进行里。 */
-.settings__content:has(> .plugin-settings:not(.plugin-settings--detail)) {
+.settings__body:has(> .plugin-settings:not(.plugin-settings--detail)) {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
@@ -14,7 +14,7 @@
 }
 
 /* 二级页不再露出一级标题。 */
-.settings__content:has(> .plugin-settings--detail) > h1 {
+.settings__body:has(> .plugin-settings--detail) > h1 {
     display: none;
 }
 
@@ -24,7 +24,7 @@
 }
 
 /* 标题那一行：字号仍是设置页 h1，下边距不进这一行。 */
-.settings__content:has(> .plugin-settings:not(.plugin-settings--detail)) > h1 {
+.settings__body:has(> .plugin-settings:not(.plugin-settings--detail)) > h1 {
     grid-column: 1;
     grid-row: 1;
     margin: 0;
@@ -74,7 +74,7 @@
 }
 
 /* 读取提示不占标题和目录之间的空档，也不压在二级页头上。 */
-.settings__content:has(> .plugin-settings) > .settings__status {
+.settings__body:has(> .plugin-settings) > .settings__status {
     position: absolute;
     width: 1px;
     height: 1px;

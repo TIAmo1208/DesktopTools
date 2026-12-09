@@ -136,7 +136,7 @@
 }
 
 /* 二级页不重复一级页标题。 */
-.settings__content:has(.island-settings--detail) > h1 {
+.settings__body:has(.island-settings--detail) > h1 {
     display: none;
 }
 
