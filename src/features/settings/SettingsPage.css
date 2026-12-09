@@ -164,13 +164,18 @@
     content: "";
 }
 
-/* 当前页面的非卡片内容区域。 */
+/* 当前页面的非卡片内容区域；滚动容器自身不留内距，吸顶标题才能贴住滚动视口上缘。 */
 .settings__content {
     min-width: 0;
     min-height: 0;
     overflow: auto;
-    padding: 24px;
+    padding: 0;
     view-transition-name: settings-content;
+}
+
+/* 内容区留白由页体承担：滚动容器带内距时，吸顶标题停在内容盒顶部，上方会露出滚动内容。 */
+.settings__body {
+    padding: 24px;
 }
 
 /* 设置分类旧内容淡出并轻微上移。 */
@@ -613,7 +618,7 @@
         gap: 0;
     }
     /* 紧凑内容区边距。 */
-    .settings__content {
+    .settings__body {
         padding: 20px 12px;
     }
     /* 小窗口设置项可换行，避免开关与标题互相遮挡。 */

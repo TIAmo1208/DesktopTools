@@ -5,7 +5,7 @@
     padding: 1px;
 }
 /* 一级页内容区按两行编排：外壳标题、功能列表。 */
-.settings__content:has(> .feature-settings:not(.feature-settings--detail)) {
+.settings__body:has(> .feature-settings:not(.feature-settings--detail)) {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     align-content: start;
@@ -19,7 +19,7 @@
 }
 
 /* 一级页与插件一级页一致：借用外壳 h1，列表紧接在标题行下方。 */
-.settings__content:has(> .feature-settings:not(.feature-settings--detail)) > h1 {
+.settings__body:has(> .feature-settings:not(.feature-settings--detail)) > h1 {
     grid-column: 1 / -1;
     grid-row: 1;
     margin-bottom: 16px;
@@ -36,7 +36,7 @@
     padding: 1px;
 }
 /* 二级菜单自己渲染二级标题，外壳一级标题按视觉隐藏但保留可访问名。 */
-.settings__content:has(> .feature-settings--detail) > h1 {
+.settings__body:has(> .feature-settings--detail) > h1 {
     display: none;
 }
 
