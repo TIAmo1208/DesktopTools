@@ -1,3 +1,4 @@
+pub(crate) mod activation;
 pub(crate) mod state;
 
 use crate::contracts::ThemeNotification;
@@ -54,6 +55,9 @@ pub struct IslandMessage
     pub progress: Option<f64>, // 确定的 0–1 进度；缺失时只显示加载动画。
     #[serde(skip_serializing_if = "Option::is_none", rename = "iconUrl")]
     pub icon_url: Option<String>, // 应用 Logo 数据 URL；系统通知条目才有。
+    /// 系统通知来源应用的 AUMID；只供原生「启动来源应用」，不进入页面投影或持久设置。
+    #[serde(skip)]
+    pub app_user_model_id: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not", rename = "external")]
     pub external: bool, // 只读的系统通知条目：关闭只影响浮岛，不回写系统通知中心。
 }
@@ -96,6 +100,7 @@ fn project_island_messages<'a>(items: impl Iterator<Item = &'a state::ToastItem>
             received_at_ms: item.received_at_ms,
             progress: item.request.progress,
             icon_url: None,
+            app_user_model_id: None,
             external: false,
         })
         .collect::<Vec<_>>();
@@ -108,6 +113,8 @@ fn project_island_messages<'a>(items: impl Iterator<Item = &'a state::ToastItem>
         received_at_ms: item.entry.received_at_ms,
         progress: None,
         icon_url: item.entry.icon_url.clone(),
+        // 身份仍由采集端写进稳定 key，投影时取回；空 AUMID 或非法 key 保持 None。
+        app_user_model_id: crate::backend::platform::windows::system_notifications::aumid_from_key(&item.entry.key).map(str::to_string),
         external: true,
     }));
     messages.sort_by_key(|message| (message.received_at_ms, message.id));

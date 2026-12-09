@@ -86,6 +86,16 @@ pub(super) fn explain_card_actions(rt: &mut IslandRuntime, measure: impl FnMut(&
             }
             return Ok(CardActionOutcome::ContinueOuter);
         }
+        cards::Action::ActivateApp(id) =>
+        {
+            // 按稳定消息 id 重新找到当前行，异步刷新换了另一条消息时不误启动。
+            if rt.authoritative && let cards::Body::Messages(rows) = &c.body
+                && let Some(row) = rows.iter().find(|row| row.notice.id == id && row.notice.app_user_model_id.is_some())
+            {
+                rt.actions.push(RuntimeAction::ActivateApp(row.notice.id));
+            }
+            return Ok(CardActionOutcome::ContinueOuter);
+        }
         cards::Action::OpenNotice(id) | cards::Action::DismissPluginNotice(id) =>
         {
             if rt.authoritative && let cards::Body::Messages(rows) = &c.body

@@ -410,7 +410,7 @@ pub(super) fn build_config(projection: &IslandProjection, local_messages: &super
         let projected = crate::backend::features::notifications::IslandMessage {
             id: notice.action_id, content: notice.text.clone(), source: notice.component_id.clone(), received_at_ms: notice.received_at_ms,
             r#type: island_sources::notice_type(notice.tone).into(),
-            loading: false, progress: None, icon_url: None, external: false,
+            loading: false, progress: None, icon_url: None, app_user_model_id: None, external: false,
         };
         let mut plugin = MessageRow::recent(vec![projected], clock, |s| painter.measure(s, message_size, 400, 304.))?;
         if let Some(row) = plugin.first_mut() { row.key.clone_from(&notice.key); row.navigable = true; }
@@ -508,6 +508,11 @@ fn persist(app: &AppHandle, local_messages: &mut super::island_messages::IslandM
         RuntimeAction::OpenNotice(key) =>
         {
             let _ = island_sources::open_notice(app, local_messages, &key);
+            return;
+        }
+        RuntimeAction::ActivateApp(id) =>
+        {
+            let _ = island_sources::activate_notice(app, id);
             return;
         }
         RuntimeAction::DragCollect(name,image,grab) =>

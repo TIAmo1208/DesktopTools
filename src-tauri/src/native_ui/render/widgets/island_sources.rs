@@ -336,6 +336,30 @@ pub(crate) fn open_notice(app: &AppHandle, local: &super::island_messages::Islan
     Ok(true)
 }
 
+/// 按稳定消息 id 取系统通知的 AUMID 并启动来源应用；条目消失、没有 AUMID 都明确失败。
+///
+/// 失败只记录来源显示名与原因，不写正文、AUMID 或猜测的 URI；原生内部消息没有 AUMID，永远不进入这里。
+pub(crate) fn activate_notice(app: &AppHandle, id: u64) -> Result<(), String>
+{
+    let manager = app.try_state::<Arc<ToastManager>>().ok_or("消息状态尚未初始化")?;
+    let messages = manager.inner().island_messages();
+    let result = activate_notice_with(&messages, id, &crate::backend::features::notifications::activation::activate);
+    if let Err(error) = &result
+    {
+        let source = messages.iter().find(|message| message.id == id).map_or("未知来源", |message| message.source.as_str());
+        crate::log_warn!("系统通知：启动来源应用失败，来源={source}，错误={error}"); // 不写正文或 AUMID。
+    }
+    result
+}
+
+/// 纯选择逻辑：按稳定 id 找系统通知条目，用它的 AUMID 调用注入的激活入口；单测不真的启动应用。
+fn activate_notice_with(messages: &[IslandMessage], id: u64, activate: &dyn Fn(&str) -> Result<(), String>) -> Result<(), String>
+{
+    let message = messages.iter().find(|message| message.id == id && message.external).ok_or("系统通知条目已不在当前投影")?;
+    let aumid = message.app_user_model_id.as_deref().ok_or("该通知没有可激活的来源应用 AUMID")?;
+    activate(aumid)
+}
+
 /// 动作只转交既有业务入口；不会乐观修改投影或建立第二份队列。
 pub(crate) fn execute(app: &AppHandle, action: IslandAction) -> Result<(), String>
 {
@@ -596,7 +620,7 @@ mod tests
     fn unified_message_input_counts_both_sources_and_hides_expired_plugin_text()
     {
         use super::super::island_messages::{NoticeTone, PluginNotice};
-        let native = IslandMessage { id: 1, r#type: "info".into(), content: "原生".into(), source: "app".into(), loading: false, received_at_ms: 100, progress: None, icon_url: None, external: false };
+        let native = IslandMessage { id: 1, r#type: "info".into(), content: "原生".into(), source: "app".into(), loading: false, received_at_ms: 100, progress: None, icon_url: None, app_user_model_id: None, external: false };
         let plugin = PluginNotice { key: "plugin:plugin.demo:k".into(), action_id: 1, component_id: "plugin.demo".into(), text: "插件".into(), received_at_ms: 200, tone: NoticeTone::Info, uri: None, content_visible: true };
         let anchor = message_anchor(&[native.clone()], std::slice::from_ref(&plugin), 201, false);
         assert_eq!(anchor.input.count, 2);
@@ -625,7 +649,27 @@ mod tests
 
     fn native_message(content: &str, id: u64) -> IslandMessage
     {
-        IslandMessage { id, r#type: "info".into(), content: content.into(), source: "app".into(), loading: false, received_at_ms: 100, progress: None, icon_url: None, external: false }
+        IslandMessage { id, r#type: "info".into(), content: content.into(), source: "app".into(), loading: false, received_at_ms: 100, progress: None, icon_url: None, app_user_model_id: None, external: false }
+    }
+
+    /// 只有系统通知条目带着采集到的 AUMID 才会请求启动；原生消息与已消失的 id 绝不猜来源。
+    #[test]
+    fn system_notice_activates_only_its_captured_aumid()
+    {
+        let mut system = native_message("系统通知", 9);
+        system.external = true;
+        system.app_user_model_id = Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into());
+        let called = std::cell::RefCell::new(Vec::new());
+        let activate = |aumid: &str| {
+            called.borrow_mut().push(aumid.to_string());
+            Ok(())
+        };
+        assert!(activate_notice_with(std::slice::from_ref(&system), 9, &activate).is_ok());
+        assert_eq!(called.into_inner(), ["Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"], "按该条通知的 AUMID 启动");
+        let native = native_message("正文里有 https://example.invalid", 10);
+        let fail = |_: &str| -> Result<(), String> { panic!("没有 AUMID 不应调用激活") };
+        assert!(activate_notice_with(std::slice::from_ref(&native), 10, &fail).is_err(), "原生消息没有 AUMID，保持只读");
+        assert!(activate_notice_with(std::slice::from_ref(&system), 11, &fail).is_err(), "id 刷新后找不到时不能启动别条");
     }
 
     #[test]

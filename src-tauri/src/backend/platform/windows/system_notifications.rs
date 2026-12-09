@@ -59,7 +59,8 @@ fn map_notification(notification: &UserNotification) -> Option<SystemNotificatio
 {
     let id = notification.Id().ok()?;
     let app = notification.AppInfo().ok()?;
-    let app_id = app.AppUserModelId().map(|value| value.to_string()).unwrap_or_default();
+    // AUMID 只用于稳定身份与「启动来源应用」；读取失败或空串都视为不可激活。
+    let app_user_model_id = app.AppUserModelId().ok().and_then(|value| app_identity(&value.to_string()));
     let display = app.DisplayInfo().ok()?;
     let source = display.DisplayName().map(|value| value.to_string()).unwrap_or_default();
     if source.trim().is_empty()
@@ -69,7 +70,25 @@ fn map_notification(notification: &UserNotification) -> Option<SystemNotificatio
     let content = read_text(notification)?;
     let received_at_ms = notification.CreationTime().ok().map(datetime_to_unix_ms).unwrap_or_else(now_ms);
     let icon_url = display.GetLogo(windows::Foundation::Size { Width: 64.0, Height: 64.0 }).ok().and_then(|logo| read_logo(&logo));
-    Some(SystemNotification { key: format!("{app_id}#{id}"), source, content, received_at_ms, icon_url })
+    // 身份格式由本模块定义：`AUMID#通知Id`；投影侧用 `aumid_from_key` 取回，不另存一份。
+    Some(SystemNotification { key: format!("{}#{id}", app_user_model_id.as_deref().unwrap_or_default()), source, content, received_at_ms, icon_url })
+}
+
+/// AUMID 归一：去掉首尾空白，空串视为没有身份，不拿显示名补位。
+fn app_identity(value: &str) -> Option<String>
+{
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+/// 从稳定身份 `AUMID#通知Id` 取回来源 AUMID。
+///
+/// AUMID 自身允许含 `#`，所以只按最后一个 `#` 分界，并要求后缀是数字通知 Id；
+/// 空 AUMID 或不是本模块写出的 key 都返回 `None`，不回退显示名或正文。
+pub(crate) fn aumid_from_key(key: &str) -> Option<&str>
+{
+    let (aumid, id) = key.rsplit_once('#')?;
+    (!aumid.is_empty() && id.parse::<u32>().is_ok()).then_some(aumid)
 }
 
 /// 标题与正文都来自 ToastGeneric 的文本元素；按显示顺序用分隔点串成一行。
@@ -151,3 +170,29 @@ fn datetime_to_unix_ms(value: DateTime) -> u64
 
 /// 创建时刻缺失时的回落：用当前墙钟。
 fn now_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64 }
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+
+    /// 只有真实 AUMID 才进入来源身份；空串不能回退成显示名。
+    #[test]
+    fn app_identity_keeps_only_a_real_aumid()
+    {
+        assert_eq!(app_identity(" Microsoft.WindowsCalculator_8wekyb3d8bbwe!App "), Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into()));
+        assert_eq!(app_identity(""), None);
+        assert_eq!(app_identity("   "), None);
+    }
+
+    /// 稳定 key 能原样取回 AUMID：AUMID 自身含 `#` 也不截断，空身份与非法后缀都拒绝。
+    #[test]
+    fn stable_key_round_trips_the_aumid()
+    {
+        assert_eq!(aumid_from_key("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App#42"), Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"));
+        assert_eq!(aumid_from_key("App#Vendor#42"), Some("App#Vendor"));
+        assert_eq!(aumid_from_key("#42"), None, "空 AUMID 不能当成身份");
+        assert_eq!(aumid_from_key("Microsoft.X!App#not-a-number"), None);
+        assert_eq!(aumid_from_key("没有分隔符"), None);
+    }
+}

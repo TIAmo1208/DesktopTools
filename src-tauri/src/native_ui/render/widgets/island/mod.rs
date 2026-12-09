@@ -684,6 +684,8 @@ pub(crate) enum RuntimeAction
     Source(super::island_sources::IslandAction),
     DragCollect(String,super::draw::ImageRef,(i32,i32)),
     OpenNotice(String),
+    /// 按系统通知的 AUMID 启动来源应用；稳定消息 id 由运行时重新解析。
+    ActivateApp(u64),
     DismissNotice(String),
     CardCollapsed
     {
@@ -2695,7 +2697,7 @@ mod tests
             preferences: Default::default(),
             cards: (0..8).map(|i| CardProjection { id: format!("fixture-{i}"), title: format!("卡片 {i}"), collapsed: i != 0, body: if i == 0 { CardBody::Music } else { CardBody::Messages } }).collect(),
             music: Default::default(),
-            messages: vec![IslandMessage { id: 1, r#type: "error".into(), content: "合成通知".into(), source: "fixture".into(), loading: false, received_at_ms: now - 6_000, progress: None, icon_url: None, external: false }],
+            messages: vec![IslandMessage { id: 1, r#type: "error".into(), content: "合成通知".into(), source: "fixture".into(), loading: false, received_at_ms: now - 6_000, progress: None, icon_url: None, app_user_model_id: None, external: false }],
         };
         projection.music.view.has_session = true;
         projection.music.view.playback = "playing".into();

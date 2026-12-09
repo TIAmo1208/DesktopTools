@@ -112,6 +112,8 @@ pub(super) enum Action
     CollectRow(usize),
     Dismiss(u64),
     OpenNotice(u64),
+    /// 按系统通知采集到的 AUMID 启动来源应用；不猜正文里的 URI。
+    ActivateApp(u64),
     DismissPluginNotice(u64),
 }
 /// 消息输入为原生队列的只读投影，最多取最近五条；测量使用与绘制相同的 12px 正文字号和 304 DIP 轨道。
@@ -358,10 +360,22 @@ impl IslandCard
                     let close = Rect::new(b.right() - 28., y0, 28., 28.);
                     let body = Rect::new(b.x, y0, (close.x - b.x).max(0.), row.height);
                     y0 += row.height + 9.;
-                    if close.contains(x, y) {
+                    if close.contains(x, y)
+                    {
                         Some(row.dismiss_action())
-                    } else {
-                        (row.navigable && body.contains(x, y)).then_some(Action::OpenNotice(row.notice.id))
+                    }
+                    else if !body.contains(x, y)
+                    {
+                        None
+                    }
+                    else if row.notice.app_user_model_id.is_some()
+                    {
+                        // 系统通知的来源身份来自采集；没有 AUMID 时正文保持只读。
+                        Some(Action::ActivateApp(row.notice.id))
+                    }
+                    else
+                    {
+                        row.navigable.then_some(Action::OpenNotice(row.notice.id))
                     }
                 })
             }

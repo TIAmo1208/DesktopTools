@@ -85,6 +85,31 @@ fn linked_message_body_opens_and_close_keeps_separate_stable_action()
     assert_eq!(card.hit(rect, body.right() - 14., point.1), Some(cards::Action::DismissPluginNotice(42)));
 }
 
+/// 系统通知正文按采集到的 AUMID 启动来源应用；关闭仍只 dismiss；无 AUMID 的正文保持只读。
+#[test]
+fn system_notice_body_activates_the_source_app_and_close_still_dismisses()
+{
+    use crate::backend::features::notifications::IslandMessage;
+    let message = |id: u64, external: bool, aumid: Option<&str>| IslandMessage {
+        id, r#type: "info".into(), content: format!("正文{id}"), source: "计算器".into(),
+        loading: false, received_at_ms: id, progress: None, icon_url: None,
+        app_user_model_id: aumid.map(str::to_string), external,
+    };
+    let rows = cards::MessageRow::recent(
+        vec![message(2, false, None), message(1, true, Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"))],
+        chrono::Local::now(),
+        |_| Ok(18.),
+    ).unwrap();
+    // 最新在前：原生 id=2 在第一行，系统通知 id=1 在第二行，行高 36、间距 9。
+    let card = IslandCard::prepared("official.island-messages", "消息通知", cards::Body::Messages(rows), false);
+    let r = Rect::new(0., 0., 400., card.height);
+    let b = card.body_box(r);
+    let system_y = b.y + 36. + 9.;
+    assert_eq!(card.hit(r, b.x + 40., b.y + 8.), None, "原生消息没有 AUMID，正文只读不从正文猜 URI");
+    assert_eq!(card.hit(r, b.x + 40., system_y + 8.), Some(cards::Action::ActivateApp(1)), "系统通知正文按稳定 id 启动来源应用");
+    assert_eq!(card.hit(r, b.right() - 14., system_y + 8.), Some(cards::Action::Dismiss(1)), "关闭热区仍只 dismiss");
+}
+
 #[test]
 fn plugin_toolbar_keeps_fold_and_requires_a_declared_navigation_target()
 {
@@ -342,7 +367,7 @@ fn message_rows_share_the_anchor_three_tier_glyph()
     let mut encoded = std::io::Cursor::new(Vec::new());
     image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(2, 1, image::Rgba([255, 0, 0, 255]))).write_to(&mut encoded, image::ImageFormat::Png).unwrap();
     let logo = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(encoded.into_inner()));
-    let notice = |id: u64, received_at_ms: u64, ty: &str, icon: Option<&str>| IslandMessage { id, r#type: ty.into(), content: format!("条目{id}"), source: "app".into(), loading: false, received_at_ms, progress: None, icon_url: icon.map(str::to_string), external: false };
+    let notice = |id: u64, received_at_ms: u64, ty: &str, icon: Option<&str>| IslandMessage { id, r#type: ty.into(), content: format!("条目{id}"), source: "app".into(), loading: false, received_at_ms, progress: None, icon_url: icon.map(str::to_string), app_user_model_id: None, external: false };
     let rows = cards::MessageRow::recent(
         vec![notice(1, 100, "info", Some("data:image/png;base64,AAAA")), notice(2, 200, "success", None), notice(3, 300, "info", Some(&logo))],
         chrono::Local::now(),
