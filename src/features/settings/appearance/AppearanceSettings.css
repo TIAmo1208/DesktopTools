@@ -85,6 +85,14 @@
     gap: 6px;
 }
 
+/* 联动/分开的说明：不抢控件行，沿用设置页次要文字。 */
+.appearance-settings__hint {
+    margin: 0 2px 4px;
+    color: var(--color-muted);
+    font-size: 12px;
+    line-height: 1.5;
+}
+
 /* 同级主题色色块与自定义色选择器。 */
 .appearance-settings__colors {
     display: flex;

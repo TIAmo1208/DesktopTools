@@ -65,6 +65,8 @@ const IDLE_PUMP_MS: u32 = 120;
 
 /// 外部推送（Tauri 事件）请求一次重绘：只换画面，不重建场景。
 static REPAINT: AtomicBool = AtomicBool::new(false);
+/// 系统强调色变化：重解析主题并失效场景块，不能用普通重绘代替。
+static ACCENT_CHANGED: AtomicBool = AtomicBool::new(false);
 /// 外部推送请求重建场景（工作区/插件/设置变化）。
 static RELOAD: AtomicBool = AtomicBool::new(false);
 
@@ -2106,7 +2108,7 @@ impl Shared
         }
         self.dismiss_transients();
         let theme = super::theme::resolve(&self.p);
-        let accent = super::input::focus_border_color(&self.p.desktop_appearance.accent_color);
+        let accent = super::theme::desktop_accent(&self.p);
         let colors = RenameColors {
             text: color_ref(theme.palette.resolve_name("--fence-text").unwrap_or(crate::native_ui::render::draw::Color(0xe8eff0ff))),
             surface: color_ref(theme.palette.resolve_name("--fence-surface").unwrap_or(crate::native_ui::render::draw::Color(0x20262894))),
@@ -3377,7 +3379,7 @@ fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, dev
     // 拖动反馈：目标围栏描边 + 指针旁的状态芯片。
     if let Some((items, (px, py), target)) = screen.drag.as_ref()
     {
-        let accent = super::input::focus_border_color(&shared.p.desktop_appearance.accent_color);
+        let accent = super::theme::desktop_accent(&shared.p);
         if let Some(fence_id) = target.as_deref()
             && let Some(entry) = screen.hits.entries().into_iter().find(|entry| entry.id == fence_id)
         {
@@ -3415,7 +3417,7 @@ fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, dev
     }
     if let Some(bounds) = preview_bounds
     {
-        let accent = super::input::focus_border_color(&shared.p.desktop_appearance.accent_color);
+        let accent = super::theme::desktop_accent(&shared.p);
         let rect = super::draw::Rect::new(bounds.left as f32, bounds.top as f32, bounds.width as f32, bounds.height as f32);
         list.push(super::draw::DrawCommand::StrokeRoundRect { rect, width: 2., radius: 6., color: accent });
     }
@@ -3423,7 +3425,7 @@ fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, dev
     if let Some(((sx, sy), (cx, cy), _)) = screen.session.marquee
         && ((cx - sx).abs() >= 4.0 || (cy - sy).abs() >= 4.0)
     {
-        let accent = super::input::focus_border_color(&shared.p.desktop_appearance.accent_color);
+        let accent = super::theme::desktop_accent(&shared.p);
         let rect = super::draw::Rect::new(sx.min(cx), sy.min(cy), (cx - sx).abs(), (cy - sy).abs());
         list.push(super::draw::DrawCommand::FillRoundRect { rect, radius: 2., color: accent.with_alpha(0.12) });
         list.push(super::draw::DrawCommand::StrokeRoundRect { rect, radius: 2., width: 1., color: accent });
@@ -3630,6 +3632,11 @@ pub fn spawn_native_desktop(app: tauri::AppHandle)
             });
             let _ = app.listen(crate::contracts::APPLICATION_SNAPSHOT_CHANGED_EVENT, |_| request_repaint());
             let _ = app.listen("desktop-refresh-policy-changed", |_| request_repaint());
+            let _ = app.listen("windows-accent-color-changed", |_| {
+                // 系统强调色不写偏好：原生缓存已由 monitor 更新，这里只让场景块和预览窗重新取色。
+                ACCENT_CHANGED.store(true, Ordering::SeqCst);
+                request_repaint();
+            });
         }
         match run_with_retries(3, Duration::from_millis(400), || run_resident_managed(Some(app.clone())))
         {
@@ -5270,6 +5277,18 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             for screen in &mut screens
             {
                 shared.refresh_hits(screen);
+                invalidate_screen_scene(&mut screen.scene_cache, &mut screen.dirty);
+            }
+        }
+        if ACCENT_CHANGED.swap(false, Ordering::SeqCst)
+        {
+            // 主题缓存键含有效 accent；场景块键不含，必须整屏失效，否则 focus/menu 仍用旧色。
+            if let Some(preview) = &mut shared.preview
+            {
+                preview.set_theme(&shared.p);
+            }
+            for screen in &mut screens
+            {
                 invalidate_screen_scene(&mut screen.scene_cache, &mut screen.dirty);
             }
         }

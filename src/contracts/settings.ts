@@ -1,6 +1,16 @@
 /** 两组外观各自选择的深浅模式。 */
 export type ApplicationTheme = "system" | "light" | "dark";
 
+/** 三组外观的控制方式：联动以顶层界面字段为准，分开时三组独立。 */
+export type AppearanceMode = "linked" | "separate";
+
+/** 浮岛独立保存的主题与强调色；null 表示旧配置，读取时回落桌面。 */
+export interface IslandAppearance {
+    theme: ApplicationTheme; // 浮岛深浅模式。
+    accentColor: string; // 浮岛自定义强调色。
+    useWindowsAccentColor: boolean; // 浮岛是否使用 Windows 强调色。
+}
+
 /** 桌面网格独立保存的主题与强调色。 */
 export interface DesktopAppearance {
     theme: ApplicationTheme; // 桌面深浅模式。
@@ -129,6 +139,8 @@ export interface ApplicationPreferences {
     themePluginId: string | null; // 当前主题插件，null 为内置主题。
     themeBaseline: ThemeBaseline | null; // 未应用主题覆盖时的用户原值。
     desktopAppearance: DesktopAppearance; // 独立于界面与菜单的桌面主题。
+    appearanceMode: AppearanceMode; // 三组外观联动或分开；缺省 separate。
+    islandAppearance: IslandAppearance | null; // 浮岛独立外观；null 表示旧配置，读取时回落桌面。
     doubleClickToOpen: boolean; // 是否通过双击打开桌面项目。
     accentColor: string; // 应用界面与自绘菜单的强调色。
     useWindowsAccentColor: boolean; // 跟随 Windows 强调色，保留自定义颜色。
@@ -216,6 +228,18 @@ export const parsePreferences = (value: unknown): ApplicationPreferences => {
         throw new Error("桌面网格深浅模式无效");
     if (typeof desktopAppearance.accentColor !== "string" || !/^#[0-9a-f]{6}$/i.test(desktopAppearance.accentColor)) throw new Error("桌面网格主题色无效");
     if (typeof desktopAppearance.useWindowsAccentColor !== "boolean") throw new Error("桌面网格 Windows 主题色开关无效");
+    const appearanceMode = candidate.appearanceMode === undefined ? "separate" : candidate.appearanceMode; // 旧配置默认分开；缺失岛外观时读取回落桌面。
+    if (appearanceMode !== "linked" && appearanceMode !== "separate") throw new Error("外观控制模式无效");
+    const islandRaw = candidate.islandAppearance ?? null; // null/缺失表示旧配置，不写回也不迁移。
+    let islandAppearance: IslandAppearance | null = null;
+    if (islandRaw !== null) {
+        if (typeof islandRaw !== "object" || Array.isArray(islandRaw)) throw new Error("浮岛主题数据无效");
+        const island = islandRaw as Record<string, unknown>;
+        if (island.theme !== "system" && island.theme !== "light" && island.theme !== "dark") throw new Error("浮岛深浅模式无效");
+        if (typeof island.accentColor !== "string" || !/^#[0-9a-f]{6}$/i.test(island.accentColor)) throw new Error("浮岛主题色无效");
+        if (typeof island.useWindowsAccentColor !== "boolean") throw new Error("浮岛 Windows 主题色开关无效");
+        islandAppearance = { theme: island.theme, accentColor: island.accentColor, useWindowsAccentColor: island.useWindowsAccentColor };
+    }
     if (typeof cornerRadius !== "number" || !Number.isInteger(cornerRadius) || cornerRadius < 0 || cornerRadius > 12) throw new Error("圆角数据无效");
     if (typeof fontSize !== "number" || !Number.isInteger(fontSize) || fontSize < 12 || fontSize > 18) throw new Error("字号数据无效");
     if (typeof fontFamily !== "string" || !isFontFamilyName(fontFamily)) throw new Error("字体数据无效");
@@ -318,6 +342,8 @@ export const parsePreferences = (value: unknown): ApplicationPreferences => {
             accentColor: desktopAppearance.accentColor,
             useWindowsAccentColor: desktopAppearance.useWindowsAccentColor,
         },
+        appearanceMode,
+        islandAppearance,
         configDirectory,
         pluginDirectory,
         doubleClickToOpen: candidate.doubleClickToOpen,
@@ -354,6 +380,23 @@ export const parsePreferences = (value: unknown): ApplicationPreferences => {
         uiParams: parseUiParams(candidate.uiParams),
     };
 };
+
+/** 当前生效的浮岛外观：联动取顶层界面字段；分开时缺失的旧配置回落桌面。 */
+export const resolvedIslandAppearance = (preferences: ApplicationPreferences): IslandAppearance =>
+    preferences.appearanceMode === "linked"
+        ? { theme: preferences.theme, accentColor: preferences.accentColor, useWindowsAccentColor: preferences.useWindowsAccentColor }
+        : (preferences.islandAppearance ?? {
+              theme: preferences.desktopAppearance.theme,
+              accentColor: preferences.desktopAppearance.accentColor,
+              useWindowsAccentColor: preferences.desktopAppearance.useWindowsAccentColor,
+          });
+
+/** 当前生效的桌面外观：联动取顶层界面字段；分开时用桌面组。 */
+export const resolvedDesktopAppearance = (preferences: ApplicationPreferences): DesktopAppearance =>
+    preferences.appearanceMode === "linked"
+        ? { theme: preferences.theme, accentColor: preferences.accentColor, useWindowsAccentColor: preferences.useWindowsAccentColor }
+        : preferences.desktopAppearance;
+
 
 /** 设置层界面参数：键与数值校验同 Rust `normalize_ui_params`——字母/数字/点/连字符、有限数值、最多 128 条；非法条目丢弃。 */
 export const parseUiParams = (value: unknown): Record<string, number> => {

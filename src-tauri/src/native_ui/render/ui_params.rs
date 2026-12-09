@@ -48,6 +48,12 @@ impl UiParams
     pub(in crate::native_ui::render) fn load(p: &ApplicationPreferences) -> Self
     {
         let theme = super::theme::resolve(p);
+        Self::load_with_theme(p, &theme)
+    }
+
+    /// 用调用方已解析的主题合成快照：浮岛必须传 Island scope，避免把桌面 theme.ui 串进来。
+    pub(in crate::native_ui::render) fn load_with_theme(p: &ApplicationPreferences, theme: &super::theme::NativeTheme) -> Self
+    {
         let overrides = super::tuning::overrides();
         Self::build(&p.ui_params, &theme.ui, &overrides)
     }
@@ -344,6 +350,18 @@ mod tests
         let params = UiParams::build(&BTreeMap::new(), &BTreeMap::new(), &map(&[(key, 15.)]));
         assert_eq!(params.len(key, 12., 8., 24.), 15.);
         assert_eq!(params.patch().get(key).copied(), Some(15.));
+    }
+
+    /// 浮岛用调用方传入的 Island theme.ui 合成，不能再走一次桌面解析。
+    #[test]
+    fn load_with_theme_uses_the_callers_scope_theme()
+    {
+        let mut preferences = ApplicationPreferences::default();
+        preferences.ui_params.insert("island.test.fontSize".to_string(), 4.);
+        let mut theme = crate::native_ui::render::theme::builtin(&preferences);
+        theme.ui.insert("island.test.fontSize".to_string(), 7.);
+        let params = UiParams::load_with_theme(&preferences, &theme);
+        assert_eq!(params.len("island.test.fontSize", 3., 0., 32.), 7., "传入主题压过设置层");
     }
 
     /// 调参开关关闭时读取不到本地覆盖；默认偏好没有主题，只剩调用处默认。

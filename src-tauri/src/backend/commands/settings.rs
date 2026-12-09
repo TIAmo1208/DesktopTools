@@ -88,8 +88,9 @@ pub fn get_preferences(state: State<'_, SettingsState>) -> Result<ApplicationPre
 pub fn save_preferences(app: AppHandle, state: State<'_, SettingsState>, preferences: ApplicationPreferences) -> Result<ApplicationPreferences, String> { execute_apply_preferences(&app, &state, preferences) }
 
 /// 统一的偏好应用流程：保存、原生提示更新与事件广播只在这一处表达，设置页保存与创建入口共用。
-pub(crate) fn execute_apply_preferences(app: &AppHandle, state: &SettingsState, preferences: ApplicationPreferences) -> Result<ApplicationPreferences, String>
+pub(crate) fn execute_apply_preferences(app: &AppHandle, state: &SettingsState, mut preferences: ApplicationPreferences) -> Result<ApplicationPreferences, String>
 {
+    preferences.normalize_appearance_mode(); // 联动时先写回三组，后续校验、广播与浮岛热更新共用同一份结果。
     // 原生宿主的当前工作区尺寸；原生呈现路径没有 WebView 宿主时回退到系统显示器枚举。
     let monitors = match app.try_state::<std::sync::Arc<crate::backend::app::host::DesktopHostRuntime>>()
     {

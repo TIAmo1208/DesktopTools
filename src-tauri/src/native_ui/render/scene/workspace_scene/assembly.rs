@@ -781,7 +781,7 @@ pub(in crate::native_ui::render) fn draw_with_focus_content_thumbs_plugins_selec
 /// 块列表的收尾：焦点描边（冷光 + 强调色）、选择描边与页面级叠加。
 fn finish_blocks(mut blocks: Vec<Block>, p: &ApplicationPreferences, g: HostGeometry, focus: Option<&str>, selected: &[String], params: &UiParams) -> DrawList
 {
-    let accent = crate::native_ui::render::input::focus_border_color(&p.desktop_appearance.accent_color);
+    let accent = crate::native_ui::render::theme::desktop_accent(p);
     let radius = p.corner_radius.min(8) as f32;
     if let Some(focus) = focus
     {
@@ -860,7 +860,7 @@ fn report_params(params: &UiParams, s: &WorkspaceSnapshot, p: &ApplicationPrefer
 }
 
 /// 实际用于焦点边框的颜色（报告与绘制共用同一个值）。
-pub(in crate::native_ui::render) fn focus_border_hex(p: &ApplicationPreferences) -> String { crate::native_ui::render::input::focus_border_color(&p.desktop_appearance.accent_color).to_hex_rgb() }
+pub(in crate::native_ui::render) fn focus_border_hex(p: &ApplicationPreferences) -> String { crate::native_ui::render::theme::desktop_accent(p).to_hex_rgb() }
 
 #[cfg(test)]
 mod block_cache_tests

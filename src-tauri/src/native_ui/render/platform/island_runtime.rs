@@ -12,8 +12,8 @@ use tauri::{AppHandle, Emitter, Listener, Manager};
 /// 主题数据 + 调参覆盖：浮岛绘制只读 `theme.ui`，覆盖层在这里并进同一份主题。
 fn theme_with_overrides(preferences: &crate::contracts::settings::ApplicationPreferences) -> super::theme::NativeTheme
 {
-    let mut theme = super::theme::resolve(preferences);
-    theme.ui = super::ui_params::UiParams::load(preferences).merged_ui();
+    let mut theme = super::theme::resolve_for(preferences, super::theme::ThemeScope::Island); // 浮岛独立解析，不借用桌面缓存。
+    theme.ui = super::ui_params::UiParams::load_with_theme(preferences, &theme).merged_ui(); // 同一 scope 的 theme.ui 再叠调参覆盖。
     // 明确覆盖仍优先，未配置的正文卡片字号随全局设置。
     let font = f32::from(preferences.font_size);
     for (key, value) in [("island.card.title.fontSize", font), ("island.card.plugin.fontSize", font), ("island.card.message.fontSize", font * (12. / 13.))] {
@@ -333,6 +333,13 @@ pub fn spawn_native_island(app: AppHandle) -> Arc<NativeIslandRuntime>
         let sender = sender.clone();
         let _ = app.listen("desktop-refresh-policy-changed", move |_| {
             let _ = sender.send(Signal::Policy(crate::backend::platform::windows::refresh_policy::foreground_snapshot()));
+        });
+    }
+    {
+        // 系统强调色变化不写偏好：直接让浮岛按现有 Refresh 重新解析主题并 replace。
+        let sender = sender.clone();
+        let _ = app.listen("windows-accent-color-changed", move |_| {
+            let _ = sender.send(Signal::Source(SourceEvent::Refresh));
         });
     }
     let worker = app.clone();

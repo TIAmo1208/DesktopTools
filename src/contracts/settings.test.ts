@@ -142,6 +142,7 @@ import {
     parsePreferences,
     parseSettingsSnapshot,
     resolveAnimationsEnabled,
+    resolvedIslandAppearance,
 } from "./settings.ts";
 
 test("天气显示偏好默认关闭，往返保留并拒绝非布尔值", () => {
@@ -364,4 +365,33 @@ test("消息通知卡默认插入位置：天气后、无天气时首个插件�
         islandCardOrder: fullWithSlot,
         islandMessageCardInitialized: true,
     }); // 已存在的槽位不因满额丢失。
+});
+
+test("三组外观默认分开，旧配置岛外观回落桌面且解析不写回", () => {
+    const legacy = parsePreferences({
+        theme: "light",
+        doubleClickToOpen: true,
+        desktopAppearance: { theme: "dark", accentColor: "#ffb03a", useWindowsAccentColor: true },
+    }); // 没有 appearanceMode/islandAppearance 的旧配置。
+    assert.equal(legacy.appearanceMode, "separate");
+    assert.equal(legacy.islandAppearance, null, "缺失岛外观保持 null，不伪造持久化值");
+    assert.deepEqual(resolvedIslandAppearance(legacy), { theme: "dark", accentColor: "#ffb03a", useWindowsAccentColor: true }, "读取回落桌面");
+    const linked = parsePreferences({ ...legacy, appearanceMode: "linked", theme: "light", accentColor: "#112233", useWindowsAccentColor: true });
+    assert.equal(linked.islandAppearance, null, "联动解析也不写回岛字段");
+    assert.deepEqual(resolvedIslandAppearance(linked), { theme: "light", accentColor: "#112233", useWindowsAccentColor: true }, "联动读顶层 canonical");
+    for (const patch of [
+        { appearanceMode: "split" },
+        { appearanceMode: null },
+        { islandAppearance: [] },
+        { islandAppearance: { theme: "system" } },
+        { islandAppearance: { theme: "invalid", accentColor: "#112233", useWindowsAccentColor: false } },
+        { islandAppearance: { theme: "system", accentColor: "red", useWindowsAccentColor: false } },
+        { islandAppearance: { theme: "system", accentColor: "#112233", useWindowsAccentColor: "false" } },
+    ])
+        assert.throws(() => parsePreferences({ ...legacy, ...patch }));
+    const separateIsland = parsePreferences({
+        ...legacy,
+        islandAppearance: { theme: "system", accentColor: "#778899", useWindowsAccentColor: true },
+    });
+    assert.deepEqual(resolvedIslandAppearance(separateIsland), { theme: "system", accentColor: "#778899", useWindowsAccentColor: true });
 });

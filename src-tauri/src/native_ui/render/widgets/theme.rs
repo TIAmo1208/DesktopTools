@@ -74,30 +74,101 @@ impl MenuColors
     }
 }
 
-/// 解析当前偏好对应的原生主题：读当前主题插件的 `theme.json`，失败回落到内置值。
-pub(super) fn resolve(p: &ApplicationPreferences) -> NativeTheme
+/// 原生主题的作用域：桌面（含菜单/预览/重命名）与浮岛各自解析，互不借用缓存。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::native_ui::render) enum ThemeScope
+{
+    Desktop,
+    Island,
+}
+
+impl ThemeScope
+{
+    fn index(self) -> usize
+    {
+        match self
+        {
+            Self::Desktop => 0,
+            Self::Island => 1,
+        }
+    }
+}
+
+/// 一个作用域缓存的解析结果；主题文件指纹变化时重读。
+struct CachedTheme
+{
+    key: String,
+    theme: NativeTheme,
+    source: Option<(std::path::PathBuf, (u64, u64))>,
+}
+
+/// 解析当前偏好对应的桌面主题：读当前主题插件的 `theme.json`，失败回落到内置值。
+pub(super) fn resolve(p: &ApplicationPreferences) -> NativeTheme { resolve_for(p, ThemeScope::Desktop) }
+
+/// 按作用域解析主题；linked 时两个作用域都取顶层 interface canonical，separate 时各取各组。
+pub(in crate::native_ui::render) fn resolve_for(p: &ApplicationPreferences, scope: ThemeScope) -> NativeTheme
 {
     // 「跟随系统」的深浅值随系统切换：把它并进缓存键，系统变化后的下一次解析不读旧主题。
     let system_dark = crate::backend::platform::windows::system_theme::system_dark();
-    let key = format!("{}|{}|{}|{:?}|{}", p.theme_plugin_id.as_deref().unwrap_or("-"), p.desktop_appearance.accent_color, p.desktop_appearance.theme as u8, p.plugin_directory, system_dark);
-    static CACHE: Mutex<Option<(String, NativeTheme, Option<(std::path::PathBuf, (u64, u64))>)>> = Mutex::new(None);
+    let (mode, custom_accent, use_windows_accent) = scope_appearance(p, scope);
+    let accent = effective_accent(use_windows_accent, &custom_accent);
+    let key = format!("{scope:?}|{}|{}|{:?}|{}|{}", p.theme_plugin_id.as_deref().unwrap_or("-"), accent.to_hex_rgb(), mode as u8, p.plugin_directory, system_dark);
+    // 两个作用域各一格：桌面每帧解析与浮岛重开解析交错时不会互相踢缓存或串色。
+    static CACHE: Mutex<[Option<CachedTheme>; 2]> = Mutex::new([None, None]);
+    let slot = scope.index();
     {
         let cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some((_cached_key, theme, source)) = cache.as_ref().filter(|(cached_key, _, _)| *cached_key == key)
+        if let Some(cached) = cache[slot].as_ref().filter(|cached| cached.key == key)
         {
             // 主题文件修改后指纹变化，下一次解析重读，不必重启；文件缺失时沿用上次结果。
-            let fresh = source.as_ref().is_none_or(|(folder, stamp)| theme_stamp(folder) == Some(*stamp));
+            let fresh = cached.source.as_ref().is_none_or(|(folder, stamp)| theme_stamp(folder) == Some(*stamp));
             if fresh
             {
-                return theme.clone();
+                return cached.theme.clone();
             }
         }
     }
     let loaded = active_theme_tokens(p); // 读盘只发生在键或文件指纹变化时。
     let source = loaded.as_ref().and_then(|(_, folder)| theme_stamp(folder).map(|stamp| (folder.clone(), stamp)));
-    let theme = theme_from(p, loaded.as_ref().map(|(tokens, _)| tokens), system_dark);
-    *CACHE.lock().unwrap_or_else(|error| error.into_inner()) = Some((key, theme.clone(), source));
+    let theme = theme_from_scope(p, scope, loaded.as_ref().map(|(tokens, _)| tokens), system_dark);
+    CACHE.lock().unwrap_or_else(|error| error.into_inner())[slot] = Some(CachedTheme { key, theme: theme.clone(), source });
     theme
+}
+
+/// 取一个作用域实际生效的外观；linked 时以顶层界面字段为准，旧浮岛配置回落桌面组。
+fn scope_appearance(p: &ApplicationPreferences, scope: ThemeScope) -> (ApplicationTheme, String, bool)
+{
+    match scope
+    {
+        ThemeScope::Desktop =>
+        {
+            let appearance = p.resolved_desktop_appearance();
+            (appearance.theme, appearance.accent_color, appearance.use_windows_accent_color)
+        }
+        ThemeScope::Island =>
+        {
+            let appearance = p.resolved_island_appearance();
+            (appearance.theme, appearance.accent_color, appearance.use_windows_accent_color)
+        }
+    }
+}
+
+/// 有效强调色：开启 Windows 主题色且系统色已缓存时用系统色，否则保留自定义色。
+fn effective_accent(use_windows_accent: bool, custom: &str) -> Color
+{
+    if use_windows_accent
+        && let Some([red, green, blue]) = crate::backend::platform::windows::system_theme::system_accent()
+    {
+        return Color::rgba(red, green, blue, 0xff);
+    }
+    crate::native_ui::render::input::parse_hex_color(custom, FALLBACK_ACCENT)
+}
+
+/// 桌面当前有效强调色：桌面 focus、拖拽、预览框、框选、重命名与主题共用同一来源。
+pub(in crate::native_ui::render) fn desktop_accent(p: &ApplicationPreferences) -> Color
+{
+    let appearance = p.resolved_desktop_appearance();
+    effective_accent(appearance.use_windows_accent_color, &appearance.accent_color)
 }
 
 /// 主题数据文件的内容指纹：修改时间 + 字节数；读不到元数据时返回空。
@@ -123,13 +194,20 @@ fn mode_is_dark(mode: ApplicationTheme, system_dark: bool) -> bool
     }
 }
 
-/// 由偏好与主题令牌构造原生主题（不读盘，便于单测）。
+/// 由偏好与主题令牌构造桌面作用域主题（不读盘，便于单测）。
 fn theme_from(p: &ApplicationPreferences, tokens: Option<&crate::backend::features::component_runtime::ThemeTokenData>, system_dark: bool) -> NativeTheme
 {
-    let dark = mode_is_dark(p.desktop_appearance.theme, system_dark);
+    theme_from_scope(p, ThemeScope::Desktop, tokens, system_dark)
+}
+
+/// 由偏好与主题令牌构造指定作用域主题；深浅与强调色都来自该作用域。
+fn theme_from_scope(p: &ApplicationPreferences, scope: ThemeScope, tokens: Option<&crate::backend::features::component_runtime::ThemeTokenData>, system_dark: bool) -> NativeTheme
+{
+    let (mode, custom_accent, use_windows_accent) = scope_appearance(p, scope);
+    let dark = mode_is_dark(mode, system_dark);
     let mut palette = if dark { TokenPalette::dark() } else { TokenPalette::light() };
-    // 焦点边框跟随桌面强调色：契约要求它由 `--desktop-accent` 派生，不读主题里的 color-mix 形式。
-    let accent = crate::native_ui::render::input::parse_hex_color(&p.desktop_appearance.accent_color, FALLBACK_ACCENT);
+    // 焦点边框跟随该作用域的有效强调色：契约要求它由 `--desktop-accent` 派生，不读主题里的 color-mix 形式。
+    let accent = effective_accent(use_windows_accent, &custom_accent);
     palette.set(&token("--fence-focus-border"), accent);
     let set = tokens.and_then(|tokens| if dark { tokens.fence.dark.as_ref() } else { tokens.fence.light.as_ref() });
     let mut item_text_shadow = dark; // 浅色内置值不带阴影，深色带。
@@ -417,6 +495,71 @@ mod tests
         let second = resolve(&p);
         assert_eq!(second.palette.resolve_name("--fence-surface"), Some(Color::rgba(4, 5, 6, 255)), "改主题文件应让缓存失效");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 联动时桌面与浮岛解析到同一套顶层界面外观。
+    #[test]
+    fn linked_scopes_share_the_interface_canonical_appearance()
+    {
+        let p = ApplicationPreferences { appearance_mode: crate::contracts::settings::AppearanceMode::Linked, theme: ApplicationTheme::Dark, accent_color: "#123456".into(), use_windows_accent_color: false, ..Default::default() };
+        let desktop = theme_from_scope(&p, ThemeScope::Desktop, None, false);
+        let island = theme_from_scope(&p, ThemeScope::Island, None, false);
+        assert!(desktop.dark && island.dark, "联动时两处都取顶层深色");
+        assert_eq!(desktop.palette.resolve_name("--fence-focus-border"), Some(Color::rgba(0x12, 0x34, 0x56, 0xff)));
+        assert_eq!(island.palette.resolve_name("--fence-focus-border"), Some(Color::rgba(0x12, 0x34, 0x56, 0xff)));
+    }
+
+    /// 分开时浮岛用自己的深浅和强调色，桌面不受影响；旧配置的岛外观回落桌面。
+    #[test]
+    fn separate_island_uses_its_own_appearance_and_legacy_falls_back()
+    {
+        let p = ApplicationPreferences {
+            appearance_mode: crate::contracts::settings::AppearanceMode::Separate,
+            desktop_appearance: crate::contracts::settings::DesktopAppearance { theme: ApplicationTheme::Dark, accent_color: "#111111".into(), use_windows_accent_color: false },
+            island_appearance: Some(crate::contracts::settings::IslandAppearance { theme: ApplicationTheme::Light, accent_color: "#abcdef".into(), use_windows_accent_color: false }),
+            ..Default::default()
+        };
+        let desktop = theme_from_scope(&p, ThemeScope::Desktop, None, true);
+        let island = theme_from_scope(&p, ThemeScope::Island, None, true);
+        assert!(desktop.dark && !island.dark, "桌面与浮岛各取自己的深浅");
+        assert_eq!(desktop.palette.resolve_name("--fence-focus-border"), Some(Color::rgba(0x11, 0x11, 0x11, 0xff)));
+        assert_eq!(island.palette.resolve_name("--fence-focus-border"), Some(Color::rgba(0xab, 0xcd, 0xef, 0xff)));
+        let legacy = ApplicationPreferences { desktop_appearance: p.desktop_appearance.clone(), ..Default::default() };
+        let fallback = theme_from_scope(&legacy, ThemeScope::Island, None, true);
+        assert!(fallback.dark, "旧配置岛外观缺失时回落桌面深色");
+        assert_eq!(fallback.palette.resolve_name("--fence-focus-border"), Some(Color::rgba(0x11, 0x11, 0x11, 0xff)));
+    }
+
+    /// Windows 强调色只在开关开启时覆盖自定义色；系统色缓存变化会改变桌面有效色。
+    #[test]
+    fn windows_accent_changes_desktop_effective_accent_when_enabled()
+    {
+        let p = ApplicationPreferences { desktop_appearance: crate::contracts::settings::DesktopAppearance { theme: ApplicationTheme::Dark, accent_color: "#111111".into(), use_windows_accent_color: true }, ..Default::default() };
+        crate::backend::platform::windows::system_theme::with_system_accent([0x12, 0x34, 0x56], || {
+            assert_eq!(desktop_accent(&p).to_hex_rgb(), "#123456");
+            let theme = theme_from_scope(&p, ThemeScope::Desktop, None, true);
+            assert_eq!(theme.palette.resolve_name("--fence-focus-border"), Some(Color::rgba(0x12, 0x34, 0x56, 0xff)));
+        });
+        let custom = ApplicationPreferences { desktop_appearance: crate::contracts::settings::DesktopAppearance { use_windows_accent_color: false, ..p.desktop_appearance.clone() }, ..Default::default() };
+        assert_eq!(desktop_accent(&custom).to_hex_rgb(), "#111111", "关闭开关保留自定义色");
+    }
+
+    /// 两次 scope 交错解析结果稳定：桌面第二次仍返回桌面值，不拿浮岛缓存。
+    #[test]
+    fn scoped_resolution_does_not_borrow_the_other_scope_cache()
+    {
+        let p = ApplicationPreferences {
+            appearance_mode: crate::contracts::settings::AppearanceMode::Separate,
+            desktop_appearance: crate::contracts::settings::DesktopAppearance { theme: ApplicationTheme::Dark, accent_color: "#224466".into(), use_windows_accent_color: false },
+            island_appearance: Some(crate::contracts::settings::IslandAppearance { theme: ApplicationTheme::Light, accent_color: "#aa5500".into(), use_windows_accent_color: false }),
+            ..Default::default()
+        };
+        let desktop = resolve_for(&p, ThemeScope::Desktop);
+        let island = resolve_for(&p, ThemeScope::Island);
+        let desktop_again = resolve_for(&p, ThemeScope::Desktop);
+        assert!(desktop.dark && !island.dark);
+        assert_eq!(desktop, desktop_again, "桌面第二次解析仍是桌面 scope");
+        assert_ne!(desktop.palette.resolve_name("--fence-focus-border"), island.palette.resolve_name("--fence-focus-border"));
     }
 
     /// 十六进制颜色解析接受 6 位与 8 位，其余一律 None。
