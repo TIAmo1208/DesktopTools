@@ -93,16 +93,13 @@ pub fn create_plugin_component(app: AppHandle, plugin_id: String, tile_type: Opt
     }; // 隐式单类型不写 state。
     let workspace = app.state::<crate::backend::features::workspace::WorkspaceState>(); // 统一布局事务。
     super::enforce_tile_limit(&workspace, &plugin_id, &state)?; // 按类型分别计数。
-    let runtime = super::host_runtime(&app)?; // 用来取主显示器（原生路径下报可读错误）。
-    let monitor_id = super::primary_monitor_id(&runtime)?; // 与收集箱创建入口同一台主显示器。
     // 类型级默认尺寸优先；未声明时沿用公共默认尺寸，且不低于该类型的有效下限。
     let default_size = crate::backend::features::component_runtime::tile_default_size(&manifest.tile_types, &state);
     let minimum_size = crate::backend::features::component_runtime::tile_minimum_size(&manifest.tile_types, &state);
     let width = default_size.map_or(super::DEFAULT_TILE_WIDTH, |size| f64::from(size.width)).max(minimum_size.map_or(0.0, |size| f64::from(size.width)));
     let height = default_size.map_or(super::DEFAULT_TILE_HEIGHT, |size| f64::from(size.height)).max(minimum_size.map_or(0.0, |size| f64::from(size.height)));
-    let bounds = workspace.next_component_bounds(&monitor_id, width, height).map_err(|error| error.message)?; // 现有避让算法算出的位置。
-    super::workspace::execute_apply_workspace_command(&app, &workspace, &app.state::<crate::backend::platform::shell::DesktopItemState>(), &runtime, monitor_id.clone(), crate::contracts::WorkspaceCommand::CreateComponent { component_id: plugin_id.clone(), bounds, state }).map_err(|error| error.message)?;
-    crate::log_info!("插件已创建格子，插件={plugin_id}，类型={}，显示器={monitor_id}", tile_type.as_deref().unwrap_or("default"));
+    let created = super::create_tile(&app, super::CreateTile { component_id: &plugin_id, state, monitor_id: None, size: Some((width, height)), label: "插件" })?; // 未指定显示器时落在主显示器。
+    crate::log_info!("插件已创建格子，插件={plugin_id}，类型={}，显示器={}", tile_type.as_deref().unwrap_or("default"), created.monitor_id);
     Ok(())
 }
 

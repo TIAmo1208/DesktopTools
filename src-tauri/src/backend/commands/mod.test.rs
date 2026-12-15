@@ -1,4 +1,5 @@
-use super::{command_argument, created_weather_instance, weather_enabled_preferences, weather_tile_state};
+use super::tile_create::new_instance;
+use super::{command_argument, weather_enabled_preferences, weather_tile_state};
 use crate::contracts::{ComponentInstanceSnapshot, FrontendHostReadiness, WorkspaceRect};
 use serde_json::json;
 
@@ -30,17 +31,17 @@ fn weather_tile_state_contains_only_the_binding_identifiers()
     assert_eq!(serde_json::to_string(&unbound).unwrap().len(), 2, "空对象序列化字节数为 2");
 }
 
-/// 新实例选取创建前不存在的第一个天气实例，其他组件身份不参与匹配。
+/// 新实例选取创建前不存在的第一个同组件实例，其他组件身份不参与匹配。
 #[test]
-fn created_weather_instance_is_the_first_new_weather_component()
+fn created_tile_instance_is_the_first_new_component_of_the_same_identity()
 {
-    // 与工作区快照字段一致的最小天气实例工厂。
+    // 与工作区快照字段一致的最小实例工厂。
     let weather = |instance_id: &str| ComponentInstanceSnapshot { instance_id: instance_id.into(), component_id: "official.weather".into(), monitor_id: "DISPLAY1".into(), projection_monitor_id: None, projection_bounds: None, bounds: WorkspaceRect { left: 24.0, top: 24.0, width: 360.0, height: 280.0 }, state_version: 1, state: json!({}) };
-    assert_eq!(created_weather_instance(&[], &[weather("first")]), Some("first".into()), "existing 为空时取第一个天气实例");
-    assert_eq!(created_weather_instance(&["first".into()], &[weather("first"), weather("second")]), Some("second".into()), "跳过创建前已存在的实例");
-    assert_eq!(created_weather_instance(&["first".into(), "second".into()], &[weather("second"), weather("first")]), None, "全部已存在时没有新实例");
+    assert_eq!(new_instance("official.weather", &[], &[weather("first")]), Some("first".into()), "基线为空时取第一个同组件实例");
+    assert_eq!(new_instance("official.weather", &["first".into()], &[weather("first"), weather("second")]), Some("second".into()), "跳过创建前已存在的实例");
+    assert_eq!(new_instance("official.weather", &["first".into(), "second".into()], &[weather("second"), weather("first")]), None, "全部已存在时没有新实例");
     let collect = ComponentInstanceSnapshot { component_id: "official.collect-box".into(), ..weather("collect") }; // 其他组件的身份不参与匹配。
-    assert_eq!(created_weather_instance(&[], &[collect, weather("weather")]), Some("weather".into()), "只有 official.weather 身份参与匹配");
+    assert_eq!(new_instance("official.weather", &[], &[collect, weather("weather")]), Some("weather".into()), "只有传入的组件身份参与匹配");
 }
 
 /// 原生天气命令在进入业务前拒绝缺失、非法或类型错误的参数。
