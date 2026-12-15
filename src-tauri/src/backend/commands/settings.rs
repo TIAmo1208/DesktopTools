@@ -101,6 +101,7 @@ pub(crate) fn execute_apply_preferences(app: &AppHandle, state: &SettingsState, 
     let previous = state.preferences()?; // 取词开关变化后需要重新请求第二事实。
     crate::preferences::validate_preferences(&preferences)?; // 保存前先做完整校验，失败不进入布局事务。
     let saved = workspace.save_preferences(state, preferences, &monitors).inspect_err(|error| crate::log_error!("设置：{error}"))?; // 原子保存后的权威偏好。
+    crate::backend::platform::windows::refresh_policy::set_pause_policy(saved.pause_on_fullscreen, saved.pause_on_focus); // 暂停刷新开关随权威偏好立即生效。
     if previous.music_lyrics_enabled != saved.music_lyrics_enabled
     {
         crate::backend::platform::windows::music::request_convergence(); // 唤醒媒体监听线程，关闭时清空歌词、开启时重新取词。

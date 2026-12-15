@@ -78,7 +78,9 @@ pub(crate) struct ForegroundSnapshot
     pub coverage: Option<Vec<Coverage>>,    // None 表示覆盖查询失败。
 }
 static SNAPSHOT: LazyLock<Mutex<ForegroundSnapshot>> = LazyLock::new(Default::default); // 全部消费者共用快照。
-static PAUSED_HOSTS: LazyLock<Mutex<std::collections::HashSet<String>>> = LazyLock::new(Default::default); // 页面实际应用状态。
+static PAUSED_HOSTS: LazyLock<Mutex<std::collections::HashSet<String>>> = LazyLock::new(Default::default); // 被前台窗口完全覆盖、按策略暂停刷新的一屏。
+static PAUSED_ALL: AtomicBool = AtomicBool::new(false); // 外部应用在前台时全部桌面停刷。
+static POLICY: LazyLock<Mutex<PausePolicy>> = LazyLock::new(Default::default); // 用户开关，由偏好应用路径写入。
 static EVENT_APP: OnceLock<tauri::AppHandle> = OnceLock::new(); // 发布出口。
 static EVENT_THREAD: AtomicU32 = AtomicU32::new(0); // 已建立消息队列的线程。
 static GENERATION: AtomicU64 = AtomicU64::new(0); // 新事件使在途采样失效。
@@ -86,11 +88,59 @@ static SWITCHING: AtomicBool = AtomicBool::new(false); // Alt+Tab 显式切换�
 static HOOK_MODIFIERS: AtomicU32 = AtomicU32::new(0); // 低级键盘钩子跟踪的 Win/Shift 修饰键位。
 const SAMPLE: u32 = WM_APP + 71; // 合并采样通知。
 
-/// 后端只过滤已实际暂停屏幕的视觉事件。
-pub(crate) fn is_paused(monitor: &str) -> bool { SNAPSHOT.lock().unwrap_or_else(|error| error.into_inner()).locked == Some(true) || PAUSED_HOSTS.lock().unwrap_or_else(|error| error.into_inner()).contains(monitor) }
+/// 暂停策略的两项，与设置里的两个开关一一对应。
+#[derive(Clone, Copy, Default)]
+struct PausePolicy
+{
+    on_fullscreen: bool, // 前台全屏或最大化覆盖本屏时暂停。
+    on_focus: bool,      // 外部应用获得焦点时暂停全部桌面。
+}
 
-/// 锁屏或任一桌面宿主暂停时判定为全局暂停，供频谱等跨屏幕订阅复用同一刷新规则。
-pub(crate) fn is_refresh_paused() -> bool { SNAPSHOT.lock().unwrap_or_else(|error| error.into_inner()).locked == Some(true) || !PAUSED_HOSTS.lock().unwrap_or_else(|error| error.into_inner()).is_empty() }
+/// 按策略与前台快照算暂停集合：第一项是「全部暂停」，第二项是逐屏暂停。
+///
+/// 焦点暂停是全局的——即使覆盖查询失败或前台是穿透窗口，也停全部；
+/// 覆盖暂停只认完全盖住工作区或物理屏的那几屏，部分遮挡不停。
+fn paused_by_policy(snapshot: &ForegroundSnapshot, policy: PausePolicy) -> (bool, std::collections::HashSet<String>)
+{
+    let all = policy.on_focus && snapshot.external_focus == Some(true);
+    let hosts = if policy.on_fullscreen
+    {
+        snapshot.coverage.iter().flatten().filter(|coverage| coverage.work || coverage.screen).map(|coverage| coverage.monitor_id.clone()).collect()
+    }
+    else
+    {
+        Default::default()
+    };
+    (all, hosts)
+}
+
+/// 重算暂停状态；前台快照与策略任一处变化都只走这里。
+fn recompute_paused(snapshot: &ForegroundSnapshot)
+{
+    let policy = *POLICY.lock().unwrap_or_else(|error| error.into_inner());
+    let (all, hosts) = paused_by_policy(snapshot, policy);
+    PAUSED_ALL.store(all, Ordering::Release);
+    *PAUSED_HOSTS.lock().unwrap_or_else(|error| error.into_inner()) = hosts;
+}
+
+/// 偏好应用后更新开关并按当前快照立即生效；启动时也走这条。
+pub(crate) fn set_pause_policy(pause_on_fullscreen: bool, pause_on_focus: bool)
+{
+    *POLICY.lock().unwrap_or_else(|error| error.into_inner()) = PausePolicy { on_fullscreen: pause_on_fullscreen, on_focus: pause_on_focus };
+    recompute_paused(&foreground_snapshot());
+}
+
+/// 锁屏、外部应用在前台或该屏被完全覆盖时，这一屏的视觉事件全部丢弃。
+pub(crate) fn is_paused(monitor: &str) -> bool
+{
+    SNAPSHOT.lock().unwrap_or_else(|error| error.into_inner()).locked == Some(true) || PAUSED_ALL.load(Ordering::Acquire) || PAUSED_HOSTS.lock().unwrap_or_else(|error| error.into_inner()).contains(monitor)
+}
+
+/// 锁屏、全部暂停或任一屏暂停时判定为全局暂停，供频谱等跨屏幕订阅复用同一刷新规则。
+pub(crate) fn is_refresh_paused() -> bool
+{
+    SNAPSHOT.lock().unwrap_or_else(|error| error.into_inner()).locked == Some(true) || PAUSED_ALL.load(Ordering::Acquire) || !PAUSED_HOSTS.lock().unwrap_or_else(|error| error.into_inner()).is_empty()
+}
 
 /// 返回同一份缓存，不按页面重新查询系统。
 pub(crate) fn foreground_snapshot() -> ForegroundSnapshot { SNAPSHOT.lock().unwrap_or_else(|error| error.into_inner()).clone() }
@@ -123,6 +173,7 @@ fn publish(mut next: ForegroundSnapshot, generation: u64)
     next.revision += 1;
     *current = next.clone();
     drop(current);
+    recompute_paused(&next); // 暂停集合与快照同一代次，消费者读到的永远是配套的一份。
     if let Some(app) = EVENT_APP.get()
     {
         let _ = app.emit("desktop-refresh-policy-changed", next);
@@ -282,6 +333,11 @@ pub(crate) fn start_events(app: &tauri::AppHandle)
     if EVENT_APP.set(app.clone()).is_err()
     {
         return;
+    }
+    // 启动时先按已保存的偏好接上暂停开关；之后每次保存偏好都会重新下发。
+    if let Ok(preferences) = app.state::<crate::preferences::SettingsState>().preferences()
+    {
+        set_pause_policy(preferences.pause_on_fullscreen, preferences.pause_on_focus);
     }
     let handle = app.clone(); // 原生 UI 更新必须调度回主线程。
     app.listen("desktop-refresh-policy-changed", move |_| {
