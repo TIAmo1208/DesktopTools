@@ -40,8 +40,10 @@ const PADDING: f32 = 16.;
 /// 预览里的一段文字或装饰线。
 pub(super) enum PreviewItem
 {
-    Text { rect: Rect, text: String, size: f32, weight: u16, tone: PreviewTone },
+    Text { rect: Rect, text: String, size: f32, weight: u16, tone: PreviewTone, align: TextAlign },
     Rule { rect: Rect },
+    /// 加载态的三点：居中排布，`active` 是当前亮起的那个，减少动效时固定第一点。
+    Dots { rect: Rect, active: usize },
 }
 
 /// 文字颜色档位；绘制时映射到围栏令牌。
@@ -120,7 +122,7 @@ pub(super) fn layout_markdown_with(blocks: &[PreviewBlock], width: f32, measure:
         };
         y += before;
         let height = measure(&text, size, weight, inner_width);
-        items.push(PreviewItem::Text { rect: Rect::new(PADDING, y, inner_width, height), text, size, weight, tone });
+        items.push(PreviewItem::Text { rect: Rect::new(PADDING, y, inner_width, height), text, size, weight, tone, align: TextAlign::Start });
         y += height + after;
     }
     items
@@ -137,7 +139,7 @@ pub(super) struct Card
 
 impl Card {
     fn scroll_limit(&self) -> f32 {
-        let bottom = self.markdown.as_ref().and_then(|items| items.last()).map_or(0., |item| match item { PreviewItem::Text {rect,..} | PreviewItem::Rule {rect} => rect.bottom() });
+        let bottom = self.markdown.as_ref().and_then(|items| items.last()).map_or(0., |item| match item { PreviewItem::Text {rect,..} | PreviewItem::Rule {rect} | PreviewItem::Dots {rect,..} => rect.bottom() });
         (bottom + PADDING - self.height).max(0.)
     }
 }
@@ -155,15 +157,46 @@ pub(super) fn preview_box(work: Rect, dpi: DpiScale) -> (f32, f32, (u32, u32))
     (width, height, (cell.0.round().max(1.) as u32, cell.1.round().max(1.) as u32))
 }
 
-/// 复用宿主循环，加载中每 250ms 换一次省略点；减少动效时使用固定文案。
-fn loading_label(animated: bool, elapsed_ms: u128) -> &'static str {
-    if animated { ["正在加载·", "正在加载··", "正在加载···"][(elapsed_ms / 250 % 3) as usize] } else { "正在加载…" }
+/// 三点动画的当前点：每 250ms 走一格；减少动效时固定在第一个点。
+fn loading_phase(animated: bool, elapsed_ms: u128) -> usize {
+    if animated { (elapsed_ms / 250 % 3) as usize } else { 0 }
 }
 
-/// 加载提示、失败提示与最终图像共用相同的预览外框。
+/// 加载说明只报真实已知的事实（图片大小）；没有可测进度时不写百分比，避免编造。
+fn loading_caption(path: &std::path::Path) -> String {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.len() > 0 => format!("正在加载图片 · {}", file_size_label(meta.len())),
+        _ => "正在加载图片".to_string(),
+    }
+}
+
+/// 文件大小的人读口径：MB 保留一位小数，KB 取整。
+fn file_size_label(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 { format!("{:.1} MB", bytes as f64 / (1024. * 1024.)) } else if bytes >= 1024 { format!("{:.0} KB", bytes as f64 / 1024.) } else { format!("{bytes} B") }
+}
+
+/// 加载态三点与说明行的几何：三点居中偏上，说明行在其下方居中。
+const LOADING_DOT: f32 = 7.; // 单点直径，与参考图一致。
+const LOADING_GAP: f32 = 8.; // 点与点之间的空隙。
+const LOADING_TEXT_GAP: f32 = 14.; // 三点底部到说明行的距离。
+
+/// 加载卡片：三点动画居中，说明行在下；减少动效时三点静止在第一点。
+fn loading_card(work: Rect, dpi: DpiScale, label: &str, active: usize) -> Card {
+    let (width, height, _) = preview_box(work, dpi);
+    let content = Rect::new(PADDING, PADDING, (width - 2. * PADDING).max(0.), (height - 2. * PADDING).max(0.));
+    let dots_y = content.y + (content.height * 0.42).max(0.); // 参考图里三点略高于中线。
+    let label_height = ((content.height - (dots_y - content.y) - LOADING_DOT - LOADING_TEXT_GAP).max(0.)).min(20.);
+    let items = vec![
+        PreviewItem::Dots { rect: Rect::new(content.x, dots_y, content.width, LOADING_DOT), active },
+        PreviewItem::Text { rect: Rect::new(content.x, dots_y + LOADING_DOT + LOADING_TEXT_GAP, content.width, label_height), text: label.into(), size: 13., weight: 400, tone: PreviewTone::Muted, align: TextAlign::Center },
+    ];
+    Card { width, height, markdown: Some(items), image: None }
+}
+
+/// 失败提示与最终图像共用相同的预览外框；失败只给一行居中说明，不画加载态。
 fn image_status_card(work: Rect, dpi: DpiScale, label: &str) -> Card {
     let (width, height, _) = preview_box(work, dpi);
-    let status = PreviewItem::Text { rect: Rect::new(PADDING, PADDING, (width - 2. * PADDING).max(0.), (height - 2. * PADDING).max(0.)), text: label.into(), size: 14., weight: 400, tone: PreviewTone::Muted };
+    let status = PreviewItem::Text { rect: Rect::new(PADDING, height * 0.45, (width - 2. * PADDING).max(0.), 20.), text: label.into(), size: 14., weight: 400, tone: PreviewTone::Muted, align: TextAlign::Center };
     Card { width, height, markdown: Some(vec![status]), image: None }
 }
 
@@ -183,7 +216,7 @@ pub(super) fn build_card_with(content: &PreviewContent, painter: &mut Painter, w
                 .iter()
                 .map(|item| match item
                 {
-                    PreviewItem::Text { rect, .. } | PreviewItem::Rule { rect } => rect.bottom(),
+                    PreviewItem::Text { rect, .. } | PreviewItem::Rule { rect } | PreviewItem::Dots { rect, .. } => rect.bottom(),
                 })
                 .fold(0f32, f32::max);
             let height = (bottom + PADDING).max(60.).min(height_limit);
@@ -231,7 +264,7 @@ fn draw_card_at(card: &Card, offset: f32, palette: &crate::native_ui::render_tre
     {
         match item
         {
-            PreviewItem::Text { rect, text: label, size, weight, tone } =>
+            PreviewItem::Text { rect, text: label, size, weight, tone, align } =>
             {
                 let color = match tone
                 {
@@ -239,10 +272,21 @@ fn draw_card_at(card: &Card, offset: f32, palette: &crate::native_ui::render_tre
                     PreviewTone::Text | PreviewTone::Title => text,
                 };
                 let rect = Rect::new(rect.x, rect.y - offset, rect.width, rect.height);
-                if rect.y < clip.bottom() && rect.bottom() > clip.y { list.push(DrawCommand::Text { rect, text: label.clone(), size: *size, weight: *weight, color, align: TextAlign::Start, max_lines: 0 }); }
+                if rect.y < clip.bottom() && rect.bottom() > clip.y { list.push(DrawCommand::Text { rect, text: label.clone(), size: *size, weight: *weight, color, align: *align, max_lines: 0 }); }
             }
-            PreviewItem::Rule { rect } if rect.y - offset < clip.bottom() && rect.bottom() - offset > clip.y => list.push(DrawCommand::FillRoundRect { rect: Rect::new(rect.x, rect.y - offset, rect.width, rect.height), radius: 0., color: border }),
-            _ => {},
+            PreviewItem::Rule { rect } => if rect.y - offset < clip.bottom() && rect.bottom() - offset > clip.y { list.push(DrawCommand::FillRoundRect { rect: Rect::new(rect.x, rect.y - offset, rect.width, rect.height), radius: 0., color: border }); },
+            // 三点整体居中；当前点用正文色，其余压到三成透明度，静止时只有第一点亮。
+            PreviewItem::Dots { rect, active } =>
+            {
+                let span = LOADING_DOT * 3. + LOADING_GAP * 2.;
+                let mut x = rect.x + (rect.width - span) / 2.;
+                for index in 0..3
+                {
+                    let color = if index == *active { text } else { text.with_alpha(text.to_unit()[3] * 0.3) };
+                    list.push(DrawCommand::FillRoundRect { rect: Rect::new(x, rect.y - offset, LOADING_DOT, LOADING_DOT), radius: LOADING_DOT / 2., color });
+                    x += LOADING_DOT + LOADING_GAP;
+                }
+            }
         }
     }
     list.push(DrawCommand::PopClip);
@@ -451,7 +495,8 @@ pub(super) struct PreviewState
     decoding: Option<(u64, std::sync::mpsc::Receiver<std::result::Result<PreviewFrame, String>>)>,
     next_image: Option<std::path::PathBuf>,
     anchor: Option<(Rect,(f32,f32),DpiScale,(i32,i32))>,
-    loading_label: &'static str, // 相同提示帧不重复提交。
+    loading_caption: String, // 加载说明；只在文案或三点相位变化时重提交。
+    loading_phase: usize, // 三点动画的当前点。
     shown_at: Instant, // 最近一次显示时刻，用于空闲销毁。
     /// [时序] 图片外框出现与解码开始的时刻：区分排队、读取解码与呈现。
     opened_at: Option<Instant>,
@@ -463,7 +508,7 @@ impl PreviewState
 {
     pub(super) fn new(preferences: &ApplicationPreferences) -> Self
     {
-        Self { palette: super::theme::resolve(preferences).palette, params: crate::native_ui::render::ui_params::UiParams::load(preferences), window: None, generation: 0, decoding: None, next_image: None, anchor: None, loading_label: "", shown_at: Instant::now(), opened_at: None, decode_started: None, owner: None }
+        Self { palette: super::theme::resolve(preferences).palette, params: crate::native_ui::render::ui_params::UiParams::load(preferences), window: None, generation: 0, decoding: None, next_image: None, anchor: None, loading_caption: String::new(), loading_phase: 0, shown_at: Instant::now(), opened_at: None, decode_started: None, owner: None }
     }
 
     pub(super) fn set_theme(&mut self, preferences: &ApplicationPreferences) { self.palette = super::theme::resolve(preferences).palette; self.params = crate::native_ui::render::ui_params::UiParams::load(preferences); }
@@ -480,8 +525,9 @@ impl PreviewState
         self.begin_show(owner);
         let opened = Instant::now();
         if let PreviewContent::Image(path) = content {
-            self.loading_label = loading_label(false, 0);
-            self.window = Some(PreviewWindow::show_card(image_status_card(work, dpi, self.loading_label), work, pointer, dpi, offset_px, &self.palette, devices, painter)?);
+            self.loading_caption = loading_caption(path);
+            self.loading_phase = 0;
+            self.window = Some(PreviewWindow::show_card(loading_card(work, dpi, &self.loading_caption, 0), work, pointer, dpi, offset_px, &self.palette, devices, painter)?);
             self.shown_at = Instant::now();
             self.opened_at = Some(opened);
             let (width, height, (target_w, target_h)) = preview_box(work, dpi);
@@ -504,10 +550,10 @@ impl PreviewState
             match rx.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     if let (Some((work, _, dpi, _)), Some(window)) = (self.anchor, self.window.as_mut()) {
-                        let label = loading_label(animated, self.shown_at.elapsed().as_millis());
-                        if label != self.loading_label {
-                            self.loading_label = label;
-                            let card = image_status_card(work, dpi, label);
+                        let phase = loading_phase(animated, self.shown_at.elapsed().as_millis());
+                        if phase != self.loading_phase {
+                            self.loading_phase = phase;
+                            let card = loading_card(work, dpi, &self.loading_caption, phase);
                             if let Err(error) = window.host.submit(window.geometry, painter, devices, &draw_card_at(&card, 0., &self.palette), None) { crate::log_warn!("图片加载提示重绘失败：{error:?}"); }
                         }
                     }
@@ -710,7 +756,7 @@ mod tests
             .iter()
             .map(|item| match item
             {
-                PreviewItem::Text { rect, .. } | PreviewItem::Rule { rect } => *rect,
+                PreviewItem::Text { rect, .. } | PreviewItem::Rule { rect } | PreviewItem::Dots { rect, .. } => *rect,
             })
             .collect();
         assert_eq!(rects[0].y, 16., "首个块从内边距开始");
