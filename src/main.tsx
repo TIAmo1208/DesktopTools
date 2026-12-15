@@ -2,6 +2,7 @@ import { lazy, StrictMode, Suspense } from "react";
 import { createRoot } from "react-dom/client";
 
 import { PreferencesProvider } from "./app/preferences/PreferencesProvider";
+import { installPluginEventBridge } from "./bridge/runtime";
 import { SettingsPage } from "./features/settings/SettingsPage";
 import "./styles/global.css";
 
@@ -21,6 +22,8 @@ document.documentElement.dataset.collectEditor = String(isCollectEditor);
 document.documentElement.dataset.popupLayer = String(isPopupLayer);
 document.documentElement.dataset.theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 document.documentElement.dataset.desktopTheme = document.documentElement.dataset.theme;
+// 插件脚本只在设置窗运行：补齐文档里的 onPluginEvent 入口，其余页面不挂。
+if (!isCollectEditor && !isPopupLayer) installPluginEventBridge();
 
 /**
  * 首帧主题：宿主建窗口时已算好样式表地址，先挂上再渲染，别让用户先看见默认桌面再换皮。

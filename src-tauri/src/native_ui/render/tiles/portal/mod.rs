@@ -51,7 +51,7 @@ pub const CRUMB_BUTTON_PADDING: f32 = 2.0;
 /// 列表项图标与名称间距（`.folder-portal__items li { gap: 8px }`）。
 pub const ITEM_GAP: f32 = 8.0;
 /// 图标槽尺寸（`.folder-portal__icon { width: 16px; height: 16px }`）。
-pub const ITEM_ICON: f32 = 16.0;
+    pub const ITEM_ICON: f32 = 16.0;
 /// 文件夹图形高（`.folder-portal__icon--folder { height: 12px; margin-top: 3px }`）。
 pub const ITEM_FOLDER_HEIGHT: f32 = 12.0;
 pub const ITEM_FOLDER_TOP: f32 = 3.0;

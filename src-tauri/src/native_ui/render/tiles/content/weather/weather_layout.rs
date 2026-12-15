@@ -49,7 +49,7 @@ struct Sizes
 }
 impl Sizes
 {
-    fn read(font: f32, params: &UiParams) -> Self { Self { temp: px(params, "summary.temp.fontSize", 40. * font / 13., 6., 64.), condition: px(params, "summary.cond.fontSize", 10. * font / 13., 6., 32.), detail: px(params, "summary.detail.fontSize", 11. * font / 13., 6., 32.), hour_time: px(params, "hourly.time.fontSize", (font - 2.).max(11.), 6., 32.), hour_temp: px(params, "hourly.temp.fontSize", 10. * font / 13., 6., 32.), day_label: px(params, "daily.date.fontSize", font, 6., 32.), day_icon: px(params, "daily.iconSize", 16., 8., 48.), day_range: px(params, "daily.tempFontSize", (font - 1.).max(8.), 6., 32.), day_range_compact: px(params, "daily.tempFontSize", (font - 2.).max(11.), 6., 32.) } }
+    fn read(font: f32, params: &UiParams) -> Self { Self { temp: px(params, "summary.temp.fontSize", 40. * font / 13., 6., 64.), condition: px(params, "summary.cond.fontSize", 10. * font / 13., 6., 32.), detail: px(params, "summary.detail.fontSize", 11. * font / 13., 6., 32.), hour_time: px(params, "hourly.time.fontSize", (font - 2.).max(11.), 6., 32.), hour_temp: px(params, "hourly.temp.fontSize", 10. * font / 13., 6., 32.), day_label: px(params, "daily.date.fontSize", font, 6., 32.), day_icon: px(params, "daily.iconSize", 16., 8., 48.), day_range: px(params, "daily.tempFontSize", (font - 2.).max(11.), 6., 32.), day_range_compact: px(params, "daily.tempFontSize", (font - 2.).max(11.), 6., 32.) } }
 }
 fn line(size: f32, cjk: bool) -> f32 { (size * if cjk { 1.44 } else { 1.32 }).round() }
 fn width(text: &str, size: f32) -> f32 { caption_width(text, size, 400) }

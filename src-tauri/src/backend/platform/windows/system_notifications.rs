@@ -13,7 +13,7 @@ pub struct SystemNotification
     pub source: String,           // 应用显示名。
     pub content: String,          // 标题与正文合并后的文本。
     pub received_at_ms: u64,      // 系统通知创建时刻的墙钟毫秒。
-    pub icon_url: Option<String>, // 应用 Logo 数据 URL。
+    pub icon_url: Option<String>, // 来源应用图标数据 URL（优先应用自己的高分辨率图标，其次通知自带 Logo）。
 }
 
 /// 读取当前通知中心里的 Toast 通知；调用方只在已授权时使用。
@@ -69,9 +69,49 @@ fn map_notification(notification: &UserNotification) -> Option<SystemNotificatio
     }
     let content = read_text(notification)?;
     let received_at_ms = notification.CreationTime().ok().map(datetime_to_unix_ms).unwrap_or_else(now_ms);
-    let icon_url = display.GetLogo(windows::Foundation::Size { Width: 64.0, Height: 64.0 }).ok().and_then(|logo| read_logo(&logo));
+    let logo = display.GetLogo(windows::Foundation::Size { Width: 64.0, Height: 64.0 }).ok();
+    // 优先问来源应用自己要图标；通知自带的 Logo 是应用嵌在通知里的小图，降到回落。
+    let icon_url = app_user_model_id.as_deref().and_then(app_icon_url).or_else(|| logo.as_ref().and_then(read_logo));
     // 身份格式由本模块定义：`AUMID#通知Id`；投影侧用 `aumid_from_key` 取回，不另存一份。
-    Some(SystemNotification { key: format!("{}#{id}", app_user_model_id.as_deref().unwrap_or_default()), source, content, received_at_ms, icon_url })
+    let key = format!("{}#{id}", app_user_model_id.as_deref().unwrap_or_default());
+    // [#74] 图标回退诊断：图标位显示铃铛时，要先分清是没拿到 Logo 流、签名不在白名单，还是解码失败。
+    // 探针身份用「AUMID | 来源 | Id」：空 AUMID 时通知 key 只剩 `#<id>`，不同应用的同号通知会撞在一起，
+    // 拿来去重就会漏探；这个身份只给探针用，不进通知 key 的契约。
+    // 通知中心每秒轮询，同一条缺图标的通知只探一次；DEBUG 级才落盘。
+    if icon_url.is_none()
+        && probe_wanted()
+        && probe_once(&format!("{}|{}|{}", app_user_model_id.as_deref().unwrap_or_default(), source, id))
+    {
+        let probe = logo.as_ref().map_or_else(|| "无 Logo 引用".to_string(), probe_logo);
+        crate::log_debug!("系统通知：图标缺失 源={source} 探测={probe}");
+    }
+    Some(SystemNotification { key, source, content, received_at_ms, icon_url })
+}
+
+/// 诊断开关是否打开：探针只在 `DESKTOP_TOOLS_LOG_DEBUG` 打开时才有意义，
+/// 否则读 Logo 流这笔 I/O 只是白花（探出来的东西没人能看见）。
+fn probe_wanted() -> bool
+{
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WANTED.get_or_init(|| std::env::var_os("DESKTOP_TOOLS_LOG_DEBUG").is_some())
+}
+
+/// 这条通知身份是否第一次被探测：轮询每秒调用一次，同一来源不必反复开流。
+fn probe_once(key: &str) -> bool
+{
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|error| error.into_inner());
+    if seen.iter().any(|stored| stored == key)
+    {
+        return false;
+    }
+    // 满了整批清空再记：通知中心一次最多几十条，淘汰单条会让超出的那批每轮都重探。
+    if seen.len() >= 64
+    {
+        seen.clear();
+    }
+    seen.push(key.to_string());
+    true
 }
 
 /// AUMID 归一：去掉首尾空白，空串视为没有身份，不拿显示名补位。
@@ -113,6 +153,29 @@ fn read_text(notification: &UserNotification) -> Option<String>
     Some(parts.join(" · "))
 }
 
+/// 来源应用自己的图标（数据 URL）：按 AUMID 到 Shell 的 `shell:AppsFolder` 命名空间取 64 像素版本。
+///
+/// 通知自带的 `Logo` 是应用嵌在通知里的小图（常见 16–32 像素），放大到图标位必然发虚；
+/// 改问应用本身，拿到原生 64 像素的图标再送去遮罩才有意义。解析不到返回 `None`，由调用方回落 Logo。
+fn app_icon_url(app_user_model_id: &str) -> Option<String>
+{
+    // 通知中心每 2 秒轮询一次：同一 AUMID 只解析一次，命中过与失败过都记下来。
+    static CACHE: std::sync::Mutex<Vec<(String, Option<String>)>> = std::sync::Mutex::new(Vec::new());
+    let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((_, icon)) = cache.iter().find(|(stored, _)| stored == app_user_model_id)
+    {
+        return icon.clone();
+    }
+    // 虚拟项不需要文件系统路径，问 Shell 要应用清单里那张图标；64 像素正好对上圆形羽化的上限。
+    let icon = crate::backend::platform::windows::shell_image::extract_store_icon(&format!("shell:AppsFolder\\{app_user_model_id}"), 64).map(|image| image.data_url);
+    if cache.len() >= 32
+    {
+        cache.clear(); // 满了整批丢弃重来：常见同时只有几个来源应用。
+    }
+    cache.push((app_user_model_id.to_string(), icon.clone()));
+    icon
+}
+
 /// 应用 Logo 转数据 URL；尺寸与格式不合格时退回没有 Logo 的条目。
 fn read_logo(reference: &RandomAccessStreamReference) -> Option<String>
 {
@@ -128,6 +191,26 @@ fn read_logo(reference: &RandomAccessStreamReference) -> Option<String>
     reader.ReadBytes(&mut bytes).ok()?;
     let mime = artwork_mime(&bytes)?;
     Some(format!("data:{mime};base64,{}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)))
+}
+
+/// 图标缺失时的诊断探针：读流大小与前 8 字节签名，判断是没拿到 Logo、格式不认识还是解码失败。
+fn probe_logo(reference: &RandomAccessStreamReference) -> String
+{
+    let Some(stream) = reference.OpenReadAsync().ok().and_then(|operation| wait(&operation).ok()) else { return "打开失败".into() };
+    let size = stream.Size().unwrap_or(0);
+    let Ok(reader) = DataReader::CreateDataReader(&stream) else { return format!("大小={size} 读取器失败") };
+    let head = size.min(8) as u32;
+    let load = if head == 0 { None } else { reader.LoadAsync(head).ok() };
+    if !matches!(&load, Some(operation) if wait(operation).is_ok())
+    {
+        return format!("大小={size} 空或读取失败");
+    }
+    let mut bytes = vec![0u8; head as usize];
+    if reader.ReadBytes(&mut bytes).is_err()
+    {
+        return format!("大小={size} 读取失败");
+    }
+    format!("大小={size} 签名={}", bytes.iter().map(|byte| format!("{byte:02X}")).collect::<String>())
 }
 
 /// 只接受已支持的栅格图片签名，避免把未知字节塞进页面。
@@ -195,4 +278,13 @@ mod tests
         assert_eq!(aumid_from_key("Microsoft.X!App#not-a-number"), None);
         assert_eq!(aumid_from_key("没有分隔符"), None);
     }
+
+    /// 认不出的 AUMID 不能编造图标：解析失败返回 `None`，调用方才回落到通知自带 Logo。
+    #[test]
+    fn unknown_aumid_has_no_app_icon()
+    {
+        assert_eq!(app_icon_url("desktop-tools.invalid!None"), None);
+        assert_eq!(app_icon_url("desktop-tools.invalid!None"), None, "失败结果同样缓存，不反复问 Shell");
+    }
+
 }

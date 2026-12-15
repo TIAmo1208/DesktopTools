@@ -25,10 +25,10 @@ fn registered_phase_route_negotiates_before_any_content_or_layout_mutation(){
     let fence_id=store.apply_on_monitor(Some("primary"),WorkspaceCommand::CreateFence{title:"矩阵".into(),bounds:WorkspaceRect{left:150.,top:0.,width:250.,height:180.}}).unwrap().fences[0].id.clone();
     store.apply(WorkspaceCommand::SetFenceSort{fence_id:fence_id.clone(),sort_mode:FenceSortMode::NameAscending}).unwrap();
     store.apply(WorkspaceCommand::MoveItemToFence{item_id:sample_ids[1].clone(),fence_id:fence_id.clone(),before_item_id:None}).unwrap();
-    let scene=Arc::new(Mutex::new(DropScene{monitor_id:"primary".into(),work_x:100,work_y:200,scale:1.,regions:[("collect","component"),("music","component"),("folder","component"),(fence_id.as_str(),"fence"),("disabled","component"),("blank","workspace-background")].into_iter().enumerate().map(|(i,(id,kind))|crate::contracts::HitRegion{id:id.into(),kind:kind.into(),left:i as f64*50.,top:0.,width:50.,height:40.,priority:10,target_path:None}).collect()}));
+    let scene=Arc::new(Mutex::new(DropScene{internal: false,open_fences: Default::default(),fence_pointer: None, fence_scroll: None, committed_scroll: None, dragged: Vec::new(), copying: false, collect_rows: Default::default(),monitor_id:"primary".into(),work_x:100,work_y:200,scale:1.,regions:[("collect","component"),("music","component"),("folder","component"),(fence_id.as_str(),"fence"),("disabled","component"),("blank","workspace-background")].into_iter().enumerate().map(|(i,(id,kind))|crate::contracts::HitRegion{id:id.into(),kind:kind.into(),left:i as f64*50.,top:0.,width:50.,height:40.,priority:10,target_path:None}).collect()}));
     let check=fail.clone();let music=played.clone();let fc=fences.clone();let ws=store.clone();let native_ws=store.clone();let cfg=config.clone();let dest=portal.clone();
-    let handler=phase_handler(scene,move|r,_|{if check.get(){return Err("fixture:权限已变".into())}Ok(match r.id.as_str(){"collect"=>Target::Collect,"music"=>Target::Music,"folder"=>Target::Portal,_=>Target::Reject})},move|r,_,files|{
-        match r.id.as_str(){"collect"=>collect::receive(&cfg,None,collect::IncomingContent::Files(files),"copy",false).map(|v|v.processed>0),"music"=>{assert_eq!(files.len(),1);music.set(music.get()+1);Ok(true)},_=>panic!("非内容目标进入内容出口")}
+    let handler=phase_handler(scene.clone(),move|r,_|{if check.get(){return Err("fixture:权限已变".into())}Ok(match r.id.as_str(){"collect"=>Target::Collect,"music"=>Target::Music,"folder"=>Target::Portal,_=>Target::Reject})},move|r,_,row,content,_|{
+        match r.id.as_str(){"collect"=>collect::receive(&cfg,row.as_deref(),content,"copy",false).map(|v|v.processed>0),"music"=>{assert!(matches!(content, collect::IncomingContent::Files(files) if files.len()==1));music.set(music.get()+1);Ok(true)},_=>panic!("非内容目标进入内容出口")}
     },move|input,source,free| {
         let snapshot=native_ws.snapshot().unwrap();
         crate::backend::app::desktop_drop::apply_layout_drop(&native_ws,snapshot,input,source.item_ids.clone(),&source.pointer_offset,free,source.source_positions.as_deref()).map(|v|v.is_some())
@@ -61,8 +61,35 @@ fn registered_phase_route_negotiates_before_any_content_or_layout_mutation(){
     let moved_layout=(DROPEFFECT_MOVE,DROPEFFECT_MOVE,DROPEFFECT_NONE);
     assert_eq!(phases(&data,5,MODIFIERKEYS_FLAGS(windows::Win32::System::Ole::MK_ALT),both,""),moved_layout);assert!(registered.layout_committed());assert_eq!(store.snapshot().unwrap().fences[0].members,[sample_ids[1].clone()]);
     let loose=store.snapshot().unwrap().unclassified_items.into_iter().find(|it|it.stable_reference==sample_ids[0]).unwrap();assert_eq!((loose.position.left,loose.position.top),(251.,6.));
-    assert_eq!(phases(&data,3,plain,both,""),moved_layout);assert_eq!(fs::read(&note).unwrap(),b"phase");drop(registered);
+    scene.lock().unwrap().fence_scroll = Some(crate::contracts::WorkspaceFenceScroll { fence_id: store.snapshot().unwrap().fences[0].id.clone(), scroll_top: 24. });
+    assert_eq!(phases(&data,3,plain,both,"cancel").2,DROPEFFECT_NONE);
+    assert_eq!(store.snapshot().unwrap().fences[0].scroll_top,0.,"取消不得写回临时位置");
+    assert_eq!(phases(&data,3,plain,both,""),moved_layout);
+    assert_eq!(store.snapshot().unwrap().fences[0].scroll_top,24.,"成功落位才随事务写入滚动");assert_eq!(fs::read(&note).unwrap(),b"phase");drop(registered);
     assert_eq!(store.snapshot().unwrap().fences[0].members,sample_ids);
+    // 用真实的纯 Unicode 数据对象走 Enter / Over / Drop；不得穿透到桌面或门户。
+    use windows::Win32::System::Com::{FORMATETC, TYMED_HGLOBAL, DVASPECT_CONTENT};
+    let text_only: IDataObject = unsafe { windows::Win32::UI::Shell::SHCreateDataObject(None, None, None) }.unwrap();
+    let format = FORMATETC { cfFormat: 13, dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32, ..Default::default() };
+    let medium = unsafe { mixed.GetData(&format) }.unwrap();
+    unsafe { text_only.SetData(&format, &medium, true) }.unwrap();
+    assert_eq!(phases(&text_only,5,plain,both,""),none);
+    assert_eq!(phases(&text_only,2,plain,both,""),none);
+    assert_eq!(phases(&text_only,0,plain,both,""),cp);
+    assert!(collect::list_existing(&config).unwrap().iter().any(|item| item.content == "fixture"));
+    // 再次落到已有笔记：选中的是同一实例的可见行，不能在空白另建一个条目。
+    let target_note = collect::create(&config, "原文").unwrap();
+    scene.lock().unwrap().collect_rows.insert("collect".into(), vec![crate::contracts::HitRegion { id: target_note.name.clone(), kind: "collect-row".into(), left: 0., top: 0., width: 12., height: 12., priority: 0, target_path: None }]);
+    let count = collect::list_existing(&config).unwrap().len();
+    assert_eq!(phases(&text_only,0,plain,both,""),cp);
+    let after = collect::list_existing(&config).unwrap();
+    assert_eq!(after.len(), count);
+    assert!(after.iter().any(|item| item.name == target_note.name && item.content.starts_with("原文") && item.content.ends_with("fixture")));
+    let mapping = after.iter().find(|item| item.kind == collect::CollectKind::File).unwrap();
+    scene.lock().unwrap().collect_rows.get_mut("collect").unwrap()[0].id.clone_from(&mapping.name);
+    assert_eq!(phases(&text_only,0,plain,both,""), no_drop);
+    assert_eq!(collect::list_existing(&config).unwrap().len(), count, "投到非文本行不得改投空白");
+    drop(text_only);
     drop(target);drop(store);let reopened=WorkspaceState::load_with_components(workspace_path,&[],&[]).unwrap();assert_eq!(reopened.snapshot().unwrap().fences[0].members,sample_ids);drop(reopened);
     drop((audio,data,mixed));shell::uninitialize_shell_apartment();fs::remove_dir_all(root).unwrap();
     eprintln!("phase matrix: collect=1, media destination=1 (simulated), persisted sorted fence=2 members (including existing), portal shell copy=1, unauthorized/rejected/cancelled=0 mutations");

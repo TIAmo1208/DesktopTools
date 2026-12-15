@@ -1,7 +1,7 @@
 //! 只读最后已提交的卡片并在现有岛设备上光栅化可见行；未发布/拿不到帧时不造图。
 use super::*;
 use crate::native_ui::render::draw::ImageRef;
-use crate::backend::platform::windows::shell_image::ShellImage;
+
 
 pub(super) fn collect_snapshot(rt:&IslandRuntime,name:&str,press:(f32,f32))->Option<(ImageRef,(i32,i32))>{
     if rt.geometry.state!=IslandState::Expanded || rt.motion.is_some(){return None;}
@@ -17,14 +17,7 @@ fn crop(list:&DrawList,name:&str,viewport:Rect,origin:(f32,f32),press:(f32,f32),
     let row=list.commands().iter().enumerate().find_map(|(i,c)|match c {DrawCommand::PushClip{rect} if list.tag_at(i)==Some(key.as_str())=>Some(*rect),_=>None})?;
     let viewport=Rect::new(viewport.x-origin.0,viewport.y-origin.1,viewport.width,viewport.height);
     let visible=super::super::workspace_scene::intersect(row,viewport)?;
-    let p=(press.0-origin.0,press.1-origin.1);if !visible.contains(p.0,p.1){return None;}
-    let scale=dpi.scale();let (x,y)=((visible.x*scale).floor(),(visible.y*scale).floor());
-    let (w,h)=(((visible.right()*scale).ceil()-x) as u32,((visible.bottom()*scale).ceil()-y) as u32);
-    if w==0 || h==0 || u64::from(w)*u64::from(h)>1024*1024{return None;}
-    let mut clipped=DrawList::new();clipped.push(DrawCommand::PushClip{rect:visible});clipped.append(&list.patch(visible));clipped.push(DrawCommand::PopClip);
-    let bgra=painter.read_bgra(devices,&clipped.translated(-x/scale,-y/scale),dpi,w,h).ok()?;
-    let grab=(((p.0*scale).round()-x).clamp(0.,(w-1) as f32) as i32,((p.1*scale).round()-y).clamp(0.,(h-1) as f32) as i32);
-    Some((ImageRef::new(std::sync::Arc::new(ShellImage{width:w as i32,height:h as i32,bgra,data_url:String::new()})),grab))
+    painter.drag_row_pixels(devices,list,visible,(press.0-origin.0,press.1-origin.1),dpi)
 }
 
 #[test]

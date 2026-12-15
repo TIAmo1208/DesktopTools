@@ -170,10 +170,16 @@ pub(in crate::native_ui::render) fn fence_viewport(r: Rect, header: f32) -> Rect
     Rect::new(r.x + inset, r.y + inset + header, (r.width - 2. * inset).max(0.), (r.height - header - 2. * inset).max(0.))
 }
 
+/// 有效滚动偏移：成员被移走后内容收缩，旧偏移可能超出上限；绘制与命中都用同一个钳过的值。
+pub(in crate::native_ui::render) fn fence_scroll_top(p: &ApplicationPreferences, fence: &crate::contracts::FenceSnapshot, clip: Rect) -> f32 {
+    let grid = fence_grid(p, clip.width, fence.layout_mode, fence.members.len());
+    (fence.scroll_top as f32).clamp(0., (grid.content_height - clip.height).max(0.))
+}
+
 /// 成员网格决定溢出，滚轮和覆盖式滑块共享同一个上限。
 pub(in crate::native_ui::render) fn fence_scrollbar(p: &ApplicationPreferences, fence: &crate::contracts::FenceSnapshot, clip: Rect) -> Option<crate::native_ui::render::input::VerticalScrollbar> {
     let grid = fence_grid(p, clip.width, fence.layout_mode, fence.members.len());
-    crate::native_ui::render::input::VerticalScrollbar::new(clip, grid.content_height - clip.height, fence.scroll_top as f32)
+    crate::native_ui::render::input::VerticalScrollbar::new(clip, grid.content_height - clip.height, fence_scroll_top(p, fence, clip))
 }
 
 /// 仅缓存可见行。成员顺序由 SceneCache 的场景修订负责，临时滚动和缩放分别比较偏移与视口。
@@ -187,15 +193,16 @@ struct FenceRows {
 
 impl FenceRows {
     fn prepare(&mut self, fence: &crate::contracts::FenceSnapshot, p: &ApplicationPreferences, clip: Rect, text: Color, thumbs: Option<&Thumbs>) {
-        let geometry = (clip, fence.layout_mode, fence.scroll_top.to_bits());
+        let scroll = fence_scroll_top(p, fence, clip); // 内容收缩后旧偏移不沿用，否则会空出一行。
+        let geometry = (clip, fence.layout_mode, u64::from(scroll.to_bits()));
         let moved = self.geometry != Some(geometry);
         if moved {
             self.geometry = Some(geometry);
             self.rows.clear();
             let grid = fence_grid(p, clip.width, fence.layout_mode, fence.members.len());
-            let first = ((fence.scroll_top as f32 / (grid.height + grid.row_gap).max(1.)).floor() as usize).saturating_sub(1).saturating_mul(grid.columns);
+            let first = ((scroll / (grid.height + grid.row_gap).max(1.)).floor() as usize).saturating_sub(1).saturating_mul(grid.columns);
             for index in first.min(fence.members.len())..fence.members.len() {
-                let rect = Rect::new(clip.x + FENCE_GRID_PAD + (index % grid.columns) as f32 * (grid.width + grid.column_gap), clip.y + FENCE_GRID_PAD + (index / grid.columns) as f32 * (grid.height + grid.row_gap) - fence.scroll_top as f32, grid.width, grid.height);
+                let rect = Rect::new(clip.x + FENCE_GRID_PAD + (index % grid.columns) as f32 * (grid.width + grid.column_gap), clip.y + FENCE_GRID_PAD + (index / grid.columns) as f32 * (grid.height + grid.row_gap) - scroll, grid.width, grid.height);
                 if rect.y >= clip.bottom() { break; }
                 if rect.bottom() > clip.y { self.rows.push((index, rect, DrawList::new())); }
             }

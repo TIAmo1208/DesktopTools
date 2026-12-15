@@ -33,7 +33,7 @@ fn tile_minimum_and_projection_contracts_are_independent()
     assert!(snapshot.validate().is_err());
 }
 
-/// 新增项目使用准确身份的坐标，已有项目不随 Explorer 布局移动。
+/// 新增项目按扫描顺序落位（不跟 Explorer 坐标），已有项目不随 Explorer 布局移动。
 #[test]
 fn shell_positions_only_place_new_items()
 {
@@ -47,8 +47,10 @@ fn shell_positions_only_place_new_items()
     let new = next.unclassified_items.iter().find(|item| item.stable_reference == "new").unwrap(); // 新项目的最终权威位置。
     assert_eq!(new.monitor_id, "B");
     let grid = next.monitor_grids.iter().find(|entry| entry.monitor_id == "B").unwrap().grid; // 目标屏实际网格。
-    assert!((new.position.left - 156.0).abs() <= grid.column_width / 2.0);
-    assert!((new.position.top - 196.0).abs() <= grid.row_height / 2.0);
+    // 新规则：新文件/快捷方式从上到下、从左到右取第一个空位，Shell 给的坐标只做日志。
+    let taken = |point: WorkspacePoint| next.unclassified_items.iter().any(|item| item.stable_reference != "new" && item.monitor_id == "B" && item.position == point);
+    let expected = (0..grid.rows.saturating_mul(grid.columns)).map(|index| super::grid_position(grid, index)).find(|point| !taken(*point)).expect("次屏应有空位");
+    assert_eq!(new.position, expected, "新项目按扫描顺序取第一个空位，不再跟随 Explorer 坐标");
     let repeated = state.reconcile_environment_state(&monitors, &["existing".into(), "new".into()], &[], &[], None, false, &positions, &std::collections::HashMap::new()).unwrap();
     assert_eq!(repeated, next);
     std::fs::remove_file(path).unwrap();
@@ -204,11 +206,14 @@ fn environment_observation_rolls_back_names_with_layout()
     let monitors = [monitor("DISPLAY1", true, 0, 1.0)]; // 当前宿主事实。
     let items = vec![crate::contracts::DesktopItem { stable_reference: "a".into(), display_name: "Before".into(), system_image: None, availability: crate::contracts::DesktopItemAvailability::Available }]; // 首次 Shell 观察。
     state.reconcile_environment(super::WorkspaceEnvironment { new_item_positions: &[], transfer_assignments: false, monitors: &monitors, items: &items, assignments: &[], renames: &[], identities: &std::collections::HashMap::new() }).unwrap();
+    assert!(!state.needs_shell_positions(&items).unwrap(), "已归属的项目不重读 Explorer");
+    assert!(!state.needs_shell_positions(&[]).unwrap(), "移走项目不需要查坐标");
     let before = state.snapshot().unwrap(); // 原始权威布局。
     let disk = std::fs::read(&path).unwrap(); // 已保存的原始快照。
     let mut next_items = items.clone(); // Shell 确认的重命名结果。
     next_items[0].stable_reference = "b".into();
     next_items[0].display_name = "After".into();
+    assert!(state.needs_shell_positions(&next_items).unwrap(), "新身份仍需查询屏幕归属");
     let renames = [("a".into(), "b".into())]; // 精确身份变化。
     state.persistence_path = path.join("blocked.json");
     assert!(state.reconcile_environment(super::WorkspaceEnvironment { new_item_positions: &[], transfer_assignments: false, monitors: &monitors, items: &next_items, assignments: &[], renames: &renames, identities: &std::collections::HashMap::new() }).is_err());
@@ -1464,3 +1469,32 @@ fn shell_sync_places_new_item_outside_tiles()
     assert!(!super::rects_intersect(cell, fence.bounds), "新项目不能落在围栏下面：{:?}", item.position);
     std::fs::remove_file(path).unwrap();
 }
+
+/// 新文件/快捷方式按扫描顺序落位：先占第一个没被围栏遮住的槽位，不用 Explorer 给的坐标。
+#[test]
+fn new_items_scan_past_fence_covered_slots()
+{
+    let path = snapshot_path("new-item-avoids-fence"); // 本测试独占的持久文件。
+    let mut state = workspace_state(path);
+    let monitors = [monitor("DISPLAY1", true, 0, 1.0)];
+    // 左上角先放一块围栏，盖住前几列的前几行。
+    let fence_bounds = WorkspaceRect { left: 0.0, top: 0.0, width: 220.0, height: 240.0 };
+    state.apply(crate::contracts::WorkspaceCommand::CreateFence { title: "挡位".into(), bounds: fence_bounds }).unwrap();
+    let items = vec![crate::contracts::DesktopItem { stable_reference: "new-item".into(), display_name: "新建文档".into(), system_image: None, availability: crate::contracts::DesktopItemAvailability::Available }];
+    // Explorer 把新项目放在左上角，也就是围栏下面。
+    let desired = [("new-item".to_string(), "DISPLAY1".to_string(), WorkspacePoint { left: 0.0, top: 0.0 })];
+    let snapshot = state.reconcile_environment(super::WorkspaceEnvironment { new_item_positions: &desired, transfer_assignments: false, monitors: &monitors, items: &items, assignments: &[], renames: &[], identities: &std::collections::HashMap::new() }).expect("新项目应能落位");
+    let placed = snapshot.unclassified_items.iter().find(|item| item.stable_reference == "new-item").expect("新项目应进入快照");
+    let grid = snapshot.monitor_grids.iter().find(|entry| entry.monitor_id == "DISPLAY1").expect("主屏网格存在").grid;
+    let slot = WorkspaceRect { left: placed.position.left, top: placed.position.top, width: grid.column_width, height: grid.row_height };
+    assert!(!super::rects_intersect(slot, fence_bounds), "新项目不能落在围栏覆盖区：{slot:?} 与 {fence_bounds:?}");
+    // 扫描顺序是从上到下、从左到右：选中的槽位应当是第一个空位（第一列第一个未被挡的行）。
+    let first_column_free = (0..grid_capacity_for_test(grid)).map(|index| super::grid_position(grid, index)).find(|point| {
+        let cell = WorkspaceRect { left: point.left, top: point.top, width: grid.column_width, height: grid.row_height };
+        !super::rects_intersect(cell, fence_bounds)
+    }).expect("应存在空位");
+    assert_eq!(placed.position, first_column_free, "应按扫描顺序取第一个空位");
+}
+
+/// 测试里按网格容量枚举槽位索引。
+fn grid_capacity_for_test(grid: crate::contracts::WorkspaceGrid) -> u32 { grid.rows.saturating_mul(grid.columns) }

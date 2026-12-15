@@ -2,22 +2,13 @@
 # 实机屏幕截图会抢占用户桌面，必须由用户同意后显式带 -实机屏幕截图 -已获用户同意 才执行。
 param(
     [string]$进程名 = "desktop-tools",
+    [string]$窗口类名 = "",
     [string]$输出 = "",
     [switch]$实机屏幕截图,
     [switch]$已获用户同意
 )
 
 $错误前缀 = "[环境]"
-
-# 解析目标窗口：取该进程第一个可见且有标题的顶层窗口。
-$进程 = Get-Process -Name $进程名 -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
-if (-not $进程) {
-    Write-Output "$错误前缀 没有找到进程 $进程名 的可见窗口"
-    exit 2
-}
-
-$窗口句柄 = $进程.MainWindowHandle
-$窗口标题 = $进程.MainWindowTitle
 
 Add-Type -AssemblyName System.Drawing
 
@@ -33,8 +24,52 @@ public class 取证窗口 {
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc 回调, IntPtr 参数);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint 进程号);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, System.Text.StringBuilder 缓冲, int 长度);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr h, System.Text.StringBuilder 缓冲, int 长度);
+    public delegate bool EnumProc(IntPtr h, IntPtr 参数);
+    // 按进程号与窗口类名找第一个可见顶层窗口：同进程有多个窗口时（浮岛与设置窗）靠类名定位。
+    public static IntPtr 按类名找窗口(uint 进程号, string 类名) {
+        IntPtr 结果 = IntPtr.Zero;
+        EnumWindows(delegate(IntPtr h, IntPtr 参数) {
+            uint 所属;
+            GetWindowThreadProcessId(h, out 所属);
+            if (所属 != 进程号 || !IsWindowVisible(h)) { return true; }
+            var 缓冲 = new System.Text.StringBuilder(256);
+            GetClassNameW(h, 缓冲, 256);
+            if (缓冲.ToString() != 类名) { return true; }
+            结果 = h;
+            return false;
+        }, IntPtr.Zero);
+        return 结果;
+    }
+    public static string 标题(IntPtr h) {
+        var 缓冲 = new System.Text.StringBuilder(512);
+        GetWindowTextW(h, 缓冲, 512);
+        return 缓冲.ToString();
+    }
 }
 "@
+
+# 解析目标窗口：给了类名就按类名挑，否则取该进程第一个可见且有标题的顶层窗口。
+$进程 = Get-Process -Name $进程名 -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $进程) {
+    Write-Output "$错误前缀 没有找到进程 $进程名"
+    exit 2
+}
+
+if ([string]::IsNullOrWhiteSpace($窗口类名)) {
+    $窗口句柄 = $进程.MainWindowHandle
+} else {
+    $窗口句柄 = [取证窗口]::按类名找窗口([uint32]$进程.Id, $窗口类名)
+}
+if ($窗口句柄 -eq [IntPtr]::Zero) {
+    Write-Output "$错误前缀 没有找到可截图的窗口（进程 $进程名，类名 '$窗口类名'）"
+    exit 2
+}
+$窗口标题 = [取证窗口]::标题($窗口句柄)
 
 # 最小化窗口无法渲染，先还原再处理。
 if ([取证窗口]::IsIconic($窗口句柄)) { [取证窗口]::ShowWindow($窗口句柄, 9) | Out-Null; Start-Sleep -Milliseconds 400 }

@@ -13,7 +13,6 @@ use chrono::{Local, TimeZone, Timelike};
 use serde_json::Value;
 use chrono::Datelike;
 mod collect_box;
-mod header_commands;
 mod debug;
 pub(super) use debug::debug_notifications;
 mod weather;
@@ -61,7 +60,7 @@ pub(super) struct Content
     pub(super) music_song_key: String, // 随媒体事件更新，动画帧只借用，不逐帧拼接标题。
     /// 上次实际布局的模式，只属于这个实例，不在两屏之间传递滞回状态。
     music_modes: std::cell::RefCell<HashMap<String, (super::music_tile::MusicLayoutKind, super::music_tile::LyricsPlacement)>>,
-    pub(super) header_commands: header_commands::HeaderCommands, // 音乐与天气标题共用的透明度与退出态。
+    pub(super) header_commands: std::sync::Arc<crate::native_ui::render::headers::HeaderCommands>, // 外壳持有的共用句柄，重读内容不换实例。
     pub(super) music_focus: Option<(String, usize)>, // Tab 到达的可用按钮，鼠标按下清除键盘环。
     clock: std::cell::RefCell<String>, // 本地时间文本：输入原型按秒刷新（页面同样走定时器）。
     /// 测试格子的只读计数：（布局修订、桌面项目数、围栏数、组件数）；旧 `DebugTest` 里原生仍能给出的事实。
@@ -71,6 +70,8 @@ pub(super) struct Content
     collect_meta: Vec<CollectMeta>, // 与 collect 同序：文件名、置顶与类型（排序、筛选、双击用）。
     /// 实例 → 收集箱视图（会话排序 + 持久排列/筛选）；视图只影响呈现，不改变共享集合。
     collect_views: HashMap<String, CollectView>,
+    /// 选择按格子隔离，仅保存稳定条目名，不持久化。
+    collect_selections: HashMap<String, super::input::Selection>,
     collect_note: Option<String>,
     /// 收集箱首次读取是否成功（旧界面 `toolbar.ready`）：新建按钮在此前不可用，刷新失败也不回退。
     collect_ready: bool,
@@ -131,7 +132,6 @@ impl Content
         std::mem::swap(&mut self.music_song_key, &mut old.music_song_key);
         std::mem::swap(&mut self.music_focus, &mut old.music_focus);
         std::mem::swap(&mut self.music_modes, &mut old.music_modes);
-        std::mem::swap(&mut self.header_commands, &mut old.header_commands);
     }
 
     /// 继承上一份内容里的门户会话：绑定路径不变则保留当前目录与交互状态并重读目录。
@@ -219,7 +219,7 @@ impl Content
                 Ok(items) =>
                 {
                     content.collect_peek_name = items.iter().max_by_key(|item|item.created_unix_ms).map(|item|item.name.clone());
-                    let meta = items.iter().map(|item| CollectMeta { name: item.name.clone(), pinned: item.pinned, kind: item.kind }).collect();
+                    let meta = items.iter().map(|item| CollectMeta { name: item.name.clone(), available: item.available, pinned: item.pinned, kind: item.kind }).collect();
                     (items.iter().map(collect_row).collect(), meta, None, collect_box::latest_peek(&items), true)
                 }
                 Err(_) => (Vec::new(), Vec::new(), Some("收集项暂不可用".to_string()), None, false),
@@ -353,6 +353,7 @@ impl Content
             self.collect_peek = partial.collect_peek.take();
             self.collect_peek_name = partial.collect_peek_name.take();
         }
+        if kinds & (RELOAD_COLLECT | RELOAD_SCENE) != 0 { self.prune_collect_selections(); }
         if kinds & RELOAD_PORTAL != 0
         {
             // 采纳时复核实例根/当前目录：读取期间换绑或导航过的，保留较新的本地会话；
@@ -366,6 +367,8 @@ impl Content
     pub(super) fn keep_collect_from(&mut self, old: &mut Self)
     {
         self.collect_ready |= old.collect_ready;
+        self.collect_selections = std::mem::take(&mut old.collect_selections);
+        self.prune_collect_selections();
         for (instance, view) in &old.collect_views
         {
             if let Some(next) = self.collect_views.get_mut(instance)

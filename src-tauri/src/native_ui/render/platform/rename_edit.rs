@@ -79,6 +79,7 @@ struct RenameContext
     generation: u64,
     previous: WNDPROC,
     font: HFONT,
+    theme_font: Option<crate::backend::platform::windows::theme_font::EditFontResource>, // 销毁 HFONT 后释放私有登记。
     accent_brush: HBRUSH,
     surface_brush: HBRUSH,
     colors: RenameColors,
@@ -267,7 +268,7 @@ impl RenameEdit
         register_class(instance)?;
         let (style, ex_style) = window_styles();
         let window = unsafe { CreateWindowExW(ex_style, RENAME_CLASS, w!("重命名围栏"), style, pixels.left, pixels.top, pixels.width(), pixels.height(), None, None, Some(instance), None) }.map_err(|error| Error::new(windows::Win32::Foundation::E_FAIL, format!("创建重命名编辑窗失败：{error}")))?;
-        let context = RenameContext { composing: false, generation, previous: None, font: HFONT::default(), accent_brush: HBRUSH::default(), surface_brush: HBRUSH::default(), colors };
+        let context = RenameContext { composing: false, generation, previous: None, font: HFONT::default(), theme_font: None, accent_brush: HBRUSH::default(), surface_brush: HBRUSH::default(), colors };
         unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, Box::into_raw(Box::new(context)) as isize) };
         // 1 DIP 边框由父窗口底色露出；子编辑框内缩同样的距离。
         let inset = (scale.round().max(1.) as i32).max(1);
@@ -283,13 +284,21 @@ impl RenameEdit
         // 字体：界面字体族 + 正文字号（DIP × 缩放），与标题文字同色。
         let face = HSTRING::from(font_family);
         let height = -((f32::from(font_size) * scale).round() as i32).max(1);
-        let font = unsafe { CreateFontW(height, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, &face) };
+        let theme = super::text_metrics::edit_font_source().and_then(|source| {
+            source.edit_font().and_then(|(resource,mut log)| {
+                log.lfHeight=height; log.lfWidth=0; log.lfQuality=CLEARTYPE_QUALITY;
+                let font=unsafe { windows::Win32::Graphics::Gdi::CreateFontIndirectW(&log) };
+                if font.is_invalid() { Err(Error::from_win32()) } else { Ok((resource,font)) }
+            }).inspect_err(|err|crate::log_warn!("围栏重命名：主题字体加载失败，使用系统字体：{err}")).ok()
+        });
+        let font = theme.as_ref().map(|(_,font)|*font).unwrap_or_else(||unsafe { CreateFontW(height, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, &face) });
         let accent_brush = unsafe { CreateSolidBrush(COLORREF(colors.accent)) };
         let surface_brush = unsafe { CreateSolidBrush(COLORREF(colors.surface)) };
         if let Some(context) = unsafe { context_of(window) }
         {
             unsafe {
                 (*context).font = font;
+                (*context).theme_font = theme.map(|(resource,_)|resource);
                 (*context).accent_brush = accent_brush;
                 (*context).surface_brush = surface_brush;
             }
@@ -357,6 +366,31 @@ pub(super) fn rename_pixels(rect: Rect, scale: f32, offset_px: (i32, i32)) -> Pi
 mod tests
 {
     use super::*;
+
+    #[test]
+    #[ignore = "需要显式提供宋律字体实物"]
+    fn rename_edit_selects_real_private_face() -> Result<()> {
+        use windows::Win32::Graphics::{DirectWrite::*,Gdi::*};
+        use crate::backend::platform::windows::theme_font::PrivateFont;
+        let write=unsafe {DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED)}?;
+        let bytes=std::fs::read(std::env::var_os("DESKTOP_TOOLS_FONT_FIXTURE").unwrap()).unwrap();
+        let source=std::rc::Rc::new(PrivateFont::load(&write,&bytes)?);
+        super::super::text_metrics::adopt_font(&source.family,Some(source.clone()));
+        let colors=RenameColors {text:0,surface:0xffffff,accent:0};
+        let editor=RenameEdit::create("sample",1,"字体",PixelRect::from_xywh(-32000,-32000,160,24),1.,"主题对外别名",14,colors)?;
+        let mut actual=[0u16;64];
+        unsafe {
+            let dc=GetDC(Some(editor.edit)); let font=SendMessageW(editor.edit,WM_GETFONT,None,None);
+            let previous=SelectObject(dc,HGDIOBJ(font.0 as _));
+            let read=GetTextFaceW(dc,Some(&mut actual));
+            SelectObject(dc,previous); ReleaseDC(Some(editor.edit),dc);
+            assert!(read>0); assert!(!IsWindowVisible(editor.window).as_bool());
+        }
+        let (_,log)=source.edit_font()?;
+        let name=|v:&[u16]|String::from_utf16_lossy(&v[..v.iter().position(|c|*c==0).unwrap_or(v.len())]);
+        assert_eq!(name(&actual),name(&log.lfFaceName),"系统实际选择的不是插件字体");
+        drop(editor); super::super::text_metrics::adopt_font("Segoe UI",None); Ok(())
+    }
 
     /// 编辑窗语义：输入法组合中的 Enter/Esc 交给输入法，普通 Enter 提交、Esc 取消；
     /// 窗口必须是**可激活**的置顶工具窗（只有用户显式重命名动作才创建它）。

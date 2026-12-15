@@ -33,22 +33,27 @@ struct Metrics
     family: String,
     formats: HashMap<(u16, u32), IDWriteTextFormat>,
     widths: HashMap<WidthKey, f32>,
+    private_font: Option<std::rc::Rc<crate::backend::platform::windows::theme_font::PrivateFont>>,
 }
 
 thread_local! {
     static SLOT: RefCell<Slot> = const { RefCell::new(Slot::Uninit) };
     // 各原生表面在线程上独立采纳偏好；不能用一个全局族覆盖尚未采纳新设置的线程。
-    static PAINT_FAMILY: RefCell<Option<String>> = const { RefCell::new(None) };
+    static PAINT_FAMILY: RefCell<Option<(String, Option<std::rc::Rc<crate::backend::platform::windows::theme_font::PrivateFont>>)>> = const { RefCell::new(None) };
+}
+
+/// 系统 EDIT 按需借用当前桌面绘制器选中的私有字体，而非再次扫描主题目录。
+pub(super) fn edit_font_source() -> Option<std::rc::Rc<crate::backend::platform::windows::theme_font::PrivateFont>> {
+    PAINT_FAMILY.with_borrow(|current| current.as_ref()?.1.clone())
 }
 
 /// 同线程绘制器发布已解析的有效字族；只有族真正变化时丢弃测量结果。
-pub(super) fn adopt_paint_family(family: &str)
+pub(super) fn adopt_font(family: &str, font: Option<std::rc::Rc<crate::backend::platform::windows::theme_font::PrivateFont>>)
 {
     PAINT_FAMILY.with_borrow_mut(|current| {
-        if current.as_deref() != Some(family)
-        {
-            *current = Some(family.to_owned());
+        if !current.as_ref().is_some_and(|(old,source)|old==family && match (source,&font) { (Some(a),Some(b))=>std::rc::Rc::ptr_eq(a,b),(None,None)=>true,_=>false }) {
             SLOT.with_borrow_mut(|slot| *slot = Slot::Uninit);
+            *current = Some((family.to_owned(),font));
         }
     });
 }
@@ -103,8 +108,8 @@ impl Metrics
     fn new() -> Option<Self>
     {
         let write: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.ok()?;
-        let family = PAINT_FAMILY.with_borrow(Clone::clone).or_else(|| resolve_family(&write))?;
-        Some(Self { write, family, formats: HashMap::new(), widths: HashMap::new() })
+        let (family,private_font) = PAINT_FAMILY.with_borrow(Clone::clone).or_else(||resolve_family(&write).map(|name|(name,None)))?;
+        Some(Self { write, family, formats: HashMap::new(), widths: HashMap::new(), private_font })
     }
 
     /// 单行固有宽度：命中缓存直接返回。
@@ -177,7 +182,8 @@ impl Metrics
         {
             self.formats.clear();
         }
-        let format = unsafe { self.write.CreateTextFormat(&HSTRING::from(self.family.as_str()), None, DWRITE_FONT_WEIGHT(weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("zh-CN"))? };
+        let format = unsafe { self.write.CreateTextFormat(&HSTRING::from(self.family.as_str()), self.private_font.as_ref().map(|f| &f.collection), DWRITE_FONT_WEIGHT(weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("zh-CN"))? };
+        if let Some(font)=&self.private_font { font.apply_fallback(&format)?; }
         unsafe {
             format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;

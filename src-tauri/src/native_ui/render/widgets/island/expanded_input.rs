@@ -63,6 +63,9 @@ impl Interaction
         }
     }
     pub fn blocked(&self) -> bool { self.drag.is_some() || self.sort.is_some() || self.blank_press.is_some() || self.card_press.is_some() || self.hour.is_some() }
+    /// 诊断用：按下卡头是进入了排序手势，还是只被当成卡内容点击。
+    pub fn sort_started(&self) -> bool { self.sort.is_some() }
+    pub fn card_pressed(&self) -> bool { self.card_press.is_some() }
     pub fn thumb(&self, theme: &crate::native_ui::render::theme::NativeTheme) -> Option<(Rect, Color)>
     {
         let bar = self.layout.as_ref()?.scrollbar?;
@@ -72,7 +75,7 @@ impl Interaction
 
     pub fn paint(&self, list: &mut DrawList, theme: &crate::native_ui::render::theme::NativeTheme)
     {
-        if let Some((rect, color)) = self.thumb(theme) { list.push(DrawCommand::FillRoundRect { rect, radius: 3., color }); }
+        if let Some(thumb) = self.thumb(theme) { super::push_scrollbar_thumb(list, thumb); }
     }
 }
 impl IslandRuntime
@@ -224,9 +227,8 @@ pub(super) fn drag_layers(rt: &mut IslandRuntime) -> Option<Vec<super::super::ho
         paint_card_body(&mut list,&rt.config.cards[i],Rect::new(0.,0.,rect.width,height),text,border,rt.dpi,None,&rt.theme.ui);
         layers.push(StableLayer {id:format!("card:{}",rt.config.cards[i].id),rect:visible,list,opacity:1.});
     }
-    if let Some((rect,color)) = rt.expanded.thumb(&rt.theme) {
-        let mut list=DrawList::new(); list.push(DrawCommand::FillRoundRect {rect:Rect::new(0.,0.,rect.width,rect.height),radius:3.,color});
-        layers.push(StableLayer{id:"scrollbar".into(),rect,list,opacity:1.});
+    if let Some(thumb) = rt.expanded.thumb(&rt.theme) {
+        layers.push(super::scrollbar_layer(thumb));
     }
     // 空隙已由其余卡让位让出：冻结帧落在槽位（不再跟随指针），预览与松手落位是同一处。
     let y = anchor.y.max(0.);
@@ -485,6 +487,7 @@ pub(super) fn handle(rt: &mut IslandRuntime, hwnd: HWND, msg: u32, wp: WPARAM, l
                     e.collapse = true;
                 }
             }
+            let sorted = e.sort.is_some(); // 松手前是否在排序手势里：结束时不能按空白起算收起。
             if let Some(sort) = e.sort.take()
             {
                 // 拖拽期间允许指针进透明区（不回退胶囊），但只有落在卡列内才提交新顺序。
@@ -503,7 +506,7 @@ pub(super) fn handle(rt: &mut IslandRuntime, hwnd: HWND, msg: u32, wp: WPARAM, l
                     }
                 }
             }
-            e.dwell.observe(layout, x, y, now, false);
+            e.dwell.observe(layout, x, y, now, sorted);
             release(hwnd);
         }
         WM_CAPTURECHANGED | WM_CANCELMODE =>

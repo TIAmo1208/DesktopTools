@@ -250,6 +250,23 @@ pub enum DropPhase<'a>
     Drop(&'a IDataObject, MODIFIERKEYS_FLAGS, &'a POINTL, DROPEFFECT),  // 按释放点执行投放并反馈实际效果。
 }
 
+/// 当前 OLE 目标写入的描述；离开时清除，不遗留到下一个窗口。
+#[derive(Default)]
+pub(crate) struct DropHint(RefCell<Option<(IDataObject, Option<(windows::Win32::UI::Shell::DROPIMAGETYPE, &'static str, String)>)>>);
+impl DropHint {
+    pub fn enter(&self, data: &IDataObject) { self.0.replace(Some((data.clone(),None))); }
+    pub fn show(&self, hint: (windows::Win32::UI::Shell::DROPIMAGETYPE,&'static str,String)) {
+        // SetData 可同步重入，先取对象再放开借用。
+        let object = self.0.borrow_mut().as_mut().and_then(|(obj,last)| {
+            if last.as_ref() == Some(&hint) { None } else { *last=Some(hint.clone()); Some(obj.clone()) }
+        });
+        if let Some(obj) = object { let _ = super::shell::set_drop_description(&obj,hint.0,hint.1,&hint.2); }
+    }
+    pub fn leave(&self) {
+        if let Some((obj,Some(_))) = self.0.take() { let _ = super::shell::set_drop_description(&obj,windows::Win32::UI::Shell::DROPIMAGE_INVALID,"",""); }
+    }
+}
+
 /// 仅在注册窗口所属 OLE 线程调用的投放处理函数。
 pub type DropHandler = Rc<dyn for<'a> Fn(DropPhase<'a>) -> windows::core::Result<DROPEFFECT>>;
 

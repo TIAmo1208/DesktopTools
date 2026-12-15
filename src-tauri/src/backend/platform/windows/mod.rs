@@ -26,6 +26,7 @@ mod shell;
 pub(crate) mod shell_image;
 pub(crate) mod system_notifications;
 pub(crate) mod system_theme;
+pub(crate) mod theme_font;
 // 数据对象构建工具保留原重导出路径：拖放入口在 shell 模块内直接使用，测试按 `platform::windows` 取。
 #[allow(unused_imports)]
 pub(crate) use shell::{build_prepared_drag_data, collect_data_object, collect_data_object_image, drag_data_object, transfer_desktop_data, transfer_paths_to_directory};

@@ -679,7 +679,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
                 hover_target = hover_row.map(|index| format!("collect:{index}"));
             }
         }
-        if let Some(state) = preview.as_mut() { state.finish_decode(&devices,&mut painter); }
+        if let Some(state) = preview.as_mut() { state.finish_decode(&devices,&mut painter,false); } // 诊断样本保持静态。
         if content.is_some()
         {
             let target = hover_target.as_deref();

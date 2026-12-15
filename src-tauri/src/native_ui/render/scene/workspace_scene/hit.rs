@@ -118,12 +118,7 @@ pub(in crate::native_ui::render) fn scene_hits(s: &WorkspaceSnapshot, p: &Applic
             .members
             .into_iter()
             .filter_map(|(id, rect)| {
-                let clip = match (block.content_clip, Some(viewport)) {
-                    (Some(content), Some(viewport)) => intersect(content, viewport),
-                    (None, Some(viewport)) => Some(viewport),
-                    _ => None,
-                };
-                let clip = clip.unwrap_or(viewport);
+                let clip = match block.content_clip { Some(content) => intersect(content, viewport)?, None => viewport };
                 intersect(rect, clip).map(|visible| {
                     if visible!=rect {clipped_member_frames.push((id.clone(),rect));}
                     (id,visible)

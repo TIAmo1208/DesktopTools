@@ -258,12 +258,6 @@ impl SurfaceSession
         let SelectEvent { point_dip, hit, ctrl, shift, now_ms: _now_ms, hits } = *event;
         let (changed, press) = select_and_press(hits, &mut self.selection, hit, point_dip, ctrl, shift);
         self.press = press;
-        if changed
-        {
-            commands.push(Command::Invalidate);
-            commands.push(Command::Window(WindowCommand::Announce(selection_summary(self.selection.ids()))));
-        }
-
         // 空白或围栏内容准备框选；移动越过阈值才生效。
         self.marquee = match hit
         {
@@ -272,6 +266,24 @@ impl SurfaceSession
             Some(hit) if hit.kind == TargetKind::Fence && hit.region == HitRegion::Content => Some((point_dip, point_dip, Some(hit.id.clone()))),
             _ => None,
         };
+        self.finish_selection(hits, hit, changed, commands);
+    }
+
+    /// 右键不准备拖动或框选，只更新选择与焦点。
+    pub(super) fn context_select(&mut self, hits: &HitScene, hit: &Hit, ctrl: bool, shift: bool) -> Vec<Command>
+    {
+        let changed = self.selection.click(hits, Some(hit), ctrl, shift);
+        let mut commands = Vec::new();
+        self.finish_selection(hits, Some(hit), changed, &mut commands);
+        commands
+    }
+
+    fn finish_selection(&mut self, hits: &HitScene, hit: Option<&Hit>, changed: bool, commands: &mut Vec<Command>)
+    {
+        if changed {
+            commands.push(Command::Invalidate);
+            commands.push(Command::Window(WindowCommand::Announce(selection_summary(self.selection.ids()))));
+        }
         if self.focus.apply(FocusAction::Click, hits, hit).is_some()
         {
             commands.push(Command::RebuildHits);
@@ -563,6 +575,14 @@ mod tests
         // 固定命中图，两条路径共用；框选区域与项目/成员是各自独立的命中。
         let hits = HitScene::new(vec![HitEntry::new("background", TargetKind::Background, Rect::new(0., 0., 300., 200.), 0., vec![], 1, i32::MIN, None), HitEntry::new("item-1", TargetKind::Item, Rect::new(10., 10., 30., 30.), 0., vec![], 70, 0, None), HitEntry::new("item-2", TargetKind::Item, Rect::new(50., 10., 30., 30.), 0., vec![], 70, 0, None), HitEntry::new("fence", TargetKind::Fence, Rect::new(100., 10., 160., 150.), 28., vec![("member-1".into(), Rect::new(110., 50., 20., 20.)), ("member-2".into(), Rect::new(140., 50., 20., 20.)), ("member-3".into(), Rect::new(170., 50., 20., 20.))], 50, 0, None)], None);
         // 连续六步：Ctrl 有已选项目、背景会清空，Shift 有同围栏的选择锚点。
+        let mut context = SurfaceSession::default();
+        for point in [(15., 15.), (55., 15.)] {
+            let hit = hits.hit(point.0, point.1).unwrap();
+            context.context_select(&hits, &hit, false, false);
+            assert_eq!(context.selection.ids(), &[hit.id.clone()]);
+            assert_eq!(context.focus.focused_id(), Some(hit.id.as_str()));
+            assert!(context.press.is_none() && context.marquee.is_none());
+        }
         let clicks = [("点项目", (15., 15.), false, false, HitRegion::Content, &["item-1"][..]), ("Ctrl 加选", (55., 15.), true, false, HitRegion::Content, &["item-1", "item-2"][..]), ("点背景", (5., 5.), false, false, HitRegion::Background, &[][..]), ("点围栏成员", (115., 55.), false, false, HitRegion::Member("member-1".into()), &["member-1"][..]), ("Shift 扩选", (175., 55.), false, true, HitRegion::Member("member-3".into()), &["member-1", "member-2", "member-3"][..]), ("点围栏标题", (115., 15.), false, false, HitRegion::Header, &[][..])];
         let desktop_session = DesktopSession { content: None };
         let mut session = SurfaceSession::default();

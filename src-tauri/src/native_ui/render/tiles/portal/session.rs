@@ -420,6 +420,9 @@ impl PortalSessions
 
     /// 绑定根目录（打开文件时作为约束根传给命令层）。
     pub(super) fn root(&self, id: &str) -> Option<String> { self.sessions.get(id).map(|session| session.root.clone()) }
+
+    /// 当前目录：投放目标目录的唯一来源（快照只存绑定根目录，不存会话子目录）。
+    pub(super) fn current(&self, id: &str) -> Option<String> { self.sessions.get(id).map(|session| session.current.clone()) }
 }
 
 /// 根 → 当前的层级：根节点用绑定目录名，其余用相对层级。

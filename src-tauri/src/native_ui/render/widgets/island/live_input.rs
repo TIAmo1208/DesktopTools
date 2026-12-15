@@ -89,7 +89,9 @@ pub(super) fn hover_command(h: &Hover, hit: Hit) -> Option<RuntimeAction>
     match hit
     {
         Hit::Dismiss(i) => h.notice_ids.get(i).cloned().map(RuntimeAction::DismissNotice),
+        // 链接条目打开 URI；普通系统通知单击等同于点这条消息本身：启动来源应用（成功后由激活流程移除该条）。
         Hit::OpenNotice(i) if h.notice_links.get(i) == Some(&true) => h.notice_ids.get(i).cloned().map(RuntimeAction::OpenNotice),
+        Hit::OpenNotice(i) => h.notice_apps.get(i).copied().flatten().map(RuntimeAction::ActivateApp),
         Hit::TogglePlayback | Hit::Transport(_) =>
         {
             let i = if let Hit::Transport(i) = hit { i } else { 1 };
@@ -378,6 +380,21 @@ pub(super) fn finish_key(rt: &mut IslandRuntime, key: u16) -> bool
 mod tests
 {
     use super::*;
+    /// hover 行单击：链接条目打开 URI，普通系统通知按 id 启动来源应用，没有可激活应用的条目保持无动作。
+    #[test]
+    fn hover_row_click_opens_link_or_activates_source_app()
+    {
+        let mut h = Hover::new(CapsuleInput::default(), vec![("来源".into(), "正文".into(), "10:00".into())], vec![NoticeGlyph::Bell], String::new(), String::new());
+        h.notice_ids = vec!["native:7".into()];
+        h.notice_links = vec![false];
+        h.notice_apps = vec![Some(7)];
+        assert!(matches!(hover_command(&h, Hit::OpenNotice(0)), Some(RuntimeAction::ActivateApp(7))), "系统通知整行可点");
+        h.notice_links = vec![true];
+        assert!(matches!(hover_command(&h, Hit::OpenNotice(0)), Some(RuntimeAction::OpenNotice(ref key)) if key == "native:7"), "链接条目仍走打开");
+        h.notice_links = vec![false];
+        h.notice_apps = vec![None];
+        assert!(hover_command(&h, Hit::OpenNotice(0)).is_none(), "没有可激活来源时不产生动作");
+    }
     #[test]
     fn seek_only_current_authorized_track_clamps_and_rejects_stale_release()
     {

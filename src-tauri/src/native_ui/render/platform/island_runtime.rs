@@ -389,14 +389,16 @@ pub(super) fn build_config(projection: &IslandProjection, local_messages: &super
     // 锚点按插入序排：跨刷新保留已出现锚点的相对位置，新锚点只追加到右端。
     island_content::retain_anchor_order(anchor_order, &island_content::present_kinds(&input));
     input.order.clone_from(anchor_order);
-    let mut combined = projection.messages.iter().map(|m| (m.received_at_ms, (m.source.clone(), m.content.clone(), String::new()), format!("native:{}", m.id), false)).chain(plugin_notices.iter().map(|m| (m.received_at_ms, (m.component_id.clone(), m.text.clone(), String::new()), m.key.clone(), m.uri.is_some()))).collect::<Vec<_>>();
+    // hover 行时间列：旧界面在来源与正文之后显示 hh:mm，空串会留下落单的分隔点。
+    let clock = chrono::Local::now();
+    let stamp = |ms| MessageRow::display_time(ms, clock);
+    let mut combined = projection.messages.iter().map(|m| (m.received_at_ms, (m.source.clone(), m.content.clone(), stamp(m.received_at_ms)), format!("native:{}", m.id), false, crate::native_ui::render::island::notice_glyph::notice_glyph(&m.r#type, m.icon_url.as_deref(), m.loading), m.app_user_model_id.is_some().then_some(m.id))).chain(plugin_notices.iter().map(|m| (m.received_at_ms, (m.component_id.clone(), m.text.clone(), stamp(m.received_at_ms)), m.key.clone(), m.uri.is_some(), crate::native_ui::render::island::notice_glyph::notice_glyph(crate::native_ui::render::island_sources::notice_type(m.tone), None, false), None))).collect::<Vec<_>>();
     combined.sort_by_key(|item| std::cmp::Reverse(item.0));
     combined.truncate(5);
     let notices = combined.iter().map(|item| item.1.clone()).collect();
-    let mut hover = Hover::new(input, notices, projection.music.view.artist.clone(), projection.music.view.source.clone());
+    let notice_glyphs = combined.iter().map(|item| item.4.clone()).collect::<Vec<_>>(); // 与 notices 同序，供行内图标列使用。
+    let mut hover = Hover::new(input, notices, notice_glyphs, projection.music.view.artist.clone(), projection.music.view.source.clone());
     hover.capsule_messages = Some(collapsed_messages.input);
-    // 锚点行用阅读集合、胶囊用收敛集合；两处各自的三档图形在构建期就定好，绘制帧不再解码。
-    hover.message_glyph = reading_messages.glyph;
     hover.capsule_glyph = collapsed_messages.glyph;
     hover.font_size = f32::from(p.font_size);
     hover.plugin_ids = plugin_ids;
@@ -404,13 +406,13 @@ pub(super) fn build_config(projection: &IslandProjection, local_messages: &super
     hover.media_session = projection.music.session_id.clone();
     hover.notice_ids = combined.iter().map(|item| item.2.clone()).collect();
     hover.notice_links = combined.iter().map(|item| item.3).collect();
+    hover.notice_apps = combined.iter().map(|item| item.5).collect();
     let mut capsule = hover.refresh(matches!(edge(&p.island_edge), IslandEdge::Left | IslandEdge::Right), |s, n| painter.measure_caption_width(s, n, 400))?;
     capsule.advancing = projection.music.view.playback == "playing";
     capsule.sampled_at = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
     capsule.timeline = projection.music.position_ms.map(|pos| (pos, projection.music.lyric_span));
-    let clock = chrono::Local::now();
     let message_size = theme_with_overrides(p).ui.get("island.card.message.fontSize").copied().filter(|size| (6. ..=32.).contains(size)).unwrap_or(12.);
-    let mut rows = MessageRow::recent(projection.messages.clone(), clock, |s| painter.measure(s, message_size, 400, 304.))?;
+    let mut rows = MessageRow::recent(projection.messages.clone(), clock, painter, message_size)?;
     // 展开卡只额外收录有校验过的打开目标的插件消息；原生消息不猜链接。
     for notice in plugin_notices.iter().filter(|notice| notice.uri.is_some())
     {
@@ -419,7 +421,7 @@ pub(super) fn build_config(projection: &IslandProjection, local_messages: &super
             r#type: island_sources::notice_type(notice.tone).into(),
             loading: false, progress: None, icon_url: None, app_user_model_id: None, external: false,
         };
-        let mut plugin = MessageRow::recent(vec![projected], clock, |s| painter.measure(s, message_size, 400, 304.))?;
+        let mut plugin = MessageRow::recent(vec![projected], clock, painter, message_size)?;
         if let Some(row) = plugin.first_mut() { row.key.clone_from(&notice.key); row.navigable = true; }
         rows.append(&mut plugin);
     }
@@ -479,7 +481,7 @@ fn open_surface(app: &AppHandle, sender: &mpsc::Sender<Signal>, projection: &Isl
     Ok(Surface { _drop: drop, window })
 }
 
-fn start_collect_drag(app: &AppHandle, name: String, image:super::draw::ImageRef, grab:(i32,i32))
+fn start_collect_drag(app: &AppHandle, owner: isize, name: String, image:super::draw::ImageRef, grab:(i32,i32))
 {
     let result=crate::backend::commands::desktop_item::execute_prepare_collect_drag_with_image(app,vec![name],image.arc(),grab);
     let Ok(prepared) = result
@@ -494,10 +496,13 @@ fn start_collect_drag(app: &AppHandle, name: String, image:super::draw::ImageRef
         let _ = state.cancel_prepared_drag(prepared.token);
         return;
     }
-    let _ = crate::backend::commands::desktop_item::execute_start_desktop_item_drag(app, &state, prepared.token, crate::contracts::WorkspacePoint { left: 0., top: 0. });
+    // 浮岛有自己的 HWND 和输入泵，不能把 OLE 捕获交给设置窗所在的 Tauri 线程。
+    if let Err(error) = crate::backend::commands::desktop_item::start_cancellable_drag_on_caller(&state, prepared.token, crate::contracts::WorkspacePoint { left: 0., top: 0. }, None, Arc::default(), Some(owner)) {
+        crate::log_warn!("浮岛收集项拖出失败：{}", error.message);
+    }
 }
 
-fn persist(app: &AppHandle, local_messages: &mut super::island_messages::IslandMessages, projection: &mut IslandProjection, session_folds: &mut std::collections::HashMap<String, bool>, action: RuntimeAction)
+fn persist(app: &AppHandle, owner: isize, local_messages: &mut super::island_messages::IslandMessages, projection: &mut IslandProjection, session_folds: &mut std::collections::HashMap<String, bool>, action: RuntimeAction)
 {
     let settings = app.state::<crate::preferences::SettingsState>();
     let saved = match action
@@ -524,7 +529,7 @@ fn persist(app: &AppHandle, local_messages: &mut super::island_messages::IslandM
         }
         RuntimeAction::DragCollect(name,image,grab) =>
         {
-            start_collect_drag(app, name,image,grab);
+            start_collect_drag(app, owner, name,image,grab);
             return;
         }
         RuntimeAction::Landing { edge, offset } => crate::preferences::PreferencesWriter::apply_island_landing(settings.inner(), &edge, offset).ok().flatten(),
@@ -623,8 +628,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
     let (mut devices, mut painter) = graphics()?;
     let mut projection = island_sources::project(&app)?;
     // 浮岛只创建一次绘制器，启动时必须显式套用偏好字体，否则一直用系统界面字体。
-    let mut applied_font = projection.preferences.font_family.clone();
-    painter.set_family(&applied_font).map_err(|error| format!("浮岛绘制器字体初始化失败：{error}"))?;
+    painter.apply_theme_font(Some(&app), &projection.preferences).map_err(|error| format!("浮岛绘制器字体初始化失败：{error}"))?;
     let mut pending_cards = std::collections::BTreeSet::new();
     let mut card_reading = false;
     /// 已由权威天气事件采纳的绑定：同绑定的在途磁盘读返回后不得覆盖它。
@@ -669,6 +673,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
             }
             crate::log_warn!("原生浮岛：设备已失效，重建本线程设备链：{error}");
             (devices, painter) = graphics()?;
+            painter.apply_theme_font(Some(&app), &projection.preferences).map_err(|e|e.to_string())?;
             last_rebuild = Some(Instant::now());
             lifecycle = Lifecycle::default();
         }
@@ -697,7 +702,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
             }
             for a in s.window.drain_actions()
             {
-                persist(&app, &mut local_messages, &mut projection, &mut session_folds, a);
+                persist(&app, s.window.hwnd.0 as isize, &mut local_messages, &mut projection, &mut session_folds, a);
             }
             let changes = s.window.take_runtime_changes();
             topology_changed = changes.0;
@@ -921,10 +926,9 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
         }
         let visibility = Visibility { enabled: projection.preferences.island_enabled && !invalid_state, hide_on_fullscreen: projection.preferences.island_hide_on_fullscreen, locked: policy.locked, fullscreen: policy.fullscreen, screenshot: screenshot && screenshot_hide_enabled(cfg!(debug_assertions), projection.preferences.island_hide_on_screenshot) };
         // 依据绘制器已采纳的字体，而非可能在另一条信号中更新的投影快照。
-        if refresh && applied_font != projection.preferences.font_family {
-            match painter.set_family(&projection.preferences.font_family) {
+        if refresh {
+            match painter.apply_theme_font(Some(&app), &projection.preferences) {
                 Ok(changed) => {
-                    applied_font.clone_from(&projection.preferences.font_family);
                     if changed {
                         if let Some(s) = surface.as_ref() { s.window.invalidate_font(); }
                         refresh = true;

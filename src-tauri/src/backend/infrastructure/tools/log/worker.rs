@@ -116,7 +116,7 @@ impl LogWorker
         // 本条记录共用的本地时间。
         let now = Local::now();
         // 与原工具一致的日志正文。
-        let text = format!("[{}]:[{}]\t{}", now.format("%H:%M:%S"), record.level_name, record.message);
+        let text = format!("[{}]:[{}]\t{}", now.format("%H:%M:%S%.3f"), record.level_name, record.message);
 
         if cfg!(debug_assertions) && record.console_output
         {
@@ -184,7 +184,7 @@ impl LogWorker
 
         if cfg!(debug_assertions) && create_new_file
         {
-            println!("[{}]:[INFO]\t日志：已创建文件：\"{}\"", now.format("%H:%M:%S"), output_path.display());
+            println!("[{}]:[INFO]\t日志：已创建文件：\"{}\"", now.format("%H:%M:%S%.3f"), output_path.display());
         }
 
         Ok(())

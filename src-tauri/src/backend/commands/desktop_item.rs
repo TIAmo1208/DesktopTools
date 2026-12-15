@@ -129,7 +129,7 @@ fn finish_started_drag(token: u64, result: Result<ShellOperationResult, String>)
 #[tauri::command]
 pub async fn prepare_desktop_item_drag(state: State<'_, DesktopItemState>, item_ids: Vec<String>) -> Result<Option<crate::contracts::ShellDragPreparation>, DesktopItemError> { state.prepare_drag(&item_ids) }
 
-/// 为两个 transport 准备收集箱复制拖出，失败项只报告本地准备事实。
+/// 为两个 transport 准备收集箱系统拖出，失败项只报告本地准备事实。
 #[tauri::command]
 pub async fn prepare_collect_drag(app: AppHandle, names: Vec<String>) -> Result<crate::contracts::ShellDragPreparation, DesktopItemError> { tauri::async_runtime::spawn_blocking(move || execute_prepare_collect_drag(&app, names)).await.map_err(|error| DesktopItemError::shell_operation_failed(&error))? }
 
@@ -240,11 +240,21 @@ pub(crate) fn read_desktop_item_snapshot(state: &DesktopItemState) -> Result<Des
 pub fn start_desktop_item_change_monitor(app: AppHandle, changes: Receiver<ShellChangeEvent>)
 {
     thread::spawn(move || {
-        while let Ok(first_change) = changes.recv()
+        let mut renames = Vec::new(); // 布局成功提交前保留精确重命名，包括失败期间收到的下一批。
+        let mut retry = None;
+        loop
         {
+            let first_change = match retry {
+                Some(delay) => match changes.recv_timeout(delay) {
+                    Ok(change) => change,
+                    Err(RecvTimeoutError::Timeout) => ShellChangeEvent::Invalidated,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                },
+                None => match changes.recv() { Ok(change) => change, Err(_) => return },
+            };
             app.state::<DesktopItemState>().images.invalidate(); // 立即拒绝旧图像结果，不等待通知合并完成。
             // 当前合并窗口内收集的精确重命名事实；来源关闭时协调线程直接结束。
-            let merged = merge_change_window(first_change, || match changes.recv_timeout(SHELL_CHANGE_MERGE_WINDOW)
+            let merged = merge_change_window(first_change, SHELL_CHANGE_MERGE_BUDGET, || match changes.recv_timeout(SHELL_CHANGE_MERGE_WINDOW)
             {
                 Ok(change) => ChangeWait::Received(change),
                 Err(RecvTimeoutError::Timeout) => ChangeWait::Quiet,
@@ -254,14 +264,9 @@ pub fn start_desktop_item_change_monitor(app: AppHandle, changes: Receiver<Shell
             {
                 return;
             }
-            let mut renames = merged.renames; // 继续收集拖动期间到达的精确重命名事实。
-            // 原生桌面路径没有 WebView 桌面宿主：缺少宿主状态时跳过依赖宿主的协调，不 panic。
-            let Some(host) = app.try_state::<Arc<DesktopHostRuntime>>()
-            else
-            {
-                crate::log_warn!("Shell：桌面宿主未启动，跳过本次变化协调");
-                continue;
-            };
+            renames.extend(merged.renames);
+            // 无后续通知也能重试；持续失败时退避到 30 秒，断开事件源立即退出。
+            retry = Some(retry.map_or(Duration::from_secs(1), |delay| (delay * 2).min(Duration::from_secs(30))));
             // Shell 最终事实重新枚举后的桌面项目快照。
             app.state::<DesktopItemState>().images.invalidate(); // 合并窗口内的新变化也必须使缓存失效。
             let item_snapshot = match app.state::<DesktopItemState>().refresh()
@@ -273,10 +278,10 @@ pub fn start_desktop_item_change_monitor(app: AppHandle, changes: Receiver<Shell
                     continue;
                 }
             };
-            if let Err(error) = app.state::<DesktopItemState>().reconcile_operation_history(&item_snapshot, &renames)
-            {
-                crate::log_error!("Shell：操作历史对账失败，错误：{}", error.message);
+            if let Err(error) = app.emit(DESKTOP_ITEM_SNAPSHOT_CHANGED_EVENT, &item_snapshot) {
+                crate::log_warn!("Shell：桌面事实事件发布失败：{error}");
             }
+            let Some(host) = app.try_state::<Arc<DesktopHostRuntime>>() else { continue };
             // 精确重命名和最终枚举共同产生的权威工作区快照。
             let workspace_snapshot = match reconcile_workspace_environment(&app.state::<WorkspaceState>(), &host, &item_snapshot, true, &renames)
             {
@@ -287,9 +292,13 @@ pub fn start_desktop_item_change_monitor(app: AppHandle, changes: Receiver<Shell
                     continue;
                 }
             };
-            let _ = app.emit(DESKTOP_ITEM_SNAPSHOT_CHANGED_EVENT, &item_snapshot);
+            if let Err(error) = app.state::<DesktopItemState>().reconcile_operation_history(&item_snapshot, &renames) {
+                crate::log_error!("Shell：操作历史对账失败，错误：{}", error.message);
+            }
             let _ = app.emit(WORKSPACE_SNAPSHOT_CHANGED_EVENT, &workspace_snapshot);
             crate::log_debug!("Shell：桌面变化已协调，重命名={}，项目={}，布局修订={}", renames.len(), item_snapshot.items.len(), workspace_snapshot.revision);
+            renames.clear();
+            retry = None;
         }
     });
 }
@@ -315,6 +324,7 @@ fn collect_shell_change(change: ShellChangeEvent, renames: &mut Vec<(String, Str
 
 /// Shell 变化合并窗口：收到第一条后，继续吸收连续 250 ms 内到达的其余变化。
 const SHELL_CHANGE_MERGE_WINDOW: Duration = Duration::from_millis(250);
+const SHELL_CHANGE_MERGE_BUDGET: Duration = Duration::from_millis(1_000); // 连续变化风暴也必须每秒落地一次协调。
 
 /// 合并窗口内下一次等待的结果。
 enum ChangeWait
@@ -337,13 +347,19 @@ struct MergedChanges
 }
 
 /// 收到第一条变化后，把合并窗口内的其余变化归并成一次协调所需的精确重命名事实。
-fn merge_change_window(first: ShellChangeEvent, mut wait: impl FnMut() -> ChangeWait) -> MergedChanges
+fn merge_change_window(first: ShellChangeEvent, budget: Duration, mut wait: impl FnMut() -> ChangeWait) -> MergedChanges
 {
     // 当前合并窗口内收集到的精确重命名事实。
     let mut renames = Vec::new();
     collect_shell_change(first, &mut renames);
+    // 上限：桌面被连续变化刷屏（新建文件时 Explorer 会成片通知）时，不能无限等「安静」。
+    let deadline = std::time::Instant::now() + budget;
     loop
     {
+        if std::time::Instant::now() >= deadline
+        {
+            return MergedChanges { renames, closed: false };
+        }
         match wait()
         {
             ChangeWait::Received(change) => collect_shell_change(change, &mut renames),

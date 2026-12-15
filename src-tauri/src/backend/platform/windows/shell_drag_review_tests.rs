@@ -58,6 +58,21 @@ fn enumerate_collect_formats_before_and_after_image_attachment(){
     initialize_shell_apartment().unwrap();
     let root=std::env::temp_dir().join(format!("dt-format-review-{}",crate::backend::infrastructure::tools::time::next_timeline_timestamp()));std::fs::create_dir(&root).unwrap();let path=root.join("sample.txt");std::fs::write(&path,b"sample").unwrap();
     let refs=vec![path.to_string_lossy().into_owned()];let data=collect_data_object(&refs,"sample").unwrap();
+    assert!(preferred_drop_effect(&data).is_none(), "收集箱不替外部目标指定首选操作");
+    // 用公开的 Shell 格式读回完整提示，长标签不能拆断 UTF-16 代理对。
+    use windows::Win32::UI::Shell::{CFSTR_DROPDESCRIPTION,DROPDESCRIPTION,DROPIMAGE_MOVE,DROPIMAGE_INVALID};
+    let label = format!("{}😀", "栏".repeat(258));
+    let hint = super::super::drop_target::DropHint::default();
+    hint.enter(&data);
+    hint.show((DROPIMAGE_MOVE,"移动到 %1",label));
+    let fmt = FORMATETC { cfFormat: unsafe{RegisterClipboardFormatW(CFSTR_DROPDESCRIPTION)} as u16,dwAspect:DVASPECT_CONTENT.0,lindex:-1,tymed:TYMED_HGLOBAL.0 as u32,..Default::default() };
+    let mut medium=unsafe{data.GetData(&fmt)}.unwrap();
+    let desc=unsafe { let h=medium.u.hGlobal; assert!(GlobalSize(h)>=size_of::<DROPDESCRIPTION>()); let p=GlobalLock(h).cast::<DROPDESCRIPTION>(); assert!(!p.is_null()); let d=p.read_unaligned(); let _=GlobalUnlock(h); ReleaseStgMedium(&mut medium); d };
+    let decode = |s:&[u16]| String::from_utf16(&s[..s.iter().position(|v|*v==0).unwrap()]).unwrap();
+    let message=desc.szMessage; let insert=desc.szInsert; let kind=desc.r#type;
+    assert_eq!((kind,decode(&message),decode(&insert)),(DROPIMAGE_MOVE,"移动到 %1".into(),"栏".repeat(258)));
+    hint.leave();
+    assert_eq!(read_drop_effect(&data,CFSTR_DROPDESCRIPTION).unwrap().0,DROPIMAGE_INVALID.0 as u32);
     let before=inspect(&data,"before");let img=ShellImage{width:4,height:3,bgra:vec![120;48],data_url:String::new()};
     let attached=initialize_drag_image_at(&data,&refs,Some(&img),(1,2));eprintln!("attach={attached:?}");
     let after=inspect(&data,"after");if let (Some(a),Some(b))=(before,after){eprintln!("new DATADIR_GET entries: {:?}",b.difference(&a).collect::<Vec<_>>());}

@@ -18,8 +18,10 @@ pub(super) fn probe(w: &IslandWindow, dpi: DpiScale, events: &mut Vec<String>) -
     unsafe {
         GetWindowRect(w.hwnd, &mut before)?;
     }
-    let (bx, by) = dpi.dip_point_to_px(blank, 16.);
-    check(window_at(before.left + bx, before.top + by) == w.hwnd, "展开透明列没有命中 HWND")?;
+    // 诊断窗是整屏大小的透明宿主：取点必须从浮岛自身矩形起算，不能按窗口左上角算。
+    let (bx, by) = dpi.dip_point_to_px(work.x + blank, work.y + 16.);
+    let hit = window_at(before.left + bx, before.top + by);
+    check(hit == w.hwnd, &format!("展开透明列没有命中 HWND：窗矩形=({},{},{},{}) 岛=({:.1},{:.1},{:.1},{:.1}) 取点=({:.1},16) 物理=({},{}) 命中={:?} 本窗={:?}", before.left, before.top, before.right, before.bottom, work.x, work.y, work.width, work.height, blank, before.left + bx, before.top + by, hit, w.hwnd))?;
     let bar = first.scrollbar.ok_or_else(|| Error::new(E_FAIL, "诊断 fixture 应溢出"))?;
     msg(WM_MOUSEWHEEL, (-120i16 as u16 as usize) << 16, blank, 16.);
     w.pump_for(8)?;

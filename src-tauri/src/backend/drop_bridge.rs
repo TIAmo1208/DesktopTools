@@ -10,6 +10,74 @@ pub(crate) struct DropInput
     pub scrolls: Vec<WorkspaceFenceScroll>, // 本次临时滚动结果。
 }
 
+/// 围栏内的插入位：渲染端按网格发布「插入槽」（成员格四周扩出半个行列间隙），
+/// 指针落在哪个槽，就按它落在槽心的哪一侧决定插到该成员之前还是之后。
+///
+/// 早先按成员中心算一维分界，网格换行后「第 4 项与第 5 项」的边界落在半空里，指针位置与落点脱钩；
+/// 槽位自带行列，图标之间的间隙和图标左右都算落点，也不依赖图标命中区是否刚好在视口里。
+///
+/// 返回 `(插入到哪个成员之前（None 为末尾）, 插入线矩形（None 表示不画）)`；
+/// 指针不在围栏本体上时返回外层 `None`。预览与提交都调这一份，保证画的和落的一致。
+pub(crate) fn fence_insertion(fence: &crate::contracts::FenceSnapshot, regions: &[HitRegion], pointer: (f64, f64), excluded: &[String]) -> Option<(Option<String>, Option<crate::contracts::WorkspaceRect>)>
+{
+    // 手动折叠位不等于当前画面：OLE 拖停展开的成员也有真实命中区；收起时不发布成员。
+    if fence.sort_mode != crate::contracts::FenceSortMode::None
+    {
+        return None;
+    }
+    let body = regions.iter().filter(|region| region.kind == "fence" && region.id == fence.id).max_by_key(|region| region.priority)?;
+    if pointer.0 < body.left || pointer.0 >= body.left + body.width || pointer.1 < body.top || pointer.1 >= body.top + body.height
+    {
+        return None;
+    }
+    // 列表沿纵向排，按上下判前后；网格按左右判左右。
+    let list = fence.layout_mode == crate::contracts::FenceLayoutMode::List;
+    let index = |id: &str| fence.members.iter().position(|member| member == id); // 成员在围栏里的顺序。
+    let slot_of = |id: &str| regions.iter().filter(|region| region.kind == "fence-slot" && region.id == id).max_by_key(|region| region.priority);
+    let inside = |region: &HitRegion| pointer.0 >= region.left && pointer.0 < region.left + region.width && pointer.1 >= region.top && pointer.1 < region.top + region.height;
+    // 插入槽互不重叠：命中哪个槽就落在它所在的成员位，槽外的空白（多为最后一排之后）一律末尾追加。
+    let start = match regions.iter().find(|region| region.kind == "fence-slot" && index(&region.id).is_some() && inside(region))
+    {
+        Some(region) =>
+        {
+            let at = index(&region.id).unwrap_or(0);
+            let after = if list { pointer.1 >= region.top + region.height / 2.0 } else { pointer.0 >= region.left + region.width / 2.0 };
+            at + usize::from(after)
+        }
+        None => fence.members.len(),
+    };
+    // 被拖动的成员不参与落点：从目标位置往后找第一个没被排除的成员。
+    let before = fence.members.iter().enumerate().skip(start).find(|(_, member)| !excluded.contains(member)).map(|(_, member)| member.clone());
+    // 线画在目标槽位的前沿（正好落在图标之间的间隙中点），末尾追加画在最后一个槽的后沿；
+    // 目标成员被滚出视口时没有槽位可依，宁可不画，也不承诺一个看不见的位置。
+    let thickness = 3.0_f64; // 与既有插入线同宽。
+    let marker = |slot: &HitRegion, front: bool| if list
+    {
+        crate::contracts::WorkspaceRect { left: slot.left, top: if front { slot.top } else { slot.top + slot.height - thickness }, width: slot.width, height: thickness }
+    }
+    else
+    {
+        crate::contracts::WorkspaceRect { left: if front { slot.left } else { slot.left + slot.width - thickness }, top: slot.top, width: thickness, height: slot.height }
+    };
+    let rect = match &before
+    {
+        Some(next) => slot_of(next).map(|slot| marker(slot, true)),
+        None => fence.members.last().and_then(|id| slot_of(id)).map(|slot| marker(slot, false)),
+    };
+    // 只在落点变化时留一条读数：拖动 Over 每秒几十次，逐帧打会把日志淹掉。
+    {
+        static LAST: std::sync::Mutex<Option<(String, Option<String>)>> = std::sync::Mutex::new(None);
+        let mark = (fence.id.clone(), before.clone());
+        if let Ok(mut last) = LAST.lock()
+            && last.as_ref() != Some(&mark)
+        {
+            *last = Some(mark);
+            crate::log_info!("插入预览：围栏={} 轴={} 指针={:.0},{:.0} 插入前={:?} 线={:?}", fence.id, if list { "纵" } else { "横" }, pointer.0, pointer.1, before, rect);
+        }
+    }
+    Some((before, rect))
+}
+
 /// 预检后固定的外部投放计划，文件执行期间不重新解释目标。
 pub(crate) struct ExternalDrop
 {

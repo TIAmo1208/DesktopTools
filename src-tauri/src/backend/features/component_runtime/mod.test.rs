@@ -239,25 +239,35 @@ fn theme_fonts_are_validated_and_published()
     let folder = directory.join("theme");
     std::fs::create_dir_all(folder.join("fonts")).unwrap();
     std::fs::write(folder.join("theme.css"), ":root {}").unwrap();
-    std::fs::write(folder.join("fonts/songti.woff2"), vec![0u8; 128]).unwrap();
+    // 测试临时副本使用 Windows 自带字体，不依赖仓库中的主题或安装新字族。
+    std::fs::copy(std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap()).join("Fonts/segoeui.ttf"),folder.join("fonts/sample.ttf")).unwrap();
+    std::fs::write(folder.join("fonts/bad.woff2"), vec![0u8; 128]).unwrap();
     std::fs::write(folder.join("manifest.ini"), "[plugin]\nid=plugin.theme\nname=theme\nversion=1.0.0\nentry=main.js\nrole=theme\nstylesheet=theme.css\n").unwrap();
     let theme = |fonts: &str, appearance: &str| format!("{{\"appearance\":{appearance},\"fonts\":{fonts}}}");
-    let valid = r#"[{"family":"宋律宋体","file":"fonts/songti.woff2"}]"#; // 缺省字重与字形。
+    let valid = r#"[{"family":"宋律宋体","file":"fonts/sample.ttf"}]"#; // 缺省字重与字形。
     let declared = r#"{"fontFamily":"宋律宋体"}"#;
     std::fs::write(folder.join("theme.json"), theme(valid, declared)).unwrap();
     let runtime = ComponentRuntimeState::new(&directory);
     assert!(runtime.catalog().failures.is_empty());
-    let font = &runtime.catalog().manifests["plugin.theme"].theme_fonts[0];
-    assert_eq!((font.family.as_str(), font.file.as_str(), font.weight, font.style.as_str()), ("宋律宋体", "theme/fonts/songti.woff2", 400, "normal"));
+    let font = runtime.catalog().manifests["plugin.theme"].theme_fonts[0].clone();
+    assert_eq!((font.family.as_str(), font.file.as_str(), font.weight, font.style.as_str()), ("宋律宋体", "theme/fonts/sample.ttf", 400, "normal"));
+    let mut prefs = crate::contracts::settings::ApplicationPreferences { theme_plugin_id: Some("plugin.theme".into()), font_family: "宋律宋体".into(), ..Default::default() };
+    let first = runtime.active_font(&prefs).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&first,&runtime.active_font(&prefs).unwrap()));
+    prefs.disabled_plugins.push("plugin.theme".into()); assert!(runtime.active_font(&prefs).is_none());
+    prefs.disabled_plugins.clear(); assert!(!std::sync::Arc::ptr_eq(&first,&runtime.active_font(&prefs).unwrap()));
+    let before_rescan=runtime.active_font(&prefs).unwrap(); runtime.reload_plugins();
+    assert!(!std::sync::Arc::ptr_eq(&before_rescan,&runtime.active_font(&prefs).unwrap()),"同名插件重扫也要失效");
     for body in [
+        theme(r#"[{"family":"宋律宋体","file":"fonts/bad.woff2"}]"#, declared), // 有扩展名但内容不是字体。
         theme(r#"[{"family":"宋律宋体","file":"fonts/songti.ttf"}]"#, declared),           // 文件不存在。
         theme(r#"[{"family":"宋律宋体","file":"../songti.woff2"}]"#, declared),            // 跳出插件文件夹。
         theme(r#"[{"family":"宋律宋体","file":"fonts/songti.png"}]"#, declared),           // 扩展名不支持。
-        theme(r#"[{"family":"Arial; color:red","file":"fonts/songti.woff2"}]"#, declared), // 族名带注入字符。
-        theme(r#"[{"family":"宋律宋体","file":"fonts/songti.woff2","weight":99}]"#, declared),
-        theme(r#"[{"family":"宋律宋体","file":"fonts/songti.woff2","style":"oblique"}]"#, declared),
-        theme(r#"[{"family":"宋律宋体","file":"fonts/songti.woff2"},{"family":"宋律宋体","file":"fonts/songti.woff2"}]"#, declared),                               // 族名重复。
-        theme(&format!("[{}]", (0..5).map(|index| format!(r#"{{"family":"字体{index}","file":"fonts/songti.woff2"}}"#)).collect::<Vec<_>>().join(",")), declared), // 超过数量上限。
+        theme(r#"[{"family":"Arial; color:red","file":"fonts/sample.ttf"}]"#, declared), // 族名带注入字符。
+        theme(r#"[{"family":"宋律宋体","file":"fonts/sample.ttf","weight":99}]"#, declared),
+        theme(r#"[{"family":"宋律宋体","file":"fonts/sample.ttf","style":"oblique"}]"#, declared),
+        theme(r#"[{"family":"宋律宋体","file":"fonts/sample.ttf"},{"family":"宋律宋体","file":"fonts/sample.ttf"}]"#, declared),                               // 族名重复。
+        theme(&format!("[{}]", (0..5).map(|index| format!(r#"{{"family":"字体{index}","file":"fonts/sample.ttf"}}"#)).collect::<Vec<_>>().join(",")), declared), // 超过数量上限。
         theme(valid, r#"{"fontFamily":"没有声明的字体"}"#),                                                                                                        // 外观字体既不在系统名单也不在本主题。
     ]
     {

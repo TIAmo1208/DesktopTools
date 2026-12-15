@@ -188,6 +188,46 @@ pub struct Hit
     pub entry: usize,
 }
 
+/// 围栏插入槽：每个成员格向四周扩出半个列/行间隙，把图标之间与图标左右的死区一起并进来。
+///
+/// 槽位只由成员格几何推：格子本身已含滚动偏移与内边距，间隙取同一行（列）相邻两格的最小正间距。
+/// 不读图标位图、也不依赖图标命中区，所以「指针在图标之间」同样有落点。
+fn insertion_slots(members: &[(String, Rect)]) -> Vec<(String, Rect)>
+{
+    let gap_x = smallest_gap(members, true);
+    let gap_y = smallest_gap(members, false);
+    members.iter().map(|(id, rect)| (id.clone(), Rect::new(rect.x - gap_x / 2., rect.y - gap_y / 2., rect.width + gap_x, rect.height + gap_y))).collect()
+}
+
+/// 同一行（`horizontal`）或同一列相邻两格的最小正间距；没有可比的相邻格时为 0。
+///
+/// 取最小值而不是最大值：被内容框裁掉半截的行只会算出偏大的间距，最小值不会被裁切带偏。
+fn smallest_gap(members: &[(String, Rect)], horizontal: bool) -> f32
+{
+    let mut gap = f32::INFINITY;
+    for (index, (_, a)) in members.iter().enumerate()
+    {
+        for (_, b) in &members[index + 1..]
+        {
+            if horizontal
+            {
+                if (a.y - b.y).abs() >= 0.5 { continue; } // 不同行不比间距。
+                let (left, right) = if a.x <= b.x { (a, b) } else { (b, a) };
+                let spacing = right.x - left.right();
+                if spacing > 0.01 { gap = gap.min(spacing); }
+            }
+            else
+            {
+                if (a.x - b.x).abs() >= 0.5 { continue; } // 不同列不比间距。
+                let (top, bottom) = if a.y <= b.y { (a, b) } else { (b, a) };
+                let spacing = bottom.y - top.bottom();
+                if spacing > 0.01 { gap = gap.min(spacing); }
+            }
+        }
+    }
+    if gap.is_finite() { gap } else { 0. }
+}
+
 /// 一屏的命中场景。
 pub struct HitScene
 {
@@ -246,12 +286,17 @@ impl HitScene
 
     /// 命中：从最上层往下找第一个包含该点的条目（DIP 坐标）。
     /// 转成原生投放与协调层使用的语义区域：几何取自同一份命中图（单一几何来源），
-    /// 类型名与页面契约一致（`fence` / `component` / `desktop-item` / `workspace-background`）。
+    /// 类型名与页面契约一致（`fence` / `component` / `desktop-item` / `workspace-background`），
+    /// 另外给围栏追加 `fence-slot`（插入槽，`priority = -1`）：它不参与命中挑选，只供插入落点判定，
+    /// 页面不读这种区域。
     pub fn regions(&self) -> Vec<crate::contracts::HitRegion>
     {
         let mut regions = Vec::new();
-        for entry in self.entries()
+        for (rank, entry) in self.order.iter().map(|i| &self.entries[*i]).enumerate()
         {
+            let Some(clip) = entry.visible() else { continue };
+            // 投放端取最大 priority；用真实绘制层序，不让后面的高类型优先级项目穿透。
+            let priority = rank as i32;
             let kind = match entry.kind
             {
                 TargetKind::Fence => "fence",
@@ -259,11 +304,25 @@ impl HitScene
                 TargetKind::Item => "desktop-item",
                 TargetKind::Background => "workspace-background",
             };
-            regions.push(crate::contracts::HitRegion { id: entry.id.clone(), kind: kind.to_string(), left: f64::from(entry.rect.x), top: f64::from(entry.rect.y), width: f64::from(entry.rect.width), height: f64::from(entry.rect.height), priority: entry.priority, target_path: None });
+            regions.push(crate::contracts::HitRegion { id: entry.id.clone(), kind: kind.to_string(), left: clip.x.into(), top: clip.y.into(), width: clip.width.into(), height: clip.height.into(), priority, target_path: None });
             // 成员按项目身份单独发布，投放落点判定需要成员级区域。
-            for (member, rect) in entry.members.iter()
+            let top = clip.y.max(entry.rect.y + entry.header);
+            let content = Rect::new(clip.x, top, clip.width, (clip.bottom() - top).max(0.));
+            for (member, rect) in entry.members.iter().rev()
             {
-                regions.push(crate::contracts::HitRegion { id: member.clone(), kind: "desktop-item".to_string(), left: f64::from(rect.x), top: f64::from(rect.y), width: f64::from(rect.width), height: f64::from(rect.height), priority: entry.priority, target_path: None });
+                let Some(rect) = super::workspace_scene::intersect(*rect, content) else { continue };
+                regions.push(crate::contracts::HitRegion { id: member.clone(), kind: "desktop-item".to_string(), left: rect.x.into(), top: rect.y.into(), width: rect.width.into(), height: rect.height.into(), priority, target_path: None });
+            }
+            // 围栏插入槽：投放端（`drop_bridge`）只认这一种区域，槽位之间不留死区。
+            // priority 固定 -1：它不参与「取最大 priority」的命中挑选，只在插入判定里被点名。
+            if entry.kind == TargetKind::Fence
+            {
+                let visible: Vec<(String, Rect)> = entry.members.iter().filter_map(|(member, rect)| super::workspace_scene::intersect(*rect, content).map(|rect| (member.clone(), rect))).collect();
+                for (member, slot) in insertion_slots(&visible)
+                {
+                    let Some(slot) = super::workspace_scene::intersect(slot, content) else { continue };
+                    regions.push(crate::contracts::HitRegion { id: member, kind: "fence-slot".to_string(), left: slot.x.into(), top: slot.y.into(), width: slot.width.into(), height: slot.height.into(), priority: -1, target_path: None });
+                }
             }
         }
         regions
@@ -479,9 +538,13 @@ impl Selection
             (_, HitRegion::Member(member)) => member.clone(),
             _ => return self.clear(),
         };
-        if range
-            && let Some(anchor) = self.anchor.clone()
-            && let Some(range) = Self::range_within(scene, &anchor, &hit.id, &target)
+        self.click_identity(target, additive, |anchor, target| range.then(|| Self::range_within(scene, anchor, &hit.id, target)).flatten())
+    }
+
+    /// 容器提供自己的可见顺序，共用单选、切换和范围锚点规则。
+    pub(super) fn click_identity(&mut self, target: String, additive: bool, span: impl FnOnce(&str, &str) -> Option<Vec<String>>) -> bool {
+        if let Some(anchor) = self.anchor.as_deref()
+            && let Some(range) = span(anchor, &target)
         {
             self.items = range;
             return true;
@@ -507,6 +570,15 @@ impl Selection
         self.items = vec![target.clone()];
         self.anchor = Some(target);
         changed
+    }
+
+    /// 容器全选只传入当前可操作的可见顺序。
+    pub(super) fn select_all(&mut self, ids: Vec<String>) { self.anchor = ids.first().cloned(); self.items = ids; }
+
+    /// 刷新或筛选后不复活已隐藏的身份。
+    pub(super) fn retain_ids(&mut self, keep: impl Fn(&str) -> bool) {
+        self.items.retain(|id| keep(id));
+        if self.anchor.as_ref().is_some_and(|id| !keep(id)) { self.anchor = self.items.last().cloned(); }
     }
 
     /// 框选：按起点容器限定。`container` 给出围栏 id 时只选该围栏的成员；
@@ -1008,6 +1080,23 @@ mod tests
         let member_region = regions.iter().find(|region| region.id == "m1").expect("成员区域");
         assert_eq!(member_region.kind, "desktop-item");
         assert_eq!((member_region.left, member_region.top, member_region.width, member_region.height), (10., 30., 40., 40.));
+    }
+
+    /// OLE 不能隔着前景围栏选中后面的桌面文件，也不能把标题轨里的像素当作成员。
+    #[test]
+    fn drop_regions_match_focused_fence_and_clipped_rows() {
+        let bounds = Rect::new(0., 0., 120., 100.);
+        let file = clipped("behind", bounds, bounds, TargetKind::Item, 70, 0, &[]);
+        let mut fence = entry("front", 0., 0., 120., 100., 28., 1000, &[("row", Rect::new(10., 10., 80., 40.))]);
+        fence.clip = Rect::new(0.,0.,100.,80.);
+        let scene = HitScene::new(vec![file, fence], Some("front"));
+        let regions = scene.regions();
+        let target = |x,y| crate::backend::platform::windows::native_drop::region_at(&regions,x,y).map(|r|r.id.as_str());
+        assert_eq!(target(20.,20.), Some("front"));
+        assert_eq!(target(20.,30.), Some("row"));
+        assert_eq!(target(110.,75.), Some("behind"));
+        let row = regions.iter().find(|r| r.id == "row").unwrap();
+        assert_eq!((row.top,row.height), (28.,22.));
     }
 
     /// 框选按起点容器限定：围栏内只选该围栏成员，桌面只选未归类项目。
@@ -2100,6 +2189,22 @@ mod input_decision_tests
         assert_eq!(cursor_for(Some(TileGestureKind::Resize { north: false, east: true, south: true, west: false })), DesktopCursor::SizeNwse);
         assert_eq!(cursor_for(Some(TileGestureKind::Resize { north: true, east: true, south: false, west: false })), DesktopCursor::SizeNesw);
         assert_eq!(cursor_for(Some(TileGestureKind::Resize { north: false, east: false, south: true, west: true })), DesktopCursor::SizeNesw);
+    }
+
+    /// 围栏发布插入槽：成员格四周各扩半个间隙，两槽正好在间隙中点相接，中间不留死区。
+    #[test]
+    fn fence_publishes_insertion_slots_between_member_cells()
+    {
+        // 两格 80 × 80，同行相隔 8；内容框从标题轨道下方 28 开始。
+        let fence = HitEntry::new("fence.a", TargetKind::Fence, Rect::new(0., 0., 200., 120.), 28., vec![("a".into(), Rect::new(8., 36., 80., 80.)), ("b".into(), Rect::new(96., 36., 80., 80.))], 50, 0, None);
+        let regions = HitScene::new(vec![fence], None).regions();
+        let slot = |id: &str| regions.iter().find(|region| region.kind == "fence-slot" && region.id == id).expect("槽位应发布").clone();
+        let (a, b) = (slot("a"), slot("b"));
+        assert_eq!((a.left, a.top, a.width, a.height), (4., 36., 88., 80.)); // 每侧扩 8 / 2 = 4；只有一排时没有行距可扩。
+        assert_eq!(b.left, a.left + a.width, "两槽在间隙中点相接，没有死区");
+        assert_eq!(b.priority, -1, "槽位不参与取最大优先级的命中挑选");
+        // 成员本身仍是最高优先级的命中区：拖到格子上先命中成员，不先命中槽。
+        assert_eq!(regions.iter().filter(|region| region.left == 8. && region.top == 36.).map(|region| region.kind.as_str()).collect::<Vec<_>>(), vec!["desktop-item"]);
     }
 
     /// 打开目标只认桌面项目本体与围栏成员；标题轨道与格子内容不开项目。

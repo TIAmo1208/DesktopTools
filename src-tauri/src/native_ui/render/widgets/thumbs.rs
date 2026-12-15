@@ -8,7 +8,8 @@
 //! 4. 每个引用只排队一次，结果落定后置位唤醒事件，由宿主重绘——**不新开轮询**。
 //!
 //! 尺寸口径（`docs/design/视觉规范.md`「未归类桌面项目和围栏平铺使用 48×48px 图像外框，
-//! 围栏列表使用 36×36px」）：统一按 48 物理像素提取/取图标，列表 36 外框由 painter 等比缩小。
+//! 围栏列表使用 36×36px」）：围栏与桌面项统一按 48 物理像素取图标；门户按图标槽边长取图
+//! （列表 16、平铺 48），由系统给原生尺寸，不再一律取 48 再缩小。
 //!
 //! ponytail: 诊断入口自带一份图像 STA；默认路径切换时应改为共享 `DesktopItems.images`。
 
@@ -62,13 +63,14 @@ pub struct ThumbStats
     pub portal_requested: usize,
 }
 
-/// 门户条目图标的缓存键：文件身份 + 修改时间 + 目录种类 + 缓存代次（Shell 变化后失效）。
+/// 门户条目图标的缓存键：文件身份 + 修改时间 + 目录种类 + 取图边长 + 缓存代次（Shell 变化后失效）。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct PortalIconKey
 {
     path: String,
     modified_unix: Option<u64>,
     is_dir: bool,
+    pixels: i32,
     generation: u64,
 }
 
@@ -88,7 +90,6 @@ struct PortalIconJob
 {
     key: PortalIconKey,
     path: String,
-    is_dir: bool,
 }
 
 /// 收集线程的工作项：缩略图等待既有图像 STA，系统图标直接在收集线程读取。
@@ -113,21 +114,21 @@ pub(in crate::native_ui::render) struct PortalIcons<'a>
 /// 门户图标提供者：生产用 [`PortalIcons`]；几何夹具可继续传单张文件夹位图。
 pub(in crate::native_ui::render) trait PortalIconProvider
 {
-    /// 一项的图标：目录按空/非空选系统文件夹图标，文件走系统图标或预览缩略图；未就绪返回 `None`。
-    fn item_icon(&self, path: &str, is_dir: bool, modified_unix: Option<u64>) -> Option<super::draw::ImageRef>;
+    /// 一项的图标：目录与文件都走系统图标（图片/音视频先取预览缩略图），按 `pixels` 取原生尺寸；未就绪返回 `None`。
+    fn item_icon(&self, path: &str, is_dir: bool, modified_unix: Option<u64>, pixels: i32) -> Option<super::draw::ImageRef>;
 }
 
 impl PortalIconProvider for PortalIcons<'_>
 {
-    fn item_icon(&self, path: &str, is_dir: bool, modified_unix: Option<u64>) -> Option<super::draw::ImageRef>
+    fn item_icon(&self, path: &str, is_dir: bool, modified_unix: Option<u64>, pixels: i32) -> Option<super::draw::ImageRef>
     {
-        self.thumbs.portal_image(path, is_dir, modified_unix).map(super::draw::ImageRef::new)
+        self.thumbs.portal_image(path, is_dir, modified_unix, pixels).map(super::draw::ImageRef::new)
     }
 }
 
 impl PortalIconProvider for super::draw::ImageRef
 {
-    fn item_icon(&self, _path: &str, is_dir: bool, _modified_unix: Option<u64>) -> Option<super::draw::ImageRef> { is_dir.then(|| self.clone()) }
+    fn item_icon(&self, _path: &str, is_dir: bool, _modified_unix: Option<u64>, _pixels: i32) -> Option<super::draw::ImageRef> { is_dir.then(|| self.clone()) }
 }
 
 /// 位图来源：绘制线程只读缓存，提取在既有 Shell 图像 STA 上完成。
@@ -230,7 +231,7 @@ impl Thumbs
                     }
                     Job::Icon(job) =>
                     {
-                        let image = extract_portal_icon(&job.path, job.is_dir);
+                        let image = crate::backend::platform::windows::shell_image::extract_system_icon(&job.path, job.key.pixels).map(Arc::new);
                         if let Ok(mut cache) = portal.lock()
                             && cache.generation == job.key.generation
                         {
@@ -323,11 +324,11 @@ impl Thumbs
         image
     }
 
-    /// 门户条目图标：目录按空/非空取系统文件夹图标；图片/音视频先取已有预览缩略图；其它文件取系统图标。
+    /// 门户条目图标：图片/音视频先取已有预览缩略图；其它文件按 `pixels` 取原生尺寸的系统图标。
     ///
-    /// 未就绪时立即回退通用文件/文件夹图标，不留空白；结果按（路径 + 修改时间 + 目录种类 + 代次）缓存，
-    /// 列表与平铺查询同一份缓存，换视图不重复排队，也不重复请求 Shell 图标。
-    fn portal_image(&self, path: &str, is_dir: bool, modified_unix: Option<u64>) -> Option<Arc<ShellImage>>
+    /// 未就绪时立即回退通用文件/文件夹图标，不留空白；结果按（路径 + 修改时间 + 目录种类 + 取图边长 + 代次）缓存，
+    /// 同一视图内不会重复排队，列表与平铺各按自己槽位的原生尺寸取一次。
+    fn portal_image(&self, path: &str, is_dir: bool, modified_unix: Option<u64>, pixels: i32) -> Option<Arc<ShellImage>>
     {
         // 同一路径换了修改时间：先让既有缩略图缓存整体失效一次，再按新身份取图，避免陈旧封面。
         let previous = self.portal_icons.lock().ok().and_then(|cache| cache.thumbnail_mtimes.get(path).copied());
@@ -340,7 +341,7 @@ impl Thumbs
             cache.thumbnail_mtimes.insert(path.to_string(), modified_unix);
         }
         let generation = self.portal_icons.lock().map(|cache| cache.generation).unwrap_or_default();
-        let key = PortalIconKey { path: path.to_string(), modified_unix, is_dir, generation };
+        let key = PortalIconKey { path: path.to_string(), modified_unix, is_dir, pixels, generation };
         // 图片 / 音视频优先走既有缩略图缓存；失败或仍在提取时继续用系统图标兜底。
         if !is_dir && portal_preview_kind(path).is_some()
         {
@@ -355,7 +356,7 @@ impl Thumbs
         {
             return entry.or_else(|| self.portal_fallback(is_dir));
         }
-        self.request_portal_icon(key.clone(), path, is_dir);
+        self.request_portal_icon(key.clone(), path);
         self.cached_portal_icon(&key).flatten().or_else(|| self.portal_fallback(is_dir))
     }
 
@@ -372,7 +373,7 @@ impl Thumbs
     }
 
     /// 排队一次门户图标提取；同一个键在结果落定前只排一次。
-    fn request_portal_icon(&self, key: PortalIconKey, path: &str, is_dir: bool)
+    fn request_portal_icon(&self, key: PortalIconKey, path: &str)
     {
         let Ok(mut cache) = self.portal_icons.lock()
         else
@@ -383,7 +384,7 @@ impl Thumbs
         {
             return;
         }
-        let job = Job::Icon(PortalIconJob { key: key.clone(), path: path.to_string(), is_dir });
+        let job = Job::Icon(PortalIconJob { key: key.clone(), path: path.to_string() });
         let queued = self.inbox.as_ref().is_some_and(|inbox| inbox.send(job).is_ok());
         if !queued
         {
@@ -462,19 +463,6 @@ impl Thumbs
         }
         requested.remove(&reference);
     }
-}
-
-/// 门户图标提取：目录先看是否有内容再选系统文件夹图标；文件按关联类型取系统图标。
-fn extract_portal_icon(path: &str, is_dir: bool) -> Option<Arc<ShellImage>>
-{
-    let open = is_dir && folder_has_entries(path).unwrap_or(false);
-    crate::backend::platform::windows::shell_image::extract_system_icon(path, open).map(Arc::new)
-}
-
-/// 目录是否有内容：读一次目录即可；不可读时按空目录处理，图标仍走系统通用文件夹。
-fn folder_has_entries(path: &str) -> Option<bool>
-{
-    std::fs::read_dir(path).ok().map(|mut entries| entries.next().is_some())
 }
 
 /// 门户预览种类：图片、音频、视频优先用 Shell 缩略图，其余文件只用系统图标。
@@ -709,20 +697,21 @@ mod tests
         assert!(facts["C:\\Users\\me\\Desktop\\c.pdf"].icon.is_none(), "超上限载荷不解码");
     }
 
-    /// 门户图标缓存键包含文件身份、修改时间、目录种类与 Shell 变化代次，陈旧封面不会命中。
+    /// 门户图标缓存键包含文件身份、修改时间、目录种类、取图边长与 Shell 变化代次，陈旧封面不会命中。
     #[test]
     fn portal_icon_key_includes_file_identity_and_modified_time()
     {
-        let base = PortalIconKey { path: "C:/资料/图.png".into(), modified_unix: Some(10), is_dir: false, generation: 3 };
+        let base = PortalIconKey { path: "C:/资料/图.png".into(), modified_unix: Some(10), is_dir: false, pixels: 16, generation: 3 };
         assert_eq!(base.clone(), PortalIconKey { ..base.clone() });
         assert_ne!(base, PortalIconKey { modified_unix: Some(11), ..base.clone() }, "修改时间进入缓存键");
         assert_ne!(base, PortalIconKey { path: "C:/资料/其它.png".into(), ..base.clone() }, "文件身份进入缓存键");
+        assert_ne!(base, PortalIconKey { pixels: 48, ..base.clone() }, "取图边长进入缓存键");
         assert_ne!(base, PortalIconKey { generation: 4, ..base.clone() }, "Shell 变化代次进入缓存键");
     }
 
-    /// 空目录与非空目录用不同的系统文件夹状态：空目录普通图标，有内容用打开状态图标。
+    /// 空目录与非空目录取到同一张图标（系统不区分），且返回的像素边长等于请求边长。
     #[test]
-    fn empty_and_non_empty_folders_choose_different_system_folder_state()
+    fn system_icon_matches_the_requested_pixel_size()
     {
         let root = std::env::temp_dir().join(format!("desktop-tools-portal-folders-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
@@ -731,16 +720,17 @@ mod tests
         std::fs::create_dir_all(&empty).unwrap();
         std::fs::create_dir_all(&full).unwrap();
         std::fs::write(full.join("child.txt"), b"x").unwrap();
-        assert_eq!(folder_has_entries(empty.to_str().unwrap()), Some(false));
-        assert_eq!(folder_has_entries(full.to_str().unwrap()), Some(true), "有内容的文件夹走系统打开状态图标");
         crate::backend::platform::windows::initialize_shell_apartment().unwrap();
-        assert!(crate::backend::platform::windows::shell_image::extract_system_icon(empty.to_str().unwrap(), false).is_some(), "空目录仍有系统文件夹图标");
-        assert!(crate::backend::platform::windows::shell_image::extract_system_icon(full.to_str().unwrap(), true).is_some(), "非空目录能取到系统打开状态图标");
+        let list = crate::backend::platform::windows::shell_image::extract_system_icon(empty.to_str().unwrap(), 16).expect("空目录应有系统文件夹图标");
+        assert_eq!((list.width, list.height), (16, 16), "列表态取原生 16 像素图标，不再由 48 缩小");
+        let tile = crate::backend::platform::windows::shell_image::extract_system_icon(full.to_str().unwrap(), 48).expect("非空目录应有系统文件夹图标");
+        assert_eq!((tile.width, tile.height), (48, 48), "平铺态取 48 像素图标");
+        assert_eq!(list.bgra.len() / 4, 256, "像素数按请求边长");
         crate::backend::platform::windows::uninitialize_shell_apartment();
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// 图片/音视频按内容预览，未就绪或失败回退通用文件图标；列表与平铺共用缓存，换视图不重复排队。
+    /// 图片/音视频按内容预览，未就绪或失败回退通用文件图标；同一边长只排一次，换边长各取自己的原生尺寸。
     #[test]
     fn portal_preview_falls_back_and_view_switch_reuses_the_same_request()
     {
@@ -750,13 +740,14 @@ mod tests
         assert_eq!(portal_preview_kind("a.txt"), None, "其它文件只取系统图标");
         let thumbs = Thumbs::start(HashMap::new()).expect("图像 STA 应可启动");
         let missing = std::env::temp_dir().join(format!("desktop-tools-portal-missing-{}.mp4", std::process::id())).to_string_lossy().into_owned();
-        assert!(thumbs.portal_image(&missing, false, Some(1)).is_some(), "预览未就绪回落通用文件图标，不留空白");
-        assert!(thumbs.portal_image(&missing, false, Some(1)).is_some(), "列表/平铺查询同一份缓存");
-        let queued = thumbs.stats().portal_requested;
-        assert_eq!(queued, 1, "同一文件身份换视图只排队一次");
+        assert!(thumbs.portal_image(&missing, false, Some(1), 16).is_some(), "预览未就绪回落通用文件图标，不留空白");
+        assert!(thumbs.portal_image(&missing, false, Some(1), 16).is_some(), "同一边长重复查询命中同一份缓存");
+        assert_eq!(thumbs.stats().portal_requested, 1, "同一边长只排队一次");
+        let _ = thumbs.portal_image(&missing, false, Some(1), 48);
+        assert_eq!(thumbs.stats().portal_requested, 2, "平铺槽位另取一张原生 48 图标，不与列表共用");
         let previews = thumbs.stats().requested;
-        let _ = thumbs.portal_image(&missing, false, Some(2));
-        assert_eq!(thumbs.stats().portal_requested, queued + 1, "修改时间变化按新身份取图，避免陈旧封面");
+        let _ = thumbs.portal_image(&missing, false, Some(2), 16);
+        assert_eq!(thumbs.stats().portal_requested, 3, "修改时间变化按新身份取图，避免陈旧封面");
         assert!(thumbs.stats().requested > previews, "修改时间变化会重新请求预览，不命中陈旧缩略图");
     }
 }

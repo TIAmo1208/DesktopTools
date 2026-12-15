@@ -26,9 +26,8 @@ pub(in crate::native_ui::render) fn draw_with_folder_icon<P: PortalIconProvider 
         PortalState::Ready => draw_items(list, view, layout, style, folder_icon),
     }
     list.push(DrawCommand::PopClip);
-    // 覆盖式滚动条只在已滚动时出现：旧实现是 WebView 的覆盖滚动条，静止时不占画面（自定）。
-    if layout.scroll > 0.0
-        && let Some((_, thumb)) = layout.scrollbar
+    // 只要有可滚动内容就画：顶部不画会让人以为这里没有更多内容。
+    if let Some((_, thumb)) = layout.scrollbar
     {
         list.push(DrawCommand::FillRoundRect { rect: thumb, radius: 2.0, color: style.text.with_alpha(0.45) });
     }
@@ -90,8 +89,9 @@ fn draw_items<P: PortalIconProvider + ?Sized>(list: &mut DrawList, view: &Portal
             list.push(DrawCommand::FillRoundRect { rect: row.rect, radius: ITEM_RADIUS, color: style.accent.with_alpha(0.18) });
         }
         let item = &view.items[row.index];
-        // 图标事实与条目同序：列表与平铺共用同一个提供者/缓存，不按视图分支各取一次。
-        let icon = view.icon_facts.get(row.index).and_then(|fact| icons.and_then(|icons| icons.item_icon(&fact.path, item.is_dir, fact.modified_unix)));
+        // 图标事实与条目同序：按图标槽边长取原生尺寸的系统图标（列表 16、平铺 48）。
+        let pixels = row.icon.width.round() as i32;
+        let icon = view.icon_facts.get(row.index).and_then(|fact| icons.and_then(|icons| icons.item_icon(&fact.path, item.is_dir, fact.modified_unix, pixels)));
         match icon
         {
             Some(image) if image.width() > 0 && image.height() > 0 =>

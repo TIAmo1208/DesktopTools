@@ -9,8 +9,14 @@ pub(super) use diagnostic::probe;
 mod tests;
 const PAD: f32 = 12.;
 const BUTTON: f32 = 28.;
-const STEP: f32 = 32.;
+const ANCHOR_GAP: f32 = 12.;
+const STEP: f32 = BUTTON + ANCHOR_GAP;
+const ANCHOR_RAIL_MAX: f32 = 336.;
 const MAX: f32 = 392.;
+// 消息行实测与绘制共用的固定轨道（DIP）：图标墨迹与胶囊锚点、展开消息行同为 26 DIP。
+const NOTICE_ICON: f32 = 26.;
+const NOTICE_GAP: f32 = 8.;
+
 const MUSIC: &str = include_str!("../../../../../../resources/island-music-note.svg");
 const BELL: &str = include_str!("../../../../../../resources/bell.svg");
 const PLUGIN: &str = include_str!("../../../../../../resources/settings-plugin.svg");
@@ -44,18 +50,36 @@ pub struct Hover
     pub(crate) media_session: String,
     pub(crate) notice_ids: Vec<String>,
     pub(crate) notice_links: Vec<bool>,
+    /// 每一行可激活的来源应用 id（与 notices 同序）：普通系统通知单击直接启动它。
+    pub(crate) notice_apps: Vec<Option<u64>>,
+    /// 最宽时间标签的实测宽度；跨天不截去日期。
+    time_width: f32,
+    /// 五条可见正文的实测宽度；指针移动不重新测字。
+    notice_widths: [f32; 5],
+    scrolling_row: Option<(usize, u64)>, // 当前溢出行及进入时刻。
+    text_offset: f32,
+    close_feedback: Option<(usize, bool)>, // 行号、是否按下。
     /// 正式态胶囊按自己的期限过滤；hover 使用完整阅读集合定宽。
     pub(crate) capsule_messages: Option<MessageInput>,
-    /// hover 锚点行用的消息图形（阅读集合）。
-    pub(crate) message_glyph: NoticeGlyph,
-    /// 胶囊锚点用的消息图形（收敛集合）；两者集合不同，不能只存一份。
+    /// 最近一次采样的行内加载档位；关闭动效时保持零。
+    pub(super) loading_step: u32,
+    /// 胶囊锚点用的消息图形（收敛集合）。
     pub(crate) capsule_glyph: NoticeGlyph,
+    /// 每一行消息自己的图形（与 notices 同序）：行内图标列用它。
+    pub(crate) notice_glyphs: Vec<NoticeGlyph>,
     pub(crate) font_size: f32,
     pub(super) receiving: Option<bool>,
 }
 impl Hover
 {
-    pub(crate) fn new(input: CapsuleInput, notices: Vec<(String, String, String)>, artist: String, app: String) -> Self { Self { input, notices, artist, app, anchors: vec![], plugin_ids: vec![], selected: None, width: 0., media_controls: [false, true, false], media_session: String::new(), notice_ids: vec![], notice_links: vec![], capsule_messages: None, message_glyph: NoticeGlyph::Bell, capsule_glyph: NoticeGlyph::Bell, font_size: 13., receiving: None } }
+    /// 只有可见消息中存在实际墨迹时才为全列预留图标轨。
+    fn notice_icon_rail(&self) -> f32 {
+        if self.notice_glyphs.iter().take(self.notices.len().min(5)).any(|glyph| matches!(glyph, NoticeGlyph::Logo(_) | NoticeGlyph::Type(_))) { NOTICE_ICON + NOTICE_GAP } else { 0. }
+    }
+
+    pub(crate) fn has_loading_row(&self) -> bool { self.notice_glyphs.iter().any(super::notice_glyph::is_loading) }
+
+    pub(crate) fn new(input: CapsuleInput, notices: Vec<(String, String, String)>, glyphs: Vec<NoticeGlyph>, artist: String, app: String) -> Self { Self { input, notices, artist, app, anchors: vec![], plugin_ids: vec![], selected: None, width: 0., media_controls: [false, true, false], media_session: String::new(), notice_ids: vec![], notice_links: vec![], notice_apps: vec![], time_width: 0., notice_widths: [0.;5], scrolling_row: None, text_offset: 0., close_feedback: None, notice_glyphs: glyphs, capsule_messages: None, loading_step: 0, capsule_glyph: NoticeGlyph::Bell, font_size: 13., receiving: None } }
     /// 删除最长项后重新实测，不保留历史峰值；只切选中项不测宽。
     pub(crate) fn refresh(&mut self, vertical: bool, mut measure: impl FnMut(&str, f32) -> Result<f32>) -> Result<Capsule>
     {
@@ -70,7 +94,7 @@ impl Hover
         let font = self.font_size;
         capsule.artwork = self.input.music.anchor_artwork.clone();
         capsule.notice_glyph = self.capsule_glyph.clone();
-        let mut natural = ((self.anchors.len() + usize::from(self.receiving.is_some())).max(1) as f32 * STEP - 4.).min(MAX - 2. * PAD);
+        let mut natural = ((self.anchors.len() + usize::from(self.receiving.is_some())).max(1) as f32 * STEP - ANCHOR_GAP).min(ANCHOR_RAIL_MAX);
         for a in &self.anchors
         {
             let width = match a
@@ -87,13 +111,16 @@ impl Hover
                 AnchorKind::Messages =>
                 {
                     let mut w = 0f32;
-                    for (source, msg, time) in self.notices.iter().take(5)
+                    self.time_width = 0.;
+                    for (i,(source, msg, time)) in self.notices.iter().take(5).enumerate()
                     {
-                        w = w.max(measure(&format!("{source} · {msg} · {time}"), font)?);
+                        self.notice_widths[i] = measure(&format!("{source} · {msg}"), font)?.ceil();
+                        w = w.max(self.notice_widths[i]);
+                        self.time_width = self.time_width.max(measure(time, 11.)?.ceil());
                     }
-                    w + 8. + BUTTON
+                    self.notice_icon_rail() + w + self.time_width + 2. * NOTICE_GAP + BUTTON
                 }
-                AnchorKind::Plugin(s) => measure(s, font)?,
+                AnchorKind::Plugin(s) => measure(s.as_str(), font)?,
             };
             natural = natural.max(width);
         }
@@ -111,6 +138,9 @@ impl Hover
     /// 重建投影时按锚点身份迁移选择，用户选中的项仍存在就不回退到第一枚。
     pub(super) fn preserve_selection(&mut self, previous: &Self)
     {
+        if let Some((i,since))=previous.scrolling_row && self.notice_ids.get(i).is_some() && self.notice_ids.get(i)==previous.notice_ids.get(i) && self.notices.get(i)==previous.notices.get(i) {
+            self.scrolling_row=Some((i,since)); self.text_offset=previous.text_offset;
+        }
         if let Some(id) = previous.selected.and_then(|index| previous.anchor_id(index))
         {
             if let Some(index) = (0..self.anchors.len()).find(|&index| self.anchor_id(index) == Some(id))
@@ -137,15 +167,18 @@ impl Hover
 
     pub(super) fn enter(&mut self)
     {
+        self.scrolling_row = None;
+        self.text_offset = 0.;
+        self.close_feedback = None;
         let source = island_content::capsule(&self.input, false).main.source;
         if let Some(index) = self.anchors.iter().position(|a| matches!((&source, a), (MainLineSource::Music, AnchorKind::Music) | (MainLineSource::Messages, AnchorKind::Messages)))
         {
             self.selected = Some(index);
         }
     }
-    fn columns(&self) -> usize { (((self.width - 2. * PAD + 4.) / STEP).floor() as usize).max(1) }
+    fn columns(&self) -> usize { ((((self.width - 2. * PAD).min(ANCHOR_RAIL_MAX) + ANCHOR_GAP) / STEP).floor() as usize).max(1) }
     fn rows(&self) -> usize { (self.anchors.len() + usize::from(self.receiving.is_some())).max(1).div_ceil(self.columns()) }
-    fn detail_y(&self) -> f32 { PAD + self.rows() as f32 * STEP + 4. }
+    fn detail_y(&self) -> f32 { PAD + self.rows() as f32 * STEP - ANCHOR_GAP + 8. }
     pub(super) fn height(&self) -> f32
     {
         if self.receiving.is_some()
@@ -177,11 +210,13 @@ impl Hover
     {
         for i in 0..self.anchors.len()
         {
-            if self.anchor_rect(r, i).contains(x, y)
+            if self.anchor_rect(r, i + usize::from(self.receiving.is_some())).contains(x, y)
             {
                 return Hit::Anchor(i);
             }
         }
+        // 接收态只画投放提示，不把隐藏的详情控件暴露给鼠标。
+        if self.receiving.is_some() { return Hit::Body; }
         match self.selected.and_then(|i| self.anchors.get(i))
         {
             Some(AnchorKind::Music) =>
@@ -210,7 +245,9 @@ impl Hover
                 for i in 0..self.notices.len().min(5)
                 {
                     let close = self.control(r, i, false);
-                    if self.notice_links.get(i) == Some(&true) && Rect::new(r.x + PAD, close.y, (close.x - r.x - PAD - 8.).max(0.), BUTTON).contains(x, y)
+                    // 链接条目打开 URI；普通系统通知整行可点，直接启动来源应用。
+                    let clickable = self.notice_links.get(i) == Some(&true) || self.notice_apps.get(i).copied().flatten().is_some();
+                    if clickable && Rect::new(r.x + PAD, close.y, (close.x - r.x - PAD - 8.).max(0.), BUTTON).contains(x, y)
                     {
                         return Hit::OpenNotice(i);
                     }
@@ -225,6 +262,35 @@ impl Hover
         }
         Hit::Body
     }
+    /// 正文与关闭键共用同一行；只移动当前行文字，不改变时间列、窗口尺寸与命中。
+    fn notice_body(&self, card: Rect, i: usize) -> Rect {
+        let close = self.control(card,i,false);
+        let x = card.x + PAD + self.notice_icon_rail();
+        let h = (self.font_size * (19. / 13.)).round().min(close.height);
+        Rect::new(x, close.y+(close.height-h)/2., (close.x-2.*NOTICE_GAP-self.time_width-x).max(0.), h)
+    }
+
+    pub(super) fn sample_pointer(&mut self, card: Rect, pointer: Option<(f32,f32)>, down: Option<Hit>, now: u64, motion: bool) -> bool {
+        let previous = (self.close_feedback,self.scrolling_row.map(|r|r.0),self.text_offset);
+        self.close_feedback = None;
+        let row = pointer.and_then(|(x,y)| {
+            if self.receiving.is_some() || self.selected.and_then(|i|self.anchors.get(i)) != Some(&AnchorKind::Messages) { return None; }
+            for i in 0..self.notices.len().min(5) {
+                if self.control(card,i,false).contains(x,y) { self.close_feedback=Some((i,down==Some(Hit::Dismiss(i)))); return None; }
+                let body=self.notice_body(card,i);
+                if motion && body.contains(x,y) && self.notice_widths[i]>body.width { return Some((i,self.notice_widths[i]-body.width)); }
+            }
+            None
+        });
+        self.text_offset = if let Some((i,excess)) = row {
+            let since = self.scrolling_row.filter(|(old,_)| *old==i).map_or(now,|(_,t)|t);
+            self.scrolling_row=Some((i,since));
+            let t=(now.saturating_sub(since) as f32 * 0.02) % (2.*excess);
+            t.min(2.*excess-t).round().min(excess)
+        } else { self.scrolling_row=None; 0. };
+        previous != (self.close_feedback,self.scrolling_row.map(|r|r.0),self.text_offset)
+    }
+
     pub(super) fn act(&mut self, action: Hit) -> bool
     {
         match action
@@ -254,8 +320,8 @@ impl Hover
             let selected = self.receiving.is_none() && self.selected == Some(i);
             if selected
             {
-                list.push(DrawCommand::FillRoundRect { rect: cell, radius: 14., color: border });
-                list.push(DrawCommand::StrokeRoundRect { rect: cell, radius: 14., width: 1., color: text });
+                list.push(DrawCommand::FillRoundRect { rect: cell, radius: 14., color: text.with_alpha(0.12) });
+                list.push(DrawCommand::StrokeRoundRect { rect: inset(cell, -1.), radius: 15., width: 2., color: text });
             }
             let icon_cell = inset(cell, if selected { 6. } else { 4. });
             match a
@@ -269,19 +335,7 @@ impl Hover
                         None => image(list, icon_cell, MUSIC, text),
                     }
                 }
-                AnchorKind::Messages => match &self.message_glyph
-                {
-                    NoticeGlyph::Logo(image) =>
-                    {
-                        let rect = crate::native_ui::render::draw::fit_center((image.width(), image.height()), icon_cell);
-                        if rect.width > 0.0
-                        {
-                            list.push(DrawCommand::Image { rect, image: image.clone() });
-                        }
-                    }
-                    NoticeGlyph::Type(svg) => image(list, icon_cell, *svg, text),
-                    NoticeGlyph::Bell => image(list, icon_cell, BELL, text),
-                },
+                AnchorKind::Messages => image(list, icon_cell, BELL, text),
                 AnchorKind::Plugin(_) => image(list, icon_cell, PLUGIN, text),
             }
         }
@@ -342,13 +396,40 @@ impl Hover
                 for (i, (source, msg, time)) in self.notices.iter().take(5).enumerate()
                 {
                     let close = self.control(r, i, false);
-                    // Caption 自上沿绘制；用单行行高在正文轨内和关闭按钮垂直对齐。
-                    let height = (font * (19. / 13.)).round().min(close.height);
-                    label(list, Rect::new(d.x, close.y + (close.height - height) / 2., d.width - BUTTON - 8., height), &format!("{source} · {msg} · {time}"), font);
+                    // 相对同一行中心定位图标、正文与时间，不动媒体封面。
+                    let body = self.notice_body(r,i);
+                    let icon = Rect::new(d.x, close.y + (close.height - NOTICE_ICON) / 2., NOTICE_ICON, NOTICE_ICON);
+                    match self.notice_glyphs.get(i)
+                    {
+                        Some(NoticeGlyph::Logo(image)) =>
+                        {
+                        // 与胶囊锚点、展开消息行同一套徽标；徽标按位图与像素边长缓存。
+                        let masked = notice_glyph::circular_logo(image, notice_glyph::pixels_at(scale));
+                            let rect = crate::native_ui::render::draw::fit_center((masked.width(), masked.height()), icon);
+                            if rect.width > 0.0
+                            {
+                                list.push(DrawCommand::Image { rect, image: masked });
+                            }
+                        }
+                        Some(NoticeGlyph::Type(svg)) if *svg == notice_glyph::LOADING => list.push(DrawCommand::Image { rect: icon, image: capsule::icon_rotated(svg, text, scale * icon.width / 20., self.loading_step as f32 * 10.) }),
+                        Some(NoticeGlyph::Type(svg)) => image(list, icon, svg, text),
+                        _ => {}
+                    }
+                    let time_x = close.x - NOTICE_GAP - self.time_width;
+                    let line = format!("{source} · {msg}");
+                    if self.scrolling_row.is_some_and(|(row,_)| row==i) {
+                        list.push(DrawCommand::PushClip { rect: body });
+                        label(list, Rect::new(body.x-self.text_offset,body.y,self.notice_widths[i],body.height), &line, font);
+                        list.push(DrawCommand::PopClip);
+                    } else { label(list, body, &line, font); }
+                    capsule::caption(list, Rect::new(time_x, body.y, self.time_width, body.height), time.clone(), 11., text.with_alpha(0.78), TextAlign::End);
+                    if let Some((row,pressed))=self.close_feedback && row==i {
+                        list.push(DrawCommand::FillRoundRect { rect:close,radius:4.,color:text.with_alpha(if pressed {0.18} else {0.12}) });
+                    }
                     image(list, inset(close, 6.), include_str!("../../../../../../resources/editor-x.svg"), text);
                 }
             }
-            Some(AnchorKind::Plugin(s)) => label(list, d, s, font),
+            Some(AnchorKind::Plugin(s)) => label(list, d, s.as_str(), font),
             None =>
             {
                 image(list, inset(self.anchor_rect(r, 0), 4.), capsule::CLOCK, text);

@@ -362,6 +362,8 @@ fn create_window(app: &AppHandle, kind: PopupLayerKind, read_preferences: &crate
         .visible(false)
         .inner_size(work_width, work_height) // 占位视口足够大，页面按真实内容再收敛。
         .position(f64::from(monitor.work_x) / scale, f64::from(monitor.work_y) / scale);
+    // 建窗耗时：点格子时这一步同步跑在按下消息里，冷建 WebView2 的几百毫秒会直接记成「点了没反应」。
+    let build_started = std::time::Instant::now();
     let window = builder.build().map_err(|error| format!("创建弹层窗口失败：{error}"))?;
     // 让 tao 的窗口状态记录“无边框”：显示时它会按记录重新套用样式，状态不对就会闪一帧标题栏。
     if let Err(error) = window.set_decorations(false)
@@ -411,7 +413,7 @@ fn create_window(app: &AppHandle, kind: PopupLayerKind, read_preferences: &crate
         }
     });
     // 建好窗口就把页面来源记进日志：弹层页面取自 build/frontend，产物没重建时这条是唯一线索。
-    crate::log_info!("弹层：窗口已创建，页面来源={page_url}，等待页面上报尺寸，种类={kind:?}");
+    crate::log_info!("弹层：窗口已创建，建窗={}ms，页面来源={page_url}，等待页面上报尺寸，种类={kind:?}", build_started.elapsed().as_millis());
     Ok(window)
 }
 

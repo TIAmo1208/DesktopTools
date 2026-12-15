@@ -88,6 +88,20 @@ fn hover_and_disabled_animation_have_no_idle_frames()
     assert_eq!(queue.items.back().unwrap().motion.sample(now, false, false).alpha, 1.0);
 }
 
+#[test]
+fn determinate_progress_updates_one_message_until_finished() {
+    let now = Instant::now();
+    let mut queue = ToastState::default();
+    let start = ToastRequest { dedupe_key: Some("批次1".into()), loading: Some(true), progress: Some(0.), ..message("开始") };
+    assert!(queue.enqueue(start.clone(), 64., now, false));
+    let id = queue.items[0].id;
+    assert!(queue.enqueue(ToastRequest { progress: Some(0.5), content: "1/2".into(), ..start.clone() }, 64., now, false));
+    let done = ToastRequest { loading: Some(false), progress: None, content: "已收入两项".into(), ..start };
+    assert!(queue.enqueue(done.clone(), 64., now, false));
+    assert!(!queue.enqueue(done.clone(), 64., now, false));
+    assert_eq!((queue.items.len(), queue.items[0].id, &queue.items[0].request), (1, id, &done));
+}
+
 /// 长旧消息折叠后只露出顶部，展开后恢复自己的测量高度。
 #[test]
 fn mixed_heights_do_not_leak_below_the_front_toast()

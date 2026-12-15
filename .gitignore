@@ -35,6 +35,7 @@ id_rsa
 id_ed25519
 *.spec.*
 temp/
+.graph-it/
 
 # Editor directories and files
 .vscode/

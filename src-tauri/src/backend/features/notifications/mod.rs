@@ -263,6 +263,7 @@ pub(crate) struct Frame
     pub(crate) id: u64,            // 稳定身份。
     pub(crate) kind: String,       // 状态类型。
     pub(crate) loading: bool,      // 加载图标。
+    pub(crate) progress: Option<f64>, // 可选进度环。
     pub(crate) rect: D2D_RECT_F,   // 当前画面几何。
     pub(crate) visual: Visual,     // 独立透明度与内容状态。
     pub(crate) closable: bool,     // 后层和离场项不参与关闭命中。

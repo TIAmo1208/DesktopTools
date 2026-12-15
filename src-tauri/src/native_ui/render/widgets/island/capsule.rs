@@ -289,6 +289,9 @@ impl Capsule
         self.resolve(now, enabled);
     }
     /// 同步词按时间轴样本定位；没有同步词时用媒体位置慢速往返，暂停不依赖墙钟。
+    /// 当前消息锚点是否正在显示加载图形：泵据此决定要不要按帧重绘。
+    pub(super) fn shows_loading(&self) -> bool { notice_glyph::is_loading(&self.notice_glyph) && self.content.anchors.iter().any(|anchor| matches!(anchor.kind, crate::native_ui::render::island_content::AnchorKind::Messages)) }
+
     pub(super) fn sample(&mut self, now: u64, enabled: bool) -> bool
     {
         let previous = (self.phase, self.offset, self.insert.map(|(index, at, _)| (index, at)), self.old_text, self.new_text, self.length);
@@ -336,7 +339,7 @@ impl Capsule
             if alpha > 0.004
             {
                 list.push(DrawCommand::PushOpacity { opacity: alpha });
-                // 应用 Logo 是位图，先按原比例放进 20 DIP 安全区；其余档位仍是 SVG 图形。
+                // 应用 Logo 是位图，按圆形铺满锚点圆；其余档位仍是 SVG 图形。
                 let mut logo = None;
                 let svg = match self.content.anchors.get(i).map(|a| &a.kind)
                 {
@@ -369,15 +372,19 @@ impl Capsule
                 };
                 if let Some(image) = logo
                 {
-                    let rect = fit_center((image.width(), image.height()), Rect::new(r.x + 4.0, r.y + 4.0, ICON, ICON));
+                    // 应用 Logo 走与 hover 行、展开消息行同一套徽标，再铺满锚点圆留 1 DIP 边。
+                    let masked = notice_glyph::circular_logo(&image, notice_glyph::pixels_at(scale));
+                    let rect = fit_center((masked.width(), masked.height()), Rect::new(r.x + 1.0, r.y + 1.0, DOT - 2.0, DOT - 2.0));
                     if rect.width > 0.0
                     {
-                        list.push(DrawCommand::Image { rect, image });
+                        list.push(DrawCommand::Image { rect, image: masked });
                     }
                 }
                 else if !svg.is_empty()
                 {
-                    list.push(DrawCommand::Image { rect: Rect::new(r.x + 4.0, r.y + 4.0, ICON, ICON), image: icon(svg, text, scale) });
+                    // 加载图形跟着 16ms 泵转起来；其余类型图形保持静态。
+                    let image = if svg == notice_glyph::LOADING { icon_rotated(svg, text, scale, notice_glyph::loading_degrees()) } else { icon(svg, text, scale) };
+                    list.push(DrawCommand::Image { rect: Rect::new(r.x + 4.0, r.y + 4.0, ICON, ICON), image });
                 }
                 list.push(DrawCommand::PopOpacity);
             }
@@ -483,6 +490,48 @@ fn run(list: &mut DrawList, rect: Rect, vertical: bool, label: &str, size: f32, 
 pub(super) fn caption(list: &mut DrawList, rect: Rect, text: String, size: f32, color: Color, align: TextAlign) { list.push(DrawCommand::Caption { rect, text, size, weight: 400, color, align }); }
 
 /// 只解析编译期内置的 SVG；像素为 painter 所需的预乘 BGRA。
+/// 旋转到指定角度的图标：按 30° 分档缓存，避免每帧重新解析与栅格化。
+pub(super) fn icon_rotated(svg: &'static str, color: Color, scale: f32, degrees: f32) -> ImageRef
+{
+    let step = (degrees.rem_euclid(360.) / 10.).round() as u32 % 36; // 10° 一档：1200ms 一圈时约 30 次/秒，肉眼连续。
+    if step == 0
+    {
+        return icon(svg, color, scale); // 0° 与静态图形同像素，共用缓存。
+    }
+    let size = (ICON * scale).round().clamp(1.0, 256.0) as u32;
+    thread_local! {static ROTATED:std::cell::RefCell<Vec<((&'static str,Color,u32,u32),ImageRef)>>=const{std::cell::RefCell::new(Vec::new())};}
+    ROTATED.with_borrow_mut(|cache| {
+        let key = (svg, color, size, step);
+        if let Some((_, image)) = cache.iter().find(|(stored, _)| *stored == key)
+        {
+            return image.clone();
+        }
+        let xml = svg.replace("currentColor", &format!("#{:06x}", color.0 >> 8));
+        let tree = resvg::usvg::Tree::from_data(xml.as_bytes(), &Default::default()).expect("内置浮岛 SVG");
+        let mut pixels = resvg::tiny_skia::Pixmap::new(size, size).expect("有界图标尺寸");
+        let scale_xy = resvg::tiny_skia::Transform::from_scale(size as f32 / tree.size().width(), size as f32 / tree.size().height());
+        let center = size as f32 / 2.;
+        let transform = resvg::tiny_skia::Transform::from_rotate_at(step as f32 * 10., center, center).pre_concat(scale_xy); // 先缩放到图标尺寸，再绕中心旋转。
+        resvg::render(&tree, transform, &mut pixels.as_mut());
+        let mut bgra = pixels.take();
+        for pixel in bgra.chunks_exact_mut(4)
+        {
+            pixel.swap(0, 2);
+            for ch in pixel
+            {
+                *ch = ((u16::from(*ch) * (color.0 & 255) as u16 + 127) / 255) as u8;
+            }
+        }
+        let image = ImageRef::new(Arc::new(ShellImage { width: size as i32, height: size as i32, bgra, data_url: String::new() }));
+        if cache.len() >= 40
+        {
+            cache.remove(0); // 36 档 + 余量；超出只丢最旧的一张。
+        }
+        cache.push((key, image.clone()));
+        image
+    })
+}
+
 pub(super) fn icon(svg: &'static str, color: Color, scale: f32) -> ImageRef
 {
     let size = (ICON * scale).round().clamp(1.0, 256.0) as u32;
@@ -550,16 +599,18 @@ mod tests
         assert_ne!(images[1].0.pixels(), images[2].0.pixels());
     }
     #[test]
-    fn message_anchor_logo_keeps_the_20_dip_safe_area()
+    fn message_anchor_logo_is_a_masked_circle_filling_the_dot()
     {
         let c = prepare(CapsuleInput { messages: MessageInput { count: 1, text: Some("新消息".into()) }, ..Default::default() }, false);
         let mut with_logo = c.clone();
-        // 直接给共用选择函数的结果：锚点只负责把位图等比放进安全区。
-        with_logo.notice_glyph = NoticeGlyph::Logo(ImageRef::new(Arc::new(ShellImage { width: 2, height: 1, bgra: vec![0, 0, 255, 255, 0, 0, 255, 255], data_url: String::new() })));
+        // 直接给共用选择函数的结果：锚点负责遮罩并铺满 28 DIP 锚点圆（四周留 1 DIP 边）。
+        let source = ImageRef::new(Arc::new(ShellImage { width: 2, height: 1, bgra: vec![0, 0, 255, 255, 0, 0, 255, 255], data_url: String::new() }));
+        with_logo.notice_glyph = NoticeGlyph::Logo(source.clone());
         let list = frame(&with_logo, false);
         let logo: Vec<_> = list.commands().iter().filter_map(|op| if let DrawCommand::Image { image, rect } = op { Some((*rect, image)) } else { None }).collect();
-        assert_eq!(logo[0].0, Rect::new(12., 17., 20., 10.), "2:1 的 Logo 等比居中放进 20 DIP 安全区，不拉伸");
-        assert_eq!((logo[0].1.width(), logo[0].1.height()), (2, 1));
+        assert_eq!(logo[0].0, Rect::new(9., 9., 26., 26.), "锚点圆 28 DIP，遮罩后铺满 26 DIP 正方形");
+        assert_eq!((logo[0].1.width(), logo[0].1.height()), (1, 1), "遮罩先居中方裁成正方形");
+        assert!(!Arc::ptr_eq(&logo[0].1.arc(), &source.arc()), "画出去的是遮罩后的圆，不是原方图");
     }
     #[test]
     fn music_slots_do_not_resize_with_lyrics_and_vertical_clip_is_bounded()

@@ -605,16 +605,15 @@ fn handle_protocol_request(request: Request<Vec<u8>>, app: &AppHandle, command_h
 {
     // 当前本地协议请求路径。
     let path = request.uri().path();
-    if let Some(relative) = path.strip_prefix("/plugins/")
+    if path.starts_with("/plugins/")
     {
         if let Some(runtime) = app.try_state::<crate::backend::features::component_runtime::ComponentRuntimeState>()
-            && let Some((content_type, bytes)) = read_plugin_asset(runtime.plugin_directory(), relative)
+            && let Some((content_type, bytes)) = plugin_asset_bytes(path, runtime.plugin_directory())
         {
-            let mut response = protocol_response(StatusCode::OK, content_type, None, Cow::Owned(bytes));
-            response.headers_mut().insert("Cache-Control", wry::http::header::HeaderValue::from_static("no-store")); // 插件文件可能被重装覆盖，禁止 WebView 复用旧缓存。
-            return response;
+            return plugin_asset_response(content_type, bytes);
         }
-        crate::log_warn!("插件：资产不存在或路径不受支持，相对路径={relative}");
+        crate::log_warn!("协议：插件资产未找到，路径={path}，插件目录={}", app.try_state::<crate::backend::features::component_runtime::ComponentRuntimeState>().map(|runtime| runtime.plugin_directory().display().to_string()).unwrap_or_else(|| "<未装配>".into())); // 主题样式表与插件资源共用这条路由，缺失时留证据。
+        crate::log_warn!("插件：资产不存在或路径不受支持，相对路径={}", path.trim_start_matches("/plugins/"));
         return protocol_response(StatusCode::NOT_FOUND, "text/plain; charset=utf-8", None, Cow::Borrowed(b"not found"));
     }
     if let Some(command) = path.strip_prefix("/__desktop_tools_invoke/")
@@ -637,9 +636,32 @@ fn handle_protocol_request(request: Request<Vec<u8>>, app: &AppHandle, command_h
     frontend_asset_response(path, app)
 }
 
-/// 编辑窗只注册静态前端资产，不注册设置窗的命令或插件路由。
+/// 编辑窗与设置窗共用只读资产路由；两个窗口都要挂主题样式表和字体。
+fn plugin_asset_bytes(path: &str, directory: &std::path::Path) -> Option<(&'static str, Vec<u8>)> { read_plugin_asset(directory, path.strip_prefix("/plugins/")?) }
+
+/// 插件资产禁止 WebView 缓存：重装会覆盖同名文件。
+fn plugin_asset_response(content_type: &'static str, bytes: Vec<u8>) -> Response<Cow<'static, [u8]>>
+{
+    let mut response = protocol_response(StatusCode::OK, content_type, None, Cow::Owned(bytes));
+    response.headers_mut().insert("Cache-Control", wry::http::header::HeaderValue::from_static("no-store"));
+    response
+}
+
+/// 编辑窗只注册静态前端资产和只读插件资产；设置窗的原生命令不在此暴露。
 pub(crate) fn frontend_asset_response(path: &str, app: &AppHandle) -> Response<Cow<'static, [u8]>>
 {
+    let runtime = app.try_state::<crate::backend::features::component_runtime::ComponentRuntimeState>();
+    if let Some(runtime) = runtime.as_ref()
+    {
+        if let Some((content_type, bytes)) = plugin_asset_bytes(path, runtime.plugin_directory())
+        {
+            return plugin_asset_response(content_type, bytes);
+        }
+        if path.starts_with("/plugins/")
+        {
+            crate::log_warn!("编辑窗：插件资产未找到，路径={path}，插件目录={}", runtime.plugin_directory().display());
+        }
+    }
     let Some(asset_path) = decode_plugin_relative(if path == "/" { "index.html" } else { path.trim_start_matches('/') }) else {
         return protocol_response(StatusCode::NOT_FOUND, "text/plain; charset=utf-8", None, Cow::Borrowed(b"not found"));
     };
@@ -700,7 +722,7 @@ pub(crate) fn settings_page_url() -> tauri::Url
 /// 设置窗口协议入口。页面、插件资产和原生命令都交给现有处理函数。
 pub(crate) fn handle_settings_protocol_request(request: Request<Vec<u8>>, app: &AppHandle, handler: &NativeCommandHandler) -> Response<Cow<'static, [u8]>> { handle_protocol_request(request, app, handler) }
 
-/// 静态资产在协议线程直接返回；原生命令改到阻塞池，避免占用 WebView UI 线程。
+/// 静态前端资产 + 只读插件资产在协议线程直接返回；原生命令改到阻塞池，避免占用 WebView UI 线程。
 pub(crate) fn dispatch_settings_protocol<F>(request: Request<Vec<u8>>, app: AppHandle, handler: NativeCommandHandler, respond: F)
 where
     F: FnOnce(Response<Cow<'static, [u8]>>) + Send + 'static,
@@ -745,6 +767,26 @@ pub(crate) fn active_theme_stylesheet(app: &AppHandle, read_preferences: &crate:
 #[cfg(test)]
 mod desktop_dev_tests
 {
+    /// 编辑窗与设置窗共用 `/plugins/` 资产路由：主题样式表和字体必须能从编辑窗读到。
+    #[test]
+    fn plugin_asset_route_serves_theme_stylesheet_and_fonts()
+    {
+        let root = std::env::temp_dir().join(format!("desktop-tools-plugin-route-{}", std::process::id()));
+        let folder = root.join("plugin/主题-宋律");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("theme.css"), ":root {}").unwrap();
+        std::fs::write(folder.join("songti.woff2"), b"wOF2").unwrap();
+        let encoded = "/plugins/%E4%B8%BB%E9%A2%98-%E5%AE%8B%E5%BE%8B/theme.css";
+        assert_eq!(super::plugin_asset_bytes(encoded, &root.join("plugin")).unwrap(), ("text/css; charset=utf-8", b":root {}".to_vec()));
+        assert_eq!(super::plugin_asset_bytes(encoded, &root.join("plugin")).map(|asset| asset.0), Some("text/css; charset=utf-8"), "编辑窗此前 404 的正是这条地址");
+        assert_eq!(super::plugin_asset_bytes("/plugins/主题-宋律/songti.woff2", &root.join("plugin")).unwrap().0, "font/woff2");
+        for path in ["/", "/index.html", "/plugins/", "/plugins/../x.css", "plugins/a.css"]
+        {
+            assert!(super::plugin_asset_bytes(path, &root.join("plugin")).is_none(), "不该经资产路由: {path}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// 插件资产仅允许根内 JS/CSS，拒绝穿越、设备流和目录联接。
     #[test]
     fn plugin_assets_reject_unsafe_paths_and_reparse_points()

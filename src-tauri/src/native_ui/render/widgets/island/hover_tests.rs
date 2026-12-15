@@ -4,17 +4,25 @@ fn measure(s: &str, n: f32) -> Result<f32> { Ok(s.chars().count() as f32 * n) }
 fn longest_visible_detail_sets_width_until_removed_and_all_anchors_fit()
 {
     let input = CapsuleInput { messages: MessageInput { count: 1, text: Some("消息".into()) }, plugins: (0..17).map(|i| format!("卡片{i}")).collect(), ..Default::default() };
-    let mut h = Hover::new(input, vec![("消息".into(), "长".repeat(200), "10:52".into())], "".into(), "".into());
+    let mut h = Hover::new(input, vec![("消息".into(), "长".repeat(200), "10:52".into())], Vec::new(), "".into(), "".into());
     h.refresh(false, measure).unwrap();
     assert_eq!(h.width, 392.);
     assert_eq!(h.anchors.len(), 18);
     let r = Rect::new(12., 17., h.width, h.height());
+    assert_eq!(h.anchor_rect(r, 1).x - h.anchor_rect(r, 0).right(), 12.);
+    assert_eq!(h.anchor_rect(r, 8).y - h.anchor_rect(r, 0).bottom(), 12., "336 DIP 的锚点轨最多放八枚");
+    assert_eq!(r.y + h.detail_y() - h.anchor_rect(r, 17).bottom(), 8.);
     for i in 0..18
     {
         let a = h.anchor_rect(r, i);
         assert!(a.right() <= r.right() - 12. && a.bottom() < r.bottom());
         assert_eq!(h.hit(r, a.x + 14., a.y + 14.), Hit::Anchor(i));
     }
+    h.receiving = Some(true);
+    assert_eq!(h.hit(r, r.x + 26., r.y + 26.), Hit::Body, "投放提示不是第一个锚点");
+    let shifted = h.anchor_rect(r, 1);
+    assert_eq!(h.hit(r, shifted.x + 14., shifted.y + 14.), Hit::Anchor(0));
+    h.receiving = None;
     h.selected = Some(17);
     assert_eq!(h.width, 392.);
     h.enter();
@@ -30,7 +38,7 @@ fn longest_visible_detail_sets_width_until_removed_and_all_anchors_fit()
 fn music_controls_do_not_share_capsule_expansion_and_disabled_controls_stay_inert()
 {
     let input = CapsuleInput { music: MusicInput { session: true, playing: true, title: Some("歌名".into()), ..Default::default() }, ..Default::default() };
-    let mut h = Hover::new(input, vec![], "艺人".into(), "播放器".into());
+    let mut h = Hover::new(input, vec![], Vec::new(), "艺人".into(), "播放器".into());
     h.refresh(false, measure).unwrap();
     let r = Rect::new(0., 0., h.width, h.height());
     for (i, action) in [Hit::Disabled, Hit::TogglePlayback, Hit::Disabled].into_iter().enumerate()
@@ -46,10 +54,10 @@ fn music_controls_do_not_share_capsule_expansion_and_disabled_controls_stay_iner
 fn hover_measures_reading_anchors_before_transition_without_extending_capsule()
 {
     let input = CapsuleInput { messages: MessageInput { count: 1, text: None }, ..Default::default() };
-    let mut hover = Hover::new(input, vec![("来源".into(), "长消息".repeat(20), String::new())], String::new(), String::new());
+    let mut hover = Hover::new(input, vec![("来源".into(), "长消息".repeat(20), String::new())], Vec::new(), String::new(), String::new());
     hover.capsule_messages = Some(MessageInput::default());
     let capsule = hover.refresh(false, measure).unwrap();
-    let empty = Hover::new(CapsuleInput::default(), vec![], String::new(), String::new()).refresh(false, measure).unwrap();
+    let empty = Hover::new(CapsuleInput::default(), vec![], Vec::new(), String::new(), String::new()).refresh(false, measure).unwrap();
     assert_eq!(capsule.length, empty.length, "胶囊不复活过期锚点");
     assert_eq!(hover.anchors, [AnchorKind::Messages]);
     let width = hover.width;
@@ -62,7 +70,7 @@ fn hover_measures_reading_anchors_before_transition_without_extending_capsule()
 fn saved_font_size_changes_capsule_measurement_and_hover_text()
 {
     let input = CapsuleInput { clock: "13:21".into(), ..Default::default() };
-    let mut hover = Hover::new(input, vec![], String::new(), String::new());
+    let mut hover = Hover::new(input, vec![], Vec::new(), String::new(), String::new());
     let before = hover.refresh(false, measure).unwrap().length;
     hover.font_size = 18.;
     assert!(hover.refresh(false, measure).unwrap().length > before);
@@ -76,7 +84,7 @@ fn saved_font_size_changes_capsule_measurement_and_hover_text()
 fn notice_text_is_centered_in_the_close_button_rail()
 {
     let input = CapsuleInput { messages: MessageInput { count: 1, text: Some("消息".into()) }, ..Default::default() };
-    let mut hover = Hover::new(input, vec![("来源".into(), "正文".into(), "10:00".into())], String::new(), String::new());
+    let mut hover = Hover::new(input, vec![("来源".into(), "正文".into(), "10:00".into())], vec![NoticeGlyph::Type(notice_glyph::SUCCESS)], String::new(), String::new());
     hover.refresh(false, measure).unwrap();
     let card = Rect::new(0., 0., hover.width, hover.height());
     let rail = hover.control(card, 0, false);
@@ -86,8 +94,69 @@ fn notice_text_is_centered_in_the_close_button_rail()
         DrawCommand::Caption { rect, text, .. } if text.contains("正文") => Some(*rect),
         _ => None,
     }).unwrap();
+    let icon = list.commands().iter().find_map(|cmd| match cmd {
+        DrawCommand::Image { rect, .. } if rect.y >= rail.y && rect.x < rail.x => Some(*rect),
+        _ => None,
+    }).unwrap();
+    assert_eq!((icon.width, rect.x - icon.right()), (26., 8.));
+    assert_eq!(icon.y + icon.height / 2., rail.y + rail.height / 2.);
     assert!(rect.y > rail.y && rect.bottom() < rail.bottom());
     assert_eq!(rect.y + rect.height / 2., rail.y + rail.height / 2.);
+    hover.notice_glyphs.clear();
+    hover.refresh(false, measure).unwrap();
+    let mut plain = DrawList::new();
+    hover.paint(&mut plain, card, Color(0xffffffff), Color(0x000000ff), 1.);
+    let anchor = hover.anchor_rect(card,0);
+    assert!(plain.commands().iter().any(|cmd| matches!(cmd, DrawCommand::StrokeRoundRect { rect:r,width,.. } if *width == 2. && r.x == anchor.x - 1. && r.width == anchor.width + 2.)));
+    assert!(plain.commands().iter().any(|cmd| matches!(cmd, DrawCommand::Caption { rect:r,text,.. } if text.contains("正文") && r.x == icon.x)), "没有图标时不保留空列");
+}
+
+#[test]
+fn hovered_notice_scrolls_only_its_body_and_close_tracks_press() {
+    let input = CapsuleInput { messages: MessageInput { count:1, text:None }, ..Default::default() };
+    let mut h=Hover::new(input,vec![("来源".into(),"长".repeat(80),"10:01".into())],vec![],String::new(),String::new());
+    h.refresh(false,measure).unwrap();
+    let card=Rect::new(0.,0.,h.width,h.height()); let body=h.notice_body(card,0); let rail=h.control(card,0,false);
+    let over=Some((body.x+1.,body.y+1.)); let close=Some((rail.x+1.,rail.y+1.)); let ink=Color(0xffffffff);
+    let paint=|h:&Hover| {let mut l=DrawList::new();h.paint(&mut l,card,ink,Color(0),1.);l};
+    h.sample_pointer(card,over,None,0,true);
+    assert!(h.sample_pointer(card,over,None,500,true));
+    let l=paint(&h);
+    assert!(l.commands().iter().any(|c|matches!(c,DrawCommand::PushClip{rect} if *rect==body)));
+    assert!(l.commands().iter().any(|c|matches!(c,DrawCommand::Caption{rect,text,..} if text.contains('长') && rect.x<body.x)));
+    assert!(h.sample_pointer(card,over,None,501,false));
+    assert!(!h.sample_pointer(card,over,None,900,false));
+    for (down,alpha) in [(None,0.12),(Some(Hit::Dismiss(0)),0.18)] {
+        assert!(h.sample_pointer(card,close,down,901,true));
+        assert!(paint(&h).commands().iter().any(|c|matches!(c,DrawCommand::FillRoundRect{rect,color,..} if *rect==rail && *color==ink.with_alpha(alpha))));
+        assert!(!h.sample_pointer(card,close,down,950,true));
+    }
+    assert!(h.sample_pointer(card,None,None,960,true));
+    assert_eq!(h.hit(card,rail.x+1.,rail.y+1.), Hit::Dismiss(0));
+}
+
+#[test]
+fn hover_loading_row_changes_pixels_between_spin_steps()
+{
+    let input = CapsuleInput { messages: MessageInput { count: 1, text: None }, ..Default::default() };
+    let mut hover = Hover::new(input, vec![("来源".into(), "加载中".into(), String::new())], vec![NoticeGlyph::Type(notice_glyph::LOADING)], String::new(), String::new());
+    hover.refresh(false, measure).unwrap();
+    let card = Rect::new(0., 0., hover.width, hover.height());
+    let mut images = |step| {
+        hover.loading_step = step;
+        let mut list = DrawList::new();
+        hover.paint(&mut list, card, Color(0xffffffff), Color(0x000000ff), 1.);
+        list.commands().iter().filter_map(|cmd| match cmd {
+            DrawCommand::Image { image, .. } => Some(image.pixels().to_vec()),
+            _ => None,
+        }).collect::<Vec<_>>()
+    };
+    let first = images(0);
+    let next = images(1);
+    assert_eq!(first.len(), 3, "消息锚点、行图标、关闭键");
+    assert_eq!(first[0], next[0]);
+    assert!(first[1] != next[1], "换档必须改变加载行的像素");
+    assert_eq!(first[2], next[2]);
 }
 
 #[test]

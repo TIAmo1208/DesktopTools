@@ -9,7 +9,7 @@ mod drop;
 mod items;
 mod references;
 mod transfer;
-pub(crate) use drop::{IncomingContent, receive};
+pub(crate) use drop::{IncomingContent, receive, receive_with_progress};
 pub(crate) use items::{CollectKind, get_item};
 pub(crate) use transfer::{CollectFailure, PreparedExport, ReceiveResult, prepare_export, receive_items};
 
@@ -399,6 +399,19 @@ pub fn set_pinned(config: &Path, name: &str, pinned: bool) -> io::Result<()>
         values.push(name.to_string());
     }
     fs::write(root.join("pinned.txt"), values.join("\n"))
+}
+
+/// 显式清理只移动映射记录，沿用删除备份；操作前再次检查源路径，避免清理刚恢复的目标。
+pub(crate) fn clean_unavailable_mappings(config: &Path) -> io::Result<usize>
+{
+    let mut removed = 0;
+    for item in list_existing(config)?.into_iter().filter(|item| item.kind == CollectKind::File && !item.available) {
+        if !get_item(config, &item.name)?.available {
+            delete(config, &item.name)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 /// 将文件和同名资源目录移动到 backup 包，并清理最旧删除项至最多十份。

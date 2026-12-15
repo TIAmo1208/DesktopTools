@@ -175,7 +175,7 @@ fn weather_glyph_draws_distinct_kinds_inside_bounds()
 fn hover_and_pressed_states_change_control_feedback()
 {
     // 滚动条滑块：默认 45%，悬停 60%，按下 75%。
-    let rows = (0..10).map(|index| CollectRow { title: format!("第{index}条"), summary: String::new(), source: CollectSource::Markdown(String::new()), image: None }).collect::<Vec<_>>();
+    let rows = (0..10).map(|index| CollectRow { title: format!("第{index}条"), summary: String::new(), source: Some(CollectSource::Markdown(String::new())), image: None }).collect::<Vec<_>>();
     let bar = Content { clock: String::new().into(), weather: HashMap::new(), collect: rows, collect_meta: Vec::new(), collect_note: None, collect_image_width: 78., ..Default::default() };
     let area = Rect::new(10., 34., 180., 60.);
     let outer = Rect::new(0., 0., 200., 100.);

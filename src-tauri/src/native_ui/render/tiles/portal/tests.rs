@@ -38,7 +38,7 @@ fn list_and_tile_views_read_the_same_icon_facts()
     }
     impl crate::native_ui::render::thumbs::PortalIconProvider for Counting
     {
-        fn item_icon(&self, path: &str, is_dir: bool, modified_unix: Option<u64>) -> Option<ImageRef>
+        fn item_icon(&self, path: &str, is_dir: bool, modified_unix: Option<u64>, _pixels: i32) -> Option<ImageRef>
         {
             self.calls.borrow_mut().push((path.to_string(), is_dir, modified_unix));
             Some(self.image.clone())

@@ -154,10 +154,16 @@ const ANCHOR_PIXELS: usize = 64;
 ///
 /// 蒙版若做在原图尺寸（封面常是 300 px 以上），缩到 28 DIP 后 1 px 过渡只剩零点几像素，
 /// 看上去就是硬边；所以过渡必须发生在最终像素尺寸上。
-fn circle_mask(image: &ImageRef) -> crate::backend::platform::windows::shell_image::ShellImage
+pub(in crate::native_ui::render) fn circle_mask(image: &ImageRef) -> crate::backend::platform::windows::shell_image::ShellImage
+{
+    circle_mask_at(image, ANCHOR_PIXELS)
+}
+
+/// 指定像素边长的圆形蒙版：图标这类硬边图形按自己绘制端的像素尺寸做，交给绘制端缩放会发虚。
+pub(in crate::native_ui::render) fn circle_mask_at(image: &ImageRef, max_side: usize) -> crate::backend::platform::windows::shell_image::ShellImage
 {
     let source = image.arc();
-    let side = (source.width.max(0) as usize).min(source.height.max(0) as usize).min(ANCHOR_PIXELS).max(1);
+    let side = (source.width.max(0) as usize).min(source.height.max(0) as usize).min(max_side).max(1);
     let mut bgra = downsample(&source, side);
     let (centre, radius) = (side as f32 / 2.0, side as f32 / 2.0);
     for y in 0..side
@@ -187,15 +193,27 @@ fn downsample(source: &crate::backend::platform::windows::shell_image::ShellImag
     let (sw, sh) = (source.width.max(1) as usize, source.height.max(1) as usize);
     let edge = sw.min(sh);
     let (x0, y0) = ((sw - edge) / 2, (sh - edge) / 2);
-    let mut out = vec![0u8; side * side * 4];
-    for y in 0..side
+    resample_rect(source, (x0, y0, x0 + edge, y0 + edge), side, side)
+}
+
+/// 把源图的一块矩形按盒式平均缩放到目标尺寸；目标比源矩形大时退化为最近邻，不引入新细节。
+///
+/// 图标字标要先按内容裁小再放大到圆内接正方形，所以缩放不能只认「居中方裁」这一种取景。
+pub(in crate::native_ui::render) fn resample_rect(source: &crate::backend::platform::windows::shell_image::ShellImage, rect: (usize, usize, usize, usize), out_width: usize, out_height: usize) -> Vec<u8>
+{
+    let (sw, sh) = (source.width.max(1) as usize, source.height.max(1) as usize);
+    let (x0, y0) = (rect.0.min(sw - 1), rect.1.min(sh - 1));
+    let (x1, y1) = (rect.2.min(sw).max(x0 + 1), rect.3.min(sh).max(y0 + 1));
+    let (edge_x, edge_y) = (x1 - x0, y1 - y0);
+    let mut out = vec![0u8; out_width * out_height * 4];
+    for y in 0..out_height
     {
-        for x in 0..side
+        for x in 0..out_width
         {
-            let sx0 = x0 + x * edge / side;
-            let sx1 = (x0 + (x + 1) * edge / side).max(sx0 + 1);
-            let sy0 = y0 + y * edge / side;
-            let sy1 = (y0 + (y + 1) * edge / side).max(sy0 + 1);
+            let sx0 = x0 + x * edge_x / out_width;
+            let sx1 = (x0 + (x + 1) * edge_x / out_width).max(sx0 + 1);
+            let sy0 = y0 + y * edge_y / out_height;
+            let sy1 = (y0 + (y + 1) * edge_y / out_height).max(sy0 + 1);
             let mut sum = [0u32; 4];
             let mut count = 0u32;
             for sy in sy0..sy1
@@ -210,7 +228,7 @@ fn downsample(source: &crate::backend::platform::windows::shell_image::ShellImag
                     count += 1;
                 }
             }
-            let base = (y * side + x) * 4;
+            let base = (y * out_width + x) * 4;
             for channel in 0..4
             {
                 out[base + channel] = ((sum[channel] + count / 2) / count) as u8;

@@ -37,6 +37,8 @@ pub(crate) type HitTest = Rc<dyn Fn(i32, i32) -> bool>;
 pub(crate) fn register_with_hit_test(hwnd: HWND, port: Arc<dyn crate::backend::drop_bridge::IslandDropPort>, hit: HitTest) -> Result<IslandDropTargets, String>
 {
     let ole = initialize_ole()?; // 先确保当前 UI 线程可注册 OLE 目标。
+    use windows::Win32::UI::Shell::{DROPIMAGE_COPY,DROPIMAGE_NONE};
+    let description = drop_target::DropHint::default();
     let handler_session = RefCell::new(None::<IslandDropSession>); // 本次原生会话的进入事实。
     let handler_engaged = Cell::new(None::<IslandDropKind>); // 本次拖入是否进过接收路径及类型；右键保持 None。
     let handler_collectable = Cell::new(false); // 本次拖入的格式能否收入，与当前光标是否在显示区域无关。
@@ -69,6 +71,7 @@ pub(crate) fn register_with_hit_test(hwnd: HWND, port: Arc<dyn crate::backend::d
                     let collect_names = drop_target::source_drag_session(data).and_then(|source| source.collect_names.clone());
                     *handler_session.borrow_mut() = Some(IslandDropSession { collect_names, offer }); // 数据对象只在原生回调生命周期内有效。
                 }
+                if !right_button { description.enter(data); description.show(if decision.fact.is_some_and(|f| f.kind==IslandDropKind::Collect) { (DROPIMAGE_COPY,"收入到收集箱",String::new()) } else { (DROPIMAGE_NONE,"无法接收",String::new()) }); }
                 Ok(decision.effect)
             }
             DropPhase::Over(_keys, point, allowed) =>
@@ -98,10 +101,13 @@ pub(crate) fn register_with_hit_test(hwnd: HWND, port: Arc<dyn crate::backend::d
                     }
                     handler_engaged.set(next);
                 }
-                Ok(island_over_effect(next, allowed))
+                let effect = island_over_effect(next, allowed);
+                description.show(if next==Some(IslandDropKind::Collect) && effect==DROPEFFECT_COPY { (DROPIMAGE_COPY,"收入到收集箱",String::new()) } else { (DROPIMAGE_NONE,"无法接收",String::new()) });
+                Ok(effect)
             }
             DropPhase::Drop(data, _keys, point, allowed) =>
             {
+                description.leave();
                 let engaged = handler_engaged.replace(None); // 放下即结束会话，随后 Leave 不再重复通知。
                 let session = handler_session.borrow_mut().take();
                 handler_collectable.set(false);
@@ -155,6 +161,7 @@ pub(crate) fn register_with_hit_test(hwnd: HWND, port: Arc<dyn crate::backend::d
             }
             DropPhase::Leave =>
             {
+                description.leave();
                 handler_session.borrow_mut().take();
                 handler_right_drag.set(false); // 会话结束即复位，下一次拖入重新判定。
                 if let Some(fact) = island_leave_decision(handler_engaged.replace(None))

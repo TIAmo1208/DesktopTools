@@ -144,6 +144,7 @@ pub(crate) fn paint(manager: &ToastManager) -> Result<(), String>
                     id: item.id,
                     kind: item.request.r#type.clone(),
                     loading: item.request.loading.unwrap_or(false),
+                    progress: item.request.progress,
                     rect: D2D_RECT_F { left: (300.0 - width) / 2.0, right: (300.0 + width) / 2.0, top, bottom: top + visual.height * visual.scale },
                     visual,
                     closable: !item.closing && visual.content >= 0.999 && visual.alpha >= 0.999,

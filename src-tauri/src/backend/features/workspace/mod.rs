@@ -482,6 +482,15 @@ impl WorkspaceState
     #[cfg(test)]
     pub fn reconcile_host_monitors(&self, monitors: &[DesktopHostMonitor], item_ids: &[String], assignments: &[(String, String)], renames: &[(String, String)]) -> Result<WorkspaceSnapshot, WorkspaceError> { self.reconcile_environment_state(monitors, item_ids, assignments, renames, None, false, &[], &HashMap::new()) }
 
+    /// Explorer 坐标只在首次导入或项目还没有布局归属时需要；不持锁访问 Explorer。
+    pub(crate) fn needs_shell_positions(&self, items: &[crate::contracts::DesktopItem]) -> Result<bool, WorkspaceError>
+    {
+        let layout = self.snapshot.lock().map_err(|_| WorkspaceError::state_unavailable())?;
+        if !*self.explorer_layout_imported.lock().map_err(|_| WorkspaceError::state_unavailable())? { return Ok(true); }
+        let known: std::collections::HashSet<_> = layout.unclassified_items.iter().map(|item| &item.stable_reference).chain(layout.fences.iter().flat_map(|fence| &fence.members)).collect();
+        Ok(items.iter().any(|item| !known.contains(&item.stable_reference)))
+    }
+
     /// 将同次环境观察的名称与布局作为一次协调提交。
     pub(crate) fn reconcile_environment(&self, environment: WorkspaceEnvironment<'_>) -> Result<WorkspaceSnapshot, WorkspaceError>
     {
@@ -526,7 +535,7 @@ impl WorkspaceState
                 continue;
             }; // 不将已归属围栏的身份移动到桌面。
             let mut item = next.unclassified_items.remove(index); // 自身临时槽位不阻挡最终落位。
-            item.position = next.nearest_unclassified_position(monitor_id, *desired)?;
+            item.position = next.first_free_unclassified_position(monitor_id)?; // 新文件/快捷方式按扫描顺序落位，不按 Explorer 给的坐标。
             item.monitor_id.clone_from(monitor_id);
             item.projection_monitor_id = None;
             item.projection_position = None;
@@ -2307,6 +2316,22 @@ impl WorkspaceSnapshot
             .map(|index| grid_position(grid, index))
             .filter(|point| !slot_blocked(grid, *point, &occupied, &tiles))
             .min_by(|a, b| ((a.left - desired.left).powi(2) + (a.top - desired.top).powi(2)).total_cmp(&((b.left - desired.left).powi(2) + (b.top - desired.top).powi(2))))
+            .ok_or_else(|| WorkspaceError::invalid_command("未归类网格空间不足"))
+    }
+
+    /// 新项目落位：从上到下、从左到右扫描第一个没被占用、也没被围栏/门户/组件遮挡的槽位。
+    ///
+    /// 全部槽位都被挡住时退到第一个槽位，宁可重叠也不把新项目丢掉。
+    fn first_free_unclassified_position(&self, monitor_id: &str) -> Result<WorkspacePoint, WorkspaceError>
+    {
+        let grid = self.monitor_grids.iter().find(|entry| entry.monitor_id == monitor_id).map(|entry| entry.grid).ok_or_else(|| WorkspaceError::invalid_command("项目显示器网格不存在"))?; // 目标显示器网格。
+        let occupied = self.unclassified_items.iter().filter(|item| item.projection_monitor_id.as_deref().unwrap_or(&item.monitor_id) == monitor_id).map(|item| item.projection_position.unwrap_or(item.position)).collect::<Vec<_>>(); // 仅当前桌面上的项目占位。
+        let tiles = tile_occupied_rects(self, monitor_id); // 本屏格子占位。
+        let capacity = grid_capacity(grid)?;
+        (0..capacity)
+            .map(|index| grid_position(grid, index))
+            .find(|point| !slot_blocked(grid, *point, &occupied, &tiles))
+            .or_else(|| (capacity > 0).then(|| grid_position(grid, 0))) // 没有空位时用第一个槽位。
             .ok_or_else(|| WorkspaceError::invalid_command("未归类网格空间不足"))
     }
 

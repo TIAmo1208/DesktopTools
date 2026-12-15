@@ -3,9 +3,9 @@ use std::ptr::null_mut;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use windows::Win32::Foundation::SIZE;
-use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDIBits, GetObjectW, HGDIOBJ, HBITMAP, SelectObject};
+use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDIBits, GetObjectW, HALFTONE, HGDIOBJ, HBITMAP, SelectObject, SetStretchBltMode};
 use windows::Win32::UI::Controls::{ILD_TRANSPARENT, IImageList};
-use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_THUMBNAILONLY, SHGFI_OPENICON, SHGFI_SYSICONINDEX, SHGetFileInfoW, SHGetImageList, SHFILEINFOW, SHIL_EXTRALARGE};
+use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY, SIIGBF_THUMBNAILONLY, SHGFI_SYSICONINDEX, SHGetFileInfoW, SHGetImageList, SHFILEINFOW, SHIL_EXTRALARGE, SHIL_JUMBO, SHIL_LARGE};
 use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DestroyIcon, DrawIconEx, HICON};
 use windows::core::HSTRING;
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
@@ -31,6 +31,9 @@ impl Drop for OwnedBitmap
 impl ShellImage
 {
     /// 从复制像素重建拖动位图，固定逻辑外框内保持比例居中。
+    ///
+    /// 输出**直通**（非预乘）BGRA：`InitializeFromBitmap` 自己会做一次 RGB 乘法，
+    /// 传预乘像素会被乘两次，整幅图发暗、边缘发虚甚至看不见。
     pub fn drag_bitmap(&self) -> Result<OwnedBitmap, String>
     {
         let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: 48, biHeight: -48, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() }; // 拖动沿用 48 像素外框。
@@ -47,7 +50,10 @@ impl ShellImage
             {
                 let source = ((y * self.height as usize / height) * self.width as usize + x * self.width as usize / width) * 4; // 最近邻采样，沿用小尺寸系统图像。
                 let target = (((48 - height) / 2 + y) * 48 + (48 - width) / 2 + x) * 4; // 不透明像素之外保持透明。
-                output[target..target + 4].copy_from_slice(&self.bgra[source..source + 4]);
+                let (blue, green, red, alpha) = (self.bgra[source], self.bgra[source + 1], self.bgra[source + 2], self.bgra[source + 3]);
+                // 半透明像素才需要还原；0 保持全透明，255 本来就不用除。
+                let straight = |value: u8| if alpha == 0 || alpha == 255 { value } else { ((u32::from(value) * 255 + u32::from(alpha) / 2) / u32::from(alpha)).min(255) as u8 };
+                output[target..target + 4].copy_from_slice(&[straight(blue), straight(green), straight(red), alpha]);
             }
         }
         Ok(bitmap)
@@ -115,29 +121,48 @@ pub(crate) fn extract_thumbnail(reference: &str, pixels: u32) -> Result<Option<S
         Ok(bitmap) => OwnedBitmap(bitmap),
         Err(_) => return Ok(None), // 无处理器或无缩略图是正常的图标回退。
     };
+    Ok(Some(bitmap_shell_image(&bitmap, "缩略图")?))
+}
+
+/// 读取 Shell 命名空间里的虚拟项图标（例如 `shell:AppsFolder\<AUMID>`）：给没有文件路径的应用用。
+///
+/// 走 `SIIGBF_ICONONLY` 让系统按目标尺寸直接给图标，不必先解析出 exe，也不用通知自带的小 Logo；
+/// 命名空间项不存在或没有图标时返回 `None`，由调用方回落到下一档。
+pub(crate) fn extract_store_icon(reference: &str, pixels: u32) -> Option<ShellImage>
+{
+    let factory: IShellItemImageFactory = unsafe { SHCreateItemFromParsingName(&HSTRING::from(reference), None) }.ok()?;
+    let bitmap = OwnedBitmap(unsafe { factory.GetImage(SIZE { cx: pixels as i32, cy: pixels as i32 }, SIIGBF_ICONONLY) }.ok()?);
+    bitmap_shell_image(&bitmap, "应用图标").ok()
+}
+
+/// HBITMAP → `ShellImage`：读回真实尺寸、取 BGRA、还原直通 Alpha 并编码 PNG。
+///
+/// 缩略图和应用图标共用这一条读取路径，尺寸上限与失败口径只在这里写一次。
+fn bitmap_shell_image(bitmap: &OwnedBitmap, what: &str) -> Result<ShellImage, String>
+{
     let mut description = BITMAP::default(); // GetImage 返回的真实尺寸。
     if unsafe { GetObjectW(bitmap.0.into(), size_of::<BITMAP>() as i32, Some((&mut description as *mut BITMAP).cast())) } == 0
     {
-        return Err("读取缩略图位图描述失败".into());
+        return Err(format!("读取{what}位图描述失败"));
     }
     let width = description.bmWidth; // 不能假设返回正方形。
     let height = description.bmHeight.abs(); // 统一使用顶向下读取。
     if width <= 0 || height <= 0 || width > 1024 || height > 1024
     {
-        return Err("系统缩略图尺寸超出读取边界".into());
+        return Err(format!("系统{what}尺寸超出读取边界"));
     }
     let mut bgra = vec![0; width as usize * height as usize * 4]; // 有界像素副本。
     let mut info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: width, biHeight: -height, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() }; // 标准 BGRA DIB。
     let dc = unsafe { CreateCompatibleDC(None) }; // GetDIBits 的临时设备上下文。
     if dc.is_invalid()
     {
-        return Err("创建缩略图读取上下文失败".into());
+        return Err(format!("创建{what}读取上下文失败"));
     }
     let lines = unsafe { GetDIBits(dc, bitmap.0, 0, height as u32, Some(bgra.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS) }; // 读取全部行。
     let _ = unsafe { DeleteDC(dc) };
     if lines != height
     {
-        return Err("系统缩略图像素读取不完整".into());
+        return Err(format!("系统{what}像素读取不完整"));
     }
     let mut rgba = bgra.clone(); // Shell 内容位图使用直通 Alpha，PNG 仅调整通道顺序。
     for pixel in rgba.chunks_exact_mut(4)
@@ -159,31 +184,53 @@ pub(crate) fn extract_thumbnail(reference: &str, pixels: u32) -> Result<Option<S
         encoder.set_depth(png::BitDepth::Eight);
         encoder.write_header().map_err(|error| error.to_string())?.write_image_data(&rgba).map_err(|error| error.to_string())?;
     }
-    Ok(Some(ShellImage { width, height, bgra, data_url: format!("data:image/png;base64,{}", STANDARD.encode(encoded)) }))
+    Ok(ShellImage { width, height, bgra, data_url: format!("data:image/png;base64,{}", STANDARD.encode(encoded)) })
 }
 
-/// 读取一个路径的系统图标（文件关联图标 / 文件夹图标），返回 48 像素预乘 BGRA 与 PNG。
+/// 读取一个路径的系统图标（文件关联图标 / 文件夹图标），返回 `pixels` 见方预乘 BGRA 与 PNG。
 ///
-/// `open_folder` 只对目录有意义：有内容的目录用系统“打开”状态图标，空目录用普通文件夹图标。
+/// `pixels` 是调用方实际要画的边长：按它选系统原生的图像列表，让系统给该尺寸设计好的那张图，
+/// 而不是一律取 48 再缩小（48→16 的双线性下采样会把图标糊成一片）。
 /// 调用线程需要 Shell COM 公寓（由 `Thumbs` 的收集线程初始化），本函数不新建线程；
 /// 路径不存在、没有关联图标或 Shell 查询失败时返回 `None`，由调用方回退通用图标。
-pub(crate) fn extract_system_icon(path: &str, open_folder: bool) -> Option<ShellImage>
+pub(crate) fn extract_system_icon(path: &str, pixels: i32) -> Option<ShellImage>
 {
-    const ICON_PIXELS: i32 = 48;
-    let path = HSTRING::from(path);
+    // `SHGetFileInfoW` 不认 `\\?\` 扩展前缀：桌面快照里的路径全带它，直接查会一路返回 0，
+    // 门户和围栏于是全部退化成通用文件图标。在这里统一剥前缀，所有调用点一次覆盖。
+    let path = HSTRING::from(super::shell::shell_parsing_path(path));
     let mut file_info = SHFILEINFOW::default();
-    let flags = if open_folder { SHGFI_SYSICONINDEX | SHGFI_OPENICON } else { SHGFI_SYSICONINDEX };
-    let query = unsafe { SHGetFileInfoW(&path, FILE_FLAGS_AND_ATTRIBUTES(0), Some(&mut file_info), size_of::<SHFILEINFOW>() as u32, flags) };
+    let query = unsafe { SHGetFileInfoW(&path, FILE_FLAGS_AND_ATTRIBUTES(0), Some(&mut file_info), size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX) };
     if query == 0
     {
         return None;
     }
-    let icon = unsafe { SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32).ok()?.GetIcon(file_info.iIcon, ILD_TRANSPARENT.0).ok()? };
-    let image = unsafe { icon_shell_image(icon, ICON_PIXELS) };
+    let icon = unsafe { SHGetImageList::<IImageList>(image_list_for(pixels)).ok()?.GetIcon(file_info.iIcon, ILD_TRANSPARENT.0).ok()? };
+    let image = unsafe { icon_shell_image(icon, pixels) };
     unsafe {
         let _ = DestroyIcon(icon);
     }
     image
+}
+
+/// `SHIL_SYSSMALL`：系统小图标列表（16 像素）。`SHGetImageList` 不支持旧的 `SHIL_SMALL`，
+/// 而 windows 0.62 没有导出这个常量，按 Windows SDK 的值直接写。
+const SHIL_SYSTEM_SMALL: i32 = 3;
+
+/// 目标边长对应的系统图像列表：就近取不小于目标的原生尺寸，16 取 16、48 取 48。
+///
+/// `SHGetImageList` 只支持 LARGE / EXTRALARGE / SYSSMALL / JUMBO；旧的小图标列表
+/// （`SHIL_SMALL`）在这条接口上取不到，16 像素要走 `SHIL_SYSSMALL`。
+///
+/// ponytail: 只按 DIP 边长选，不感知监视器 DPI；150% 缩放下列表图标会由绘制端放大 1.5 倍（与 Explorer 小图标一致）。
+fn image_list_for(pixels: i32) -> i32
+{
+    match pixels
+    {
+        pixels if pixels >= 256 => SHIL_JUMBO as i32,
+        pixels if pixels >= 48 => SHIL_EXTRALARGE as i32,
+        pixels if pixels >= 32 => SHIL_LARGE as i32,
+        _ => SHIL_SYSTEM_SMALL,
+    }
 }
 
 /// 把 HICON 画进 48×48 的 32 位 DIB：`ShellImage.bgra` 保持预乘，PNG 用直通 Alpha 供页面/拖动。
@@ -205,6 +252,9 @@ unsafe fn icon_shell_image(icon: HICON, size: i32) -> Option<ShellImage>
     let previous = unsafe { SelectObject(device, HGDIOBJ(bitmap.0)) };
     let length = (size * size * 4) as usize;
     unsafe { std::ptr::write_bytes(bits, 0, length) };
+    // 图像列表尺寸与目标边长不一致时（例如要 24 却只有 32 的列表），走 HALFTONE 重采样，
+    // 不用 GDI 默认的 COLORONCOLOR（最近邻，缩小时会直接丢行丢列、边缘发硬）。
+    unsafe { SetStretchBltMode(device, HALFTONE) };
     let drawn = unsafe { DrawIconEx(device, 0, 0, icon, size, size, 0, None, DI_NORMAL) };
     let source = unsafe { std::slice::from_raw_parts(bits.cast::<u8>(), length) };
     let has_alpha = source.chunks_exact(4).any(|pixel| pixel[3] != 0);
@@ -253,6 +303,31 @@ unsafe fn icon_shell_image(icon: HICON, size: i32) -> Option<ShellImage>
 mod tests
 {
     use super::*;
+
+    /// 目标边长选系统图像列表：列表 16 取 SMALL、平铺 48 取 EXTRALARGE，不再一律取 48。
+    #[test]
+    fn image_list_follows_the_requested_pixel_size()
+    {
+        assert_eq!(image_list_for(0), SHIL_SYSTEM_SMALL);
+        assert_eq!(image_list_for(16), SHIL_SYSTEM_SMALL, "列表槽位 16 DIP 取原生 16 像素图");
+        assert_eq!(image_list_for(24), SHIL_SYSTEM_SMALL);
+        assert_eq!(image_list_for(32), SHIL_LARGE as i32);
+        assert_eq!(image_list_for(48), SHIL_EXTRALARGE as i32, "平铺槽位 48 DIP 取 48 像素图");
+        assert_eq!(image_list_for(96), SHIL_EXTRALARGE as i32);
+        assert_eq!(image_list_for(256), SHIL_JUMBO as i32);
+    }
+
+    /// Shell 命名空间虚拟项能取到图标：浮岛按 AUMID 取应用图标走的就是这条路，不需要文件路径。
+    #[test]
+    fn store_icon_reads_a_namespace_item()
+    {
+        crate::backend::platform::windows::initialize_shell_apartment().unwrap();
+        let image = extract_store_icon("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", 64).expect("此电脑应有系统图标");
+        assert!(image.width > 0 && image.width == image.height, "图标是正方形：{}x{}", image.width, image.height);
+        assert!(image.data_url.starts_with("data:image/png;base64,"));
+        assert!(image.bgra.chunks_exact(4).any(|pixel| pixel[3] != 0), "图标应有可见像素");
+        crate::backend::platform::windows::uninitialize_shell_apartment();
+    }
 
     /// 用隔离图片验证真实 Shell 提取、透明像素和原生拖动居中，不触碰用户文件。
     #[test]

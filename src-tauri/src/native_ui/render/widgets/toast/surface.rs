@@ -39,7 +39,7 @@ fn pixels_match_theme_alpha_and_dpi()
             let mut surface = Surface::new(SIZE { cx: (300.0 * scale) as i32, cy: (350.0 * scale) as i32 }, scale, &appearance).unwrap(); // 真实软件渲染器。
             surface.measure(1, "设置已保存").unwrap();
             surface.measure(2, "正在加载").unwrap();
-            let frames = vec![Frame { loading_phase: 0.0, id: 1, kind: "info".into(), loading: false, rect: D2D_RECT_F { left: 2.0, top: 140.0, right: 298.0, bottom: 204.0 }, visual: Visual { top: 140.0, height: 64.0, scale: 1.0, alpha: 1.0, content: 1.0 }, closable: true }, Frame { loading_phase: 0.0, id: 2, kind: "info".into(), loading: true, rect: D2D_RECT_F { left: 2.0, top: 218.0, right: 298.0, bottom: 282.0 }, visual: Visual { top: 218.0, height: 64.0, scale: 1.0, alpha: 1.0, content: 1.0 }, closable: true }]; // 展开样例包含真实 SVG loading 资源。
+            let frames = vec![Frame { progress: None, loading_phase: 0.0, id: 1, kind: "info".into(), loading: false, rect: D2D_RECT_F { left: 2.0, top: 140.0, right: 298.0, bottom: 204.0 }, visual: Visual { top: 140.0, height: 64.0, scale: 1.0, alpha: 1.0, content: 1.0 }, closable: true }, Frame { progress: None, loading_phase: 0.0, id: 2, kind: "info".into(), loading: true, rect: D2D_RECT_F { left: 2.0, top: 218.0, right: 298.0, bottom: 282.0 }, visual: Visual { top: 218.0, height: 64.0, scale: 1.0, alpha: 1.0, content: 1.0 }, closable: true }]; // 展开样例包含真实 SVG loading 资源。
             // 首帧即使几何相同也须提交；之后相同唤醒不重画，样式改变或失败后必须再提交。
             let mut submits = 0;
             let mut submit = |_: &Surface| { submits += 1; Ok(()) };
@@ -96,7 +96,7 @@ fn pixels_match_theme_alpha_and_dpi()
         let appearance = Appearance::resolve(&ApplicationPreferences::default(), false, false).with_palette(Some(theme));
         let mut surface = Surface::new(SIZE { cx: (300.0 * scale) as i32, cy: (350.0 * scale) as i32 }, scale, &appearance).unwrap();
         surface.measure(3, "主题通知").unwrap();
-        let frame = Frame { loading_phase: 0.0, id: 3, kind: "info".into(), loading: false, rect: D2D_RECT_F { left: 2.0, top: 140.0, right: 298.0, bottom: 204.0 }, visual: Visual { top: 140.0, height: 64.0, scale: 1.0, alpha: 1.0, content: 1.0 }, closable: true };
+        let frame = Frame { progress: None, loading_phase: 0.0, id: 3, kind: "info".into(), loading: false, rect: D2D_RECT_F { left: 2.0, top: 140.0, right: 298.0, bottom: 204.0 }, visual: Visual { top: 140.0, height: 64.0, scale: 1.0, alpha: 1.0, content: 1.0 }, closable: true };
         let pixel = |surface: &Surface, x: f32, y: f32| {
             let mut section = DIBSECTION::default();
             unsafe {
@@ -153,13 +153,13 @@ impl Drop for Bitmap
 /// 缓存窗口线程的 Direct2D、DirectWrite 与逐条文字布局。
 pub(super) struct Surface
 {
-    loading_mask: ID2D1Bitmap,                       // loading.svg 的 DPI 相关透明度缓存，主题色由画刷提供。
+    glyph_masks: [ID2D1Bitmap; 5],                   // 与浮岛同源的五个消息图形（loading/成功/警告/错误/铃铛），主题色由画刷提供。
     stroke: ID2D1StrokeStyle,                        // Lucide 圆头与圆角连接样式，创建后复用。
     factory: ID2D1Factory,                           // 复用工厂创建当前帧轮廓。
     pub target: ID2D1DCRenderTarget,                 // 可反复清空和重绘的软件目标。
     write: IDWriteFactory,                           // 文字布局工厂。
     format: IDWriteTextFormat,                       // 当前字体格式。
-    layouts: HashMap<u64, (IDWriteTextLayout, f32)>, // 仅保留当前队列的文字测量。
+    layouts: HashMap<u64, (IDWriteTextLayout, f32, String)>, // 仅保留当前队列的文字测量。
     pub size: SIZE,                                  // 物理像素尺寸。
     pub scale: f32,                                  // 主显示器 DPI 比例。
     font: (String, u8, i32),                         // 格式缓存键：字体、字号、字重。
@@ -189,15 +189,22 @@ impl Surface
             let target = factory.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES { r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE, pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0 * scale, dpiY: 96.0 * scale, ..Default::default() })?; // 支持透明像素。
             target.BindDC(dc, &RECT { left: 0, top: 0, right: size.cx, bottom: size.cy })?;
             target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            let tree = resvg::usvg::Tree::from_data(include_bytes!("../../../../../../resources/loading.svg"), &resvg::usvg::Options::default()).map_err(|error| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, format!("解析 loading.svg 失败：{error}")))?; // 直接使用资源，不复制其几何。
             let icon_size = (16.0 * scale).ceil() as u32; // 当前 DPI 下的实际图标像素。
-            let mut icon = resvg::tiny_skia::Pixmap::new(icon_size, icon_size).ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_OUTOFMEMORY))?; // 只在表面创建时栅格化。
-            resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(icon_size as f32 / tree.size().width(), icon_size as f32 / tree.size().height()), &mut icon.as_mut());
-            let alpha = icon.data().chunks_exact(4).map(|pixel| pixel[3]).collect::<Vec<_>>(); // 保留 SVG 每段透明度，黑色填充作为单色主题蒙版。
-            let loading_mask = target.CreateBitmap(D2D_SIZE_U { width: icon_size, height: icon_size }, Some(alpha.as_ptr().cast()), icon_size, &D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0 * scale, dpiY: 96.0 * scale })?;
+            // 与浮岛共用同一批素材：通知列表不再自绘圆点，错误也变成旧版的「圆 + x」。
+            let sources = [crate::native_ui::render::island::notice_glyph::LOADING, crate::native_ui::render::island::notice_glyph::SUCCESS, crate::native_ui::render::island::notice_glyph::WARNING, crate::native_ui::render::island::notice_glyph::ERROR, crate::native_ui::render::island::notice_glyph::BELL];
+            let masks = sources.map(|svg| -> windows::core::Result<ID2D1Bitmap> {
+                let source = svg.replace("currentColor", "#000000"); // 只取透明度，颜色交给画刷。
+                let tree = resvg::usvg::Tree::from_data(source.as_bytes(), &resvg::usvg::Options::default()).map_err(|error| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, format!("解析消息图标失败：{error}")))?;
+                let mut icon = resvg::tiny_skia::Pixmap::new(icon_size, icon_size).ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_OUTOFMEMORY))?; // 只在表面创建时栅格化。
+                resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(icon_size as f32 / tree.size().width(), icon_size as f32 / tree.size().height()), &mut icon.as_mut());
+                let alpha = icon.data().chunks_exact(4).map(|pixel| pixel[3]).collect::<Vec<_>>(); // 保留 SVG 每段透明度，黑色填充作为单色主题蒙版。
+                target.CreateBitmap(D2D_SIZE_U { width: icon_size, height: icon_size }, Some(alpha.as_ptr().cast()), icon_size, &D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0 * scale, dpiY: 96.0 * scale })
+            });
+            let [loading_mask, success_mask, warning_mask, error_mask, bell_mask] = masks;
+            let glyph_masks = [loading_mask?, success_mask?, warning_mask?, error_mask?, bell_mask?];
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?; // 复用系统文本工厂。
             let format = write.CreateTextFormat(&HSTRING::from(&appearance.font), None, DWRITE_FONT_WEIGHT(appearance.weight), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, appearance.font_size as f32, w!("zh-CN"))?; // 已保存的界面字体与主题字重。
-            Ok(Self { loading_mask, stroke, factory, target, write, format, layouts: HashMap::new(), size, scale, font: (appearance.font.clone(), appearance.font_size, appearance.weight), format_size: appearance.font_size as f32, presented: None, bitmap })
+            Ok(Self { glyph_masks, stroke, factory, target, write, format, layouts: HashMap::new(), size, scale, font: (appearance.font.clone(), appearance.font_size, appearance.weight), format_size: appearance.font_size as f32, presented: None, bitmap })
         }
     }
 
@@ -218,7 +225,7 @@ impl Surface
     /// 按真实文字测量高度，超出五条可用空间时省略，关闭按钮始终可见。
     pub fn measure(&mut self, id: u64, content: &str) -> windows::core::Result<f32>
     {
-        if let Some((_, height)) = self.layouts.get(&id)
+        if let Some((_, height, cached)) = self.layouts.get(&id) && cached == content
         {
             return Ok(*height);
         }
@@ -231,7 +238,8 @@ impl Surface
             let mut metrics = DWRITE_TEXT_METRICS::default(); // DirectWrite 实际行高。
             layout.GetMetrics(&mut metrics)?;
             let height = (metrics.height + 24.0).clamp(64.0, max_height); // 短正文保持稳定高度。
-            self.layouts.insert(id, (layout, height));
+            self.layouts.insert(id, (layout, height, content.into()));
+            self.presented = None; // 同一条消息正文更新，高度相同也须重绘。
             Ok(height)
         }
     }
@@ -374,11 +382,18 @@ impl Surface
         };
         unsafe {
             brush.SetColor(&Self::color(text, content_alpha * text_alpha));
-            if let Some((layout, _)) = self.layouts.get(&frame.id)
+            if let Some((layout, _, _)) = self.layouts.get(&frame.id)
             {
                 let mut metrics = DWRITE_TEXT_METRICS::default(); // 垂直居中当前多行正文。
                 layout.GetMetrics(&mut metrics)?;
                 self.target.DrawTextLayout(point(rect.left + 36.0, rect.top + ((rect.bottom - rect.top - metrics.height) / 2.0).max(12.0)), layout, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+            if let Some(progress) = frame.progress {
+                let track = D2D_RECT_F { left: rect.left + 36., right: rect.right - 48., top: rect.bottom - 8., bottom: rect.bottom - 5. };
+                brush.SetColor(&Self::color(subtle, content_alpha));
+                self.target.FillRectangle(&track, brush);
+                brush.SetColor(&Self::color(text, content_alpha));
+                self.target.FillRectangle(&D2D_RECT_F { right: track.left + (track.right - track.left) * progress as f32, ..track }, brush);
             }
             if hover_id == Some(frame.id)
             {
@@ -393,10 +408,25 @@ impl Surface
             let status_color = appearance.status_color(frame.kind.as_str(), muted); // 主题声明了状态色时覆盖内置语义色。
             brush.SetColor(&Self::color(status_color, content_alpha));
             let center = point(rect.left + 20.0, rect.top + 32.0); // 左侧 16px 状态图标。
+            // 与浮岛同一套图形：loading 旋转，成功/警告/错误/铃铛直接铺素材。
+            let glyph = if frame.loading
+            {
+                0
+            }
+            else
+            {
+                match frame.kind.as_str()
+                {
+                    "success" => 1,
+                    "warning" => 2,
+                    "error" => 3,
+                    _ => 4,
+                }
+            };
+            let mut original = Default::default(); // 保存原变换，旋转只作用于加载图形。
+            self.target.GetTransform(&mut original);
             if frame.loading
             {
-                let mut original = Default::default(); // 保存原变换，旋转只作用于资源图标。
-                self.target.GetTransform(&mut original);
                 let mut rotation = original; // 以图标中心旋转缓存蒙版。
                 let (sine, cosine) = frame.loading_phase.sin_cos();
                 rotation.M11 = cosine;
@@ -406,22 +436,13 @@ impl Surface
                 rotation.M31 = center.X * (1.0 - cosine) + center.Y * sine;
                 rotation.M32 = center.Y * (1.0 - cosine) - center.X * sine;
                 self.target.SetTransform(&rotation);
-                self.target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED); // FillOpacityMask 要求此模式，边缘 Alpha 已来自 SVG 栅格化。
-                self.target.FillOpacityMask(&self.loading_mask, brush, D2D1_OPACITY_MASK_CONTENT_GRAPHICS, Some(&D2D_RECT_F { left: center.X - 8.0, top: center.Y - 8.0, right: center.X + 8.0, bottom: center.Y + 8.0 }), None);
-                self.target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
+            self.target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED); // FillOpacityMask 要求此模式，边缘 Alpha 已来自 SVG 栅格化。
+            self.target.FillOpacityMask(&self.glyph_masks[glyph], brush, D2D1_OPACITY_MASK_CONTENT_GRAPHICS, Some(&D2D_RECT_F { left: center.X - 8.0, top: center.Y - 8.0, right: center.X + 8.0, bottom: center.Y + 8.0 }), None);
+            self.target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            if frame.loading
+            {
                 self.target.SetTransform(&original);
-            }
-            else if frame.kind == "success"
-            {
-                self.target.DrawLine(point(center.X - 5.0, center.Y), point(center.X - 1.0, center.Y + 4.0), brush, 1.5, &self.stroke);
-                self.target.DrawLine(point(center.X - 1.0, center.Y + 4.0), point(center.X + 6.0, center.Y - 4.0), brush, 1.5, &self.stroke);
-            }
-            else
-            {
-                self.target.DrawEllipse(&D2D1_ELLIPSE { point: center, radiusX: 6.5, radiusY: 6.5 }, brush, 1.3, None);
-                let inverted = frame.kind == "warning" || frame.kind == "error"; // 信息与警告使用不同的点线方向。
-                self.target.DrawLine(point(center.X, center.Y + if inverted { -3.0 } else { 0.0 }), point(center.X, center.Y + if inverted { 1.0 } else { 4.0 }), brush, 1.5, &self.stroke);
-                self.target.FillEllipse(&D2D1_ELLIPSE { point: point(center.X, center.Y + if inverted { 3.5 } else { -3.0 }), radiusX: 0.8, radiusY: 0.8 }, brush);
             }
         }
         Ok(())

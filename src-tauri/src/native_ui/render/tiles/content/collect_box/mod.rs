@@ -17,7 +17,7 @@ pub(in crate::native_ui::render) struct CollectRow
 {
     pub(super) title: String,
     pub(super) summary: String,
-    pub(super) source: CollectSource, // 悬停预览的内容来源（图片或 Markdown）。
+    pub(super) source: Option<CollectSource>, // 悬停预览的内容来源（图片或 Markdown）。
     pub(super) image: Option<crate::native_ui::render::draw::ImageRef>, // 图片条目的列表缩略图：解码首帧后共享像素。
 }
 
@@ -26,6 +26,8 @@ pub(in crate::native_ui::render) struct CollectRow
 pub(in crate::native_ui::render) struct CollectMeta
 {
     pub name: String,
+    /// 当前文件事实；失效行仍可展示，但不可打开或拖出。
+    pub available: bool,
     /// 置顶优先：旧界面排序先按置顶分组。
     pub pinned: bool,
     pub kind: crate::backend::features::collect::CollectKind,
@@ -111,7 +113,7 @@ pub(in crate::native_ui::render) enum CollectSource
     Image(std::path::PathBuf),
 }
 
-/// 图片条目的列表缩略图：复用预览的首帧解码（格式白名单、尺寸上限），失败就不画图、不占位。
+/// 图片条目的列表缩略图：复用预览的首帧解码（格式白名单、尺寸上限），失败则保留固定槽位并提示图片不可用。
 fn decode_thumbnail(path: &Path) -> Option<crate::native_ui::render::draw::ImageRef>
 {
     let frame = crate::native_ui::render::preview::decode_first_frame(path).ok()?;
@@ -146,10 +148,11 @@ pub(super) fn collect_row(item: &crate::backend::features::collect::CollectItem)
     {
         title,
         summary,
-        source: match (item.kind, item.path.as_deref())
+        source: match (item.available, item.kind, item.path.as_deref())
         {
-            (crate::backend::features::collect::CollectKind::Image, Some(path)) => CollectSource::Image(std::path::PathBuf::from(path)),
-            _ => CollectSource::Markdown(item.content.clone()),
+            (true, crate::backend::features::collect::CollectKind::Image, Some(path)) => Some(CollectSource::Image(path.into())),
+            (true, crate::backend::features::collect::CollectKind::Text, _) => Some(CollectSource::Markdown(item.content.clone())),
+            _ => None,
         },
         image: match (item.kind, item.available, item.path.as_deref())
         {
@@ -195,10 +198,13 @@ fn markdown_title(content: &str) -> Option<String>
 fn collect_summary_lines(item: &CollectRow) -> impl Iterator<Item = &str> { item.summary.lines().take(3) }
 const COLLECT_SUMMARY_LINE_HEIGHT: f32 = 13. * 1.5;
 
+/// 按条目来源保留图像槽，不依赖解码能否成功。
+fn has_image_slot(item: &CollectRow) -> bool { matches!(item.source, Some(CollectSource::Image(_))) }
+
 fn collect_row_height(item: &CollectRow, image_width: f32) -> f32
 {
     let text = 20. + collect_summary_lines(item).count() as f32 * COLLECT_SUMMARY_LINE_HEIGHT;
-    let image = if item.image.is_some() { image_width * 2. / 3. } else { 0. };
+    let image = if has_image_slot(item) { image_width * 2. / 3. } else { 0. };
     text.max(image) + 12. + 2.
 }
 
@@ -319,7 +325,51 @@ impl Content
     pub(in crate::native_ui::render) fn collect_view(&self, instance: &str) -> CollectView { self.collect_views.get(instance).copied().unwrap_or_default() }
 
     /// 记录某实例的视图状态（排序只在本会话内，筛选/排列由调用方另存到组件 state）。
-    pub(in crate::native_ui::render) fn set_collect_view(&mut self, instance: &str, view: CollectView) { self.collect_views.insert(instance.to_string(), view); }
+    pub(in crate::native_ui::render) fn set_collect_view(&mut self, instance: &str, view: CollectView) { self.collect_views.insert(instance.to_string(), view); self.prune_collect_selections(); }
+
+    pub(super) fn prune_collect_selections(&mut self) {
+        self.collect_selections.retain(|id, selected| {
+            let Some(view) = self.collect_views.get(id) else { return false };
+            let visible: std::collections::HashSet<_> = self.collect_meta.iter().filter(|m| m.available && view.filters[collect_kind_index(m.kind)]).map(|m| m.name.as_str()).collect();
+            selected.retain_ids(|name| visible.contains(name));
+            !selected.is_empty()
+        });
+    }
+
+    fn selectable_collect_names(&self, id: &str) -> Vec<String> { self.collect_order(id).into_iter().filter_map(|i| self.available_collect_name(i).map(str::to_owned)).collect() }
+
+    /// 按下至启动之间若刷新、失效或筛选改变了组，不把不可见文件带出。
+    pub(in crate::native_ui::render) fn collect_drag_matches(&self, id: &str, frozen: &[String]) -> bool {
+        let Some(sel) = self.collect_selections.get(id) else { return false };
+        let selected: std::collections::HashSet<_> = sel.ids().iter().collect();
+        self.selectable_collect_names(id).into_iter().filter(|name| selected.contains(name)).eq(frozen.iter().cloned())
+    }
+
+    pub(in crate::native_ui::render) fn select_all_collect(&mut self, id: &str) -> bool {
+        if !self.collect_views.contains_key(id) { return false; }
+        let names = self.selectable_collect_names(id);
+        self.collect_selections.entry(id.into()).or_default().select_all(names);
+        self.bump_instance(id);
+        true
+    }
+
+    /// 只从本格可见、可用的条目中选择，导出集合按当前呈现顺序而不是点击顺序排列。
+    pub(in crate::native_ui::render) fn select_collect(&mut self, id: &str, row: usize, ctrl: bool, shift: bool, preserve_group: bool) -> Vec<String> {
+        let Some(target) = self.available_collect_name(row).map(str::to_owned) else { return vec![] };
+        let order = self.selectable_collect_names(id);
+        let sel = self.collect_selections.entry(id.into()).or_default();
+        if !(preserve_group && !ctrl && !shift && sel.contains(&target)) {
+            sel.click_identity(target.clone(), ctrl, |anchor, name| {
+                if !shift { return None; }
+                let a = order.iter().position(|v| v == anchor)?;
+                let b = order.iter().position(|v| v == name)?;
+                Some(order[a.min(b)..=a.max(b)].to_vec())
+            });
+        }
+        let names = if sel.contains(&target) { order.into_iter().filter(|n| sel.contains(n)).collect() } else { vec![] };
+        self.bump_instance(id);
+        names
+    }
 
     /// 某实例当前悬停的行号（不持久化；只影响条目强调表面）。
     pub(in crate::native_ui::render) fn collect_hover(&self, instance: &str) -> Option<usize> { self.collect_hover_rows.borrow().get(instance).copied() }
@@ -330,10 +380,10 @@ impl Content
         if text.len()>64*1024{return false;}
         let Some(index)=self.collect_meta.iter().position(|meta|meta.name==name && meta.kind==crate::backend::features::collect::CollectKind::Text) else {return false};
         let Some(row)=self.collect.get_mut(index) else {return false};
-        if matches!(&row.source,CollectSource::Markdown(current) if current==text){return true;}
+        if matches!(&row.source,Some(CollectSource::Markdown(current)) if current==text){return true;}
         let excerpt=collect_excerpt(text);
         row.title=markdown_title(text).unwrap_or_else(||name.trim_end_matches(".md").into());
-        row.summary=compact_summary(&excerpt);row.source=CollectSource::Markdown(text.into());
+        row.summary=compact_summary(&excerpt);row.source=Some(CollectSource::Markdown(text.into()));
         if self.collect_peek_name.as_deref()==Some(name){self.collect_peek=Some((row.title.clone(),excerpt.lines().next().unwrap_or("").trim().into()));}
         self.bump_kind("collect");true
     }
@@ -414,10 +464,12 @@ impl Content
     pub(in crate::native_ui::render) fn collect_ready(&self) -> bool { self.collect_ready }
 
     /// 第 index 条的预览内容。
-    pub(in crate::native_ui::render) fn collect_preview(&self, index: usize) -> Option<&CollectSource> { self.collect.get(index).map(|row| &row.source) }
+    pub(in crate::native_ui::render) fn collect_preview(&self, index: usize) -> Option<&CollectSource> { self.collect.get(index)?.source.as_ref() }
 
     /// 第 `index` 行的收集项文件名（与绘制行同序，双击打开编辑窗用）。
     pub(in crate::native_ui::render) fn collect_name(&self, index: usize) -> Option<&str> { self.collect_meta.get(index).map(|meta| meta.name.as_str()) }
+
+    pub(in crate::native_ui::render) fn available_collect_name(&self, index: usize) -> Option<&str> { self.collect_meta.get(index).filter(|meta| meta.available).map(|meta| meta.name.as_str()) }
 
     pub(super) fn draw_collect(&self, list: &mut DrawList, area: Rect, id: &str, color: Color, params: &crate::native_ui::render::ui_params::UiParams)
     {
@@ -474,21 +526,25 @@ impl Content
                 list.note_box(crate::native_ui::render::geometry_dump::keys::COLLECT_ITEM, visible_rect);
                 // 悬停条目：旧界面 `li:hover` 换强调表面与焦点边框；原生先用同一文字色低透明度铺底，
                 // 不引主题令牌、不改行几何。
-                if self.collect_hover(id) == Some(index)
+                let selected = self.collect_name(index).is_some_and(|name| self.collect_selections.get(id).is_some_and(|s| s.contains(name)));
+                if selected || self.collect_hover(id) == Some(index)
                 {
-                    list.push(DrawCommand::FillRoundRect { rect: Rect::new(rect.x + 0.5, rect.y + 0.5, (rect.width - 1.).max(0.), (rect.height - 1.).max(0.)), radius: 2., color: color.with_alpha(0.10) });
+                    list.push(DrawCommand::FillRoundRect { rect: Rect::new(rect.x + 0.5, rect.y + 0.5, (rect.width - 1.).max(0.), (rect.height - 1.).max(0.)), radius: 2., color: color.with_alpha(if selected { 0.22 } else { 0.10 }) });
                 }
                 let (content_x, _, title_h) = collect_row_content(rect, self.collect_image_width);
                 // 图片条目：左侧图像槽（宽取偏好，高 = 宽 × 2/3，纵向居中），文字右移槽宽 + 间距 10（旧 `gap: 10px`）。
-                let text_x = if let Some(image) = &item.image
+                let text_x = if has_image_slot(item)
                 {
                     let slot_w = self.collect_image_width.min((rect.width - 2.).max(0.));
                     let slot_h = (slot_w * 2. / 3.).min((rect.height - 2.).max(0.));
                     let slot = Rect::new(content_x, rect.y + (rect.height - slot_h) / 2., slot_w, slot_h);
-                    let target = crate::native_ui::render::draw::fit_center((image.width(), image.height()), slot);
-                    if target.width > 0. && target.height > 0.
-                    {
-                        list.push_tagged(crate::native_ui::render::geometry_dump::keys::COLLECT_ITEM_IMAGE, DrawCommand::Image { rect: target, image: image.clone() });
+                    if let Some(image) = &item.image {
+                        let target = crate::native_ui::render::draw::fit_center((image.width(), image.height()), slot);
+                        if target.width > 0. && target.height > 0. {
+                            list.push_tagged(crate::native_ui::render::geometry_dump::keys::COLLECT_ITEM_IMAGE, DrawCommand::Image { rect: target, image: image.clone() });
+                        }
+                    } else if slot.width > 0. && slot.height > 0. {
+                        list.push(DrawCommand::Caption { rect: slot, text: "图片不可用".into(), size: detail_size, weight: 400, color: color.with_alpha(0.78), align: TextAlign::Center });
                     }
                     content_x + slot_w + 10.
                 }
@@ -550,10 +606,10 @@ impl Content
 pub(super) fn geometry_collect_rows() -> Vec<CollectRow>
 {
     let preview = crate::native_ui::render::draw::ImageRef::new(std::sync::Arc::new(crate::backend::platform::windows::shell_image::ShellImage { width: 96, height: 64, bgra: vec![0x80; 96 * 64 * 4], data_url: String::new() }));
-    let text = |title: &str, summary: &str| CollectRow { title: title.to_string(), summary: summary.to_string(), source: CollectSource::Markdown(String::new()), image: None };
+    let text = |title: &str, summary: &str| CollectRow { title: title.to_string(), summary: summary.to_string(), source: Some(CollectSource::Markdown(String::new())), image: None };
     vec![
         text("会议纪要.md", "讨论了原生还原契约、四件套前置与矩阵覆盖范围\n结论是先把旧 UI 的硬指标固化\n再逐屏对齐"),
-        CollectRow { title: "桌面截图.png".to_string(), summary: "图片条目".to_string(), source: CollectSource::Image(std::path::PathBuf::from("桌面截图.png")), image: Some(preview) },
+        CollectRow { title: "桌面截图.png".to_string(), summary: "图片条目".to_string(), source: Some(CollectSource::Image(std::path::PathBuf::from("桌面截图.png"))), image: Some(preview) },
         text("资料映射.lnk", ""),
         text("长文本.md", "一行很长的摘要文本，用来验证收集箱条目的三行省略与行高节奏是否和旧 UI 一致；再补充一些字符让摘要必然溢出。"),
         text("不可用条目.md", ""),

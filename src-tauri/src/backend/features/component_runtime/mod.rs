@@ -51,6 +51,8 @@ struct ComponentCatalog
     manifests: HashMap<String, ComponentManifest>,     // 已通过校验的清单。
     declarations: Vec<ComponentCapabilityDeclaration>, // 按身份排序的创建与移除能力。
     failures: Vec<ComponentRegistrationFailure>,       // 单个清单失败，不挡住其余。
+    // 仅保留当前选中字体的字节；包括失败结果。重扫清单时与整表一起失效。
+    font_cache: Option<(String, Option<std::sync::Arc<[u8]>>)>,
 }
 
 /// 提供官方插件注册、实例同步、能力调用和宿主事件。
@@ -81,6 +83,20 @@ impl ComponentRuntimeState
     }
 
     fn catalog(&self) -> std::sync::MutexGuard<'_, ComponentCatalog> { self.catalog.lock().unwrap_or_else(|error| error.into_inner()) }
+
+    /// 绘制线程按偏好取已注册的主题字族。Arc 身份即这一版资产的代次，同名重装不会复用旧字形。
+    pub(crate) fn active_font(&self, p: &crate::contracts::settings::ApplicationPreferences) -> Option<std::sync::Arc<[u8]>> {
+        let mut catalog = self.catalog();
+        let path = p.theme_plugin_id.as_ref().filter(|id| !p.disabled_plugins.contains(id))
+            .and_then(|id| catalog.manifests.get(id)).and_then(|m| m.theme_fonts.iter().find(|f| f.family == p.font_family)).map(|f| f.file.clone());
+        let Some(path) = path else { catalog.font_cache=None; return None };
+        if let Some((cached,bytes))=&catalog.font_cache && *cached==path { return bytes.clone(); }
+        let bytes=match read_font_bytes(&self.plugin_directory,&path) {
+            Ok(bytes)=>Some(std::sync::Arc::<[u8]>::from(bytes)),
+            Err(error)=>{crate::log_warn!("主题字体：无法读取 {path}，回退界面字体：{error}");None}
+        };
+        catalog.font_cache=Some((path,bytes.clone())); bytes
+    }
 
     /// 实例的清单类型级下限（只读）：清单未声明 `[tiles]` 或所选类型没写最小尺寸时返回 `None`，
     /// 由调用方沿用公共底线。创建校验与手势期夹缩放必须走同一条解释，所以只读当前清单。
@@ -338,7 +354,7 @@ impl ComponentRuntimeState
             crate::log_warn!("插件：清单注册失败，身份={}，原因={}", failure.component_id, failure.message); // 失败只留日志与消息，不占桌面。
         }
         let declarations = capability_declarations(&manifests); // 跟清单一起替换的能力声明。
-        Self { plugin_directory: plugin_directory.to_path_buf(), catalog: Mutex::new(ComponentCatalog { manifests, declarations, failures }), instances: Mutex::new(Vec::new()), revision: AtomicU64::new(1), next_event_sequence: AtomicU64::new(1), latest_host_event: Mutex::new(None), loopback: loopback::LoopbackRegistry::new() }
+        Self { plugin_directory: plugin_directory.to_path_buf(), catalog: Mutex::new(ComponentCatalog { manifests, declarations, failures, font_cache: None }), instances: Mutex::new(Vec::new()), revision: AtomicU64::new(1), next_event_sequence: AtomicU64::new(1), latest_host_event: Mutex::new(None), loopback: loopback::LoopbackRegistry::new() }
     }
 
     /// 将一个持久实例转换为成功或失败的隔离注册结果。
@@ -820,7 +836,7 @@ fn confirm_plugin_asset(folder: &std::path::Path, entry: &str, extension: &str, 
 const APPLICATION_FONTS: [&str; 6] = ["Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "SimSun", "Arial"];
 
 /// 单个主题字体文件的上限。
-const THEME_FONT_FILE_LIMIT: u64 = 16 * 1024 * 1024;
+const THEME_FONT_FILE_LIMIT: u64 = crate::backend::platform::windows::theme_font::MAX_FILE;
 /// 单个主题可声明的字体数量上限。
 const THEME_FONT_COUNT_LIMIT: usize = 4;
 /// 允许的主题字体扩展名。
@@ -1297,6 +1313,19 @@ pub(crate) fn read_theme_tokens(folder: &std::path::Path) -> Result<ThemeTokenDa
     Ok(ThemeTokenData { fence, menu, decoration, ui: ui.into_iter().collect() })
 }
 
+/// 每次打开字体都复核插件路径边界；按实际读取量限制内存，文件并发增长也不能绕过上限。
+pub(crate) fn read_font_bytes(folder: &std::path::Path, file: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let extension=std::path::Path::new(file).extension().and_then(|ext|ext.to_str()).unwrap_or("");
+    if !THEME_FONT_EXTENSIONS.contains(&extension) {return Err("主题字体文件类型不支持".into());}
+    confirm_plugin_asset(folder,file,extension,false)?;
+    let source=std::fs::File::open(folder.join(file)).map_err(|e|format!("读取主题字体失败：{e}"))?;
+    if source.metadata().map_err(|e|e.to_string())?.len()>THEME_FONT_FILE_LIMIT {return Err("主题字体文件超过 16 MiB".into());}
+    let mut bytes=Vec::new(); source.take(THEME_FONT_FILE_LIMIT+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
+    if bytes.len() as u64>THEME_FONT_FILE_LIMIT {return Err("主题字体文件超过 16 MiB".into());}
+    Ok(bytes)
+}
+
 /// 校验字体声明并转成插件根相对路径。文件必须存在，数量、体积和扩展名都有上限。
 fn read_theme_fonts(folder: &std::path::Path, folder_name: &str, declarations: Vec<ThemeFontDocument>) -> Result<Vec<ThemeFont>, String>
 {
@@ -1315,17 +1344,6 @@ fn read_theme_fonts(folder: &std::path::Path, folder_name: &str, declarations: V
         {
             return Err("主题字体族名重复".to_string());
         }
-        let extension = std::path::Path::new(&file).extension().and_then(|value| value.to_str()).unwrap_or_default(); // 声明里的扩展名按原样比较。
-        if !THEME_FONT_EXTENSIONS.contains(&extension)
-        {
-            return Err("主题字体文件类型不支持".to_string());
-        }
-        confirm_plugin_asset(folder, &file, extension, false)?;
-        let size = std::fs::metadata(folder.join(&file)).map_err(|error| format!("读取主题字体失败：{error}"))?.len();
-        if size > THEME_FONT_FILE_LIMIT
-        {
-            return Err("主题字体文件超过 16 MiB".to_string());
-        }
         if !(100..=900).contains(&weight)
         {
             return Err("主题字体字重超出范围".to_string());
@@ -1334,6 +1352,8 @@ fn read_theme_fonts(folder: &std::path::Path, folder_name: &str, declarations: V
         {
             return Err("主题字体字形无效".to_string());
         }
+        let bytes = read_font_bytes(folder, &file)?;
+        crate::backend::platform::windows::theme_font::validate(&bytes).map_err(|e| format!("主题字体不可用，字族={family}，文件={file}，错误={e}"))?;
         fonts.push(ThemeFont { family, file: format!("{folder_name}/{file}"), weight, style });
     }
     Ok(fonts)

@@ -283,6 +283,15 @@ pub fn delete_collect_item(app: AppHandle, settings: State<'_, SettingsState>, n
     let _ = app.emit("collect-items-changed", serde_json::json!({ "deletedName": name })); // 主动删除清理所有格子的会话缓存。
     Ok(())
 }
+/// 批量清理可能已部分成功，即使后续记录失败也通知列表重读。
+pub(crate) fn clean_unavailable_mappings(app: &AppHandle) -> Result<usize, String>
+{
+    let config = config(&app.state::<SettingsState>())?;
+    let result = collect::clean_unavailable_mappings(&config);
+    changed(app);
+    result.map_err(|e| format!("清理不可用文件映射失败：{e}"))
+}
+
 #[tauri::command]
 pub fn restore_collect_item(app: AppHandle, settings: State<'_, SettingsState>) -> Result<Option<CollectItem>, String>
 {
@@ -295,6 +304,32 @@ pub fn restore_collect_item(app: AppHandle, settings: State<'_, SettingsState>) 
 mod tests
 {
     use super::*;
+
+    /// 编辑窗协议必须能读到主题样式表：此前 `/plugins/` 在这里固定 404，页面随即回退内置主题。
+    #[test]
+    #[ignore = "需要本机构建的前端与 Tauri 运行环境"]
+    fn editor_protocol_serves_plugin_theme_stylesheet()
+    {
+        use crate::backend::platform::windows::frontend_asset_response;
+        let root = std::env::temp_dir().join(format!("desktop-tools-editor-route-{}", std::process::id()));
+        let theme = root.join("plugin/验证主题");
+        std::fs::create_dir_all(&theme).unwrap();
+        std::fs::write(theme.join("theme.css"), ":root{--fence-surface:#123456}").unwrap();
+        std::fs::write(root.join("plugin/outside.css"), "outside").unwrap();
+        let mut context = tauri::generate_context!();
+        context.config_mut().identifier = "io.desktoptools.validation.route".into();
+        let app = tauri::Builder::default().any_thread()
+            .manage(crate::backend::features::component_runtime::ComponentRuntimeState::new(&root.join("plugin")))
+            .register_uri_scheme_protocol(EDITOR_PROTOCOL, |ctx, request| frontend_asset_response(request.uri().path(), ctx.app_handle()))
+            .build(context).unwrap();
+        let stylesheet = frontend_asset_response("/plugins/%E9%AA%8C%E8%AF%81%E4%B8%BB%E9%A2%98/theme.css", app.handle());
+        assert_eq!(stylesheet.status().as_u16(), 200, "编辑窗必须读到主题样式表");
+        assert!(String::from_utf8_lossy(stylesheet.body()).contains("--fence-surface"));
+        assert_eq!(stylesheet.headers().get("cache-control").map(|value| value.to_str().unwrap_or_default()), Some("no-store"));
+        assert_eq!(frontend_asset_response("/index.html", app.handle()).status().as_u16(), 200, "内嵌前端资产不受影响");
+        assert_eq!(frontend_asset_response("/plugins/%2e%2e/outside.css", app.handle()).status().as_u16(), 404, "越界仍拒绝");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     /// 不允许 Markdown 链接执行脚本、本地程序或访问应用内部协议。
     #[test]

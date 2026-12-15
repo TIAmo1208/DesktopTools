@@ -184,6 +184,18 @@ mod tests
         assert!(!items[0].available);
         fs::write(&source, "restored").unwrap();
         assert!(get_item(&root, &item.name).unwrap().available);
+        let missing = create_mapping(&root, "已丢失", root.join("missing.txt").to_str().unwrap()).unwrap();
+        let note = super::super::create(&root, "保留正文").unwrap();
+        assert_eq!(super::super::clean_unavailable_mappings(&root).unwrap(), 1);
+        assert!(!item_directory(&root, &missing.name).unwrap().exists());
+        assert!(get_item(&root, &note.name).unwrap().available && get_item(&root, &item.name).unwrap().available);
+        assert_eq!(fs::read(&source).unwrap(), b"restored");
+        assert_eq!(super::super::restore_latest(&root).unwrap().unwrap().name, missing.name);
+        // 单条移除不能把映射源、其他映射或笔记一并清走。
+        super::super::delete(&root, &item.name).unwrap();
+        assert_eq!(fs::read(&source).unwrap(), b"restored");
+        assert!(item_directory(&root, &missing.name).unwrap().exists() && get_item(&root, &note.name).unwrap().available);
+        assert_eq!(super::super::restore_latest(&root).unwrap().unwrap().name, item.name);
         fs::remove_dir_all(root).unwrap();
     }
 

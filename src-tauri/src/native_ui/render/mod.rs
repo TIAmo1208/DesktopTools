@@ -44,6 +44,8 @@ mod preview_window;
 
 #[path = "tiles/content/mod.rs"]
 mod content;
+#[path = "headers.rs"]
+pub(crate) mod headers;
 #[path = "tiles/music/mod.rs"]
 pub mod music_tile;
 #[path = "tiles/portal/mod.rs"]

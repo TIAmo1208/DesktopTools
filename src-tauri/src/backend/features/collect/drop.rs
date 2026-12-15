@@ -17,6 +17,12 @@ pub(crate) enum IncomingContent
 /// 串行收入并读取磁盘最新正文，逐项保留处理、跳过和失败结果。
 pub(crate) fn receive(config: &Path, target: Option<&str>, content: IncomingContent, mode: &str, editing: bool) -> Result<super::ReceiveResult, String>
 {
+    receive_with_progress(config, target, content, mode, editing, |_| {})
+}
+
+/// 进度以已处理完的路径数计，包括跳过和失败，不将检查过的文件都算作收入成功。
+pub(crate) fn receive_with_progress(config: &Path, target: Option<&str>, content: IncomingContent, mode: &str, editing: bool, mut advanced: impl FnMut(usize)) -> Result<super::ReceiveResult, String>
+{
     static RECEIVING: std::sync::Mutex<()> = std::sync::Mutex::new(()); // ponytail: 拖入低频，跨工作区吞吐有需求再拆分锁。
     let _guard = RECEIVING.lock().map_err(|_| "收集收入状态不可用")?;
     let content = match content
@@ -102,8 +108,9 @@ pub(crate) fn receive(config: &Path, target: Option<&str>, content: IncomingCont
         }
         IncomingContent::Files(paths) =>
         {
-            for source in paths
+            for (done, source) in paths.into_iter().enumerate()
             {
+                if done != 0 { advanced(done); }
                 let path = Path::new(&source);
                 let display = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 if path.is_dir()

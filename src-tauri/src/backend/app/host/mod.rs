@@ -18,6 +18,8 @@ struct DesktopHostRuntimeData
     native_monitors: Vec<DesktopHostMonitor>,
     /// 原生常驻桌面的真实接管状态：由接管守卫在隐藏/恢复 Explorer 时写入。
     native_committed: bool,
+    /// `app-started` 是否已发出：首次接管只发一次，与接管状态本身分开记。
+    started_event_sent: bool,
 }
 
 /// 供设置窗与工作区命令读取的桌面接管状态。
@@ -50,19 +52,27 @@ impl DesktopHostRuntime
     {
         let shell = crate::backend::platform::windows::discover_shell_desktop()?;
         let monitors = enumerate_desktop_monitors()?;
-        Ok(std::sync::Arc::new(Self {
-            data: Mutex::new(DesktopHostRuntimeData { shell, native_monitors: monitors, native_committed: false }),
-        }))
+        Ok(std::sync::Arc::new(Self { data: Mutex::new(DesktopHostRuntimeData { shell, native_monitors: monitors, native_committed: false, started_event_sent: false }) }))
     }
 
     /// 原生常驻桌面隐藏或恢复 Explorer 时写入真实接管状态：合成快照据此报告。
-    pub fn note_native_takeover(&self, committed: bool)
+    ///
+    /// 返回值表示「这是本进程第一次真正接管」，调用方据此只发一次 `app-started`；
+    /// 重复提交、退出后重新接管都不再算首次。
+    pub fn note_native_takeover(&self, committed: bool) -> bool
     {
-        match self.data.lock()
+        let mut data = match self.data.lock()
         {
-            Ok(mut data) => data.native_committed = committed,
-            Err(error) => error.into_inner().native_committed = committed,
+            Ok(data) => data,
+            Err(error) => error.into_inner(),
+        };
+        data.native_committed = committed;
+        if !committed || data.started_event_sent
+        {
+            return false;
         }
+        data.started_event_sent = true;
+        true
     }
 
     /// 返回当前接管状态与逐屏显示器的不可变快照。
@@ -95,3 +105,7 @@ fn snapshot_from(data: &DesktopHostRuntimeData) -> DesktopHostSnapshot
     let phase = if data.native_committed { TakeoverPhase::Committed } else { TakeoverPhase::Starting };
     DesktopHostSnapshot { phase, committed: data.native_committed, hosts: data.native_monitors.iter().cloned().map(|monitor| DesktopHostContextSnapshot { monitor, readiness }).collect() }
 }
+
+#[cfg(test)]
+#[path = "mod.test.rs"]
+mod tests;

@@ -83,6 +83,9 @@ pub(crate) fn prepare_export(config: &Path, names: &[String]) -> Result<Prepared
     {
         return Err("没有可拖出的收集项".into());
     }
+    // 系统接收唯一文件路径；软件内投放仍保留每条记录的身份和顺序。
+    let mut seen = std::collections::HashSet::new();
+    export.paths.retain(|path| seen.insert(path.clone()));
     Ok(export)
 }
 
@@ -276,6 +279,12 @@ mod tests
         assert!(export.text.contains("标题\n\n正文 网站 (https://example.com)"));
         assert!(!export.text.contains("**"));
         assert_eq!(export.paths.len(), 4);
+        // 两条记录允许引用同一源文件：内部按记录，Windows 按文件交接。
+        let alias = super::super::items::create_mapping(&root, "第二条映射", file_path.to_str().unwrap()).unwrap();
+        let pair = vec![file.name.clone(), alias.name];
+        let aliases = prepare_export(&root, &pair).unwrap();
+        assert_eq!(aliases.names, pair);
+        assert_eq!(aliases.paths, vec![file_path.to_str().unwrap()]);
         super::super::delete(&root, &file.name).unwrap();
         assert!(file_path.is_file());
         assert_eq!(super::super::restore_latest(&root).unwrap().unwrap().name, file.name);

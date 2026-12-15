@@ -63,7 +63,12 @@ pub struct Painter
     bitmaps: HashMap<usize, (std::sync::Weak<crate::backend::platform::windows::shell_image::ShellImage>, ID2D1Bitmap, usize, u64)>,                // 图像身份 → 位图（跨帧复用，有上界）。
     layers: Vec<Option<ID2D1Layer>>,                     // 本帧实际压入的栈（None 是裁剪）。
     layouts: HashMap<u64, (IDWriteTextLayout, f32)>,     // (文本, 字号, 字重, 对齐, 宽高, 行数) → 排版与实测可见高（跨帧复用，有上界）。
+    private_font: Option<std::rc::Rc<PrivateFont>>, // 先释放格式与布局，再释放加载器。
+    source_bytes: Option<std::sync::Arc<[u8]>>,
+    requested: String,
 }
+
+use crate::backend::platform::windows::theme_font::PrivateFont;
 
 impl Painter
 {
@@ -73,53 +78,44 @@ impl Painter
     /// 指定字体族创建；空串或 `None` 时退回系统字体解析（偏好里是主题写入的字体名，主题只改数据）。
     pub fn with_family(family: Option<&str>) -> Result<Self>
     {
-        let write: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
-        // 只有系统里装了的字族才能在 DWrite 里直接生效；主题自带的 woff2 字体仅页面路径可用。
-        let family = match family.map(str::trim).filter(|family| !family.is_empty())
-        {
-            Some(family) if family_exists(&write, family) => family.to_string(),
-            Some(family) =>
-            {
-                if !FONT_FALLBACK_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed)
-                {
-                    crate::log_warn!("原生绘制：偏好字体不在系统字体里，退回系统界面字体（主题自带字体只作用于页面路径），偏好字体={family}");
-                }
-                resolve_ui_family(&write)?
-            }
-            None => resolve_ui_family(&write)?,
-        };
-        super::text_metrics::adopt_paint_family(&family);
-        Ok(Self { #[cfg(test)] layout_requests: 0, write, family, formats: HashMap::new(), brushes: HashMap::new(), bitmap_use: 0, bitmaps: HashMap::new(), layers: Vec::new(), layouts: HashMap::new(), tabular: None })
+        let mut painter=Self::without_text()?;
+        painter.set_family(family.unwrap_or(""))?;
+        Ok(painter)
     }
 
-    /// 切换界面字体族：重新解析族名并丢弃依赖字体的格式与排版缓存；族名相同返回 `false`。
-    ///
-    /// 浮岛只有一个绘制器、各窗口持有它的裸指针，因此换字体必须原地切换而不是换一个绘制器。
-    pub fn set_family(&mut self, family: &str) -> Result<bool>
-    {
-        let family = match Some(family.trim()).filter(|family| !family.is_empty())
-        {
-            Some(family) if family_exists(&self.write, family) => family.to_string(),
-            Some(family) =>
-            {
-                if !FONT_FALLBACK_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed)
-                {
-                    crate::log_warn!("原生绘制：偏好字体不在系统字体里，退回系统界面字体（主题自带字体只作用于页面路径），偏好字体={family}");
-                }
-                resolve_ui_family(&self.write)?
-            }
-            None => resolve_ui_family(&self.write)?,
-        };
-        super::text_metrics::adopt_paint_family(&family);
-        if family == self.family
-        {
-            return Ok(false);
+    /// 只画围栏提示几何的辅助画笔不采纳字体，不改所属线程的文字测量状态。
+    pub(super) fn without_text() -> Result<Self> {
+        let write: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        Ok(Self { #[cfg(test)] layout_requests: 0, write, family: String::new(), formats: HashMap::new(), brushes: HashMap::new(), bitmap_use: 0, bitmaps: HashMap::new(), layers: Vec::new(), layouts: HashMap::new(), tabular: None, private_font: None, source_bytes: None, requested: String::new() })
+    }
+
+    pub fn set_family(&mut self, family: &str) -> Result<bool> { self.set_font_source(family,None) }
+
+    /// 运行期只读取当前已注册主题的声明；清单重扫或撤下后同名族也会换代。
+    pub(super) fn apply_theme_font(&mut self, app: Option<&tauri::AppHandle>, p: &crate::contracts::settings::ApplicationPreferences) -> Result<bool> {
+        use tauri::Manager;
+        let bytes=app.and_then(|app|app.try_state::<crate::backend::features::component_runtime::ComponentRuntimeState>()).and_then(|rt|rt.active_font(p));
+        self.set_font_source(&p.font_family,bytes)
+    }
+
+    fn set_font_source(&mut self, requested: &str, bytes: Option<std::sync::Arc<[u8]>>) -> Result<bool> {
+        let requested=requested.trim();
+        let same_bytes=match (&self.source_bytes,&bytes) { (Some(a),Some(b))=>std::sync::Arc::ptr_eq(a,b),(None,None)=>true,_=>false };
+        if !self.family.is_empty() && self.requested==requested && same_bytes {
+            super::text_metrics::adopt_font(&self.family,self.private_font.clone()); return Ok(false);
         }
-        self.family = family;
-        self.formats.clear();
-        self.layouts.clear();
-        self.tabular = None;
-        Ok(true)
+        let private=bytes.as_deref().and_then(|b|match PrivateFont::load(&self.write,b) {
+            Ok(font)=>Some(std::rc::Rc::new(font)), Err(e)=>{crate::log_warn!("原生绘制：主题字族 {requested} 加载失败：{e}");None}
+        });
+        let family=if let Some(font)=&private {font.family.clone()} else if !requested.is_empty() && family_exists(&self.write,requested) {requested.into()} else {
+            if !requested.is_empty() && !FONT_FALLBACK_LOGGED.swap(true,std::sync::atomic::Ordering::Relaxed) {crate::log_warn!("原生绘制：找不到字族 {requested}，使用系统界面字体");}
+            resolve_ui_family(&self.write)?
+        };
+        let changed=family!=self.family || !same_bytes;
+        if changed {self.formats.clear();self.layouts.clear();self.tabular=None;}
+        self.requested=requested.into();self.source_bytes=bytes;self.family=family;self.private_font=private;
+        super::text_metrics::adopt_font(&self.family,self.private_font.clone());
+        Ok(changed)
     }
 
     /// 测量一段文本在给定宽度下按当前字体排版的自然高度（预览排版用；不改变绘制状态）。
@@ -173,6 +169,15 @@ impl Painter
     pub fn cached_formats(&self) -> usize { self.formats.len() }
 
     /// 懒创建表格数字排版特性（DirectWrite 没有字面量可用，只能 AddFontFeature）。
+    /// 使用实际等宽数字特性测量消息时刻，避免启用 tnum 后数字被裁掉。
+    pub(in crate::native_ui::render) fn measure_tabular_width(&mut self, text: &str, size: f32, weight: u16) -> Result<f32> {
+        if text.is_empty() { return Ok(0.); }
+        let (layout,_) = self.cached_layout(text,size,weight,TextAlign::Start,304.,32.,u16::MAX,true)?;
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        unsafe { layout.GetMetrics(&mut metrics)?; }
+        Ok(metrics.widthIncludingTrailingWhitespace)
+    }
+
     fn tabular_typography(&mut self) -> Result<IDWriteTypography>
     {
         if let Some(typography) = &self.tabular
@@ -521,7 +526,8 @@ impl Painter
         {
             self.formats.clear();
         }
-        let format = unsafe { self.write.CreateTextFormat(&HSTRING::from(self.family.as_str()), None, DWRITE_FONT_WEIGHT(weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("zh-CN"))? };
+        let format = unsafe { self.write.CreateTextFormat(&HSTRING::from(self.family.as_str()), self.private_font.as_ref().map(|f| &f.collection), DWRITE_FONT_WEIGHT(weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("zh-CN"))? };
+        if let Some(font)=&self.private_font { font.apply_fallback(&format)?; }
         unsafe {
             if caption
             {
@@ -644,7 +650,7 @@ fn family_exists(write: &IDWriteFactory, family: &str) -> bool
 /// 在系统字体集合里挑一个能显示中文的界面字体。
 /// 无偏好字体时的回退链：先中文界面字体，最后才是拉丁界面字体。
 /// 布局测量与绘制必须共用这一份顺序，否则「按窄字体量宽、按宽字体绘制」会让末尾字符被裁。
-pub(crate) const UI_FAMILIES: [&str; 4] = ["Microsoft YaHei UI", "Microsoft YaHei", "SimSun", "Segoe UI"];
+pub(crate) use crate::backend::platform::windows::theme_font::UI_FAMILIES;
 
 fn resolve_ui_family(write: &IDWriteFactory) -> Result<String>
 {
@@ -731,6 +737,24 @@ mod text_tests
 mod family_tests
 {
     use super::*;
+
+    #[test]
+    #[ignore = "需显式提供本地主题字体文件"]
+    fn theme_font_alias_shares_metrics_and_invalidates_same_name_revision() -> Result<()> {
+        let _apartment=crate::native_ui::render::host::ComApartment::enter()?;
+        let bytes:std::sync::Arc<[u8]>=std::fs::read(std::env::var_os("DESKTOP_TOOLS_FONT_FIXTURE").unwrap()).unwrap().into();
+        let mut painter=Painter::with_family(None)?;
+        assert!(painter.set_font_source("测试主题别名",Some(bytes.clone()))?);
+        let text="宋律 abc 文字";
+        assert!((painter.measure_caption_width(text,16.,400)? - super::super::text_metrics::caption_width(text,16.,400)).abs()<0.01);
+        let fmt=painter.format(16.,400,TextAlign::Start)?;
+        assert_eq!(unsafe{fmt.GetFontCollection()?},painter.private_font.as_ref().unwrap().collection);
+        assert!(unsafe{fmt.cast::<IDWriteTextFormat1>()?.GetFontFallback()}.is_ok());
+        assert!(!painter.set_font_source("测试主题别名",Some(bytes.clone()))?);
+        assert!(painter.set_font_source("测试主题别名",Some(std::sync::Arc::from(bytes.as_ref())))?);
+        assert!(painter.formats.is_empty() && painter.layouts.is_empty());
+        assert!(painter.set_family("")? && painter.private_font.is_none()); Ok(())
+    }
 
     /// 切换字体族：同族不重设，未知族退回系统字体而不是硬用未知名字。
     #[test]

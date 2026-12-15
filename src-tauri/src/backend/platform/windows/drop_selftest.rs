@@ -32,8 +32,8 @@ pub(crate) fn run(app: &tauri::AppHandle) -> Result<serde_json::Value, String>
     let created = workspace.apply_on_monitor(Some(&monitor.id), crate::contracts::WorkspaceCommand::CreateFence { title: TITLE.to_string(), bounds }).map_err(|error| error.message)?;
     let fence = created.fences.iter().rev().find(|candidate| candidate.title == TITLE).map(|candidate| candidate.id.clone()).ok_or_else(|| "临时围栏创建后找不到".to_string())?;
     // 投放几何：与常驻一致，命中图给出 DIP 区域，这里只放临时围栏一块。
-    let scene = std::sync::Arc::new(std::sync::Mutex::new(super::native_drop::DropScene { monitor_id: monitor.id.clone(), work_x: monitor.work_x, work_y: monitor.work_y, scale: monitor.scale_factor, regions: vec![crate::contracts::HitRegion { id: fence.clone(), kind: "fence".to_string(), left: bounds.left, top: bounds.top, width: bounds.width, height: bounds.height, priority: 50, target_path: None }] }));
-    let target = super::native_drop::install(window, app.clone(), scene.clone())?;
+    let scene = std::sync::Arc::new(std::sync::Mutex::new(super::native_drop::DropScene { internal: false, open_fences: Default::default(), fence_pointer: None, fence_scroll: None, committed_scroll: None, dragged: Vec::new(), copying: false, collect_rows: Default::default(), monitor_id: monitor.id.clone(), work_x: monitor.work_x, work_y: monitor.work_y, scale: monitor.scale_factor, regions: vec![crate::contracts::HitRegion { id: fence.clone(), kind: "fence".to_string(), left: bounds.left, top: bounds.top, width: bounds.width, height: bounds.height, priority: 50, target_path: None }] }));
+    let target = super::native_drop::install(window, app.clone(), scene.clone(), |_| {})?;
     // 指针落在临时围栏中心（屏幕物理像素）。
     let point = POINTL { x: monitor.work_x + ((bounds.left + bounds.width / 2.0) * monitor.scale_factor).round() as i32, y: monitor.work_y + ((bounds.top + bounds.height / 2.0) * monitor.scale_factor).round() as i32 };
     // 自检诊断：数据对象是否被解析成来源、指针是否落在围栏区域。

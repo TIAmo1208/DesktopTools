@@ -46,10 +46,13 @@ const COLLECT_COMPONENT_ID: &str = "official.collect-box";
 pub(crate) fn execute_create_collect_box(app: &tauri::AppHandle, monitor_id: String) -> Result<(), String>
 {
     use tauri::Manager;
+    let start = std::time::Instant::now();
+    crate::log_info!("创建格子：开始添加收集箱");
     let runtime = host_runtime(app)?;
     let workspace = app.state::<WorkspaceState>();
     let items = app.state::<DesktopItemState>();
     let bounds = workspace.next_component_bounds(&monitor_id, DEFAULT_TILE_WIDTH, DEFAULT_TILE_HEIGHT).map_err(|error| error.message)?;
+    crate::log_info!("创建格子：收集箱事务前准备={}ms", start.elapsed().as_millis());
     workspace::execute_apply_workspace_command(app, &workspace, &items, &runtime, monitor_id.clone(), WorkspaceCommand::CreateComponent { component_id: COLLECT_COMPONENT_ID.to_string(), bounds, state: json!({}) }).map_err(|error| error.message)?;
     crate::log_info!("收集箱：已创建格子，显示器={monitor_id}");
     Ok(())
@@ -184,6 +187,7 @@ pub(crate) fn add_weather_city(app: &tauri::AppHandle, source: crate::backend::f
     use tauri::Manager;
     let state = app.state::<crate::backend::features::weather::WeatherState>(); // 入列只按该来源规则校验候选对象，不要求城市已在列表中。
     state.save_city(source, city.clone())?;
+    notify_weather_cities_changed(app); // 与删除同一口径：桌面右键加城市后，设置页与浮岛设置立即重读。
     state.cities(source)
 }
 
@@ -223,6 +227,8 @@ fn created_weather_instance(existing: &[String], components: &[crate::contracts:
 pub(crate) fn execute_create_weather_tile(app: &tauri::AppHandle, binding: Option<(crate::backend::features::weather::Source, String)>, monitor_id: String) -> Result<String, String>
 {
     use tauri::Manager;
+    let start = std::time::Instant::now();
+    crate::log_info!("创建格子：开始添加天气");
     if let Some((source, city_id)) = binding.as_ref()
     {
         app.state::<crate::backend::features::weather::WeatherState>().validated_city(*source, city_id)?; // 创建前确认城市仍在该来源列表中。
@@ -241,6 +247,7 @@ pub(crate) fn execute_create_weather_tile(app: &tauri::AppHandle, binding: Optio
     // 创建前已存在的天气实例身份。
     let existing = workspace.snapshot().map_err(|error| error.message)?.components.into_iter().filter(|component| component.component_id == WEATHER_COMPONENT_ID).map(|component| component.instance_id).collect::<Vec<_>>();
     let bounds = workspace.next_component_bounds(&monitor_id, DEFAULT_TILE_WIDTH, DEFAULT_TILE_HEIGHT).map_err(|error| error.message)?; // 创建前计算的可用位置。
+    crate::log_info!("创建格子：天气事务前准备={}ms", start.elapsed().as_millis());
     let snapshot = workspace::execute_apply_workspace_command(app, &workspace, &app.state::<DesktopItemState>(), &runtime, monitor_id.clone(), WorkspaceCommand::CreateComponent { component_id: WEATHER_COMPONENT_ID.to_string(), bounds, state }).map_err(|error| error.message)?;
     // 本次事务新提交的天气实例身份由工作区分配，创建入口沿用它作为返回值。
     let instance_id = created_weather_instance(&existing, &snapshot.components).ok_or("天气格子创建结果缺失")?;

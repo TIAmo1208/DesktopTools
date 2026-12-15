@@ -102,6 +102,7 @@ pub(crate) fn message_anchor(native: &[IslandMessage], plugin: &[super::island_m
         })
         .filter(|text| !text.is_empty())
         .map(str::to_string);
+    // 胶囊锚点保留分档（Logo → 加载 → 类型 → 铃铛）；hover 面板里的锚点由绘制侧固定成铃铛。
     let glyph = match latest
     {
         Some(Latest::Native(message)) => notice_glyph(&message.r#type, message.icon_url.as_deref(), message.loading),
@@ -346,8 +347,26 @@ pub(crate) fn activate_notice(app: &AppHandle, id: u64) -> Result<(), String>
     let result = activate_notice_with(&messages, id, &crate::backend::features::notifications::activation::activate);
     if let Err(error) = &result
     {
-        let source = messages.iter().find(|message| message.id == id).map_or("未知来源", |message| message.source.as_str());
+        let source = messages.iter().find(|message| message.id == id).map_or("未知来源".to_string(), |message| message.source.clone());
         crate::log_warn!("系统通知：启动来源应用失败，来源={source}，错误={error}"); // 不写正文或 AUMID。
+        // 第三方只能把应用拉起来，没有接口定位到具体会话；失败时必须告诉用户，不能点了没反应。
+        if let Some(state) = app.try_state::<Arc<ToastManager>>()
+        {
+            let text = if messages.iter().any(|message| message.id == id && message.app_user_model_id.is_none())
+            {
+                format!("{source} 没有注册可激活的应用身份，无法打开")
+            }
+            else
+            {
+                format!("无法打开 {source}：可能未安装、未注册或被系统拒绝")
+            };
+            let _ = state.inner().publish(app, crate::backend::features::notifications::ToastRequest { r#type: "warning".into(), content: text, source: "desktop-island".into(), dedupe_key: None, loading: None, duration_ms: 5_000, progress: None });
+        }
+    }
+    else
+    {
+        // 点过就等于看过：只移除被触发的这一条，其余消息保持原样。
+        let _ = manager.inner().dismiss(app, id);
     }
     result
 }
@@ -630,12 +649,12 @@ mod tests
         assert_eq!(anchor.input.text, None, "最新条目正文期结束后只留统一锚点，不让更旧正文重新抢占胶囊");
         let done = PluginNotice { tone: NoticeTone::Done, ..plugin.clone() };
         assert_eq!(notice_type(NoticeTone::Done), "success");
-        assert!(matches!(message_anchor(&[], std::slice::from_ref(&done), 201, false).glyph, NoticeGlyph::Type(_)), "插件完成条目在锚点用类型图形");
+        assert!(matches!(message_anchor(&[], std::slice::from_ref(&done), 201, false).glyph, NoticeGlyph::Type(_)), "插件完成条目在胶囊锚点用类型图形");
         let old = IslandMessage { received_at_ms: 1, ..native_message("旧", 2) };
         assert_eq!(message_anchor(std::slice::from_ref(&old), &[], 1 + super::super::island_messages::ANCHOR_MS + 1, false).input.count, 0);
         assert_eq!(message_anchor(&[old], &[], 1 + super::super::island_messages::ANCHOR_MS + 1, true).input.count, 1, "阅读期保留");
         let system = IslandMessage { icon_url: Some(logo_url()), ..native_message("系统通知", 3) };
-        assert!(matches!(message_anchor(&[system], &[], 201, false).glyph, NoticeGlyph::Logo(_)), "系统通知条目在锚点用来源应用 Logo");
+        assert!(matches!(message_anchor(&[system], &[], 201, false).glyph, NoticeGlyph::Logo(_)), "系统通知条目在胶囊锚点用来源应用 Logo");
     }
 
     /// 一像素真实 PNG 数据 URL：与系统通知 Logo 走同一条解码路径。

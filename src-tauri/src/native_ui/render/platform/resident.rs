@@ -13,6 +13,8 @@
 mod resident_music;
 #[path = "session.rs"]
 mod session;
+#[path = "modal_scroll.rs"]
+mod modal_scroll;
 #[path = "menu_session.rs"]
 mod menu_session;
 use menu_session::{Cascade, MenuScreen, MenuSession};
@@ -36,7 +38,7 @@ use windows::{
         UI::{
             Accessibility::{NotificationKind_Other, NotificationProcessing_CurrentThenMostRecent, UiaClientsAreListening, UiaHostProviderFromHwnd, UiaRaiseNotificationEvent},
             Controls::WM_MOUSELEAVE,
-            Input::KeyboardAndMouse::{GetCapture, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+    Input::KeyboardAndMouse::{GetAsyncKeyState, GetCapture, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
             WindowsAndMessaging::*,
         },
     },
@@ -55,7 +57,7 @@ use super::{
     preview_hover::{HoverAction, HoverPreview},
     preview_window::{PreviewContent, PreviewState},
     thumbs::Thumbs,
-    workspace_scene::{component_content_box, config_dir, draw_with_focus_content_thumbs_plugins_selected_cached, read_scene, scene_hits, BlockKeys, PluginStage, SceneCache},
+    workspace_scene::{component_content_box, config_dir, draw_with_focus_content_thumbs_plugins_selected_cached, portal_content_box, read_scene, scene_hits, BlockKeys, PluginStage, SceneCache},
 };
 
 /// 一轮循环最长等待时间：既保证时钟按秒刷新，也让指针移动及时响应。
@@ -83,7 +85,11 @@ impl Drop for PumpGuard { fn drop(&mut self) { PUMP_THREAD.store(0, Ordering::Re
 pub fn request_repaint() { if !REPAINT.swap(true, Ordering::SeqCst) { wake_pump(); } }
 
 /// 请求重建场景（工作区/插件/设置变化时调用）。
-pub fn request_reload() { if !RELOAD.swap(true, Ordering::SeqCst) { wake_pump(); } }
+pub fn request_reload()
+{
+    mark_notice();
+    if !RELOAD.swap(true, Ordering::SeqCst) { wake_pump(); }
+}
 
 /// 取出并清空两类推送请求，返回 (需要重建, 需要重绘)。
 fn take_pushes() -> (bool, bool) { (RELOAD.swap(false, Ordering::SeqCst), REPAINT.swap(false, Ordering::SeqCst)) }
@@ -95,10 +101,22 @@ fn take_reload_kinds() -> u8
     let kinds = RELOAD_KINDS.swap(0, Ordering::SeqCst);
     if kinds == 0 { crate::native_ui::render::content::RELOAD_ALL } else { kinds }
 }
+/// 最早一条尚未呈现的通知到达时刻：把「通知→首个可见帧」记成一段实测。
+///
+/// 只保留最早一条：用户感知的是第一个迟到的画面，后续同类通知不重置起点。
+static NOTICE_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// 记下最早一条未呈现通知的到达时刻。
+fn mark_notice() { if let Ok(mut slot) = NOTICE_AT.lock() { slot.get_or_insert_with(std::time::Instant::now); } }
+
+/// 取走最早一条通知的到达时刻（呈现后清空）。
+fn take_notice() -> Option<std::time::Instant> { NOTICE_AT.lock().ok().and_then(|mut slot| slot.take()) }
+
 /// 只重读指定类别的内容：通知方声明自己改变了什么，未变的功能块保留上一次结果。
 fn request_reload_kinds(kinds: u8)
 {
     RELOAD_KINDS.fetch_or(kinds, Ordering::SeqCst);
+    mark_notice();
     request_reload();
 }
 
@@ -198,6 +216,8 @@ struct Screen
     hovered_control: Option<(String, String)>,
     /// 门户列表当前悬停行：实例 + 行下标；离开门户时清掉。
     portal_hover: Option<(String, usize)>,
+    /// 这一屏发布命中区时的门户目录哈希：目录变了就得重发，否则投放会按旧目录移动真实文件。
+    portal_dirs: u64,
     /// 收集箱当前悬停行：实例 + 行下标；只改条目强调表面，与预览行共用命中。
     collect_hover: Option<(String, usize)>,
     /// 逐块复用的场景缓存：全局输入不变时未变的内容块直接复用上一帧绘制列表。
@@ -206,6 +226,8 @@ struct Screen
     drag: Option<(Vec<String>, (f32, f32), Option<String>)>,
     /// 格子按住待跟手：起点几何 + 手势种类；下一次指针移动即变成拖拽/缩放。
     tile_press: Option<TileGesture>,
+    /// 收集行按下时冻结身份；列表刷新或排序不能把拖出目标换成另一条。
+    collect_press: Option<CollectPress>,
     /// 格子拖拽/缩放进行中：实时预览边界，释放时提交一次。
     tile_drag: Option<TileGesture>,
     /// 指针当前落在这块格子的哪种手势区：按下、hover 与窗口光标共用这一条判定，不各算一套。
@@ -216,6 +238,14 @@ struct Screen
     fence_scroll_drag: Option<(String, f32)>,
     /// 外部投放用的几何槽位：命中图更新后同步，OLE 线程只读。
     drop_scene: crate::backend::platform::windows::native_drop::DropSceneHandle,
+    /// 行布局与收集块共用失效条件；音乐动画帧不重复对收集项排序。
+    collect_drop_keys: Vec<(String, super::draw::Rect, u64)>,
+    // OLE 临时滚动的原点及布局修订；不能覆盖并发采纳的新布局。
+    drop_scroll_origin: Option<(String, f64, u64)>,
+    drop_scroll_due: Option<Instant>,
+    drop_dwell: FenceDwell, // 只随原生拖入临时展开，不写布局。
+    // 真实 Over 与边缘滚动共用同一对子层。
+    drop_feedback: Option<std::rc::Rc<dyn Fn(Option<crate::backend::platform::windows::native_drop::FenceFrame>)>>,
     /// 已注册的投放接口：必须持有到窗口销毁。
     drop_target: Option<windows::Win32::System::Ole::IDropTarget>,
     host: SurfaceHost,
@@ -266,6 +296,8 @@ enum MenuTarget
     Tile(String),
     FenceSort(String),
     CollectSort(String),
+    /// 菜单打开时的记录身份；列表重排不改变移除目标。
+    CollectItem { instance: String, name: String },
     PortalCrumbs { portal: String, paths: Vec<String> },
     Workspace { plan: Option<crate::backend::commands::workspace_menu::MenuPlan>, reference: Option<String> },
 }
@@ -314,6 +346,8 @@ struct Shared
     /// 命中图需要按新布局重建（门户列表/平铺切换等只改内容几何的动作）。
     hits_request: bool,
     p: ApplicationPreferences,
+    /// 标题工具列的命令状态归外壳：内容重读只换句柄的持有者，不换状态本体。
+    titles: std::sync::Arc<crate::native_ui::render::headers::HeaderCommands>,
     session: DesktopSession,
     music: Option<MusicRuntime>, // 多屏共用媒体事件与唯一频谱采集者。
     music_epoch: Instant,
@@ -696,6 +730,14 @@ fn cursor_target(screens: &[Screen]) -> Option<String>
 /// 右键菜单条目：本轮只开放「打开」；重命名/删除/复制等要接命令层（常驻入口还没有 Tauri 上下文）。
 fn menu_entries() -> Vec<MenuEntry> { vec![MenuEntry::item("open", "打开")] }
 
+/// 只把命中的当前目录子项交给 Shell；标题、面包屑与空白仍用门户菜单。
+fn portal_row_menu(view: &super::portal_tile::PortalView, hit: super::portal_tile::PortalHit, monitor: &str, point: (f32, f32)) -> Option<(usize, crate::backend::commands::folder_portal::PortalMenuRequest)>
+{
+    let super::portal_tile::PortalHit::Row(row) = hit else { return None };
+    let item = view.items.get(row)?;
+    Some((row, crate::backend::commands::folder_portal::PortalMenuRequest { root_path: view.root.clone(), current_path: view.current.clone(), names: vec![item.name.clone()], monitor_id: monitor.into(), client_x: point.0.into(), client_y: point.1.into() }))
+}
+
 /// 指针是否停在某个格子的标题带：音乐/天气/收集箱组件与围栏共用同一条 HeaderCommands 轨道。
 /// 固定按钮偏好不建立悬停动效；围栏的悬浮标题（header 为 0）仍按顶部 28 DIP 标题带算。
 fn header_hot(s: &WorkspaceSnapshot, scene: &HitScene, id: &str, y: f32) -> bool
@@ -885,6 +927,96 @@ fn reapply_hover_expand(s: &mut WorkspaceSnapshot, current: &mut Option<(String,
     }
     set_tile_collapsed_transient(s, &id, false);
     *current = Some((id, true));
+}
+
+/// 只在内容区两端各 15% 滚动，越靠边越快；每个约 16ms 帧最多移动 12 DIP。
+fn edge_scroll_step(top: f32, height: f32, y: f32) -> f32 {
+    if height <= 0. || y < top || y >= top+height { return 0.; }
+    let d = 2.*(y-top)/height-1.;
+    d.signum()*12.*((d.abs()-0.7)/0.3).clamp(0.,1.)
+}
+
+/// 只有本次拖停打开的围栏才由离开计时收回，原已展开的围栏不入表。
+#[derive(Default)]
+struct FenceDwell {
+    waiting: Option<(String, Instant)>,
+    opened: std::collections::HashMap<String,(u64,Option<Instant>)>,
+}
+impl FenceDwell {
+    fn step(&mut self, scene: &mut WorkspaceSnapshot, target: Option<&str>, cursor: Option<&str>, now: Instant) -> bool {
+        let mut changed = false;
+        self.opened.retain(|id,(revision,leave)| {
+            if *revision != scene.revision {
+                // 成功投放会采纳新快照；持久折叠位仍为真时延续当前临时展开。
+                // 已手动展开或已删除的围栏不再由旧计时器收起。
+                if tile_collapsed(scene,id)!=Some(true) {return false;}
+                *revision=scene.revision; set_tile_collapsed_transient(scene,id,false); changed=true;
+            }
+            if target == Some(id.as_str()) || cursor == Some(id.as_str()) { *leave=None; return true; }
+            if now < *leave.get_or_insert(now + Duration::from_millis(600)) { return true; }
+            set_tile_collapsed_transient(scene,id,true); changed=true; false
+        });
+        let Some(id)=target.filter(|id| tile_collapsed(scene,id)==Some(true)) else { self.waiting=None;return changed; };
+        if !self.waiting.as_ref().is_some_and(|(old,_)| old==id) { self.waiting=Some((id.into(),now+Duration::from_millis(400))); }
+        if self.waiting.as_ref().is_some_and(|(_,due)|now>=*due) {
+            self.waiting=None; set_tile_collapsed_transient(scene,id,false);
+            self.opened.insert(id.into(),(scene.revision,None)); changed=true;
+        }
+        changed
+    }
+    fn deadline(&self) -> Option<Instant> { self.waiting.as_ref().map(|(_,due)|*due).into_iter().chain(self.opened.values().filter_map(|(_,due)| *due)).min() }
+}
+
+fn tick_drop_scroll(shared: &mut Shared, screen: &mut Screen, now: Instant) {
+    let (pointer, committed) = match screen.drop_scene.lock() { Ok(mut g) => (g.fence_pointer.clone(),g.committed_scroll.take()), Err(_) => return };
+    // 松开后指针仍在本围栏上时继续保持；覆盖它的其它程序不能代替宿主命中。
+    let cursor = if pointer.is_none() && !screen.drop_dwell.opened.is_empty() {
+        let mut p = POINT::default();
+        if unsafe { GetCursorPos(&mut p) }.is_ok() && unsafe { WindowFromPoint(p) }==screen.hwnd && unsafe {ScreenToClient(screen.hwnd,&mut p)}.as_bool() {
+            screen.hits.hit(screen.dpi.px_to_dip(p.x),screen.dpi.px_to_dip(p.y)).map(|hit|hit.id)
+        } else { None }
+    } else {None};
+    if screen.drop_dwell.step(&mut shared.s,pointer.as_ref().map(|(id,_)|id.as_str()),cursor.as_deref(),now) {
+        shared.refresh_hits(screen);screen.dirty=true;
+        if let Some(show)=&screen.drop_feedback {
+            let frame=pointer.as_ref().and_then(|(id,p)| {
+                let g=screen.drop_scene.lock().ok()?;
+                if !g.open_fences.contains(id) {return None;}
+                let point=(p.0.into(),p.1.into());
+                let hit=crate::backend::platform::windows::native_drop::region_at(&g.regions,point.0,point.1)?;
+                g.fence_frame(shared.s.fences.iter().find(|f|&f.id==id)?,hit,point)
+            }); show(frame);
+        }
+    }
+    if screen.drop_scroll_origin.as_ref().is_some_and(|(old,_,revision)| pointer.as_ref().is_none_or(|(id,_)|id!=old) || committed.is_some() || *revision!=shared.s.revision) {
+        let (old,original,revision)=screen.drop_scroll_origin.take().unwrap();
+        if revision==shared.s.revision && let Some(f)=shared.s.fences.iter_mut().find(|f|f.id==old) {
+            f.scroll_top=committed.filter(|v|v.fence_id==old).map_or(original,|v|v.scroll_top);
+            shared.refresh_hits(screen); screen.dirty=true;
+        }
+        if let Ok(mut g)=screen.drop_scene.lock() {g.fence_scroll=None;}
+        screen.drop_scroll_due=None;
+    }
+    let Some((id,point))=pointer else {screen.drop_scroll_due=None;return};
+    if screen.drop_scroll_due.is_some_and(|due|due>now) {return;}
+    screen.drop_scroll_due=None;
+    if !screen.hits.hit(point.0,point.1).is_some_and(|h|h.id==id && fence_wheel_applies(h.kind,&h.region)) {return;}
+    let Some((bar,current))=fence_bar(shared,screen,&id) else {return};
+    let next=(current+edge_scroll_step(bar.track.y,bar.track.height,point.1)).clamp(0.,bar.max);
+    if (next-current).abs()<0.01 {return;}
+    let Some(f)=shared.s.fences.iter_mut().find(|f|f.id==id) else {return};
+    screen.drop_scroll_origin.get_or_insert_with(||(id.clone(),f.scroll_top,shared.s.revision));
+    f.scroll_top=next.into();
+    shared.refresh_hits(screen);
+    let frame=screen.drop_scene.lock().ok().and_then(|mut g| {
+        g.fence_scroll=Some(crate::contracts::WorkspaceFenceScroll{fence_id:id.clone(),scroll_top:next.into()});
+        let point=(point.0.into(),point.1.into());
+        let hit=crate::backend::platform::windows::native_drop::region_at(&g.regions,point.0,point.1)?;
+        let fence=shared.s.fences.iter().find(|f| f.id==id)?;
+        g.fence_frame(fence,hit,point)
+    });
+    if let Some(show)=&screen.drop_feedback {show(frame);}
+    screen.dirty=true; screen.drop_scroll_due=Some(now+Duration::from_millis(16));
 }
 
 /// 围栏滚轮每格的位移：旧页面由 Chromium 的 overflow 滚动，一格 120 单位滚 100 CSS px；
@@ -1169,10 +1301,11 @@ fn tile_menu_entries(s: &WorkspaceSnapshot, content: Option<&crate::native_ui::r
                 let ready = content.is_some_and(|content| content.collect_ready());
                 entries.push(MenuEntry::Separator);
                 entries.push(MenuEntry::submenu("tile-collect-layout", "排列", vec![MenuEntry::radio("collect-layout-mixed", "混排", !view.separated), MenuEntry::radio("collect-layout-separated", "分离", view.separated)]));
+                entries.push(item("tile-collect-clean", "清理不可用的文件映射", ready));
                 entries.push(item("tile-collect-restore", "恢复最近删除", ready));
                 entries.push(item("tile-collect-create", "新建收集项", ready));
                 entries.push(MenuEntry::Separator);
-                entries.push(MenuEntry::danger("tile-remove", "移除"));
+                entries.push(MenuEntry::danger("tile-remove", "移除格子"));
             }
             Some(_) =>
             {
@@ -1199,8 +1332,6 @@ fn tile_menu_entries(s: &WorkspaceSnapshot, content: Option<&crate::native_ui::r
             }
             None => {}
         }
-        entries.push(MenuEntry::Separator);
-        entries.push(MenuEntry::item("tile-settings", "打开设置"));
         entries
     }
 
@@ -1233,6 +1364,16 @@ fn system_drag_threshold(dpi: DpiScale) -> (f32, f32)
 fn pointer_exceeds(start: (f32, f32), point: (f32, f32), threshold: (f32, f32)) -> bool
 {
     (point.0 - start.0).abs() >= threshold.0 || (point.1 - start.1).abs() >= threshold.1
+}
+
+/// 点击时冻结实例、抓取行和按画面顺序排列的多选集合。
+#[derive(Debug, PartialEq)]
+struct CollectPress { instance: String, name: String, names: Vec<String>, origin: (f32, f32), collapse_on_release: bool }
+
+/// 收集行松键就取消，越过 4 DIP 后只交出一次按下时的身份。
+fn take_collect_drag(press: &mut Option<CollectPress>, held: bool, point: (f32, f32)) -> Option<CollectPress> {
+    if !held { *press = None; return None; }
+    if pointer_exceeds(press.as_ref()?.origin, point, (4., 4.)) { press.take() } else { None }
 }
 
 /// 拖动中的冻结内容：抓取瞬间复制的那一份绘制列表 + 抓取时的起点边界。
@@ -1632,16 +1773,15 @@ fn begin_system_drag<T: Send + 'static>(slot: &mut Option<DragPause>, items: Vec
 ///
 /// 执行期间本线程被 OLE 模态循环占用，窗口消息由该循环派发，因此鼠标释放能正常送达；
 /// 取消仍由 `DragLifetime`（宿主关闭/显式取消）与 OLE 自己的 Escape 判定负责。
-fn run_pending_drag_start(slot: &mut Option<DragPause>) -> bool
+fn take_pending_drag_start(slot: &Option<DragPause>) -> Option<DragStartAction>
 {
     let (action, cancelled) = match slot.as_ref().map(|drag| (drag.pending.try_recv(), drag.lifetime.cancelled()))
     {
         Some((Ok(action), cancelled)) => (action, cancelled),
-        _ => return false,
+        _ => return None,
     };
     crate::log_info!("拖放：输入线程启动系统拖放，已取消={}", u8::from(cancelled));
-    action();
-    true
+    Some(action)
 }
 
 /// 投递原 HWND 的 COM/窗口消息；自有输入满时背压，不丢松键或取消。返回 true 表示退出。
@@ -1727,12 +1867,16 @@ fn object_monitor<'a>(scene: &'a WorkspaceSnapshot, id: &str) -> Option<&'a str>
 }
 
 /// 常驻宿主与离屏输入诊断共用状态装配；诊断不接管 Explorer、不创建正式应用。
-fn shared_state(s: WorkspaceSnapshot, p: ApplicationPreferences, content: Option<Content>, plugins: std::cell::RefCell<PluginStage>, app: Option<tauri::AppHandle>) -> Shared
+fn shared_state(s: WorkspaceSnapshot, p: ApplicationPreferences, mut content: Option<Content>, plugins: std::cell::RefCell<PluginStage>, app: Option<tauri::AppHandle>) -> Shared
 {
     let mut music = app.clone().map(MusicRuntime::new);
+    // 首份内容与后续重读都挂到同一份外壳状态上，动画不会因为换内容而重启。
+    let titles = std::sync::Arc::new(crate::native_ui::render::headers::HeaderCommands::default());
+    if let Some(content) = &mut content { content.header_commands = titles.clone(); }
     if let Some(runtime) = &mut music { runtime.configure(&s, &p); }
     Shared {
         music,
+        titles: titles.clone(),
         music_epoch:Instant::now(),
         system_animated:system_animations_enabled(),
         system_dark:crate::backend::platform::windows::system_theme::system_dark(),
@@ -1770,8 +1914,123 @@ fn shared_state(s: WorkspaceSnapshot, p: ApplicationPreferences, content: Option
     }
 }
 
+/// 重读后是否要重发命中区：几何类变化要重建，门户导航则是因为命中区里带着「门户当前目录」。
+fn hits_follow_reload(kinds: u8) -> bool
+{
+    use crate::native_ui::render::content::{RELOAD_COLLECT, RELOAD_PORTAL, RELOAD_SCENE, RELOAD_WEATHER};
+    kinds & (RELOAD_SCENE | RELOAD_WEATHER | RELOAD_COLLECT | RELOAD_PORTAL) != 0
+}
+
+/// 给门户命中区补上会话当前目录：快照只存绑定根目录，投放端只认命中区里的目标目录，
+/// 补不上就一律按「门户当前目录未确认」拒绝投放。
+fn fill_portal_targets(regions: &mut [crate::contracts::HitRegion], current: impl Fn(&str) -> Option<String>)
+{
+    for region in regions.iter_mut()
+    {
+        // 只有门户组件本身是目录目标：成员行有自己的命中语义，id 与门户撞名也不能被当成目录。
+        if region.kind != "component" || region.target_path.is_some()
+        {
+            continue;
+        }
+        if let Some(path) = current(&region.id)
+        {
+            region.target_path = Some(path);
+        }
+    }
+}
+
+/// 门户列表行也发布投放命中区：`target_path` 换成该行对应的子目录，拖到子文件夹行就放进它。
+///
+/// 只发布目录行：文件行没有可投放的容器，落上去仍按门户当前目录处理。
+/// 命中区沿用门户实例与 `component` 种类，投放端解析目标时仍认得这是门户，
+/// 只是落盘目录从「当前目录」换成「当前目录 + 行名」。优先级压过门户本体，行才盖得住整块。
+fn fill_portal_rows(regions: &mut Vec<crate::contracts::HitRegion>, s: &WorkspaceSnapshot, p: &ApplicationPreferences, screen: &Screen, content: &Content)
+{
+    for portal in s.folder_portals.iter().filter(|portal| portal.monitor_id == screen.monitor)
+    {
+        let Some(area) = portal_content_box(s, p, &screen.monitor, screen.desktop, &portal.id)
+        else
+        {
+            continue;
+        };
+        let Some(view) = content.portal_view(&portal.id)
+        else
+        {
+            continue;
+        };
+        let Some(current) = content.portal_sessions().current(&portal.id)
+        else
+        {
+            continue;
+        };
+        // 拿不到门户本体就整块跳过：否则会发一批 rank 0 的行区，比谁都低却仍可能命中空白处。
+        let Some(body) = regions.iter().find(|region| region.kind == "component" && region.id == portal.id).map(|region| region.priority)
+        else
+        {
+            continue;
+        };
+        let layout = super::portal_tile::layout(&view, area, content.portal_scroll(&portal.id), p.font_size as f32);
+        let clip = layout.scroll_area; // 绘制裁剪区；行必须裁到它，否则会伸出门户上/下边。
+        for row in layout.rows.iter()
+        {
+            // 布局只丢「整行滚出去」的行，部分可见的行仍带着门外的坐标，必须再裁一次。
+            let Some(rect) = super::workspace_scene::intersect(row.rect, clip)
+            else
+            {
+                continue;
+            };
+            let Some(item) = view.items.get(row.index).filter(|item| item.is_dir)
+            else
+            {
+                continue;
+            };
+            regions.push(crate::contracts::HitRegion {
+                id: portal.id.clone(),
+                kind: "component".into(),
+                left: f64::from(rect.x),
+                top: f64::from(rect.y),
+                width: f64::from(rect.width),
+                height: f64::from(rect.height),
+                // 与门户本体同层：同 rank 时后追加者胜出，正好压过本体、又不抢画在本体之上的格子。
+                priority: body,
+                target_path: Some(std::path::Path::new(&current).join(&item.name).to_string_lossy().into_owned()),
+            });
+        }
+    }
+}
+
 impl Shared
 {
+    /// 命中区版本：门户当前目录、滚动偏移、门户内容框都算进去。
+    ///
+    /// 目录决定投放目标目录，滚动与内容框决定目录行的屏幕坐标。三者任一变了，行热区就必须重发，
+    /// 否则会拿滑动前的位置当热点——文件被放进看得见的那一行之外。选择、悬停、图标落定不推进版本。
+    fn portal_dirs(&self) -> u64
+    {
+        let Some(content) = self.session.content.as_ref() else { return 0 };
+        let portals = content.portal_sessions();
+        let mut hash = 0xcbf2_9ce4_8422_2325u64; // FNV-1a：只求便宜且对顺序敏感，不做安全用途。
+        let mut mix = |hash: &mut u64, value: u64| *hash = (*hash ^ value).wrapping_mul(0x100_0000_01b3);
+        for portal in &self.s.folder_portals
+        {
+            if let Some(dir) = portals.current(&portal.id)
+            {
+                for byte in dir.as_bytes()
+                {
+                    hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3);
+                }
+                hash = hash.wrapping_mul(0x100_0000_01b3); // 分开门户，避免拼接歧义。
+            }
+            // 行坐标随滚动偏移和门户内容框变化；窗口缩放、门户移动同样走这里。
+            mix(&mut hash, u64::from(content.portal_scroll(&portal.id).to_bits()));
+            mix(&mut hash, portal.bounds.left.to_bits());
+            mix(&mut hash, portal.bounds.top.to_bits());
+            mix(&mut hash, portal.bounds.width.to_bits());
+            mix(&mut hash, portal.bounds.height.to_bits());
+        }
+        hash
+    }
+
     /// 重算命中场景：焦点与插件帧变化后调用，绘制与命中继续同源。
     fn refresh_hits(&self, screen: &mut Screen)    {
         screen.hits = HitScene::new(scene_hits(&self.s, &self.p, &screen.monitor, screen.desktop, screen.session.focus.focused_id(), self.plugins.borrow().frames_for(&screen.monitor)), screen.session.focus.focused_id());
@@ -1783,6 +2042,16 @@ impl Shared
             scene.work_y = screen.work_offset.1;
             scene.scale = f64::from(screen.dpi.scale());
             scene.regions = screen.hits.regions();
+            // 门户投放目录只在会话里：命中区发布时补上当前目录，否则投放端拿不到目标目录会直接拒绝。
+            if let Some(content) = self.session.content.as_ref()
+            {
+                let portals = content.portal_sessions();
+                fill_portal_targets(&mut scene.regions, |id| portals.current(id));
+                fill_portal_rows(&mut scene.regions, &self.s, &self.p, screen, content);
+            }
+            // 记下这一份命中区对应的目录版本：只跟目录有关，选择/悬停/滚动不参与。
+            screen.portal_dirs = self.portal_dirs();
+            scene.open_fences = self.s.fences.iter().filter(|f| f.projection_monitor_id.as_deref().unwrap_or(&f.monitor_id)==screen.monitor && tile_collapsed(&self.s,&f.id)==Some(false)).map(|f| f.id.clone()).collect();
         }
     }
 
@@ -1945,6 +2214,19 @@ impl Shared
             self.close_menu();
             return;
         }
+        if let Some(MenuTarget::CollectItem { name, .. }) = self.menu_target() {
+            if choice == "collect-remove-item" && let Some(app) = self.app.clone() {
+                let name = name.clone();
+                std::thread::spawn(move || {
+                    use tauri::Manager as _;
+                    if let Err(error) = crate::backend::commands::collect::delete_collect_item(app.clone(), app.state(), name) {
+                        crate::log_warn!("收集箱：移除收集项失败：{error}");
+                    }
+                });
+            }
+            self.close_menu();
+            return;
+        }
         // 排序菜单：只有选中项才提交；取消不经过这里（Esc/菜单外点击只 close_menu），不会改状态。
         if let Some(MenuTarget::FenceSort(fence_id)) = self.menu_target()
         {
@@ -2027,6 +2309,14 @@ impl Shared
                     self.hits_request = true;
                 }
                 "portal-layout" => self.toggle_portal_view(&instance),
+                "tile-collect-clean" => {
+                    if let Some(app) = self.app.clone() {
+                        std::thread::spawn(move || match crate::backend::commands::collect::clean_unavailable_mappings(&app) {
+                            Ok(n) => crate::log_info!("收集箱：已清理 {n} 条不可用文件映射"),
+                            Err(error) => crate::log_warn!("收集箱：{error}"),
+                        });
+                    }
+                }
                 "tile-collect-restore" => self.restore_latest_collect(),
                 "tile-collect-create" =>
                 {
@@ -2038,18 +2328,6 @@ impl Shared
                             {
                                 Ok(()) => request_repaint(),
                                 Err(error) => crate::log_warn!("原生常驻：新建收集项失败：{error}"),
-                            }
-                        });
-                    }
-                }
-                "tile-settings" =>
-                {
-                    if let Some(app) = self.app.clone()
-                    {
-                        std::thread::spawn(move || {
-                            if let Err(error) = crate::backend::app::tray::set_settings_visible(&app, true)
-                            {
-                                crate::log_warn!("原生常驻：打开设置失败：{error}");
                             }
                         });
                     }
@@ -2468,7 +2746,7 @@ impl Shared
         let target = self.menu_target()?;
         match target
         {
-            MenuTarget::Tile(id) | MenuTarget::FenceSort(id) | MenuTarget::CollectSort(id) | MenuTarget::PortalCrumbs { portal: id, .. } => Some(id),
+            MenuTarget::Tile(id) | MenuTarget::FenceSort(id) | MenuTarget::CollectSort(id) | MenuTarget::CollectItem { instance: id, .. } | MenuTarget::PortalCrumbs { portal: id, .. } => Some(id),
             MenuTarget::Workspace { .. } => target.planned_fence(),
         }
     }
@@ -2512,6 +2790,7 @@ fn replace_content(shared: &mut Shared, directory: &std::path::Path)
     // 换了配置目录：旧目录的待投影正文作废，避免同名条目改到新目录上。
     track_collect_dir(directory);
     let mut next = Content::read(directory, &shared.s, &shared.p);
+    next.header_commands = shared.titles.clone(); // 重读内容不重置标题动画。
     if let Some(old) = &mut shared.session.content
     {
         next.keep_music_from(old);
@@ -3438,6 +3717,21 @@ fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, dev
     // 增量：与上一帧比差异包围盒；完全相同时不重绘，变化只画脏区。
     let submitted = screen.frames.flush_regions(screen.desktop, list, screen.work_dip, |list, region| screen.host.submit_regions(screen.desktop, painter, devices, list, region))?;
     if submitted.is_some() { screen.paints += 1; }
+    // 即使两行像素相同，实际记录身份也可能变化。发布本次布局而非依赖像素脏区。
+    let content = shared.session.content.as_ref();
+    let keys: Vec<_> = shared.s.components.iter().filter(|c| c.component_id == "official.collect-box").filter_map(|c| {
+        let id = &c.instance_id;
+        let area = component_content_box(&shared.s, &shared.p, &screen.monitor, screen.desktop, id)?;
+        Some((id.clone(), collect_bands(area).0, content?.collect_key(id)))
+    }).collect();
+    if keys != screen.collect_drop_keys {
+        let rows = keys.iter().map(|(id, area, _)| {
+            let content = content.expect("收集块来自当前内容");
+            let visible = content.collect_layout_for(*area, id).into_iter().filter_map(|(i, r)| Some(crate::contracts::HitRegion { id: content.collect_name(i)?.into(), kind: "collect-row".into(), left: r.x.into(), top: r.y.into(), width: r.width.into(), height: r.height.into(), priority: 0, target_path: None })).collect();
+            (id.clone(), visible)
+        }).collect();
+        if let Ok(mut scene) = screen.drop_scene.lock() { scene.collect_rows = rows; screen.collect_drop_keys = keys; }
+    }
     screen.dirty = false;
     Ok(submitted.is_some())
 }
@@ -3501,6 +3795,12 @@ fn deactivate(shared: &mut Shared, screen: &mut Screen, close_menu: bool)
     }
     if held
     {
+        // 按住左键时失活可能来自「点到了别的应用」：菜单必须跟着关，否则会一直挂着。
+        // 拖动/缩放等捕获链路仍继续，等松键再收尾，所以只关菜单、不提前返回清理。
+        if close_menu
+        {
+            shared.close_menu();
+        }
         shared.refresh_hits(screen);
         screen.dirty = true;
         return;
@@ -3772,7 +4072,16 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
     // 真实图标/缩略图：OLE 公寓由外层一次性初始化（拓扑重建不会重复增加引用计数）。
     let mut thumbs = match Thumbs::load_facts()
     {
-        Ok(facts) => Thumbs::start(facts).ok(),
+        // `start` 失败会让所有图标静默退化成通用占位：这里必须留日志，否则现象是「门户全是白纸」而现场零痕迹。
+        Ok(facts) => match Thumbs::start(facts)
+        {
+            Ok(thumbs) => Some(thumbs),
+            Err(error) =>
+            {
+                crate::log_warn!("原生常驻：启动图标提取失败，先画占位：{error}");
+                None
+            }
+        },
         Err(error) =>
         {
             crate::log_warn!("原生常驻：读取桌面项目图标失败，先画占位：{error}");
@@ -3790,6 +4099,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
     }
     let devices = Devices::new()?;
     let mut painter = Painter::new()?;
+    painter.apply_theme_font(app.as_ref(), &p)?;
     let mut screens: Vec<Screen> = Vec::with_capacity(monitors.len());
     // 接管守卫声明在 screens 之后：Drop 时先恢复 Explorer，再销毁窗口。
     let mut takeover_guard = NativeTakeover::open(app.clone())?;
@@ -3839,18 +4149,25 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             music_motion:Default::default(),
             music_frame_due:None,
             music_next_allowed: Instant::now(),
-            hovered_control: None,
-            portal_hover: None,
+    hovered_control: None,
+    portal_hover: None,
+    portal_dirs: 0,
             collect_hover: None,
             scene_cache: SceneCache::default(),
             drag: None,
             tile_press: None,
+            collect_press: None,
             tile_drag: None,
             hover_zone: None,
             hover_member: None,
             fence_scroll_hover: None,
             fence_scroll_drag: None,
             drop_scene: std::sync::Arc::new(std::sync::Mutex::new(Default::default())),
+            collect_drop_keys: Vec::new(),
+            drop_scroll_origin: None,
+            drop_scroll_due: None,
+            drop_dwell: Default::default(),
+            drop_feedback: None,
             drop_target: None,
             host,
             paints: 0,
@@ -3867,7 +4184,12 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             let scene = screens.last().map(|screen| screen.drop_scene.clone());
             if let (Some(scene), Some(screen)) = (scene, screens.last_mut())
             {
-                match crate::backend::platform::windows::native_drop::install(hwnd, app.clone(), scene)
+                let draw = screen.host.fence_feedback(&devices,screen.dpi,super::theme::desktop_accent(&p));
+                let feedback=std::rc::Rc::new(move |frame| {
+                    if let Err(error) = draw(frame) { crate::log_warn!("围栏拖放预览绘制失败：{error}"); }
+                });
+                screen.drop_feedback=Some(feedback.clone());
+                match crate::backend::platform::windows::native_drop::install(hwnd, app.clone(), scene, move |frame| feedback(frame))
                 {
                     Ok(target) => screen.drop_target = Some(target),
                     Err(error) => crate::log_warn!("原生常驻：注册外部投放失败：{error}"),
@@ -3947,6 +4269,9 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
     let mut diag_paint_ms = 0u128;
     let mut diag_reload_ms = 0u128;
     let mut diag_content_ms = 0u128;
+    // [时序] 后台重读的起点与已采纳待呈现的那一批：通知→读取→采纳→首帧连成一条实测。
+    let mut reload_spawned_at: Option<Instant> = None;
+    let mut pending_frame: Option<(Instant, u8, Option<Instant>, Option<Instant>)> = None;
     let mut next_screen = 0; // 上次服务的下一屏优先，持续活动的首屏不能饿死副屏。
     let exit;
     loop
@@ -3962,7 +4287,9 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             }
         }
         // 后台准备完成后的拖放启动要回到本线程：OLE 模态循环只处理拥有输入窗口与捕获的线程的消息。
-        let _ = run_pending_drag_start(&mut shared.drag_pause);
+        if let Some(action)=take_pending_drag_start(&shared.drag_pause) {
+            (shared,screens,painter,thumbs)=modal_scroll::run(shared,screens,painter,thumbs,&devices,action)?;
+        }
         let delta_ms = now.duration_since(plugin_sample).as_secs_f64() * 1000.;
         plugin_sample = now;
         for screen in &mut screens {
@@ -3985,6 +4312,31 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     {
                         deactivate(&mut shared, screen, true);
                     }
+                }
+            }
+        }
+        // 菜单打开期间点到的应用「本来就在前台」时前台不会变化，上面那条状态差分就漏掉了。
+        // 本窗口不激活、收不到点击，所以这里直接看按键：左键按下且指针不在本进程窗口上就是点在别处。
+        // 必须用 `GetAsyncKeyState`（读全局键态）而不是 `GetKeyState`（读本线程队列，收不到别的窗口的点击），
+        // 也不能放进 250ms 门——一次点击只有几十毫秒，采样会整片漏掉。
+        if shared.menu.is_some() && unsafe { GetAsyncKeyState(0x01) } < 0
+        {
+            use windows::Win32::Foundation::POINT;
+            use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowThreadProcessId as WindowThreadProcessId, WindowFromPoint};
+            let mut point = POINT::default();
+            let on_own = unsafe { GetCursorPos(&mut point) }.is_ok()
+                && {
+                    let window = unsafe { WindowFromPoint(point) };
+                    let mut pid = 0u32;
+                    unsafe { WindowThreadProcessId(window, Some(&mut pid)) };
+                    pid == std::process::id()
+                };
+            if !on_own
+            {
+                shared.close_menu();
+                for screen in screens.iter_mut()
+                {
+                    screen.dirty = true;
                 }
             }
         }
@@ -4172,6 +4524,16 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     _ => ()
                 }
             }
+            if msg == WM_LBUTTONUP && let Some(press) = screens[index].collect_press.take() && press.collapse_on_release {
+                let point = client_dip(lp, screens[index].dpi);
+                if let Some((instance,row)) = shared.collect_row_hit(&screens[index],point) && instance == press.instance && let Some(c) = shared.session.content.as_mut() && c.available_collect_name(row) == Some(press.name.as_str()) {
+                    c.select_collect(&instance,row,false,false,false);
+                    screens[index].dirty = true;
+                }
+            }
+            if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_CAPTURECHANGED | WM_CANCELMODE | WM_KILLFOCUS | WM_RBUTTONUP) || (msg == WM_KEYDOWN && wp == 0x1b) || (msg == WM_MOUSEMOVE && wp & 1 == 0) {
+                screens[index].collect_press = None;
+            }
             let dpi = screens[index].dpi;
             let (x, y) = client_dip(lp, dpi);
             match msg
@@ -4329,7 +4691,6 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         screen.dirty = true;
                     }
                     // 收集箱行预览：指针停在同一行满 500ms 后显示，移开收起；预览盖住时不参与。
-                    let row = if suppress { None } else { shared.collect_row_under(screen, (x, y)) };
                     // 条目强调表面跟随悬停行（旧界面 `li:hover`）：与预览共用同一条命中，变化才重绘。
                     let hover_row = if suppress { None } else { shared.collect_row_hit(screen, (x, y)) };
                     if hover_row != screen.collect_hover
@@ -4345,11 +4706,12 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         screen.collect_hover = hover_row;
                         screen.dirty = true;
                     }
-                    let target = screen.collect_hover.as_ref().filter(|_| wp & 1 == 0 && shared.menu.is_none() && screen.drag.is_none() && screen.tile_drag.is_none()).and_then(|(id, row)| shared.session.content.as_ref()?.collect_name(*row).map(|name| format!("{id}:{name}")));
+                    let row = screen.collect_hover.as_ref().filter(|(_, row)| shared.session.content.as_ref().and_then(|content| content.collect_preview(*row)).is_some());
+                    let target = row.filter(|_| wp & 1 == 0 && shared.menu.is_none() && screen.drag.is_none() && screen.tile_drag.is_none()).and_then(|(id, row)| shared.session.content.as_ref()?.collect_name(*row).map(|name| format!("{id}:{name}")));
                     if !preview_held
                     {
                         if shared.hover.observe(target.as_deref(), header_now_ms) == HoverAction::Hide && let Some(preview) = &mut shared.preview { preview.hide(); }
-                        preview_anchor = row.map(|row| (index, row, (x,y)));
+                        preview_anchor = row.map(|(_, row)| (index, *row, (x,y)));
                     }
                     // 格子拖拽/缩放：越过系统拖动阈值即按当前坐标实时预览，释放才提交一次。
                     if let Some(gesture) = screen.tile_press.clone()
@@ -4417,13 +4779,33 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         continue;
                     }
                     // 拖动：越过系统拖动阈值（`SM_CXDRAG`/`SM_CYDRAG`）即升级，拖动中实时更新目标围栏。
-                    if let Some(press) = screen.session.press.as_ref()
+                    let collect_name = take_collect_drag(&mut screen.collect_press, wp & 1 != 0, (x,y));
+                    let collect_drag = collect_name.is_some();
+                    if collect_drag || screen.session.press.is_some()
                     {
-                        if screen.drag.is_some() || pointer_exceeds(press.origin, (x, y), system_drag_threshold(screen.dpi))
+                        let press = screen.session.press.as_ref();
+                        if collect_drag || screen.drag.is_some() || press.is_some_and(|p| pointer_exceeds(p.origin, (x, y), system_drag_threshold(screen.dpi)))
                         {
                             if screen.drag.is_none()
                             {
-                                let ItemPress { items, positions, grab, .. } = screen.session.press.take().expect("已检查按下快照");
+                                let mut collect_image = None;
+                                let (items, positions, grab) = if let Some(CollectPress { name, instance, origin, names, .. }) = collect_name {
+                                    if !shared.session.content.as_ref().is_some_and(|c| c.collect_drag_matches(&instance, &names)) { continue; }
+                                    // 只取上一帧发布的同一行；准备期间排序变化不能错拿别的内容。
+                                    let visible = screen.drop_scene.lock().ok().and_then(|scene| {
+                                        let hit = crate::backend::platform::windows::native_drop::region_at(&scene.regions, origin.0.into(), origin.1.into())?;
+                                        if hit.id != instance { return None; }
+                                        let rows = scene.collect_rows.get(&instance)?;
+                                        let row = crate::backend::platform::windows::native_drop::region_at(rows, origin.0.into(), origin.1.into())?;
+                                        (row.id == name).then(|| super::draw::Rect::new(row.left as f32, row.top as f32, row.width as f32, row.height as f32))
+                                    });
+                                    let Some(image) = visible.and_then(|r| painter.drag_row_pixels(&devices, screen.frames.last()?, r, origin, screen.dpi)) else { continue; };
+                                    collect_image = Some(image);
+                                    (names, None, crate::contracts::WorkspacePoint { left: 0., top: 0. })
+                                } else {
+                                    let ItemPress { items, positions, grab, .. } = screen.session.press.take().expect("已检查按下快照");
+                                    (items, positions, grab)
+                                };
                                 let owner = screen.hwnd.0 as isize; // 源窗口：启动动作回到泵线程时把鼠标捕获交给它。
                                 screen.session.marquee = None;
                                 shared.set_cross_preview(None);
@@ -4433,7 +4815,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                                     use crate::backend::platform::shell::DesktopItemState;
                                     let source = app.clone();
                                     if let Err(error) = begin_system_drag(&mut shared.drag_pause, items, move |items| {
-                                        match source.state::<DesktopItemState>().prepare_drag(&items) {
+                                        let result = if let Some((image, grab)) = collect_image { crate::backend::commands::desktop_item::execute_prepare_collect_drag_with_image(&source, items, image.arc(), grab).map(Some) } else { source.state::<DesktopItemState>().prepare_drag(&items) };
+                                        match result {
                                             Ok(prepared) => prepared,
                                             Err(error) => { crate::log_warn!("系统拖放准备失败：{}", error.message); None }
                                         }
@@ -4591,6 +4974,14 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     if outcome == StepOutcome::Consumed { continue; }
                     // 焦点命令可能更新层级：用重建后的命中图判定控件按下与滚动条抓取。
                     shared.control_step(screen, (x, y), ControlInput::Down);
+                    if screen.session.pressed_control.is_none() && let Some((instance,row)) = shared.collect_row_hit(screen, (x, y)) && let Some(content) = shared.session.content.as_mut() {
+                        let names = content.select_collect(&instance,row,additive,range,true);
+                        if !names.is_empty() && let Some(name) = content.available_collect_name(row) {
+                            screen.collect_press = Some(CollectPress { collapse_on_release: !additive && !range && names.len() > 1, instance, name: name.into(), names, origin: (x,y) });
+                        }
+                        screen.dirty = true;
+                        continue;
+                    }
                     // 插件声明的动作区：点击即回传动作，宿主用同一实例重渲染出新帧。
                     if let Some(entry) = hit.as_ref()
                         && let HitRegion::Action(declared) = &entry.region
@@ -4744,6 +5135,10 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 WM_MOUSEWHEEL =>
                 {
                     let delta = (wp >> 16) as i16;
+                    if preview_covers(&shared, &screens[index], (x, y)) {
+                        if let Some(preview) = &mut shared.preview { preview.wheel(delta, &devices, &mut painter); }
+                        continue;
+                    }
                     // `--tuning`：Ctrl/Shift+滚轮调整浮层选中的键；未按修饰键时原样落到正式滚动路径。
                     if crate::native_ui::render::tuning::enabled()
                     {
@@ -4851,13 +5246,35 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     let screen = &mut screens[index];
                     shared.dismiss_transients();
                     let hit = screen.hits.hit(x, y);
-                    // 目标：命中项目/成员且已有选择 → 项目集合；命中围栏 → 围栏；其余 → 桌面背景。
+                    if let Some((portal, view, _, region)) = shared.portal_under(screen, (x, y))
+                        && let Some((row, request)) = portal_row_menu(&view, region, &screen.monitor, (x, y))
+                    {
+                        if let Some(content) = shared.session.content.as_mut() { content.portals_mut().select(&portal, Some(row)); }
+                        screen.dirty = true;
+                        if let Some(app) = shared.app.clone() {
+                            std::thread::spawn(move || {
+                                use tauri::Manager as _;
+                                let items = app.state::<crate::backend::platform::shell::DesktopItemState>();
+                                let runtime = app.state::<Arc<crate::backend::app::host::DesktopHostRuntime>>();
+                                if let Err(error) = crate::backend::commands::folder_portal::execute_show_folder_portal_menu(&items, &runtime, request) {
+                                    crate::log_warn!("原生常驻：门户条目菜单失败：{error}");
+                                }
+                            });
+                        }
+                        continue;
+                    }
+                    // 菜单必须使用本次点击后的选择，而不是上一次选中的文件。
                     let target = match hit.as_ref()
                     {
                         Some(hit) if matches!(hit.region, HitRegion::Member(_)) || hit.kind == TargetKind::Item =>
                         {
-                            let ids: Vec<String> = if screen.session.selection.is_empty() { open_reference(hit).map(|value| vec![value.to_string()]).unwrap_or_default() } else { screen.session.selection.ids().to_vec() };
-                            if ids.is_empty() { crate::contracts::WorkspaceContextMenuTarget::Background } else { crate::contracts::WorkspaceContextMenuTarget::Items { item_ids: ids } }
+                            let ctrl = unsafe { GetKeyState(0x11) } < 0;
+                            let shift = unsafe { GetKeyState(0x10) } < 0;
+                            let commands = screen.session.context_select(&screen.hits, hit, ctrl, shift);
+                            shared.apply_session_commands(screen, commands);
+                            let ids = screen.session.selection.ids();
+                            if !open_reference(hit).is_some_and(|id| ids.iter().any(|selected| selected == id)) { continue; }
+                            crate::contracts::WorkspaceContextMenuTarget::Items { item_ids: ids.to_vec() }
                         }
                         Some(hit) if hit.kind == TargetKind::Fence => crate::contracts::WorkspaceContextMenuTarget::Fence { fence_id: hit.id.clone() },
                         _ => crate::contracts::WorkspaceContextMenuTarget::Background,
@@ -4866,7 +5283,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     // 按旧 WebView 的三分法：空白与快捷方式走系统原生菜单（追加产品命令），
                     // 格子（组件/围栏本体）走自绘覆盖菜单。前者由 Shell 执行系统动词，
                     // 后者只有产品命令，用自绘才不会为了几个开关去弹一个系统菜单。
-                    let shell_menu = menu_route(hit.as_ref().map(|hit| hit.kind)) == MenuRoute::Shell;
+                    let shell_menu = menu_route(hit.as_ref().map(|hit| (&hit.kind, &hit.region))) == MenuRoute::Shell;
                     if !shell_menu || shared.app.is_none()
                     {
                         // 这里只给自绘菜单交接焦点，系统菜单继续由 Shell 自己处理键盘。
@@ -4878,8 +5295,13 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     {
                         // 菜单按格子类型逐项还原旧界面：公共外观与折叠组 + 各格子自己的业务项，
                         // 折叠显示值读**保存的**偏好（悬停临时展开只影响呈现），与旧 `DesktopTileBase` 同一组。
-                        let entries = shared.tile_menu_entries(&instance);
-                        if shared.open_menu(entries, MenuTarget::Tile(instance), (x, y), screen.menu_screen(), &mut painter, &devices)
+                        let row_name = shared.collect_row_under(screen, (x, y)).and_then(|row| shared.session.content.as_ref()?.collect_name(row));
+                        let (entries, target) = if let Some(name) = row_name {
+                            (vec![MenuEntry::danger("collect-remove-item", "移除收集项")], MenuTarget::CollectItem { instance, name: name.to_owned() })
+                        } else {
+                            (shared.tile_menu_entries(&instance), MenuTarget::Tile(instance))
+                        };
+                        if shared.open_menu(entries, target, (x, y), screen.menu_screen(), &mut painter, &devices)
                         {
                             screen.dirty = true;
                             continue;
@@ -4951,16 +5373,16 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     // 双击收集箱条目：打开编辑窗（需要 Tauri 上下文；诊断入口没有时退回 Shell 打开）。
                     let screen = &screens[index];
                     if let Some(row) = shared.collect_row_under(screen, (x, y))
-                        && let Some(name) = shared.session.content.as_ref().and_then(|content| content.collect_name(row).map(str::to_string))
+                        && let Some(name) = shared.session.content.as_ref().and_then(|content| content.available_collect_name(row).map(str::to_string))
                         && let Some(app) = shared.app.clone()
                     {
                         // 建 WebView 窗要等 Tauri 主线程；在这里同步调用会把整个桌面层的消息循环冻住。
                         shared.opened += 1;
                         let label = name.clone();
                         std::thread::spawn(move || {
-                            if let Err(error) = crate::backend::commands::collect::execute_open_collect_editor(app, name)
+                            if let Err(error) = crate::backend::commands::collect::execute_open_collect_item(&app, name)
                             {
-                                crate::log_warn!("原生常驻：打开收集项编辑窗失败，条目={label}，原因={error}");
+                                crate::log_warn!("原生常驻：打开收集项失败，条目={label}，原因={error}");
                             }
                             request_repaint();
                         });
@@ -5021,6 +5443,12 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         let params = screens[index].scene_cache.params();
                         let json = crate::native_ui::render::tuning::copy_patch(&params);
                         crate::log_info!("调参补丁：{json}");
+                        screens[index].dirty = true;
+                        continue;
+                    }
+                    if wp == 0x41 && unsafe { GetKeyState(0x11) } < 0 && shared.menu.is_none()
+                        && let Some(id) = screens[index].session.focus.focused_id()
+                        && shared.session.content.as_mut().is_some_and(|c| c.select_all_collect(id)) {
                         screens[index].dirty = true;
                         continue;
                     }
@@ -5262,8 +5690,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         reload_pending |= push_reload;
         let next_preferences = PENDING_PREFERENCES.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(next) = next_preferences {
-            if shared.p.font_family != next.font_family {
-                painter = Painter::with_family(Some(&next.font_family))?;
+            if painter.apply_theme_font(shared.app.as_ref(), &next)? {
                 for screen in &mut screens { screen.frames.invalidate(); screen.music_motion.clear(); }
             }
             reload_pending |= shared.p.folder_portal_enabled != next.folder_portal_enabled;
@@ -5302,8 +5729,9 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             {
                 // 读取失败：把这次的类别位放回，下一次通知会连同它一起重读，状态不被锁住。
                 None => { RELOAD_KINDS.fetch_or(kinds, Ordering::SeqCst); }
-                // 在途期间又有新通知或快照变旧：结果不能盖新状态，但它的类别位必须留到下一轮。
-                Some(p) if reload_pending || p.scene.revision < shared.s.revision =>
+                // 只有「比当前更旧」的结果才丢弃：在途期间的新通知会另起一轮，不能因此把这一批永远丢掉
+                // （桌面被成片通知刷屏时，旧逻辑会把每一批都判成过期，新文件一直进不了场景）。
+                Some(p) if p.scene.revision < shared.s.revision =>
                 {
                     RELOAD_KINDS.fetch_or(p.kinds, Ordering::SeqCst);
                     reload_pending = true;
@@ -5321,6 +5749,9 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             }
             let mut partial = payload.content;
             let kinds = payload.kinds;
+            if kinds & crate::native_ui::render::content::RELOAD_SCENE != 0 && painter.apply_theme_font(shared.app.as_ref(), &shared.p)? {
+                for screen in &mut screens {screen.frames.invalidate();screen.music_motion.clear();invalidate_screen_scene(&mut screen.scene_cache,&mut screen.dirty);}
+            }
             // 只刷新收集时不动悬停/预览/插件/命中几何；结构、天气与门户变化才需要收起与重建。
             if kinds & (crate::native_ui::render::content::RELOAD_SCENE | crate::native_ui::render::content::RELOAD_COLLECT | crate::native_ui::render::content::RELOAD_PORTAL) != 0
             {
@@ -5361,6 +5792,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 {
                     partial.apply_display_preferences(&shared.p);
                     partial.portals_mut().defer_reads(|| request_reload_kinds(crate::native_ui::render::content::RELOAD_PORTAL));
+                    partial.header_commands = shared.titles.clone();
                     shared.session.content = Some(partial);
                 }
             }
@@ -5373,8 +5805,9 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             {
                 shared.plugins = std::cell::RefCell::new(PluginStage::load(&shared.s, &shared.p, None));
             }
-            // 卡片高度随天气/收集/场景变化；门户只换行内容、尺寸不变，不需要整屏重建命中。
-            let hits_changed = kinds & (crate::native_ui::render::content::RELOAD_SCENE | crate::native_ui::render::content::RELOAD_WEATHER | crate::native_ui::render::content::RELOAD_COLLECT) != 0;
+            // 卡片高度随天气/收集/场景变化；门户本身尺寸不变，但命中区里带着「门户当前目录」这个投放目标，
+            // 导航到别的子目录后必须重发，否则投放会按上一次发布的旧目录真实移动文件。
+            let hits_changed = hits_follow_reload(kinds);
             for screen in screens.iter_mut()
             {
                 if let Some(id) = screen.session.focus.focused_id().map(str::to_string)
@@ -5390,6 +5823,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             }
             shared.reloads += 1;
             diag_reload_ms = diag_reload_ms.max(adopted_at.elapsed().as_millis());
+            pending_frame = Some((adopted_at, kinds, take_notice(), reload_spawned_at.take()));
             // Explorer 可能在 Shell 变化后把图标重新显示出来：按事件确认后再压一次。
             if takeover_guard.reassert_hidden()
             {
@@ -5419,6 +5853,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             reload_in_flight = true;
             reload_generation += 1;
             in_flight_generation = Some(reload_generation);
+            reload_spawned_at = Some(Instant::now());
             let portal_targets = shared.session.content.as_ref().map(|content| content.portal_navigation_targets()).unwrap_or_default();
             spawn_reload(reload_tx.clone(), shared.app.clone(), shared.s.clone(), shared.p.clone(), take_reload_kinds(), portal_targets);
         }
@@ -5543,7 +5978,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 }
             }
         }
-        if let Some(state) = &mut shared.preview { state.finish_decode(&devices,&mut painter); }
+        if let Some(state) = &mut shared.preview { state.finish_decode(&devices,&mut painter, if shared.p.follow_system_reduced_motion { shared.system_animated } else { shared.p.interface_animations }); }
         if shared.preview.as_ref().is_some_and(PreviewState::idle_expired)
             && let Some(state) = shared.preview.as_mut()
         {
@@ -5557,6 +5992,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             exit = "closed";
             break;
         }
+        for screen in &mut screens { tick_drop_scroll(&mut shared,screen,Instant::now()); }
         // 折叠/展开（含悬停自动展开）把工作区焦点交给该格子：置顶、描边与更实的背景都跟随焦点，
         // 只改桌面层内部的格子焦点，不激活 OS 窗口，也不把后台抢焦点范围扩大到其它程序。
         if let Some(id) = shared.focus_request.take()
@@ -5578,6 +6014,18 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         if std::mem::take(&mut shared.hits_request)
         {
             for screen in screens.iter_mut()
+            {
+                shared.refresh_hits(screen);
+                screen.dirty = true;
+            }
+        }
+        // 门户当前目录就是投放目标目录：输入批处理完（导航消息已生效）就按新目录重发命中区，
+        // 不等后台目录读取完成，否则界面已显示新目录、拖放仍按上一份合法但过期的目录移动真实文件。
+        // 逐屏比较：哪屏发布的是旧目录就只刷哪屏。
+        let portal_dirs = shared.portal_dirs();
+        for screen in screens.iter_mut()
+        {
+            if screen.portal_dirs != portal_dirs
             {
                 shared.refresh_hits(screen);
                 screen.dirty = true;
@@ -5629,6 +6077,20 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             };
             screen.anim_dirty = false;
             let paint_cost = painted_at.elapsed().as_millis();
+            // [时序] 一条通知到用户真正看见的完整链路：通知、读取合并、采纳、首帧各一段，缺哪段就查哪段。
+            if painted && let Some((adopted, kinds, notice, spawned)) = pending_frame.take()
+            {
+                crate::log_info!(
+                    "[时序] 通知→首帧={:?} 通知→采纳={:?} 读取合并={:?} 采纳→绘制={}ms 本帧绘制={}ms 显示器={} 类别={:#04x}",
+                    notice.map(|at| at.elapsed().as_millis()),
+                    notice.map(|at| adopted.saturating_duration_since(at).as_millis()),
+                    spawned.map(|at| at.elapsed().as_millis()),
+                    adopted.elapsed().as_millis(),
+                    paint_cost,
+                    screen.monitor,
+                    kinds
+                );
+            }
             // 合成提交变慢时先把动画帧降频，避免「每帧都卡」把输入拖死。
             if paint_cost > 120
             {
@@ -5688,6 +6150,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         for screen in &screens {
             // 输入帧立刻唤醒；音乐期限不能被 120 ms 空闲等待吞掉。
             if screen.dirty { wait_ms = 0; break; }
+            if let Some(due)=screen.drop_dwell.deadline() { wait_ms=wait_ms.min(due.saturating_duration_since(now).as_millis() as u32); }
+            if let Some(due)=screen.drop_scroll_due { wait_ms=wait_ms.min(due.saturating_duration_since(now).as_millis() as u32); }
             let due = if screen.anim_dirty { Some(now) } else { screen.music_frame_due };
             if let Some(due) = due {
                 let remaining = due.max(screen.anim_slow_until).saturating_duration_since(now);
@@ -5762,11 +6226,13 @@ enum MenuRoute
 }
 
 /// 按命中类型决定菜单归属；没有命中（点到缝隙）等同桌面空白。
-fn menu_route(kind: Option<TargetKind>) -> MenuRoute
+fn menu_route(hit: Option<(&TargetKind, &super::input::HitRegion)>) -> MenuRoute
 {
-    match kind
+    match hit
     {
-        Some(TargetKind::Fence | TargetKind::Component | TargetKind::Portal) => MenuRoute::Overlay,
+        // 围栏成员是真实桌面项目，与桌面图标同源：走系统 Shell 菜单，产品命令作为追加项。
+        Some((_, super::input::HitRegion::Member(_))) => MenuRoute::Shell,
+        Some((TargetKind::Fence | TargetKind::Component | TargetKind::Portal, _)) => MenuRoute::Overlay,
         _ => MenuRoute::Shell,
     }
 }
@@ -5798,12 +6264,21 @@ mod tests
     #[test]
     fn context_menu_route_matches_old_webview_split()
     {
+        use super::super::portal_tile::{PortalHit, PortalItem, PortalView};
+        let view = PortalView { root: "root".into(), current: "sub".into(), items: vec![PortalItem { name: "目录".into(), is_dir: true }, PortalItem { name: "文件".into(), is_dir: false }], selected: Some(0), ..Default::default() };
+        for (row, item) in view.items.iter().enumerate() {
+            let (_, request) = portal_row_menu(&view, PortalHit::Row(row), "屏二", (8., 12.)).unwrap();
+            assert_eq!(request.names, [item.name.clone()]);
+            assert_eq!((request.current_path.as_str(), request.monitor_id.as_str(), request.client_x, request.client_y), ("sub", "屏二", 8., 12.));
+        }
+        assert!(portal_row_menu(&view, PortalHit::Row(2), "屏二", (0., 0.)).is_none());
         assert_eq!(menu_route(None), MenuRoute::Shell, "点到缝隙等同空白");
-        assert_eq!(menu_route(Some(TargetKind::Background)), MenuRoute::Shell);
-        assert_eq!(menu_route(Some(TargetKind::Item)), MenuRoute::Shell, "快捷方式走系统菜单");
-        assert_eq!(menu_route(Some(TargetKind::Fence)), MenuRoute::Overlay);
-        assert_eq!(menu_route(Some(TargetKind::Component)), MenuRoute::Overlay, "格子走自绘菜单");
-        assert_eq!(menu_route(Some(TargetKind::Portal)), MenuRoute::Overlay);
+        assert_eq!(menu_route(Some((&TargetKind::Background, &super::super::input::HitRegion::Content))), MenuRoute::Shell);
+        assert_eq!(menu_route(Some((&TargetKind::Item, &super::super::input::HitRegion::Content))), MenuRoute::Shell, "快捷方式走系统菜单");
+        assert_eq!(menu_route(Some((&TargetKind::Fence, &super::super::input::HitRegion::Member("item.a".to_string())))), MenuRoute::Shell, "围栏成员与桌面图标同源，走系统菜单");
+        assert_eq!(menu_route(Some((&TargetKind::Fence, &super::super::input::HitRegion::Content))), MenuRoute::Overlay, "围栏本体走自绘菜单");
+        assert_eq!(menu_route(Some((&TargetKind::Component, &super::super::input::HitRegion::Content))), MenuRoute::Overlay, "格子走自绘菜单");
+        assert_eq!(menu_route(Some((&TargetKind::Portal, &super::super::input::HitRegion::Content))), MenuRoute::Overlay);
     }
 
     /// 门户与组件的折叠入口分开：状态读各自的外观来源，命令写各自的领域入口。
@@ -6086,6 +6561,14 @@ mod tests
     {
         let start = (100., 100.);
         let threshold = (4., 4.);
+        let pending = || CollectPress { instance: "c1".into(), name: "收集记录".into(), names: vec!["收集记录".into()], origin: start, collapse_on_release: false };
+        let mut press = Some(pending());
+        assert_eq!(take_collect_drag(&mut press, true, (103., 101.)), None);
+        assert_eq!(take_collect_drag(&mut press, true, (104., 101.)), Some(pending()));
+        assert_eq!(take_collect_drag(&mut press, true, (105., 101.)), None);
+        press = Some(pending());
+        assert_eq!(take_collect_drag(&mut press, false, (110., 101.)), None);
+        assert!(press.is_none());
         assert!(!pointer_exceeds(start, (103.9, 103.9), threshold), "未到系统阈值不升级");
         assert!(pointer_exceeds(start, (104.1, 100.), threshold), "横向过线即升级");
         assert!(pointer_exceeds(start, (100., 95.9), threshold), "纵向负向过线同样算");
@@ -6297,8 +6780,30 @@ mod tests
 
     /// 围栏滚轮只在内容/成员上生效：标题带留给悬停工具列，组件本体不参与围栏滚动。
     #[test]
+    fn drag_dwell_opens_after_400_and_restores_only_its_fence() {
+        let mut s: WorkspaceSnapshot=serde_json::from_value(serde_json::json!({"schemaVersion":1,"revision":2,"unclassifiedItems":[],"fences":[{"id":"f","title":"","bounds":{"left":0,"top":0,"width":240,"height":120},"members":[],"layoutMode":"tile","scrollTop":0,"collapsed":true,"lastExpandedHeight":120,"zIndex":1}]})).unwrap();
+        let mut dwell=FenceDwell::default(); let start=Instant::now(); let at=|ms| start+Duration::from_millis(ms);
+        assert!(!dwell.step(&mut s,Some("f"),None,at(0)));
+        assert!(!dwell.step(&mut s,None,None,at(200))); // 离开后重新计时。
+        assert!(!dwell.step(&mut s,Some("f"),None,at(300)));
+        assert!(!dwell.step(&mut s,Some("f"),None,at(699)));
+        assert!(dwell.step(&mut s,Some("f"),None,at(700))); assert!(!s.fences[0].collapsed);
+        s.revision=3; s.fences[0].collapsed=true; // 落位事件带回持久快照。
+        assert!(dwell.step(&mut s,None,Some("f"),at(1000))); assert!(!s.fences[0].collapsed); // 松手但仍指向围栏。
+        assert!(!dwell.step(&mut s,None,None,at(1200))); assert!(!dwell.step(&mut s,None,None,at(1799)));
+        assert!(dwell.step(&mut s,None,None,at(1800))); assert!(s.fences[0].collapsed); assert_eq!(s.revision,3);
+        s.fences[0].collapsed=false;
+        assert!(!dwell.step(&mut s,Some("f"),None,at(2400))); assert!(!dwell.step(&mut s,None,None,at(3200))); assert!(!s.fences[0].collapsed);
+    }
+
+    #[test]
     fn fence_wheel_applies_to_content_only()
     {
+        assert_eq!(edge_scroll_step(20.,100.,19.), 0.);
+        assert_eq!(edge_scroll_step(20.,100.,70.), 0.);
+        assert!((edge_scroll_step(20.,100.,20.) + 12.).abs() < 0.001);
+        assert!((edge_scroll_step(20.,100.,112.5) - 6.).abs() < 0.001);
+        assert_eq!(edge_scroll_step(20.,100.,120.), 0.);
         assert!(fence_wheel_applies(TargetKind::Fence, &HitRegion::Content));
         assert!(fence_wheel_applies(TargetKind::Fence, &HitRegion::Member("item-1".into())));
         assert!(!fence_wheel_applies(TargetKind::Fence, &HitRegion::Header), "标题带不接管滚轮");
@@ -6807,6 +7312,7 @@ mod hover_expand_tests
             (MenuTarget::Tile("c1".into()), Some("c1")),
             (MenuTarget::FenceSort("f".into()), Some("f")),
             (MenuTarget::CollectSort("collect".into()), Some("collect")),
+            (MenuTarget::CollectItem { instance: "collect".into(), name: "note.md".into() }, Some("collect")),
             (MenuTarget::PortalCrumbs { portal: "p1".into(), paths: vec!["C:/资料".into()] }, Some("p1")),
             (MenuTarget::Workspace { plan: None, reference: Some("file-only".into()) }, None),
             (MenuTarget::Workspace { plan: Some(plan), reference: Some("same-plan-file".into()) }, Some("f")),
@@ -7005,7 +7511,8 @@ mod hover_expand_tests
         let labels: Vec<&str> = entries.iter().filter_map(|entry| match entry { MenuEntry::Item { label, .. } | MenuEntry::Heading(label) => Some(label.as_str()), _ => None }).collect();
         let cities = entries.iter().find_map(|entry| match entry { MenuEntry::Item { label, children, .. } if label == "选择城市" => children.as_deref(), _ => None }).expect("城市子菜单");
         assert!(matches!(cities.first(), Some(MenuEntry::Item { label, id, enabled: true, .. }) if label == "添加新城市或地区" && id == "tile-weather-add-city"));
-        for expected in ["标题显示方式", "功能选项显示", "折叠时自动展开", "折叠", "查看详情", "切换 API", "选择城市", "固定显示模式", "切换显示模式", "移除", "打开设置"]
+        assert!(!labels.contains(&"打开设置"), "程序设置不属于格子菜单");
+        for expected in ["标题显示方式", "功能选项显示", "折叠时自动展开", "折叠", "查看详情", "切换 API", "选择城市", "固定显示模式", "切换显示模式", "移除"]
         {
             assert!(labels.contains(&expected), "天气格子菜单缺少「{expected}」：{labels:?}");
         }
@@ -7256,6 +7763,34 @@ mod tile_gesture_tests
 mod weather_replay_tests;
 
 #[cfg(test)]
+mod portal_drop_target_tests
+{
+    use super::*;
+    use crate::contracts::HitRegion;
+
+    /// 命中区只带门户身份，投放端靠 target_path 认目录；发布时必须把会话当前目录补进门户那一条，
+    /// 其余区域（成员、普通组件、围栏）保持空，避免把别的东西当目录目标。
+    #[test]
+    fn portal_regions_get_the_session_current_directory()
+    {
+        let region = |id: &str, kind: &str| HitRegion { id: id.into(), kind: kind.into(), left: 0.0, top: 0.0, width: 10.0, height: 10.0, priority: 0, target_path: None };
+        let mut regions = vec![region("portal", "component"), region("fence", "fence"), region("item.txt", "desktop-item"), region("music", "component")];
+        fill_portal_targets(&mut regions, |id| (id == "portal").then(|| "D:/Project/child".to_string()));
+        assert_eq!(regions[0].target_path.as_deref(), Some("D:/Project/child"), "门户补上当前目录");
+        assert!(regions[1..].iter().all(|region| region.target_path.is_none()), "其它区域不得被当成目录目标");
+    }
+
+    /// 门户导航改的是「投放目标目录」，命中区必须跟着重发；漏掉就会按上一份旧目录移动真实文件。
+    #[test]
+    fn portal_reload_republishes_hits()
+    {
+        assert!(hits_follow_reload(crate::native_ui::render::content::RELOAD_PORTAL), "门户重读要重发命中区");
+        assert!(hits_follow_reload(crate::native_ui::render::content::RELOAD_SCENE), "场景变化要重发命中区");
+        assert!(!hits_follow_reload(0), "无重读不重发");
+    }
+}
+
+#[cfg(test)]
 mod weather_forecast_tests
 {
     use super::*;
@@ -7377,7 +7912,7 @@ mod drag_pause_tests
         release_prepare.send(()).unwrap();
         // 启动动作只能在泵线程（本线程）取走执行；交接线程等它结束后才收尾。
         let until = Instant::now() + Duration::from_secs(5);
-        while !run_pending_drag_start(&mut slot)
+        while !take_pending_drag_start(&slot).is_some_and(|action| {action();true})
         {
             assert!(Instant::now() < until, "准备完成后启动动作未交回泵线程");
             assert!(!pump_resident_messages());

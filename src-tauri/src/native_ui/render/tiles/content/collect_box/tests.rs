@@ -11,6 +11,10 @@ fn latest_peek_follows_newest_item_content()
         item("旧条目.md", 10, "# 旧标题\n\n旧摘要首行", CollectKind::Text, true),
         item("不可用条目.md", 20, "", CollectKind::Text, false),
     ];
+    for candidate in [&items[1], &item("映射", 0, "", CollectKind::File, true)] {
+        let content = Content { collect: vec![collect_row(candidate)], ..Default::default() };
+        assert!(content.collect_preview(0).is_none(), "不可用或文件映射行不创建预览");
+    }
     assert_eq!(latest_peek(&items), Some(("不可用条目".to_string(), String::new())), "最新一条没有正文就没有摘要");
     assert_eq!(latest_peek(&[]), None, "没有条目给 None");
     // 页面 collectExcerpt 把标题也算正文，摘要首行因此可能和标题相同；这里保持同一口径。
@@ -24,8 +28,8 @@ fn latest_peek_follows_newest_item_content()
 fn collect_box_draws_rows_and_separates_failure_from_empty()
 {
     let rows = vec![
-        CollectRow { title: "第一条".into(), summary: compact_summary("第一行\n\n第二行"), source: CollectSource::Markdown("第一行正文".into()), image: None },
-        CollectRow { title: "第二条".into(), summary: "只在够高时出现".into(), source: CollectSource::Markdown("第二段".into()), image: None },
+        CollectRow { title: "第一条".into(), summary: compact_summary("第一行\n\n第二行"), source: Some(CollectSource::Markdown("第一行正文".into())), image: None },
+        CollectRow { title: "第二条".into(), summary: "只在够高时出现".into(), source: Some(CollectSource::Markdown("第二段".into())), image: None },
     ];
     let content = Content { clock: String::new().into(), weather: HashMap::new(), collect: rows, collect_meta: Vec::new(), collect_note: None, collect_image_width: 78., ..Default::default() };
     // 条目盒按旧 CSS：标题 20 + 摘要 13×1.5×行数 + 内距 12 + 边框 2，行距 6；两条都要完整放下。
@@ -61,8 +65,8 @@ fn collect_box_draws_rows_and_separates_failure_from_empty()
 #[test]
 fn collect_names_follow_row_order()
 {
-    let row = |title: &str| CollectRow { title: title.into(), summary: String::new(), source: CollectSource::Markdown(String::new()), image: None };
-    let meta = |name: &str| CollectMeta { name: name.to_string(), pinned: false, kind: CollectKind::Text };
+    let row = |title: &str| CollectRow { title: title.into(), summary: String::new(), source: Some(CollectSource::Markdown(String::new())), image: None };
+    let meta = |name: &str| CollectMeta { available: true, name: name.to_string(), pinned: false, kind: CollectKind::Text };
     let content = Content { clock: String::new().into(), weather: HashMap::new(), collect: vec![row("甲"), row("乙")], collect_meta: vec![meta("a.md"), meta("b.md")], collect_note: None, collect_image_width: 78., ..Default::default() };
     assert_eq!(content.collect_name(0), Some("a.md"));
     assert_eq!(content.collect_name(1), Some("b.md"));
@@ -72,7 +76,7 @@ fn collect_names_follow_row_order()
 #[test]
 fn collect_scrollbar_appears_only_when_content_overflows()
 {
-    let rows = (0..10).map(|index| CollectRow { title: format!("第{index}条"), summary: String::new(), source: CollectSource::Markdown(String::new()), image: None }).collect::<Vec<_>>();
+    let rows = (0..10).map(|index| CollectRow { title: format!("第{index}条"), summary: String::new(), source: Some(CollectSource::Markdown(String::new())), image: None }).collect::<Vec<_>>();
     let content = Content { clock: String::new().into(), weather: HashMap::new(), collect: rows, collect_meta: Vec::new(), collect_note: None, collect_image_width: 78., ..Default::default() };
     let outer = Rect::new(0., 0., 200., 220.); // 组件外框。
     let content_box = Rect::new(10., 34., 180., 180.); // 内容盒：10 内边距、28 标题、底部 6（外框 220 高）。
@@ -93,7 +97,7 @@ fn collect_scrollbar_appears_only_when_content_overflows()
     content.set_collect_scroll("c1", content.collect_scroll_max(area, "c1"));
     let bottom = bars(&content);
     assert!((bottom[0].bottom() - area.bottom()).abs() < 0.01, "滚到底时滑块贴列表区底部：{:?}", bottom[0]);
-    let single = Content { clock: String::new().into(), weather: HashMap::new(), collect: vec![CollectRow { title: "只有一条".into(), summary: String::new(), source: CollectSource::Markdown(String::new()), image: None }], collect_meta: Vec::new(), collect_note: None, collect_image_width: 78., ..Default::default() };
+    let single = Content { clock: String::new().into(), weather: HashMap::new(), collect: vec![CollectRow { title: "只有一条".into(), summary: String::new(), source: Some(CollectSource::Markdown(String::new())), image: None }], collect_meta: Vec::new(), collect_note: None, collect_image_width: 78., ..Default::default() };
     assert!(bars(&single).is_empty(), "内容不超出时不画滑块");
     // 拖动换算：顶部给 0、底部给满偏移、中间按比例。
     let scroll_max = content.collect_scroll_max(area, "c1");
@@ -110,7 +114,7 @@ fn collect_scrollbar_appears_only_when_content_overflows()
 #[test]
 fn collect_scroll_moves_rows_and_clamps()
 {
-    let rows = (0..6).map(|index| CollectRow { title: format!("第{index}条"), summary: String::new(), source: CollectSource::Markdown(String::new()), image: None }).collect::<Vec<_>>();
+    let rows = (0..6).map(|index| CollectRow { title: format!("第{index}条"), summary: String::new(), source: Some(CollectSource::Markdown(String::new())), image: None }).collect::<Vec<_>>();
     let content = Content { clock: String::new().into(), weather: HashMap::new(), collect: rows, collect_meta: Vec::new(), collect_note: None, collect_image_width: 78., ..Default::default() };
     let area = Rect::new(0., 0., 300., 100.);
     let total = content.collect_total_height("c1");
@@ -146,8 +150,8 @@ fn collect_name_sort_stays_consistent_across_locales()
     let han_order = compare_collect_names("阿.md", "白.md");
     assert_ne!(han_order, std::cmp::Ordering::Equal, "不同汉字不应被系统比较视为相等");
     // 置顶仍优先、并列保持来源顺序（稳定排序）；这里只验证这两条与码点无关的规则。
-    let row = |title: &str| CollectRow { title: title.into(), summary: String::new(), source: CollectSource::Markdown(String::new()), image: None };
-    let meta = |name: &str, pinned: bool| CollectMeta { name: name.into(), pinned, kind: CollectKind::Text };
+    let row = |title: &str| CollectRow { title: title.into(), summary: String::new(), source: Some(CollectSource::Markdown(String::new())), image: None };
+    let meta = |name: &str, pinned: bool| CollectMeta { available: true, name: name.into(), pinned, kind: CollectKind::Text };
     let mut content = Content {
         clock: String::new().into(),
         weather: HashMap::new(),
@@ -172,8 +176,8 @@ fn collect_name_sort_stays_consistent_across_locales()
 #[test]
 fn collect_view_filters_and_orders_per_instance()
 {
-    let row = |title: &str| CollectRow { title: title.into(), summary: String::new(), source: CollectSource::Markdown(String::new()), image: None };
-    let meta = |name: &str, pinned: bool, kind: CollectKind| CollectMeta { name: name.into(), pinned, kind };
+    let row = |title: &str| CollectRow { title: title.into(), summary: String::new(), source: Some(CollectSource::Markdown(String::new())), image: None };
+    let meta = |name: &str, pinned: bool, kind: CollectKind| CollectMeta { available: true, name: name.into(), pinned, kind };
     let mut content = Content {
         clock: String::new().into(),
         weather: HashMap::new(),
@@ -185,6 +189,12 @@ fn collect_view_filters_and_orders_per_instance()
     };
     let area = Rect::new(0., 0., 300., 400.);
     let order = |content: &Content, instance: &str| content.collect_layout_for(area, instance).iter().map(|(index, _)| *index).collect::<Vec<_>>();
+    content.set_collect_view("c1", CollectView::default());
+    assert_eq!(content.select_collect("c1", 2,false,false,true), ["c.md"]);
+    assert_eq!(content.select_collect("c1", 0,true,false,true), ["b.png","c.md"], "导出按画面顺序");
+    assert_eq!(content.select_collect("c1", 2,false,false,true), ["b.png","c.md"], "按住已选行保留多选");
+    assert_eq!(content.select_collect("c2", 1,false,false,true), ["a.md"]);
+    assert_eq!(content.select_collect("c1", 2,false,true,true), ["b.png","a.md","c.md"]);
     // 默认：混排、全部显示、沿用后端顺序（时间倒序）。
     assert_eq!(order(&content, "c1"), vec![0, 1, 2]);
     // 隐藏图片类型只作用于该实例。
@@ -192,6 +202,11 @@ fn collect_view_filters_and_orders_per_instance()
     assert_eq!(order(&content, "c1"), vec![1, 2], "图片被该实例筛掉");
     assert_eq!(order(&content, "c2"), vec![0, 1, 2], "其他实例不受影响");
     assert_eq!(content.collect_visible("c1"), 2);
+    assert!(!content.collect_drag_matches("c1", &["b.png".into(), "a.md".into(), "c.md".into()]), "刷新隐藏参与项则取消旧手势");
+    assert!(content.collect_drag_matches("c1", &["a.md".into(), "c.md".into()]));
+    assert_eq!(content.select_collect("c1", 1,false,false,true), ["a.md","c.md"], "隐藏项不拖出");
+    assert!(content.select_all_collect("c1"));
+    assert_eq!(content.collect_selections["c1"].ids(), &["a.md", "c.md"]);
     // 名称排序：置顶优先，再按不区分大小写的文件名。
     content.set_collect_view("c1", CollectView { sort: CollectSort::Name, ..CollectView::default() });
     assert_eq!(order(&content, "c1"), vec![2, 1, 0], "置顶 c.md 在前，其后 a.md、b.png");
@@ -205,8 +220,8 @@ fn collect_view_filters_and_orders_per_instance()
 fn collect_row_hit_matches_drawn_rows()
 {
     let rows = vec![
-        CollectRow { title: "第一条".into(), summary: "摘要一".into(), source: CollectSource::Markdown("正文一".into()), image: None },
-        CollectRow { title: "第二条".into(), summary: "摘要二".into(), source: CollectSource::Image(std::path::PathBuf::from("C:/tmp/pic.png")), image: None },
+        CollectRow { title: "第一条".into(), summary: "摘要一".into(), source: Some(CollectSource::Markdown("正文一".into())), image: None },
+        CollectRow { title: "第二条".into(), summary: "摘要二".into(), source: Some(CollectSource::Image(std::path::PathBuf::from("C:/tmp/pic.png"))), image: None },
     ];
     let content = Content { clock: String::new().into(), weather: HashMap::new(), collect: rows, collect_meta: Vec::new(), collect_note: None, collect_image_width: 78., ..Default::default() };
     let area = Rect::new(10., 40., 300., 200.);
@@ -251,6 +266,13 @@ fn image_collect_row_draws_thumbnail_in_slot()
     }).expect("应画缩略图");
     assert!((image.width - 78.).abs() < 0.01 && (image.height - 32.5).abs() < 0.01, "96×40 等比 78×32.5：{image:?}");
     assert!((image.y - (list_area.y + 1. + (66. - 52.) / 2. + (52. - 32.5) / 2.)).abs() < 0.01, "缩略图在图像槽内竖向居中：{image:?}");
+    std::fs::write(collect.join("pic.png"), b"broken png").unwrap();
+    let failed = Content::read(&dir, &scene, &p);
+    assert!(failed.collect[0].image.is_none());
+    assert_eq!(failed.collect_total_height("c1"), content.collect_total_height("c1"), "失败后不能塌掉图像槽");
+    let mut failed_list = DrawList::new();
+    failed.draw(&mut failed_list, "official.collect-box", "c1", outer, 28., Color::TRANSPARENT);
+    assert!(failed_list.commands().iter().any(|cmd| matches!(cmd, DrawCommand::Caption { text, .. } if text == "图片不可用")));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -291,7 +313,7 @@ fn long_collect_summary_uses_one_caption_per_reserved_line()
 {
     use crate::native_ui::render::geometry_dump::keys;
     let long = "很长的无空格正文".repeat(30);
-    let content = Content { collect: vec![CollectRow { title: "标题".into(), summary: format!("{long}\n第二行\n第三行\n不显示"), source: CollectSource::Markdown(long.clone()), image: None }], ..Default::default() };
+    let content = Content { collect: vec![CollectRow { title: "标题".into(), summary: format!("{long}\n第二行\n第三行\n不显示"), source: Some(CollectSource::Markdown(long.clone())), image: None }], ..Default::default() };
     let mut list = DrawList::new();
     content.draw(&mut list, "official.collect-box", "id", Rect::new(0., 0., 200., 240.), 28., Color::TRANSPARENT);
     let rows = list.commands().iter().enumerate().filter_map(|(i, command)| (list.tag_at(i) == Some(keys::COLLECT_ITEM_SUMMARY)).then_some(command)).collect::<Vec<_>>();

@@ -330,6 +330,43 @@ impl SurfaceHost
         Ok(Self { hwnd, geometry, target, visual, layers: None, current: None, back: None, surface_size: None })
     }
 
+    /// OLE 模态循环内直接更新两个临时子层，不重画桌面，不创建窗口或消息泵。
+    pub(super) fn fence_feedback(&self, devices: &Devices, dpi: DpiScale, accent: Color) -> impl Fn(Option<(crate::contracts::WorkspaceRect,Option<crate::contracts::WorkspaceRect>)>) -> Result<bool> + use<> {
+        let root = self.visual.clone();
+        let devices = Devices { context: devices.context.clone(), composition: devices.composition.clone() };
+        let layers = std::cell::RefCell::new([None::<(crate::contracts::WorkspaceRect, IDCompositionVisual)> ,None]);
+        let painter = std::cell::RefCell::new(None::<Painter>);
+        move |frame| {
+                let mut layers = layers.borrow_mut();
+                let mut changed = false;
+                for (i, rect) in [frame.map(|f| f.0),frame.and_then(|f| f.1)].into_iter().enumerate() {
+                    if layers[i].as_ref().map(|v|v.0) == rect { continue; }
+                    let pad = if i==1 {1.} else {0.}; // 插入线外留 1 DIP 深色边。
+                    if let (Some(r), Some((old, visual))) = (rect, layers[i].as_mut()) && old.width == r.width && old.height == r.height {
+                        unsafe { visual.SetOffsetX2((r.left as f32-pad)*dpi.scale())?; visual.SetOffsetY2((r.top as f32-pad)*dpi.scale())?; }
+                        *old = r; changed = true; continue;
+                    }
+                    let Some(r) = rect else {
+                        if let Some((_,old)) = &layers[i] { unsafe { root.RemoveVisual(old)? }; layers[i]=None; changed=true; }
+                        continue;
+                    };
+                    let (w,h) = (r.width as f32+2.*pad,r.height as f32+2.*pad);
+                    let bounds = PixelRect::from_xywh(0,0,(w*dpi.scale()).ceil().max(1.) as i32,(h*dpi.scale()).ceil().max(1.) as i32);
+                    let surface = unsafe {devices.composition.CreateSurface(bounds.width() as u32,bounds.height() as u32,DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_ALPHA_MODE_PREMULTIPLIED)?};
+                    let mut list = DrawList::new();
+                    if i==0 { list.push(DrawCommand::StrokeRoundRect { rect: Rect::new(1.,1.,(w-2.).max(0.),(h-2.).max(0.)), radius:6.,width:2.,color:accent }); }
+                    else { list.push(DrawCommand::FillRoundRect { rect:Rect::new(0.,0.,w,h),radius:3.,color:Color::rgba(18,55,66,209) });list.push(DrawCommand::FillRoundRect { rect:Rect::new(1.,1.,r.width as f32,r.height as f32),radius:2.,color:accent }); }
+                    let mut p = painter.borrow_mut(); if p.is_none() { *p=Some(Painter::without_text()?); }
+                    paint_update(&surface,bounds,bounds,dpi,p.as_mut().unwrap(),&devices,&list)?;
+                    let visual = unsafe {devices.composition.CreateVisual()?};
+                    unsafe {visual.SetContent(&surface)?; visual.SetOffsetX2((r.left as f32-pad)*dpi.scale())?;visual.SetOffsetY2((r.top as f32-pad)*dpi.scale())?;root.AddVisual(&visual,true,None)?;}
+                    if let Some((_,old)) = &layers[i] { unsafe { root.RemoveVisual(old)? }; }
+                    layers[i]=Some((r,visual));changed=true;
+                }
+                if changed {measured_commit(&devices)?;} Ok(changed)
+        }
+    }
+
     /// 单帧提交 seam：画到备用表面 → 成功后 `SetContent` + `Commit` 并交换前后台 → 失败保留上一帧。
     /// 调用方只给绘制列表，不再接触原始合成表面；失败帧一律不提交（硬规则）。
     pub(super) fn submit(&mut self, geometry: HostGeometry, painter: &mut Painter, devices: &Devices, list: &DrawList, dirty: Option<super::draw::Rect>) -> FrameResult<PaintOutcome>
@@ -975,6 +1012,21 @@ mod host_tests
             assert_eq!(attempts, 1);
         }
     }
+    /// 只创建不可见的测试宿主；Over 重复、移到中心、Leave 各有独立提交边界。
+    #[test]
+    fn fence_feedback_commits_only_changed_layers() -> Result<()> {
+        let _apt=ComApartment::enter()?; let devices=Devices::with_driver(windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP)?;
+        let geometry=HostGeometry::for_work_area(PixelRect::from_xywh(-12000,-12000,300,240),DpiScale::new(144));
+        let hwnd=create_host_window(HINSTANCE(unsafe{GetModuleHandleW(None)}?.0),geometry,"FenceDropTest")?;
+        let _owned=DemoWindows{hwnds:vec![hwnd]}; let host=SurfaceHost::attach(hwnd,geometry,&devices.composition)?;
+        let show=host.fence_feedback(&devices,geometry.dpi,Color(0x2563ebff));
+        let fence=crate::contracts::WorkspaceRect{left:10.,top:10.,width:120.,height:100.};
+        let mark=crate::contracts::WorkspaceRect{left:22.,top:45.,width:3.,height:20.};
+        assert!(show(Some((fence,Some(mark))))?); assert!(!show(Some((fence,Some(mark))))?);
+        assert!(show(Some((fence,None)))?); assert!(show(None)?); assert!(!show(None)?);
+        Ok(())
+    }
+
     /// 隔离硬件绘制：桌面静态标签 + 变化的频谱带；同时核对惰性表面、局部像素和真实排版次数。
     #[test]
     fn music_patch_does_not_replay_static_desktop() -> Result<()> {

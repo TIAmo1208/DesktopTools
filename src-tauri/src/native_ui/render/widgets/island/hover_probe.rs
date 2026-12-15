@@ -12,7 +12,8 @@ pub(in crate::native_ui::render::island) fn probe(window: &IslandWindow, dpi: Dp
     let check = |ok, msg: &str| if ok { Ok(()) } else { Err(Error::new(E_FAIL, msg)) };
     window.switch(IslandState::Collapsed, "hover 路径探针")?;
     let card = window.geometry().cards[0];
-    let corner = (card.x + 0.5, card.y + 0.5);
+    // 贴边胶囊的靠边角属于内容（刘海直角色块），透明的是外侧圆角：取卡片下沿的圆角外沿。
+    let corner = (card.x + 0.5, card.y + card.height - 0.5);
     let mut win = RECT::default();
     unsafe {
         GetWindowRect(window.hwnd, &mut win)?;
@@ -21,10 +22,14 @@ pub(in crate::native_ui::render::island) fn probe(window: &IslandWindow, dpi: Dp
     let actual = window_at(win.left + cx, win.top + cy) == window.hwnd;
     check(actual, "WindowFromPoint：胶囊透明角未归本窗")?;
     send(WM_MOUSEMOVE, corner);
+    // 命中判定依据：外扩量与显示轮廓（矩形 + 圆角）决定角点算不算内容。
+    let (overhang, outline) = unsafe { ((*window.runtime).geometry.overhang, (*window.runtime).geometry.outline()) };
+    let inside_corner = super::content_contains(unsafe { &*window.runtime }, corner.0, corner.1);
     send(WM_LBUTTONDOWN, corner);
+    let corner_pressed = unsafe { (*window.runtime).press.is_some() };
     send(WM_LBUTTONUP, corner);
     window.tick_compact_pointer(now() + 200)?;
-    check(window.state() == IslandState::Collapsed && !unsafe { (*window.runtime).pending_expand }, "透明角误触 hover 或单击展开")?;
+    check(window.state() == IslandState::Collapsed && !unsafe { (*window.runtime).pending_expand }, &format!("透明角误触 hover 或单击展开：state={:?} pending={} 按下={} 指针={:?} 命中内容={inside_corner} 按下登记={corner_pressed} 外扩={overhang:.2} 轮廓={outline:?} 角=({:.2},{:.2}) 卡=({:.1},{:.1},{:.1},{:.1})", window.state(), unsafe { (*window.runtime).pending_expand }, unsafe { (*window.runtime).press.is_some() }, unsafe { (*window.runtime).last_pointer }, corner.0, corner.1, card.x, card.y, card.width, card.height))?;
     let center = (card.x + card.width / 2., card.y + card.height / 2.);
     send(WM_MOUSEMOVE, center);
     let deadline = unsafe { (*window.runtime).hover.pending }.ok_or_else(|| Error::new(E_FAIL, "未登记胶囊移入"))?.1;

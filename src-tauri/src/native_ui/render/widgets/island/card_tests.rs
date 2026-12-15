@@ -21,7 +21,7 @@ fn fixture() -> Vec<IslandCard>
 {
     let _com = ComApartment::enter().unwrap();
     let mut p = Painter::new().unwrap();
-    let h = Hover::new(CapsuleInput { music: MusicInput { session: true, playing: true, title: Some("晴天".into()), ..Default::default() }, ..Default::default() }, (0..7).map(|i| ("诊断消息".into(), format!("条目{i}"), "10:52".into())).collect(), "艺人".into(), "播放器".into());
+    let h = Hover::new(CapsuleInput { music: MusicInput { session: true, playing: true, title: Some("晴天".into()), ..Default::default() }, ..Default::default() }, (0..7).map(|i| ("诊断消息".into(), format!("条目{i}"), "10:52".into())).collect(), Vec::new(), "艺人".into(), "播放器".into());
     card_samples::injected(&h, &mut p).unwrap()
 }
 #[test]
@@ -95,16 +95,25 @@ fn system_notice_body_activates_the_source_app_and_close_still_dismisses()
         loading: false, received_at_ms: id, progress: None, icon_url: None,
         app_user_model_id: aumid.map(str::to_string), external,
     };
+    let _com = ComApartment::enter().unwrap();
+    let mut painter = Painter::new().unwrap();
     let rows = cards::MessageRow::recent(
         vec![message(2, false, None), message(1, true, Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"))],
         chrono::Local::now(),
-        |_| Ok(18.),
+        &mut painter, 12.,
     ).unwrap();
     // 最新在前：原生 id=2 在第一行，系统通知 id=1 在第二行，行高 36、间距 9。
     let card = IslandCard::prepared("official.island-messages", "消息通知", cards::Body::Messages(rows), false);
     let r = Rect::new(0., 0., 400., card.height);
     let b = card.body_box(r);
-    let system_y = b.y + 36. + 9.;
+    let list = frame(&card);
+    assert!(labels(&list).contains(&"·"), "来源与时间必须由独立分隔点隔开");
+    let source = list.commands().iter().find_map(|c| match c { DrawCommand::Caption { text,rect,.. } if text=="计算器" => Some(*rect), _=>None }).unwrap();
+    let dot = list.commands().iter().find_map(|c| match c { DrawCommand::Caption { text,rect,.. } if text=="·" => Some(*rect), _=>None }).unwrap();
+    let time = list.commands().iter().find_map(|c| match c { DrawCommand::TabularCaption { rect,.. } => Some(*rect), _=>None }).unwrap();
+    assert_eq!((dot.x-source.right(), time.x-dot.right(), time.height), (4.,4.,14.));
+    assert!(time.right() <= b.right()-36. && source.width < 70., "短来源不挤出空列，保留关闭键轨道");
+    let system_y = b.y + 34. + 9.;
     assert_eq!(card.hit(r, b.x + 40., b.y + 8.), None, "原生消息没有 AUMID，正文只读不从正文猜 URI");
     assert_eq!(card.hit(r, b.x + 40., system_y + 8.), Some(cards::Action::ActivateApp(1)), "系统通知正文按稳定 id 启动来源应用");
     assert_eq!(card.hit(r, b.right() - 14., system_y + 8.), Some(cards::Action::Dismiss(1)), "关闭热区仍只 dismiss");
@@ -368,10 +377,12 @@ fn message_rows_share_the_anchor_three_tier_glyph()
     image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(2, 1, image::Rgba([255, 0, 0, 255]))).write_to(&mut encoded, image::ImageFormat::Png).unwrap();
     let logo = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(encoded.into_inner()));
     let notice = |id: u64, received_at_ms: u64, ty: &str, icon: Option<&str>| IslandMessage { id, r#type: ty.into(), content: format!("条目{id}"), source: "app".into(), loading: false, received_at_ms, progress: None, icon_url: icon.map(str::to_string), app_user_model_id: None, external: false };
+    let _com = ComApartment::enter().unwrap();
+    let mut painter = Painter::new().unwrap();
     let rows = cards::MessageRow::recent(
         vec![notice(1, 100, "info", Some("data:image/png;base64,AAAA")), notice(2, 200, "success", None), notice(3, 300, "info", Some(&logo))],
         chrono::Local::now(),
-        |_| Ok(18.),
+        &mut painter, 12.,
     )
     .unwrap();
     assert!(matches!(&rows[0].glyph, NoticeGlyph::Logo(_)), "有应用 Logo 用它");
@@ -379,8 +390,9 @@ fn message_rows_share_the_anchor_three_tier_glyph()
     assert!(matches!(&rows[2].glyph, NoticeGlyph::Bell), "解码失败回落铃铛，不留空白");
     let card = IslandCard::prepared("official.island-messages", "消息通知", cards::Body::Messages(rows), false);
     let list = frame(&card);
+    // 图标位 26 DIP（原 16）：与 hover 行同一套圆形遮罩，非方图先居中方裁成正方形再铺满图标盒。
     assert!(
-        list.commands().iter().any(|cmd| matches!(cmd, DrawCommand::Image { image, rect } if image.width() == 2 && image.height() == 1 && rect.width == 16. && rect.height == 8.)),
-        "Logo 按 16 DIP 图标位等比绘制"
+        list.commands().iter().any(|cmd| matches!(cmd, DrawCommand::Image { rect, .. } if rect.width == 26. && rect.height == 26.)),
+        "Logo 按 26 DIP 圆形图标绘制"
     );
 }

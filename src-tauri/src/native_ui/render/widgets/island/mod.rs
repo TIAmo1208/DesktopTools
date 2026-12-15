@@ -19,7 +19,7 @@ mod gestures;
 mod hover;
 mod live_input;
 mod live_input_probe;
-mod notice_glyph;
+pub(crate) mod notice_glyph; // 通知列表共用同一套消息图形。
 pub(crate) use notice_glyph::{NoticeGlyph, notice_glyph};
 use super::island_content::{self, CapsuleInput, MessageInput, MusicInput};
 use capsule::Capsule;
@@ -571,11 +571,24 @@ fn scroll_layers(rt: &IslandRuntime) -> Option<Vec<super::host::StableLayer>>
         paint_card_body(&mut list, card, local, text, border, rt.dpi, None, &rt.theme.ui);
         layers.push(StableLayer { id: format!("card:{}", card.id), list, rect, opacity: 1. });
     }
-    let (rect, color) = thumb;
-    let mut list = DrawList::new();
-    list.push(DrawCommand::FillRoundRect { rect: Rect::new(0., 0., rect.width, rect.height), radius: 3., color });
-    layers.push(StableLayer { id: "scrollbar".into(), list, rect, opacity: 1. });
+    layers.push(scrollbar_layer(thumb));
     Some(layers)
+}
+
+/// 滚动条拇指的矩形与圆角只定义一次：主绘制、保留图层与拖动预览三处共用。
+fn push_scrollbar_thumb(list: &mut DrawList, (rect, color): (Rect, Color))
+{
+    list.push(DrawCommand::FillRoundRect { rect: Rect::new(0., 0., rect.width, rect.height), radius: 3., color });
+}
+
+/// 滚动条拇指是独立保留图层：正常滚动绘制与拖动预览共用这一份构造，别再各写一遍。
+fn scrollbar_layer(thumb: (Rect, Color)) -> super::host::StableLayer
+{
+    use super::host::StableLayer;
+    let (rect, _) = thumb; // 图层矩形取拇指本身，颜色只参与绘制。
+    let mut list = DrawList::new();
+    push_scrollbar_thumb(&mut list, thumb);
+    StableLayer { id: "scrollbar".into(), list, rect, opacity: 1. }
 }
 /// 浮岛只消费围栏令牌（主题变量契约）：表面、正文、次要文字的默认值只在这里定义一次。
 ///
@@ -587,6 +600,9 @@ fn fence_palette(theme: &super::theme::NativeTheme) -> (Color, Color, Color)
 }
 
 /// 生成浮岛绘制列表（窗口局部 DIP）。
+/// 上一次已经画出去的加载旋转档位：只有档位变了才需要重绘（模块级，泵与绘制共用）。
+thread_local! { static SPIN_STEP: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) }; }
+
 pub fn draw(config: &IslandConfig, geometry: &IslandGeometry, theme: &super::theme::NativeTheme, dpi: DpiScale) -> DrawList { draw_with_draft(config, geometry, theme, dpi, None, &MotionInk::default()) }
 fn draw_with_draft(config: &IslandConfig, geometry: &IslandGeometry, theme: &super::theme::NativeTheme, dpi: DpiScale, draft: Option<u64>, ink: &MotionInk) -> DrawList
 {
@@ -984,6 +1000,13 @@ impl IslandWindow
             self.advance_motion(now)?;
             let rt = unsafe { &mut *self.runtime };
             if unsafe { IsWindowVisible(self.hwnd).as_bool() } {
+                // hover 面板里的 loading 行同样要转：档位变了才重绘，复用同一条 16ms 循环。
+                if rt.geometry.state == IslandState::Compact && rt.motion.is_none() {
+                    let h = &mut rt.config.hover_content;
+                    let changed = h.sample_pointer(rt.geometry.cards[0],rt.last_pointer,rt.press.map(|(_,_,hit)|hit),now,rt.motion_enabled);
+                    let step = if rt.motion_enabled && h.has_loading_row() { notice_glyph::loading_step() % 36 } else { 0 };
+                    if changed || h.loading_step != step { h.loading_step=step; self.publish_frame()?; }
+                }
                 if rt.geometry.state == IslandState::Collapsed { self.advance_capsule(now)?; }
                 else if rt.geometry.state == IslandState::Expanded && rt.motion.is_none() && !rt.expanded.blocked() {
                     let c = &rt.config.capsule;
@@ -1152,7 +1175,13 @@ impl IslandWindow
             return Ok(());
         }
         let before = runtime.config.capsule.length;
-        if !runtime.config.capsule.sample(now, runtime.motion_enabled)
+        let sampled = runtime.config.capsule.sample(now, runtime.motion_enabled);
+        // 加载图形转起来：按 10° 档位变化重绘（1200ms 一圈、36 档 ≈ 30 次/秒），不跟着 60fps 空转。
+        let spinning = runtime.config.capsule.shows_loading() && SPIN_STEP.with(|step| {
+            let current = notice_glyph::loading_step();
+            if step.get() == current { false } else { step.set(current); true }
+        });
+        if !sampled && !spinning
         {
             return Ok(());
         }
@@ -1900,6 +1929,7 @@ unsafe extern "system" fn island_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         {
             let rt = unsafe { &mut *runtime };
             rt.hover_margin_since = None;
+            rt.last_pointer = None;
             if rt.hover.current == IslandState::Expanded
             {
                 // 不信任消息本身：消息泵重读光标，扩窗产生的假离开不会收起。
@@ -1918,10 +1948,7 @@ unsafe extern "system" fn island_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             let rt = unsafe { &mut *runtime };
             let x = rt.dpi.px_to_dip(lparam.0 as i16 as i32);
             let y = rt.dpi.px_to_dip((lparam.0 >> 16) as i16 as i32);
-            if message == WM_MOUSEMOVE
-            {
-                rt.last_pointer = Some((x, y));
-            }
+            rt.last_pointer = Some((x, y));
             let inside = content_contains(rt, x, y);
             let hit = if rt.geometry.state == IslandState::Compact
             {
@@ -2990,7 +3017,7 @@ mod tests
     {
         let input = CapsuleInput { clock: "10:52".into(), music: MusicInput { session: true, playing: true, title: Some("晴天".into()), ..Default::default() }, messages: MessageInput { count: 3, text: Some("已加入收集箱".into()) }, plugins: vec!["fixture.plugin".into()], order: Vec::new() };
         let notices = vec![("收集箱".into(), "已加入收集箱".into(), "10:52".into()), ("收集箱".into(), "收录条目 1".into(), "10:51".into()), ("收集箱".into(), "收录条目 2".into(), "10:50".into())];
-        let mut hover_content = Hover::new(input, notices, "周杰伦".into(), "诊断播放器".into());
+        let mut hover_content = Hover::new(input, notices, Vec::new(), "周杰伦".into(), "诊断播放器".into());
         let capsule = hover_content.refresh(edge.horizontal(), |text, size| Ok(text.chars().count() as f32 * size)).expect("锚点胶囊");
         IslandConfig { edge, offset: 0.0, radius: 12.0, notch: false, cards: fixture_cards(), capsule, hover_content }
     }
@@ -3077,7 +3104,7 @@ mod tests
         send(card.right() - 4., card.y + 12.);
         assert!(unsafe { (*window.runtime).hover_margin_since.is_none() }, "卡片内不应开始透明区计时");
         // 换成很窄的时钟 hover：窗口变窄但指针没动，必须按新几何重新判定并开始计时。
-        let mut hover_content = Hover::new(CapsuleInput { clock: "10:52".into(), ..Default::default() }, Vec::new(), String::new(), String::new());
+        let mut hover_content = Hover::new(CapsuleInput { clock: "10:52".into(), ..Default::default() }, Vec::new(), Vec::new(), String::new(), String::new());
         let capsule = hover_content.refresh(true, |text, size| Ok(text.chars().count() as f32 * size)).expect("时钟胶囊");
         let narrow = IslandConfig { edge: IslandEdge::Top, offset: 0., radius: 12., notch: false, cards: fixture_cards(), capsule, hover_content };
         window.replace(narrow, theme).expect("替换窄内容");
@@ -3119,7 +3146,7 @@ mod tests
         let pixel = PixelRect::new(-12000, -12000, -10800, -11200);
         let content = |text: Option<&str>| {
             let input = CapsuleInput { clock: "10:52".into(), messages: MessageInput { count: 1, text: text.map(str::to_owned) }, music: MusicInput { session: true, title: Some("晴天".into()), ..Default::default() }, plugins: Vec::new(), order: Vec::new() };
-            let mut hover = Hover::new(input, vec![], String::new(), String::new());
+            let mut hover = Hover::new(input, vec![], Vec::new(), String::new(), String::new());
             let capsule = hover.refresh(false, |t, s| Ok(t.chars().count() as f32 * s)).expect("胶囊");
             IslandConfig { edge: IslandEdge::Top, offset: 0., radius: 12., notch: false, cards: fixture_cards(), capsule, hover_content: hover }
         };
@@ -3489,7 +3516,7 @@ pub fn outline_contains(outline: &[(Rect, f32)], x: f32, y: f32) -> bool
 fn test_content() -> (Capsule, Hover)
 {
     let input = CapsuleInput { music: MusicInput { session: true, playing: true, ..Default::default() }, ..Default::default() };
-    let mut hover = Hover::new(input, vec![], String::new(), String::new());
+    let mut hover = Hover::new(input, vec![], Vec::new(), String::new(), String::new());
     (hover.refresh(false, |s, n| Ok(s.chars().count() as f32 * n)).unwrap(), hover)
 }
 
@@ -3548,7 +3575,7 @@ pub fn run_island() -> Result<IslandReport>
     let mut painter = Painter::new()?;
     let input = CapsuleInput { clock: "10:52".into(), music: MusicInput { session: true, playing: true, title: Some("晴天".into()), ..Default::default() }, messages: MessageInput { count: 103, text: Some("已加入收集箱".into()) }, plugins: vec!["fixture.plugin".into(), "fixture.other".into()], order: Vec::new() };
     let notices = (0..input.messages.count).map(|i| ("收集箱".into(), if i == 0 { "已加入收集箱".into() } else { format!("收录条目 {i}") }, "10:52".into())).collect();
-    let mut hover_content = Hover::new(input, notices, "周杰伦".into(), "诊断播放器".into());
+    let mut hover_content = Hover::new(input, notices, Vec::new(), "周杰伦".into(), "诊断播放器".into());
     let capsule = hover_content.refresh(edge.horizontal(), |text, size| painter.measure_caption_width(text, size, 400))?;
     let mut cards = card_samples::injected(&hover_content, &mut painter)?;
     // 强制本次诊断存在溢出，无论用户工作区有多高，都能实际操作滑块。

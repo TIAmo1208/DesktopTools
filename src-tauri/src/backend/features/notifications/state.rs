@@ -77,9 +77,13 @@ impl ToastState
     /// 按来源去重并加入消息，旧层从其当前呈现状态开始让位。
     pub fn enqueue(&mut self, request: ToastRequest, height: f32, now: Instant, animated: bool) -> bool
     {
-        if request.dedupe_key.as_ref().is_some_and(|key| self.items.iter().any(|item| !item.closing && item.request.source == request.source && item.request.dedupe_key.as_ref() == Some(key)))
-        {
-            return false;
+        if let Some(key) = &request.dedupe_key && let Some(item) = self.items.iter_mut().find(|item| !item.closing && item.request.source == request.source && item.request.dedupe_key.as_ref() == Some(key)) {
+            // 只有未完成的确定进度允许原位更新；普通通知仍去重，不重播进场动画。
+            if item.request.loading != Some(true) || item.request.progress.is_none() || item.request == request { return false; }
+            item.expires_at = now + Duration::from_millis(request.duration_ms.into());
+            item.created_at = now; // 悬停暂停只补回本次更新后的剩余停留时间。
+            item.request = request;
+            return true;
         }
         self.next_id += 1;
         let initial = Visual { top: -height + 16.0, height, scale: 1.0, alpha: 0.0, content: 1.0 }; // 从底部下方透明进入。

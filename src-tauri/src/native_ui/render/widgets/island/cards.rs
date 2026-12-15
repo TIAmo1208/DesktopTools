@@ -97,6 +97,9 @@ pub(crate) struct MessageRow
     pub(crate) navigable: bool,
     pub(super) stamp: String,
     pub(super) height: f32,
+    /// 副行按真实字族实测来源宽度，给分隔点和完整时间留位。
+    source_width: f32,
+    separator_width: f32,
     /// 与锚点共用同一条三档规则：应用 Logo → 类型图形 → 铃铛。
     pub(super) glyph: NoticeGlyph,
 }
@@ -129,28 +132,28 @@ impl MessageRow
         if self.navigable { Action::DismissPluginNotice(self.notice.id) } else { Action::Dismiss(self.notice.id) }
     }
 
-    pub fn recent(mut rows: Vec<IslandMessage>, now: chrono::DateTime<chrono::Local>, mut measure: impl FnMut(&str) -> Result<f32>) -> Result<Vec<Self>>
+    /// 悬停与展开用同一本地日历日，当天只显示时分，跨日保留月日。
+    pub(crate) fn display_time(ms: u64, now: chrono::DateTime<chrono::Local>) -> String {
+        i64::try_from(ms).ok().and_then(|ts| chrono::Local.timestamp_millis_opt(ts).single()).map(|t| {
+            let time = format!("{:02}:{:02}", t.hour(), t.minute());
+            if t.date_naive() == now.date_naive() { time } else { format!("{}/{} {time}", t.month(), t.day()) }
+        }).unwrap_or_default()
+    }
+
+    pub fn recent(mut rows: Vec<IslandMessage>, now: chrono::DateTime<chrono::Local>, painter: &mut Painter, message_size: f32) -> Result<Vec<Self>>
     {
         rows.sort_by_key(|r| std::cmp::Reverse((r.received_at_ms, r.id)));
         rows.into_iter()
             .map(|notice| {
-                let stamp = i64::try_from(notice.received_at_ms)
-                    .ok()
-                    .and_then(|ts| chrono::Local.timestamp_millis_opt(ts).single())
-                    .map(|t| {
-                        if t.date_naive() == now.date_naive()
-                        {
-                            format!("{:02}:{:02}", t.hour(), t.minute())
-                        }
-                        else
-                        {
-                            format!("{:02}-{:02} {:02}:{:02}", t.month(), t.day(), t.hour(), t.minute())
-                        }
-                    })
-                    .unwrap_or_default();
-                let height = measure(&notice.content)?.clamp(18., 72.) + 18.;
+                let stamp = Self::display_time(notice.received_at_ms, now);
+                // 正文可用宽是 296（图标列 36 + 正文 296 + 右留白 36 = 368），量高必须用同一个数。
+                let height = painter.measure(&notice.content,message_size,400,296.)?.clamp(18., 72.) + 16.;
+                let separator_width = if stamp.is_empty() || notice.source.is_empty() { 0. } else { painter.measure_caption_width("·",11.,400)?.ceil() };
+                let time_width = painter.measure_tabular_width(&stamp,11.,400)?.ceil();
+                let gaps = if separator_width > 0. { 8. } else { 0. };
+                let source_width = painter.measure_caption_width(&notice.source,11.,400)?.ceil().min((296.-time_width-separator_width-gaps).max(0.));
                 let glyph = notice_glyph(&notice.r#type, notice.icon_url.as_deref(), notice.loading);
-                Ok(Self { key: format!("native:{}", notice.id), navigable: false, notice, stamp, height, glyph })
+                Ok(Self { key: format!("native:{}", notice.id), navigable: false, notice, stamp, height, source_width, separator_width, glyph })
             })
             .collect()
     }
@@ -553,34 +556,49 @@ impl IslandCard
                         list.push(DrawCommand::FillRoundRect { rect: Rect::new(b.x, y - 5., b.width, 1.), radius: 0., color: border });
                     }
                     let n = &row.notice;
-                    let icon = Rect::new(b.x + 2., y + 2., 16., 16.);
+                    // 图标盒 30 DIP 放 26 DIP 墨迹：16 DIP 下应用 Logo 缩成色块，24 DIP 仍偏小。
+                    // 与 hover 行同一套圆形遮罩，深浅主题下都保持可辨认。
+                    let icon = Rect::new(b.x, y - 4., 30., 30.);
+                    let glyph_box = Rect::new(icon.x + 2., icon.y + 2., 26., 26.);
                     // 与锚点同一条三档规则；加载中沿用 60% 不透明度。
                     match &row.glyph
                     {
                         NoticeGlyph::Logo(image) =>
                         {
-                            let rect = crate::native_ui::render::draw::fit_center((image.width(), image.height()), icon);
+                            let masked = notice_glyph::circular_logo(image, notice_glyph::pixels_at(dpi.scale()));
+                            let rect = crate::native_ui::render::draw::fit_center((masked.width(), masked.height()), glyph_box);
                             if rect.width > 0.0
                             {
                                 if n.loading
                                 {
                                     list.push(DrawCommand::PushOpacity { opacity: 0.6 });
                                 }
-                                list.push(DrawCommand::Image { rect, image: image.clone() });
+                                list.push(DrawCommand::Image { rect, image: masked.clone() });
                                 if n.loading
                                 {
                                     list.push(DrawCommand::PopOpacity);
                                 }
                             }
                         }
-                        NoticeGlyph::Type(svg) => list.push(DrawCommand::Image { rect: icon, image: capsule::icon(*svg, text.with_alpha(if n.loading { 0.6 } else { 1. }), 0.8 * dpi.scale()) }),
-                        NoticeGlyph::Bell => list.push(DrawCommand::Image { rect: icon, image: capsule::icon(notice_glyph::BELL, text.with_alpha(if n.loading { 0.6 } else { 1. }), 0.8 * dpi.scale()) }),
+                        NoticeGlyph::Type(svg) => {
+                            let ink = text.with_alpha(if n.loading { 0.6 } else { 1. });
+                            let image = if *svg == notice_glyph::LOADING { capsule::icon_rotated(svg, ink, dpi.scale(), notice_glyph::loading_degrees()) } else { capsule::icon(svg, ink, dpi.scale()) };
+                            list.push(DrawCommand::Image { rect: glyph_box, image });
+                        }
+                        NoticeGlyph::Bell => list.push(DrawCommand::Image { rect: glyph_box, image: capsule::icon(notice_glyph::BELL, text.with_alpha(if n.loading { 0.6 } else { 1. }), dpi.scale()) }),
                     }
-                    list.push(DrawCommand::Image { rect: Rect::new(b.right() - 22., y + 2., 16., 16.), image: capsule::icon(include_str!("../../../../../../resources/editor-x.svg"), text, 0.8 * dpi.scale()) });
-                    list.push(DrawCommand::Text { rect: Rect::new(b.x + 28., y, 304., row.height - 18.), text: n.content.clone(), size: message_size, weight: 400, color: text, align: TextAlign::Start, max_lines: 4 });
-                    let stamp = Rect::new(b.right() - 36. - 76., y + row.height - 16., 76., 16.);
-                    label(list, Rect::new(b.x + 28., stamp.y, 224., 16.), &n.source, 11., muted);
-                    capsule::caption(list, stamp, row.stamp.clone(), 11., muted, TextAlign::End);
+                    list.push(DrawCommand::Image { rect: Rect::new(b.right() - 22., y + 6., 16., 16.), image: capsule::icon(include_str!("../../../../../../resources/editor-x.svg"), text, 0.8 * dpi.scale()) });
+                    list.push(DrawCommand::Text { rect: Rect::new(b.x + 36., y, 296., row.height - 16.), text: n.content.clone(), size: message_size, weight: 400, color: text, align: TextAlign::Start, max_lines: 4 });
+                    let meta_y = y + row.height - 14.;
+                    let source = Rect::new(b.x + 36., meta_y, row.source_width, 14.);
+                    label(list, source, &n.source, 11., muted);
+                    let mut time_x = source.right();
+                    if row.separator_width > 0. {
+                        let dot = Rect::new(time_x + 4., meta_y, row.separator_width, 14.);
+                        label(list, dot, "·", 11., muted);
+                        time_x = dot.right() + 4.;
+                    }
+                    list.push(DrawCommand::TabularCaption { rect: Rect::new(time_x,meta_y,(b.right()-36.-time_x).max(0.),14.), text:row.stamp.clone(),size:11.,weight:400,color:muted,align:TextAlign::Start });
                     y += row.height + 9.;
                 }
             }
