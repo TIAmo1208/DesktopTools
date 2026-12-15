@@ -291,6 +291,7 @@ impl Hover
         previous != (self.close_feedback,self.scrolling_row.map(|r|r.0),self.text_offset)
     }
 
+    #[cfg(test)]
     pub(super) fn act(&mut self, action: Hit) -> bool
     {
         match action

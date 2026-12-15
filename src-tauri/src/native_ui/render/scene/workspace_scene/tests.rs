@@ -120,7 +120,7 @@ fn hover_title_takes_the_raw_header_track_not_the_button_preference()
         for (target, id) in [("fence", "f1"), ("music", "m1"), ("weather", "w1")]
         {
             let scene = header_scene(target, "hover", button_mode);
-            let mut content = super::super::content::Content::default();
+            let content = super::super::content::Content::default();
             let title_at = |content: &super::super::content::Content, track: f32, phase: &str| {
                 let blocks = scene_blocks(&scene, &p, "A", g, Some(content), None, None, None);
                 let block = blocks.iter().find(|block| block.id == id).unwrap_or_else(|| panic!("{target}/{button_mode} 应有块 {id}"));
@@ -149,7 +149,7 @@ fn hover_title_takes_the_raw_header_track_not_the_button_preference()
         }
         // 固定标题：标题恒 1 且不建层（像素与改动前一致），命令组照旧遵守偏好/轨道。
         let scene = header_scene("music", "fixed", button_mode);
-        let mut content = super::super::content::Content::default();
+        let content = super::super::content::Content::default();
         content.header_commands.pointer(0, Some("m1"), false, 0);
         content.header_commands.sample(100, true, |_| {});
         let mid = content.header_commands.opacity("m1");

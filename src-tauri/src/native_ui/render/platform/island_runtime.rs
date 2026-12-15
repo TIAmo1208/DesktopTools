@@ -231,6 +231,7 @@ pub(crate) fn island_running() -> bool
 }
 
 /// 撤销唤醒发送端（岛退出时调用，避免对已关闭的通道发消息）。
+#[cfg(test)]
 fn clear_island_wake()
 {
     if let Ok(mut wake) = ISLAND_WAKE.lock()
@@ -631,7 +632,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
     painter.apply_theme_font(Some(&app), &projection.preferences).map_err(|error| format!("浮岛绘制器字体初始化失败：{error}"))?;
     let mut pending_cards = std::collections::BTreeSet::new();
     let mut card_reading = false;
-    /// 已由权威天气事件采纳的绑定：同绑定的在途磁盘读返回后不得覆盖它。
+    // 已由权威天气事件采纳的绑定：同绑定的在途磁盘读返回后不得覆盖它。
     let mut weather_epoch = WeatherReadEpoch::default();
     // 不记忆的卡只保留本次运行的选择，不能被频谱或通知刷新回默认态。
     let mut session_folds = std::collections::HashMap::<String, bool>::new();

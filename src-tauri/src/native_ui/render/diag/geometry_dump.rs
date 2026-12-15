@@ -563,7 +563,7 @@ fn fixture_content(screen: &str, state: &str) -> Result<Option<super::content::C
     {
         // 悬停态的语义是「工具列可见」：把同一份 HeaderCommands 推进到稳定悬停，
         // 不伪造指针坐标，也不改变选中集合。
-        let mut content = super::content::Content::default();
+        let content = super::content::Content::default();
         if state == "悬停"
         {
             content.header_commands.pin_hover(0, instance_id("fence"));

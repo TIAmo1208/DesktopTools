@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 fn forecast(city:&str,temp:i32)->Arc<Value>{Arc::new(json!({"source":"foreca","city":{"id":city,"name":city,"adm1":"","adm2":"","country":"","lat":"0","lon":"0","tz":"UTC","fxLink":""},"current":{"temperature":{"value":temp},"condition":{"text":"晴"}}}))}
 fn temperatures(c:&Content,id:&str)->Vec<String>{
-    let mut l=DrawList::new();c.draw(&mut l,"official.weather",id,Rect::new(0.,0.,454.,372.),28.,Color(0xffffffff));
+    let mut l=DrawList::new();c.draw_with_params(&mut l,"official.weather",id,Rect::new(0.,0.,454.,372.),28.,Color(0xffffffff),&crate::native_ui::render::ui_params::UiParams::baseline());
     l.commands().iter().filter_map(|cmd|match cmd{DrawCommand::Caption{text,..} if text.ends_with('°')=>Some(text.clone()),_=>None}).collect()
 }
 

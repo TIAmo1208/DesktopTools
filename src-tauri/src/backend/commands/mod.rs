@@ -352,7 +352,6 @@ pub use application::{get_application_snapshot, set_application_status};
 pub use component::{get_component_runtime_snapshot, invoke_component_capability};
 pub(crate) use desktop_host::exit_desktop_tools;
 pub use desktop_host::get_desktop_host_snapshot;
-pub(crate) use desktop_item::refresh_desktop_item_snapshot;
 pub use desktop_item::{delete_desktop_items, get_desktop_item_snapshot, open_desktop_items, paste_desktop_items, rename_desktop_item, set_desktop_item_clipboard, show_workspace_context_menu, start_desktop_item_change_monitor, start_desktop_item_drag};
 pub use notifications::{dismiss_island_message, get_island_messages, publish_message_notification, sync_message_appearance};
 

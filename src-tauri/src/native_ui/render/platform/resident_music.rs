@@ -4,7 +4,6 @@ use crate::{
     contracts::{WorkspaceSnapshot, settings::ApplicationPreferences},
     backend::platform::windows::{audio, music},
 };
-use base64::Engine;
 use serde_json::Value;
 use std::{
     sync::{

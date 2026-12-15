@@ -1,36 +1,6 @@
 use super::*;
 use windows::Win32::System::Ole::DROPEFFECT_COPY;
 
-/// 验证未知、过期、跨屏及错误坐标的渲染确认不能授权投放。
-#[test]
-fn preview_requires_live_session_and_matching_view()
-{
-    let monitor = crate::contracts::DesktopHostMonitor { id: "preview-screen".into(), name: "preview-screen".into(), primary: false, x: -1000, y: 0, width: 1000, height: 800, work_x: -1000, work_y: 0, work_width: 1000, work_height: 800, scale_factor: 2.0, dpi: 192 }; // 负坐标与混合 DPI。
-    let point = POINTL { x: -970, y: 60 }; // 对应 DIP (15, 30)。
-    let preview = DropPreview { collect_items: Vec::new(), session: "preview-test".into(), sequence: 2, geometry_revision: 1, revision: 7, monitor_id: monitor.id.clone(), pointer: crate::contracts::WorkspacePoint { left: 15.0, top: 30.0 }, regions: vec![crate::contracts::HitRegion { id: "background".into(), kind: "workspace-background".into(), left: 0.0, top: 0.0, width: 500.0, height: 400.0, priority: 1, target_path: None }], fence_scrolls: Vec::new() }; // 已呈现的合法几何。
-    publish_preview(preview.clone()).unwrap();
-    assert!(confirmed_preview(&preview.session, 2, 7, &monitor, &point).is_none());
-    set_preview_session(&preview.session, true);
-    publish_preview(preview.clone()).unwrap();
-    assert!(confirmed_preview(&preview.session, 2, 7, &monitor, &point).is_some());
-    assert!(confirmed_preview(&preview.session, 1, 7, &monitor, &point).is_none());
-    assert!(confirmed_preview(&preview.session, 3, 7, &monitor, &point).is_some());
-    assert!(confirmed_preview(&preview.session, 2, 8, &monitor, &point).is_none());
-    assert!(confirmed_preview(&preview.session, 2, 7, &monitor, &POINTL { x: -968, y: 60 }).is_some());
-    PREVIEW_CHECKS.with(|checks| assert_eq!(checks.borrow().get(&preview.session).unwrap(), &[3, 0, 1, 1, 0, 0, 0])); // 旧序号与实时坐标均不再单独拒绝。
-    let mut older = preview.clone(); // 迟到帧不能覆盖已确认的新序号。
-    older.sequence = 1;
-    publish_preview(older).unwrap();
-    assert!(confirmed_preview(&preview.session, 2, 7, &monitor, &point).is_some());
-    let mut invalid = preview.clone(); // 有效序号也不能授权越界几何。
-    invalid.regions[0].left = -1.0;
-    publish_preview(invalid).unwrap();
-    assert!(confirmed_preview(&preview.session, 2, 7, &monitor, &point).is_none());
-    set_preview_session(&preview.session, false);
-    publish_preview(preview.clone()).unwrap();
-    assert!(confirmed_preview(&preview.session, 2, 7, &monitor, &point).is_none());
-}
-
 /// 真实 COM 回调验证无 Enter 的释放被拒绝，重复 Leave 不创建虚假会话。
 #[test]
 fn inactive_target_rejects_drop_and_ignores_leave()

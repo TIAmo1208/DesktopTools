@@ -84,25 +84,7 @@ static EVENT_THREAD: AtomicU32 = AtomicU32::new(0); // 已建立消息队列的�
 static GENERATION: AtomicU64 = AtomicU64::new(0); // 新事件使在途采样失效。
 static SWITCHING: AtomicBool = AtomicBool::new(false); // Alt+Tab 显式切换阶段。
 static HOOK_MODIFIERS: AtomicU32 = AtomicU32::new(0); // 低级键盘钩子跟踪的 Win/Shift 修饰键位。
-static EVENT_FALLBACK: AtomicBool = AtomicBool::new(true); // Hook 失败时保留页面低频兜底。
 const SAMPLE: u32 = WM_APP + 71; // 合并采样通知。
-
-/// 返回是否需要保留页面故障兜底。
-pub(crate) fn fallback_enabled() -> bool { EVENT_FALLBACK.load(Ordering::Acquire) }
-
-/// 保存实际应用的单屏暂停状态。
-pub(crate) fn set_paused(monitor: &str, paused: bool)
-{
-    let mut hosts = PAUSED_HOSTS.lock().unwrap_or_else(|error| error.into_inner()); // 当前暂停集合。
-    if paused
-    {
-        hosts.insert(monitor.to_string());
-    }
-    else
-    {
-        hosts.remove(monitor);
-    }
-}
 
 /// 后端只过滤已实际暂停屏幕的视觉事件。
 pub(crate) fn is_paused(monitor: &str) -> bool { SNAPSHOT.lock().unwrap_or_else(|error| error.into_inner()).locked == Some(true) || PAUSED_HOSTS.lock().unwrap_or_else(|error| error.into_inner()).contains(monitor) }
@@ -318,13 +300,11 @@ pub(crate) fn start_events(app: &tauri::AppHandle)
         EVENT_THREAD.store(GetCurrentThreadId(), Ordering::Release);
         let events = [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_SWITCHSTART, EVENT_SYSTEM_SWITCHEND, EVENT_SYSTEM_MOVESIZEEND, EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE]; // 有限事件源。
         let mut hooks = Vec::new(); // 线程退出时成对释放。
-        let mut failed = false; // 任一 Hook 失败才启用页面兜底。
         for event in events
         {
             let hook = SetWinEventHook(event, event, None, Some(notify), 0, 0, WINEVENT_OUTOFCONTEXT); // 不注入外部进程。
             if hook.0.is_null()
             {
-                failed = true;
                 crate::log_error!("前台快照：窗口事件注册失败，事件={event}");
             }
             else
@@ -332,7 +312,6 @@ pub(crate) fn start_events(app: &tauri::AppHandle)
                 hooks.push(hook);
             }
         }
-        EVENT_FALLBACK.store(failed, Ordering::Release);
         HOOK_MODIFIERS.store(0, Ordering::Release); // 新钩子从无修饰键开始，避免旧会话残留位。
         let keyboard_hook = match SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_screenshot_hook), None, 0)
         {

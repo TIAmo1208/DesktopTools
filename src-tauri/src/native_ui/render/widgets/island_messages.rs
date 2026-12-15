@@ -10,6 +10,7 @@ use crate::contracts::{IslandMessageKind, IslandPluginMessage};
 pub(crate) const CONTENT_MS: u64 = 5_000;
 pub(crate) const ANCHOR_MS: u64 = 30_000;
 const MESSAGE_LIMIT: usize = 64;
+#[cfg(test)]
 const SUMMARY_LIMIT: usize = 40;
 
 /// 插件消息在统一消息锚点里的视觉语义。
@@ -161,6 +162,7 @@ impl IslandMessages
     }
 
     /// 更新插件同帧摘要。`None` 表示显式隐藏；从未调用的插件不进入此表并回落清单名。
+    #[cfg(test)]
     pub fn summary(&mut self, component_id: &str, text: Option<&str>, status: Option<&str>, uri: Option<&str>) -> Result<bool, String>
     {
         let component_id = single_line(component_id, 128).filter(|id| valid_plugin_id(id)).ok_or("插件摘要来源无效")?;
@@ -185,9 +187,6 @@ impl IslandMessages
     }
 
     pub fn summary_for(&self, component_id: &str) -> Option<&PluginSummaryState> { self.summaries.get(component_id) }
-
-    /// 当前可见摘要身份；投影刷新后用于清掉已停用或卸载的插件。
-    pub fn summary_ids(&self) -> impl Iterator<Item = &str> { self.summaries.keys().map(String::as_str) }
 
     /// 卡片停用/卸载时移除摘要；恢复后由插件重新发布现状，不复用旧摘要。
     pub fn retain_summaries<'a>(&mut self, visible: impl IntoIterator<Item = &'a str>) -> bool

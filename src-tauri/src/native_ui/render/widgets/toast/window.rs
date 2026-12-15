@@ -26,12 +26,14 @@ thread_local! {
 }
 
 /// 当前窗口线程的绘制表面读数，供资源测量与验收读取。
+#[cfg(test)]
 pub(crate) fn surface_snapshot() -> Option<(i32, i32, f32)>
 {
     SURFACE.with(|surface| surface.borrow().as_ref().map(|surface| (surface.size.cx, surface.size.cy, surface.scale)))
 }
 
 /// 空队列或隐藏状态下绘图资源必须已释放。
+#[cfg(test)]
 pub(crate) fn surface_is_empty() -> bool
 {
     SURFACE.with(|surface| surface.borrow().is_none())

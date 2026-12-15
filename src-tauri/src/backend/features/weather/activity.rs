@@ -49,6 +49,7 @@ pub(crate) fn unsubscribe(id: u64)
 }
 
 /// 宿主销毁或重载时清理失去页面清理回调的订阅。
+#[cfg(test)]
 pub(crate) fn clear_monitor(monitor: &str)
 {
     let mut state = SCHEDULE.0.lock().unwrap_or_else(|error| error.into_inner());

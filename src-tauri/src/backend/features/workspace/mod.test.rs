@@ -1475,7 +1475,7 @@ fn shell_sync_places_new_item_outside_tiles()
 fn new_items_scan_past_fence_covered_slots()
 {
     let path = snapshot_path("new-item-avoids-fence"); // 本测试独占的持久文件。
-    let mut state = workspace_state(path);
+    let state = workspace_state(path);
     let monitors = [monitor("DISPLAY1", true, 0, 1.0)];
     // 左上角先放一块围栏，盖住前几列的前几行。
     let fence_bounds = WorkspaceRect { left: 0.0, top: 0.0, width: 220.0, height: 240.0 };

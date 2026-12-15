@@ -138,29 +138,6 @@ impl PortalSessions
         sessions
     }
 
-    /// 从上一份内容继承会话：绑定路径不变的实例保留当前目录与交互状态，再重读目录；
-    /// 绑定路径变化或新出现的实例从绑定根目录开始。
-    pub(super) fn adopt(&mut self, old: &mut Self)
-    {
-        for (id, session) in self.sessions.iter_mut()
-        {
-            let Some(previous) = old.sessions.get(id)
-            else
-            {
-                continue;
-            };
-            if previous.root != session.root
-            {
-                continue;
-            }
-            session.current = previous.current.clone();
-            session.scroll = previous.scroll;
-            session.selected = previous.selected;
-            session.hover = previous.hover;
-            session.reload();
-        }
-    }
-
     /// 几何导出用的自包含会话：不读盘，状态与条目都由调用方给出。
     pub(super) fn fixture(id: &str, root: &str, items: Vec<PortalItem>, state: PortalState, error: Option<String>) -> Self
     {
@@ -184,30 +161,6 @@ impl PortalSessions
         {
             session.scroll = value.max(0.0);
         }
-    }
-
-    /// 记录选中行（`None` 清空）。
-    /// 门户块的内容指纹：目录、滚动、选中、悬停与视图变化才会重建该块。
-    pub(super) fn fingerprint(&self, id: &str) -> u64
-    {
-        use std::hash::{Hash, Hasher};
-        let Some(session) = self.sessions.get(id)
-        else
-        {
-            return 0;
-        };
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        session.root.hash(&mut hasher);
-        session.current.hash(&mut hasher);
-        for item in &session.items { (item.name.as_str(), item.is_dir).hash(&mut hasher); }
-        for fact in &session.icon_facts { (fact.path.as_str(), fact.modified_unix).hash(&mut hasher); }
-        session.scroll.to_bits().hash(&mut hasher);
-        session.selected.hash(&mut hasher);
-        session.hover.hash(&mut hasher);
-        session.view.hash(&mut hasher);
-        format!("{:?}", session.state).hash(&mut hasher);
-        session.error.hash(&mut hasher);
-        hasher.finish()
     }
 
     /// 导航快照：后台读目录时按“目标门户当前目录”读取，而不是一律回根。
@@ -272,6 +225,7 @@ impl PortalSessions
     fn touch(&mut self) { self.generation = self.generation.wrapping_add(1); }
 
     /// 目录事件重读后保留会话内的呈现状态：滚动、选中、悬停与列表/平铺视图。
+    #[cfg(test)]
     pub(super) fn take_session_state_from(&mut self, old: &Self)
     {
         for (id, session) in &mut self.sessions
@@ -294,6 +248,7 @@ impl PortalSessions
         }
     }
 
+    /// 记录选中行（`None` 清空）。
     pub(super) fn select(&mut self, id: &str, index: Option<usize>)
     {
         self.touch();

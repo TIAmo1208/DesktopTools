@@ -125,8 +125,6 @@ fn request_reload_kinds(kinds: u8)
 /// 按文件名合并：同名后写覆盖前写（只留最新一版），不同名共存、互不顶掉。
 /// 正文不进公共事件、不落日志。
 static COLLECT_SAVED: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> = std::sync::Mutex::new(None);
-/// 上一次装载收集内容的配置目录：换目录时作废待投影正文，避免旧目录的同名条目改到新目录上。
-static COLLECT_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
 /// 命令层入口：收集项保存成功后把最新正文交给桌面主循环，`name` 是相对文件名。
 pub(crate) fn collect_saved(name: &str, text: &str)
@@ -142,16 +140,6 @@ pub(crate) fn collect_saved(name: &str, text: &str)
 fn take_collect_saved() -> Vec<(String, String)>
 {
     COLLECT_SAVED.lock().ok().and_then(|mut slot| slot.take()).map(|pending| pending.into_iter().collect()).unwrap_or_default()
-}
-
-/// 收集内容换了配置目录：作废待投影正文（同名条目属于另一个目录）。
-fn track_collect_dir(directory: &std::path::Path)
-{
-    let changed = COLLECT_DIR.lock().map(|mut current| if current.as_deref() == Some(directory) { false } else { *current = Some(directory.to_path_buf()); true }).unwrap_or(false);
-    if changed && let Ok(mut slot) = COLLECT_SAVED.lock()
-    {
-        *slot = None;
-    }
 }
 
 /// 权威天气事件槽位：同一份脱敏预报分给桌面与浮岛，不经过 WebView 事件载荷。
@@ -728,6 +716,7 @@ fn cursor_target(screens: &[Screen]) -> Option<String>
 }
 
 /// 右键菜单条目：本轮只开放「打开」；重命名/删除/复制等要接命令层（常驻入口还没有 Tauri 上下文）。
+#[cfg(test)]
 fn menu_entries() -> Vec<MenuEntry> { vec![MenuEntry::item("open", "打开")] }
 
 /// 只把命中的当前目录子项交给 Shell；标题、面包屑与空白仍用门户菜单。
@@ -767,6 +756,7 @@ fn header_hot(s: &WorkspaceSnapshot, scene: &HitScene, id: &str, y: f32) -> bool
 const FENCE_HEADER_BAND: f32 = 28.;
 
 /// 围栏标题带上的单击：切换折叠/展开。命中给出标题区，或 `hover` 标题围栏的顶部 28 DIP 都算。
+#[cfg(test)]
 fn is_fence_header_click<'a>(scene: &HitScene, hit: Option<&'a Hit>, y: f32) -> Option<&'a str>
 {
     let hit = hit?;
@@ -2010,7 +2000,7 @@ impl Shared
         let Some(content) = self.session.content.as_ref() else { return 0 };
         let portals = content.portal_sessions();
         let mut hash = 0xcbf2_9ce4_8422_2325u64; // FNV-1a：只求便宜且对顺序敏感，不做安全用途。
-        let mut mix = |hash: &mut u64, value: u64| *hash = (*hash ^ value).wrapping_mul(0x100_0000_01b3);
+        let mix = |hash: &mut u64, value: u64| *hash = (*hash ^ value).wrapping_mul(0x100_0000_01b3);
         for portal in &self.s.folder_portals
         {
             if let Some(dir) = portals.current(&portal.id)
@@ -2784,24 +2774,6 @@ impl Shared
     }
 }
 
-/// 读盘更新的是天气/收集箱；媒体锚点来自独立事件源，不能随之重置。
-fn replace_content(shared: &mut Shared, directory: &std::path::Path)
-{
-    // 换了配置目录：旧目录的待投影正文作废，避免同名条目改到新目录上。
-    track_collect_dir(directory);
-    let mut next = Content::read(directory, &shared.s, &shared.p);
-    next.header_commands = shared.titles.clone(); // 重读内容不重置标题动画。
-    if let Some(old) = &mut shared.session.content
-    {
-        next.keep_music_from(old);
-        next.keep_portals_from(old);
-        next.keep_collect_from(old);
-    }
-    // 正式宿主：门户导航与菜单重试只置 Loading 并唤醒后台重读，真实读取仍按代次受约束；
-    // 离线诊断入口不经过这里，保持同步读取。
-    next.portals_mut().defer_reads(|| request_reload_kinds(crate::native_ui::render::content::RELOAD_PORTAL));
-    shared.session.content = Some(next);
-}
 /// 重建只读取运行中工作区与设置的权威内存快照；内容 I/O 留在后台。
 struct ReloadPayload { scene: WorkspaceSnapshot, content: Content, kinds: u8 }
 fn spawn_reload(tx: std::sync::mpsc::Sender<(u8, Option<ReloadPayload>)>, app: Option<tauri::AppHandle>, scene: WorkspaceSnapshot, preferences: ApplicationPreferences, kinds: u8, portal_targets: Vec<(String, String, String)>)
@@ -4243,15 +4215,15 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
     let (reload_tx, reload_rx) = std::sync::mpsc::channel::<(u8, Option<ReloadPayload>)>();
     let mut reload_in_flight = false;
     let mut reload_pending = false;
-    /// 每一批后台重读的代号：用来判断"快保存发生时在途的那一批"是否就是刚返回的这批。
+    // 每一批后台重读的代号：用来判断"快保存发生时在途的那一批"是否就是刚返回的这批。
     let mut reload_generation: u64 = 0;
-    /// 当前在途批次的代号；没有在途时为 `None`。
+    // 当前在途批次的代号；没有在途时为 `None`。
     let mut in_flight_generation: Option<u64> = None;
-    /// 快保存发生时正在途的那批正文：只有这批结果要贴回，不做永久覆盖（外部编辑仍能生效）。
+    // 快保存发生时正在途的那批正文：只有这批结果要贴回，不做永久覆盖（外部编辑仍能生效）。
     let mut stale_replay: Option<(u64, Vec<(String, String)>)> = None;
-    /// 快天气事件采纳时正在途的重读批次：那批结果返回后要重贴，防止旧投影回填。
-    /// 在途重读期间按 `(source, city.id)` 累积的**最新**事件，按批次代号成组：
-    /// 同一批内的多次事件都要重贴，不能后一次覆盖前一次（那样先采纳的那条会倒退）。
+    // 快天气事件采纳时正在途的重读批次：那批结果返回后要重贴，防止旧投影回填。
+    // 在途重读期间按 `(source, city.id)` 累积的**最新**事件，按批次代号成组：
+    // 同一批内的多次事件都要重贴，不能后一次覆盖前一次（那样先采纳的那条会倒退）。
     let mut stale_weather: Option<(u64, std::collections::HashMap<String, std::sync::Arc<serde_json::Value>>)> = None;
     // 重载冷却：两次场景重载之间至少隔 2 秒，避免「写盘→指纹变化→重载」自激。
     let mut topology_changed = false;
@@ -6754,7 +6726,7 @@ mod tests
                 "tileAppearances": appearances,
             })).expect("组件场景应可反序列化");
             // 指针停在标题带：命令组已呈现（与真实悬停同一条 200ms 轨道），固定标题下按钮才可见可点。
-            let mut content = crate::native_ui::render::content::Content::default();
+            let content = crate::native_ui::render::content::Content::default();
             content.header_commands.pin_hover(0, &instance);
             let blocks = scene_blocks(&scene, &p, "A", g, Some(&content), None, None, None);
             let block = blocks.iter().find(|block| block.id == instance).expect("应装配出组件块");
@@ -7010,7 +6982,7 @@ mod hover_expand_tests
         let reloaded = Content::read(&root, &snapshot, &ApplicationPreferences::default());
         // 生产里菜单在画过之后打开：先走一次同一绘制入口，自动档才有实际几何档位。
         let mut probe = DrawList::new();
-        reloaded.draw(&mut probe, "official.weather", &weather_id, super::super::draw::Rect::new(0., 0., 454., 372.), 28., Color::TRANSPARENT);
+        reloaded.draw_with_params(&mut probe, "official.weather", &weather_id, super::super::draw::Rect::new(0., 0., 454., 372.), 28., Color::TRANSPARENT, &crate::native_ui::render::ui_params::UiParams::baseline());
         assert_eq!(reloaded.weather_display_mode(&weather_id), Some((false, "full")), "重载后按几何显示完整预报");
         // 模拟泵线程采纳这次写入：让后面的菜单读到新的工作区与内容。
         shared.s = snapshot.clone();
@@ -7033,7 +7005,7 @@ mod hover_expand_tests
         drop(shared);
         let reloaded = Content::read(&root, &snapshot, &ApplicationPreferences::default());
         let mut probe = DrawList::new();
-        reloaded.draw(&mut probe, "official.weather", &weather_id, super::super::draw::Rect::new(0., 0., 404., 172.), 28., Color::TRANSPARENT);
+        reloaded.draw_with_params(&mut probe, "official.weather", &weather_id, super::super::draw::Rect::new(0., 0., 404., 172.), 28., Color::TRANSPARENT, &crate::native_ui::render::ui_params::UiParams::baseline());
         assert_eq!(reloaded.weather_display_mode(&weather_id), Some((false, "hourly")), "重载后显示小时预报");
         std::fs::remove_dir_all(root).ok();
     }

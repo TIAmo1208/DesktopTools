@@ -86,12 +86,11 @@ pub fn run_menu() -> Result<MenuReport>
     ];
 
     let mut events: Vec<String> = Vec::new();
-    let mut activated: Option<String> = None;
     let foreground_before = unsafe { GetForegroundWindow() }.0 as i64;
 
     // ① 自包含场景里命中第二块格子（与生产命中函数同一套判定）。
     let entries = {
-        let mut scene = crate::native_ui::render::input::HitScene::new(
+        let scene = crate::native_ui::render::input::HitScene::new(
             tiles
                 .iter()
                 .enumerate()
@@ -110,7 +109,6 @@ pub fn run_menu() -> Result<MenuReport>
             None =>
             {
                 events.push("click tile -> 未命中".to_string());
-                scene = crate::native_ui::render::input::HitScene::new(Vec::new(), None);
                 String::new()
             }
         }
@@ -152,7 +150,7 @@ pub fn run_menu() -> Result<MenuReport>
     window.pump();
     events.extend(window.take_events());
     events.extend(window.owner_events());
-    activated = target.clone();
+    let activated = target.clone();
     events.push(format!("after VK_RETURN activated={target:?} is_window={}", unsafe { IsWindow(Some(window.hwnd)).as_bool() }));
     let _ = window.close();
 

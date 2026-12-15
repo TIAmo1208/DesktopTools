@@ -1,5 +1,6 @@
 //! 天气快照、分页交互与绘制。
 use super::*;
+#[cfg(test)]
 use crate::native_ui::render::text_metrics::caption_width;
 
 mod weather_layout;
@@ -209,6 +210,7 @@ pub(in crate::native_ui::render) enum WeatherMode
 }
 
 /// 门槛取视觉规范的「内容区进入门槛」，宽高必须同时满足；自动模式不用历史模式。
+#[cfg(test)]
 pub(in crate::native_ui::render) fn weather_mode(width: f32, height: f32) -> WeatherMode
 {
     [WeatherMode::Full, WeatherMode::Daily, WeatherMode::Hourly].into_iter().find(|mode| mode.fits(width, height)).unwrap_or(WeatherMode::Summary)

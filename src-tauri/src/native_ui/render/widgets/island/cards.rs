@@ -323,6 +323,7 @@ impl IslandCard
         let y=if side{b.y}else{b.y+overview_h-height-8.};
         Some((Rect::new(if side{b.x+summary_w+COLUMN_GAP}else{b.x},y,width,height),cell,limit,hour_offset.clamp(0.,limit)))
     }
+    #[cfg(test)]
     pub(super) fn weather_hour_area(&self,card:Rect)->Option<Rect>{Some(self.hour_strip(card)?.0)}
     pub(super) fn weather_hour_bar(&self,card:Rect)->Option<(Rect,Rect)> {
         let (area,_,limit,offset)=self.hour_strip(card)?; if limit<=0.{return None;}

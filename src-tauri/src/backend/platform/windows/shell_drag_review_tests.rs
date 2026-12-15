@@ -58,7 +58,7 @@ fn enumerate_collect_formats_before_and_after_image_attachment(){
     initialize_shell_apartment().unwrap();
     let root=std::env::temp_dir().join(format!("dt-format-review-{}",crate::backend::infrastructure::tools::time::next_timeline_timestamp()));std::fs::create_dir(&root).unwrap();let path=root.join("sample.txt");std::fs::write(&path,b"sample").unwrap();
     let refs=vec![path.to_string_lossy().into_owned()];let data=collect_data_object(&refs,"sample").unwrap();
-    assert!(preferred_drop_effect(&data).is_none(), "收集箱不替外部目标指定首选操作");
+    assert!(read_drop_effect(&data, CFSTR_PREFERREDDROPEFFECT).is_none(), "收集箱不替外部目标指定首选操作");
     // 用公开的 Shell 格式读回完整提示，长标签不能拆断 UTF-16 代理对。
     use windows::Win32::UI::Shell::{CFSTR_DROPDESCRIPTION,DROPDESCRIPTION,DROPIMAGE_MOVE,DROPIMAGE_INVALID};
     let label = format!("{}😀", "栏".repeat(258));

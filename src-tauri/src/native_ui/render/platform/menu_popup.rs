@@ -110,7 +110,7 @@ impl MenuPopup
             if !IsWindowVisible(hwnd).as_bool()
             {
                 popup.close();
-                return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, format!("菜单弹层显示后仍不可见（GetLastError={:?}）", unsafe { GetLastError() })));
+                return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, format!("菜单弹层显示后仍不可见（GetLastError={:?}）", GetLastError())));
             }
         }
         Ok(popup)

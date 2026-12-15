@@ -347,7 +347,7 @@ fn create_window(app: &AppHandle, kind: PopupLayerKind, read_preferences: &crate
     let scale = if monitor.scale_factor > 0.0 { monitor.scale_factor } else { 1.0 };
     let (work_width, work_height) = monitor_work_dip(monitor);
     let page_url = popup_page_url(app, read_preferences); // 只生成一次：boot 序号只推进一格，日志与建窗用同一地址。
-    let mut builder = WebviewWindowBuilder::new(app, POPUP_LABEL, WebviewUrl::CustomProtocol(page_url.clone()))
+    let builder = WebviewWindowBuilder::new(app, POPUP_LABEL, WebviewUrl::CustomProtocol(page_url.clone()))
         .title("Desktop Tools 弹层")
         .decorations(false)
         .shadow(false)

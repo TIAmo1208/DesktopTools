@@ -15,8 +15,6 @@ const TEXT_LIMIT: usize = 1024 * 1024; // UTF-16 原始正文上限。
 #[derive(Clone, Default)]
 pub(crate) struct ContentOffer
 {
-    pub collect_source: bool,       // 可信内部收集来源只复制条目内容。
-    pub has_images: bool,           // 只有真实图片文件受图片移动偏好影响。
     pub files: bool,                // 完整集合包含文件表示，不能降级到文字绕过白名单。
     pub targets: Vec<&'static str>, // 可接收内容的业务类型。
     image: Option<u16>,             // PNG 优先，其次 DIB。
@@ -42,32 +40,6 @@ pub(crate) fn file_targets(paths: &[String]) -> Vec<&'static str>
         targets.push(MEDIA);
     }
     targets
-}
-
-/// 接收白名单与实际效果独立匹配，非文件动作只允许 COPY。
-pub(crate) fn content_effect(offer: &ContentOffer, target: &str, mode: &str, allowed: windows::Win32::System::Ole::DROPEFFECT, keys: windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS) -> windows::Win32::System::Ole::DROPEFFECT
-{
-    use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE};
-    if !offer.targets.contains(&target)
-    {
-        return DROPEFFECT_NONE;
-    }
-    let expected = if target == COLLECT && offer.has_images && !offer.collect_source && mode == "move"
-    {
-        DROPEFFECT_MOVE
-    }
-    else
-    {
-        DROPEFFECT_COPY
-    }; // 路径链接不等于 OLE LINK。
-    if super::drop_target::negotiated_effect(allowed, keys, expected, false) == expected
-    {
-        expected
-    }
-    else
-    {
-        DROPEFFECT_NONE
-    }
 }
 
 /// 构造只读取 HGLOBAL 内容表示的 COM 格式描述。
@@ -134,13 +106,12 @@ pub(crate) fn offer(data: &IDataObject, paths: &[String]) -> ContentOffer
     if files
     {
         let collect_source = super::drop_target::source_drag_session(data).is_some_and(|session| session.collect_names.is_some()); // 只信任本进程真实 COM 身份。
-        let has_images = paths.iter().any(|path| Path::new(path).is_file() && Path::new(path).extension().and_then(|value| value.to_str()).is_some_and(|value| ["png", "jpg", "jpeg", "gif", "bmp", "webp", "ico"].contains(&value.to_ascii_lowercase().as_str()))); // 普通文件映射不请求源端移动。
         let mut targets = file_targets(paths); // 媒体保持整体白名单。
         if collect_source && !targets.contains(&COLLECT)
         {
             targets.push(COLLECT);
         }
-        return ContentOffer { files, targets, collect_source, has_images, ..Default::default() };
+        return ContentOffer { files, targets, ..Default::default() };
     }
     let png = unsafe { RegisterClipboardFormatW(w!("PNG")) } as u16; // 常见浏览器与图像编辑器的 PNG 格式。
     let url = unsafe { RegisterClipboardFormatW(w!("UniformResourceLocatorW")) } as u16; // 明确的 URL 表示。
@@ -284,12 +255,10 @@ pub(crate) fn image_png(bytes: &[u8], dib: bool) -> Result<Vec<u8>, String>
 mod tests
 {
     use super::*;
-    use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE};
-    use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, MODIFIERKEYS_FLAGS};
 
-    /// 白名单整体判断，媒体仅单项；复制动作不得误报移动或链接。
+    /// 白名单整体判断，媒体仅单项。
     #[test]
-    fn content_policy_checks_whole_batch_and_effects()
+    fn content_policy_checks_whole_batch()
     {
         let root = std::env::temp_dir().join(format!("desktop-tools-drop-policy-{}", crate::backend::infrastructure::tools::time::next_timeline_timestamp())); // 独占测试目录。
         std::fs::create_dir_all(&root).unwrap();
@@ -304,18 +273,6 @@ mod tests
         assert_eq!(file_targets(&[image.clone(), media.clone()]), [COLLECT]);
         assert_eq!(file_targets(&[media.clone(), media]), [COLLECT]);
         assert!(file_targets(&[root.to_string_lossy().into_owned()]).is_empty());
-        let files = ContentOffer { files: true, has_images: true, targets: vec![COLLECT], ..Default::default() }; // 文件收入策略。
-        let text = ContentOffer { text: true, targets: vec![COLLECT], ..Default::default() }; // 文字不能让来源删除。
-        let allowed = DROPEFFECT_COPY | DROPEFFECT_MOVE; // 来源提供的可用效果。
-        assert_eq!(content_effect(&files, COLLECT, "move", allowed, MODIFIERKEYS_FLAGS(0)), DROPEFFECT_MOVE);
-        assert_eq!(content_effect(&files, COLLECT, "move", allowed, MK_CONTROL), DROPEFFECT_NONE);
-        assert_eq!(content_effect(&files, COLLECT, "link", allowed, MODIFIERKEYS_FLAGS(0)), DROPEFFECT_COPY);
-        assert_eq!(content_effect(&text, COLLECT, "move", allowed, MODIFIERKEYS_FLAGS(0)), DROPEFFECT_COPY);
-        assert_eq!(content_effect(&text, COLLECT, "copy", allowed, MK_SHIFT), DROPEFFECT_NONE);
-        assert_eq!(content_effect(&text, COLLECT, "copy", DROPEFFECT_MOVE, MODIFIERKEYS_FLAGS(0)), DROPEFFECT_NONE);
-        assert_eq!(content_effect(&files, "official.local-clock", "copy", allowed, MODIFIERKEYS_FLAGS(0)), DROPEFFECT_NONE);
-        let internal = ContentOffer { collect_source: true, ..files.clone() }; // 收集箱内部拖出始终复制，不受移动设置影响。
-        assert_eq!(content_effect(&internal, COLLECT, "move", allowed, MODIFIERKEYS_FLAGS(0)), DROPEFFECT_COPY);
         assert_eq!(file_targets(&[root.join("missing.png").to_string_lossy().into_owned(), image]), [COLLECT]); // 单项失效不让后续同类型项目失去资格。
         std::fs::remove_dir_all(root).unwrap();
     }

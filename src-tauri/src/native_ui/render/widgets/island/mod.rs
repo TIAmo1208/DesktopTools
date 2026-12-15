@@ -599,10 +599,10 @@ fn fence_palette(theme: &super::theme::NativeTheme) -> (Color, Color, Color)
     (palette.resolve_name("--fence-surface").unwrap_or(Color::rgba(0x1C, 0x22, 0x24, 0xF7)), palette.resolve_name("--fence-text").unwrap_or(Color::rgba(0xE8, 0xEF, 0xF0, 0xFF)), palette.resolve_name("--fence-muted").unwrap_or(Color::rgba(0xA8, 0xB4, 0xB6, 0xFF)))
 }
 
-/// 生成浮岛绘制列表（窗口局部 DIP）。
-/// 上一次已经画出去的加载旋转档位：只有档位变了才需要重绘（模块级，泵与绘制共用）。
+// 上一次已经画出去的加载旋转档位：只有档位变了才需要重绘（模块级，泵与绘制共用）。
 thread_local! { static SPIN_STEP: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) }; }
 
+/// 生成浮岛绘制列表（窗口局部 DIP）。
 pub fn draw(config: &IslandConfig, geometry: &IslandGeometry, theme: &super::theme::NativeTheme, dpi: DpiScale) -> DrawList { draw_with_draft(config, geometry, theme, dpi, None, &MotionInk::default()) }
 fn draw_with_draft(config: &IslandConfig, geometry: &IslandGeometry, theme: &super::theme::NativeTheme, dpi: DpiScale, draft: Option<u64>, ink: &MotionInk) -> DrawList
 {
@@ -1551,9 +1551,6 @@ impl IslandWindow
 
     /// 取走窗口产生的正式动作；每项只消费一次。
     pub(crate) fn drain_actions(&self) -> Vec<RuntimeAction> { let rt = unsafe { &mut *self.runtime }; if rt.authoritative { rt.events.clear(); } std::mem::take(&mut rt.actions) }
-
-    /// 当前卡片顺序，供正式运行时对排序手势持久化。
-    pub(crate) fn card_order(&self) -> Vec<String> { unsafe { (*self.runtime).config.cards.iter().map(|card| card.id.clone()).collect() } }
 
     /// 当前沿边落点。
     pub(crate) fn landing(&self) -> (&'static str, f64)

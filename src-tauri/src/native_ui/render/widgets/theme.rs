@@ -195,6 +195,7 @@ fn mode_is_dark(mode: ApplicationTheme, system_dark: bool) -> bool
 }
 
 /// 由偏好与主题令牌构造桌面作用域主题（不读盘，便于单测）。
+#[cfg(test)]
 fn theme_from(p: &ApplicationPreferences, tokens: Option<&crate::backend::features::component_runtime::ThemeTokenData>, system_dark: bool) -> NativeTheme
 {
     theme_from_scope(p, ThemeScope::Desktop, tokens, system_dark)

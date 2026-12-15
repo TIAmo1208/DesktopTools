@@ -466,8 +466,6 @@ impl crate::backend::drop_bridge::DesktopDropPort for AppDesktopDrop
     fn complete_external(&self, plan: ExternalDrop, completed: ShellOperationResult) -> (bool, bool, Option<ShellOperationResult>) { complete_external(&self.app, plan, completed) }
 
     fn receive_content(&self, region: HitRegion, monitor_id: String, target_name: Option<String>, content: crate::backend::features::collect::IncomingContent, mode: String, collect_names: Option<Vec<String>>) -> Result<crate::backend::features::collect::ReceiveResult, String> { receive_content(&self.app, region, monitor_id, target_name, content, mode, collect_names) }
-
-    fn report_content_error(&self, error: String) { report_content_error(&self.app, error) }
 }
 
 #[cfg(test)] #[path="native_drop_review_tests.rs"] mod native_drop_review_tests;

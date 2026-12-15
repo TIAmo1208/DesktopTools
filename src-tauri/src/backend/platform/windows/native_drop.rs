@@ -44,7 +44,7 @@ pub(crate) struct DropScene
 /// 已确认目标的描边及可选插入线，均为工作区 DIP。
 pub(crate) type FenceFrame = (crate::contracts::WorkspaceRect, Option<crate::contracts::WorkspaceRect>);
 impl DropScene {
-    pub(crate) fn fence_frame(&self, fence: &crate::contracts::FenceSnapshot, hit: &crate::contracts::HitRegion, point:(f64,f64)) -> Option<FenceFrame> {
+    pub(crate) fn fence_frame(&self, fence: &crate::contracts::FenceSnapshot, _hit: &crate::contracts::HitRegion, point:(f64,f64)) -> Option<FenceFrame> {
         let outer=self.regions.iter().find(|r|r.id==fence.id && r.kind=="fence")?;
         // 复制提交时源项目仍留在原地、副本另插：排除集合为空，和 `copy_all` 的真实提交保持一致。
         let excluded = self.excluded();

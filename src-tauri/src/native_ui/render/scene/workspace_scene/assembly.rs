@@ -742,12 +742,12 @@ fn join(blocks: Vec<Block>, p: &ApplicationPreferences, params: &UiParams) -> Dr
     list
 }
 
-/// 带焦点态的场景：同一个块的列表，焦点块已经整体排到最后（内容 + 边框一起上移）。
-pub(in crate::native_ui::render) fn draw_with_focus_and_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, plugins: Option<&PluginTiles>) -> DrawList { draw_with_focus_inner(s, p, id, g, focus, None, None, plugins, &[]) }
-
 /// 带焦点、内置内容与插件帧的绘制：输入原型窗口用同一条绘制路径，内容与桌面一致。
 pub(in crate::native_ui::render) fn draw_with_focus_content_and_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, content: Option<&crate::native_ui::render::content::Content>, plugins: Option<&PluginTiles>) -> DrawList { draw_with_focus_inner(s, p, id, g, focus, content, None, plugins, &[]) }
 
+/// 带焦点态的场景：同一个块的列表，焦点块已经整体排到最后（内容 + 边框一起上移）。
+#[cfg(test)]
+pub(in crate::native_ui::render) fn draw_with_focus_and_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, plugins: Option<&PluginTiles>) -> DrawList { draw_with_focus_inner(s, p, id, g, focus, None, None, plugins, &[]) }
 
 /// 带焦点、内容、真实图标、插件帧与选择集合的绘制：常驻桌面用这条，选中项画强调描边。
 

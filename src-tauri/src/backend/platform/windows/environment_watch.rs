@@ -28,11 +28,7 @@ pub(crate) enum EnvironmentNotification
     Stop,
     Environment,
     Visibility,
-    Fallback
-    {
-        environment: bool, // Explorer 窗口 Hook 缺失时才检查。
-        visibility: bool,  // 注册表通知缺失时才检查。
-    },
+    Fallback, // 低频故障兜底，具体缺哪一项由宿主字段决定。
 }
 
 /// 持有显示、Explorer 窗口和桌面图标设置通知资源。
@@ -91,7 +87,7 @@ fn wait_for_notification(stop: HANDLE, environment: HANDLE, visibility: HANDLE, 
     }
     if result == WAIT_TIMEOUT
     {
-        return Ok(Some(EnvironmentNotification::Fallback { environment: false, visibility: false }));
+        return Ok(Some(EnvironmentNotification::Fallback));
     }
     Err(format!("等待宿主环境通知失败，状态：{}", result.0))
 }
@@ -149,10 +145,6 @@ impl DesktopEnvironmentWatch
                 {
                     self.visibility_fallback = true;
                     crate::log_warn!("宿主：桌面图标设置通知重新注册失败，仅为该项启用 30 秒故障兜底，错误：{error}");
-                }
-                if matches!(notification, EnvironmentNotification::Fallback { .. })
-                {
-                    return Ok(EnvironmentNotification::Fallback { environment: self.shell_fallback, visibility: self.visibility_fallback });
                 }
                 return Ok(notification);
             }

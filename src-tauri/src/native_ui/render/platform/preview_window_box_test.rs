@@ -24,7 +24,7 @@ fn png_decode_and_draw_fit_the_same_preview_box_at_two_dpis() {
             assert_eq!((status.width, status.height), outer);
             assert!(draw_card_at(&status, 0., &palette).commands().iter().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text == label)));
         }
-        let card=build_card(&content,&mut painter,work,scale).unwrap();let image=card.image.as_ref().unwrap();
+        let card=build_card_with(&content,&mut painter,work,scale,&crate::native_ui::render::ui_params::UiParams::baseline()).unwrap();let image=card.image.as_ref().unwrap();
         assert_eq!((card.width,card.height),outer);assert_eq!(preview_box(work,scale).2,cell);
         assert_eq!((image.width,image.height),texture);assert_eq!(&image.bgra[..4],&[40,20,240,255]);assert_eq!(&image.bgra[image.bgra.len()-4..],&[220,40,10,255]);
         let list=draw_card_at(&card,0.,&palette);let (rect,image)=list.commands().iter().find_map(|c|if let DrawCommand::Image{rect,image}=c{Some((rect,image))}else{None}).unwrap();

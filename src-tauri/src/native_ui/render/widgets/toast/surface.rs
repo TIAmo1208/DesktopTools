@@ -276,6 +276,7 @@ impl Surface
     }
 
     /// 不为相同画面重画或调用 ULW；失败不确认提交，下一次刷新须重试。
+    #[cfg(test)]
     pub fn flush(&mut self, frames: &[Frame], same_frames: bool, appearance: Appearance, hover_id: Option<u64>, expanded: bool, present: impl FnOnce(&Self) -> windows::core::Result<()>) -> windows::core::Result<()>
     {
         self.flush_with(frames, same_frames, appearance, hover_id, expanded, present, &crate::native_ui::render::ui_params::UiParams::baseline())
@@ -297,6 +298,7 @@ impl Surface
     }
 
     /// 独立绘制每条消息的背景、文本及 Lucide 路径，不改变整个窗口透明度。
+    #[cfg(test)]
     pub fn draw(&mut self, frames: &[Frame], appearance: &Appearance, hover_id: Option<u64>, expanded: bool) -> windows::core::Result<()>
     {
         self.draw_with(frames, appearance, hover_id, expanded, &crate::native_ui::render::ui_params::UiParams::baseline())

@@ -124,15 +124,3 @@ pub(crate) fn stop(id: u64)
         let _ = unsafe { SetEvent(HANDLE(watch.stop.as_raw_handle())) };
     }
 }
-
-/// 宿主销毁或重载时取消全部所属目录监听。
-pub(crate) fn clear_monitor(monitor: &str)
-{
-    if let Ok(watches) = WATCHES.lock()
-    {
-        for watch in watches.values().filter(|watch| watch.monitor == monitor)
-        {
-            let _ = unsafe { SetEvent(HANDLE(watch.stop.as_raw_handle())) };
-        }
-    }
-}

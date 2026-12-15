@@ -1181,41 +1181,6 @@ pub fn paste_folder_portal_items(owner: &ShellMenuOwner, directory: &str) -> Res
 }
 
 /// 在 Shell STA 将数据对象复制或移动到当前用户真实桌面，供剪贴板与原生投放共同执行。
-pub(crate) fn default_drop_effect(data: &IDataObject, sources: &[String]) -> DROPEFFECT
-{
-    if let Some(preferred) = read_drop_effect(data, CFSTR_PREFERREDDROPEFFECT).filter(|effect| *effect == DROPEFFECT_COPY || *effect == DROPEFFECT_MOVE)
-    {
-        return preferred;
-    }
-    let same_volume = (|| {
-        let path = unsafe { SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None) }.ok()?;
-        let value = unsafe { path.to_string() }.ok();
-        unsafe { CoTaskMemFree(Some(path.0.cast())) };
-        let volume = super::file_proof::volume_id(std::path::Path::new(&value?)).ok()?;
-        Some(sources.iter().all(|source| super::file_proof::volume_id(std::path::Path::new(source)).ok() == Some(volume)))
-    })()
-    .unwrap_or(false); // 来源或目标卷无法确认时使用系统常规复制语义。
-    if same_volume { DROPEFFECT_MOVE } else { DROPEFFECT_COPY }
-}
-
-/// 门户当前目录的默认效果按实际目标卷判断，保留数据对象的显式首选效果。
-pub(crate) fn preferred_drop_effect(data: &IDataObject) -> Option<DROPEFFECT> { read_drop_effect(data, CFSTR_PREFERREDDROPEFFECT).filter(|effect| *effect == DROPEFFECT_COPY || *effect == DROPEFFECT_MOVE) }
-
-/// 普通文件源与目标在同一卷默认移动，否则默认复制。
-pub(crate) fn directory_drop_effect(sources: &[String], destination: &str) -> DROPEFFECT
-{
-    let volume = super::file_proof::volume_id(std::path::Path::new(destination)).ok();
-    if volume.is_some() && sources.iter().all(|source| super::file_proof::volume_id(std::path::Path::new(source)).ok() == volume)
-    {
-        DROPEFFECT_MOVE
-    }
-    else
-    {
-        DROPEFFECT_COPY
-    }
-}
-
-/// 在 Shell STA 将数据对象复制或移动到当前用户真实桌面，供剪贴板与原生投放共同执行。
 pub(crate) fn transfer_desktop_data(owner: &ShellMenuOwner, data_object: &IDataObject, effect: DROPEFFECT, selected: Option<&[String]>) -> Result<ShellOperationResult, String> { transfer_data_to_directory(owner, data_object, effect, None, selected) }
 
 /// 将 IDataObject 交给 IFileOperation，目标为指定文件系统目录。
@@ -1935,7 +1900,7 @@ fn initialize_drag_image(data_object: &IDataObject, references: &[String], cache
 {
     // 系统持有拖动图像，目标页面只呈现落位与插入提示。
     let drag_image_result = (|| -> Result<(), String> {
-        use windows::Win32::UI::Shell::{IShellItemImageFactory, SHDRAGIMAGE, SIIGBF_ICONONLY};
+        use windows::Win32::UI::Shell::SHDRAGIMAGE;
         let size = windows::Win32::Foundation::SIZE { cx: 48, cy: 48 }; // 现有桌面系统图像尺寸。
         let bitmap = if let Some(image) = cached_image
         {

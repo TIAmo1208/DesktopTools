@@ -250,6 +250,7 @@ impl ComponentRuntimeState
     }
 
     /// 页面重载与宿主销毁清理该屏全部时间消费者。
+    #[cfg(test)]
     pub(crate) fn clear_time_monitor(monitor: &str)
     {
         TIME_CONSUMERS.0.lock().unwrap_or_else(|error| error.into_inner()).retain(|_, value| value != monitor);
@@ -257,15 +258,8 @@ impl ComponentRuntimeState
     }
 
     /// 原生桥只向仍有活动消费者的宿主交付时间事件。
+    #[cfg(test)]
     pub(crate) fn has_time_consumers(monitor: &str) -> bool { TIME_CONSUMERS.0.lock().unwrap_or_else(|error| error.into_inner()).values().any(|value| value == monitor) }
-
-    /// 暂停策略变化唤醒计时源重新判断活动消费者。
-    pub(crate) fn wake_time_source()
-    {
-        let consumers_guard = TIME_CONSUMERS.0.lock().unwrap_or_else(|error| error.into_inner()); // 与条件等待配对，防止丢失唤醒。
-        std::hint::black_box(&consumers_guard); // 锁必须保持到唤醒通知完成。
-        TIME_CONSUMERS.1.notify_one();
-    }
 
     /// 启动官方插件共享的低频宿主时间事件。
     pub fn start_host_events(app: AppHandle, read_preferences: crate::preferences::PreferencesReader)

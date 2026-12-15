@@ -284,13 +284,6 @@ impl WorkspaceState
         Ok(snapshot.clone())
     }
 
-    /// 判断指定显示器上是否呈现该身份组件实例，供高频事件按宿主过滤且不复制整份快照。
-    pub(crate) fn has_component_on_monitor(&self, monitor_id: &str, component_id: &str) -> bool
-    {
-        // 只在布局锁内做一次归属比对。
-        snapshot_has_component(&self.snapshot.lock().unwrap_or_else(|error| error.into_inner()), monitor_id, component_id)
-    }
-
     /// 为新增组件选择当前显示器中不与已有格子重叠的默认边界。
     pub fn next_component_bounds(&self, monitor_id: &str, width: f64, height: f64) -> Result<WorkspaceRect, WorkspaceError>
     {
@@ -2352,6 +2345,7 @@ fn tile_occupied_rects(s: &WorkspaceSnapshot, monitor_id: &str) -> Vec<Workspace
 fn slot_blocked(grid: WorkspaceGrid, point: WorkspacePoint, occupied: &[WorkspacePoint], tiles: &[WorkspaceRect]) -> bool { occupied.contains(&point) || tiles.iter().any(|tile| rects_intersect(WorkspaceRect { left: point.left, top: point.top, width: grid.column_width, height: grid.row_height }, *tile)) }
 
 /// 判断快照中是否有投射到指定显示器的该身份组件实例。
+#[cfg(test)]
 fn snapshot_has_component(snapshot: &WorkspaceSnapshot, monitor_id: &str, component_id: &str) -> bool { snapshot.components.iter().any(|component| component.component_id == component_id && component.projection_monitor_id.as_deref().unwrap_or(&component.monitor_id) == monitor_id) }
 
 /// 校验用户可见围栏标题。

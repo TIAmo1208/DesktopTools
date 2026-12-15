@@ -82,14 +82,8 @@ pub(super) fn card_rect(work: Rect, pointer: (f32, f32), width: f32, height: f32
 }
 
 /// 把 Markdown 块排成可绘制项：块间距固定，行高由调用方给的测量函数决定，滚动只改变视口。
-///
 /// 测量作参数而不是直接读绘制器：排版可在单测里用假测量验证，绘制器只在窗口里承担真实测量。
-pub(super) fn layout_markdown(blocks: &[PreviewBlock], width: f32, measure: &mut dyn FnMut(&str, f32, u16, f32) -> f32) -> Vec<PreviewItem>
-{
-    layout_markdown_with(blocks, width, measure, &crate::native_ui::render::ui_params::UiParams::baseline())
-}
-
-/// 带参数快照的 Markdown 排版：标题/正文/代码字号按键取值，行高与窗口大小随排版结果。
+/// 标题/正文/代码字号按参数快照取值，行高与窗口大小随排版结果。
 pub(super) fn layout_markdown_with(blocks: &[PreviewBlock], width: f32, measure: &mut dyn FnMut(&str, f32, u16, f32) -> f32, params: &crate::native_ui::render::ui_params::UiParams) -> Vec<PreviewItem>
 {
     let text_size = params.len("preview.text.fontSize", 13., 8., 32.);
@@ -173,13 +167,7 @@ fn image_status_card(work: Rect, dpi: DpiScale, label: &str) -> Card {
     Card { width, height, markdown: Some(vec![status]), image: None }
 }
 
-/// 生成卡片：Markdown 先排版再定高，图片按 contain 放入最大内容盒。
-pub(super) fn build_card(content: &PreviewContent, painter: &mut Painter, work: Rect, dpi: DpiScale) -> Result<Card>
-{
-    build_card_with(content, painter, work, dpi, &crate::native_ui::render::ui_params::UiParams::baseline())
-}
-
-/// 带参数快照的卡片：字号按键取值，窗口高度取同一份排版结果。
+/// 生成卡片：Markdown 先排版再定高，图片按 contain 放入最大内容盒；字号按参数快照取值。
 pub(super) fn build_card_with(content: &PreviewContent, painter: &mut Painter, work: Rect, dpi: DpiScale, params: &crate::native_ui::render::ui_params::UiParams) -> Result<Card>
 {
     match content
@@ -716,7 +704,7 @@ mod tests
             PreviewBlock::Paragraph { text: "尾部".into() },
         ];
         let mut measure = |_: &str, size: f32, _weight: u16, _width: f32| size * 1.5; // 假测量：每段一行。
-        let items = layout_markdown(&blocks, 520., &mut measure);
+        let items = layout_markdown_with(&blocks, 520., &mut measure, &crate::native_ui::render::ui_params::UiParams::baseline());
         assert_eq!(items.len(), 4, "标题、段落、规则线、尾部段落都排进来");
         let rects: Vec<Rect> = items
             .iter()

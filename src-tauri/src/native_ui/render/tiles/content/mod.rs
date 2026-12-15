@@ -124,22 +124,6 @@ impl Content
         layout
     }
 
-    /// 周期性重读其它内容时不重置当前媒体、按钮会话或模式。
-    pub(super) fn keep_music_from(&mut self, old: &mut Self)
-    {
-        std::mem::swap(&mut self.music, &mut old.music);
-        std::mem::swap(&mut self.music_session, &mut old.music_session);
-        std::mem::swap(&mut self.music_song_key, &mut old.music_song_key);
-        std::mem::swap(&mut self.music_focus, &mut old.music_focus);
-        std::mem::swap(&mut self.music_modes, &mut old.music_modes);
-    }
-
-    /// 继承上一份内容里的门户会话：绑定路径不变则保留当前目录与交互状态并重读目录。
-    pub(super) fn keep_portals_from(&mut self, old: &mut Self)
-    {
-        self.portals.adopt(&mut old.portals);
-    }
-
     /// 某个门户实例的只读视图。
     pub(super) fn portal_view(&self, id: &str) -> Option<super::portal_tile::PortalView> { self.portals.view(id) }
 
@@ -255,27 +239,6 @@ impl Content
         hasher.finish()
     }
 
-    /// 音乐块的指纹：每帧都变（进度/歌词/频谱），音乐块因此每帧重建以保存按钮框并续播。
-    pub(super) fn music_key(&self) -> u64
-    {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        let music = &self.music;
-        music.title.hash(&mut hasher);
-        music.artist.hash(&mut hasher);
-        music.source.hash(&mut hasher);
-        music.playback.hash(&mut hasher);
-        music.current_lyric.hash(&mut hasher);
-        music.muted.hash(&mut hasher);
-        music.bands.hash(&mut hasher);
-        music.progress.map(f64::to_bits).hash(&mut hasher);
-        music.bins.len().hash(&mut hasher);
-        music.has_session.hash(&mut hasher);
-        for (line, _) in &music.lyrics { line.hash(&mut hasher); }
-        music.artwork.as_ref().map(|artwork| (artwork.width(), artwork.height())).hash(&mut hasher);
-        hasher.finish()
-    }
-
     /// 天气块指纹：天气类别代次 + 实例交互代次 + 档位/字号；不每帧哈希整包预报。
     pub(super) fn weather_key(&self, instance: &str) -> u64
     {
@@ -362,21 +325,6 @@ impl Content
         }
     }
 
-    /// 继承上一份内容里的收集箱就绪态与会话排序：首次成功之后即使某次刷新失败，新建按钮仍保持可用；
-    /// 排列/筛选每次从权威 state 重读，只把不持久化的排序带过来，实例之间互不影响。
-    pub(super) fn keep_collect_from(&mut self, old: &mut Self)
-    {
-        self.collect_ready |= old.collect_ready;
-        self.collect_selections = std::mem::take(&mut old.collect_selections);
-        self.prune_collect_selections();
-        for (instance, view) in &old.collect_views
-        {
-            if let Some(next) = self.collect_views.get_mut(instance)
-            {
-                next.sort = view.sort;
-            }
-        }
-    }
     /// 按当前偏好重算本地时间；文本变化返回 true（输入原型在定时器里调用并重绘）。
     pub(super) fn update_clock(&self, p: &ApplicationPreferences) -> bool
     {
@@ -391,6 +339,7 @@ impl Content
     }
 
     /// 每条行框受格子内容内边距与剩余高度双重限制；收集箱按行模型绘制，超出内容盒的行不画（原生暂无滚动）。
+    #[cfg(test)]
     pub(super) fn draw(&self, list: &mut DrawList, component: &str, id: &str, r: Rect, header: f32, color: Color)
     {
         self.draw_with_params(list, component, id, r, header, color, &crate::native_ui::render::ui_params::UiParams::baseline());

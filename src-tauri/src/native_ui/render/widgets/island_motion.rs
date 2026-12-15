@@ -14,6 +14,7 @@ use super::{
 
 const FRAME_MS: u64 = 33; // 不超过 30fps。
 const NORMAL_MS: u64 = 240;
+#[cfg(test)]
 const EXPAND_MS: u64 = 340;
 /// 两段相位：其余卡相对当前卡延迟起步（`浮岛.md` §51）。
 const STAGGER_MS: f32 = 100.;
