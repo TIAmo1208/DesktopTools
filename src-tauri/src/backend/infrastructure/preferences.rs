@@ -223,7 +223,7 @@ impl SettingsState
     /// 保存成功后替换内存状态，失败时保留原值。
     pub fn save(&self, mut preferences: ApplicationPreferences) -> Result<ApplicationPreferences, String>
     {
-        preferences.disabled_plugins = crate::contracts::settings::normalize_disabled_plugins(std::mem::take(&mut preferences.disabled_plugins)); // 手写结构也走同一条丢弃规则。
+        Self::normalize_for_write(&mut preferences); // 手写结构也走同一条丢弃规则。
         validate_preferences(&preferences)?;
         let mut current = self.preferences.lock().map_err(|_| "设置状态不可用".to_string())?; // 当前串行提交锁。
         self.commit(&mut current, preferences)
@@ -235,9 +235,18 @@ impl SettingsState
         let mut current = self.preferences.lock().map_err(|_| "设置状态不可用".to_string())?; // 与整份保存共用串行锁。
         let mut next = current.clone(); // 修改候选副本，失败不泄漏部分字段。
         patch(&mut next)?;
-        next.disabled_plugins = crate::contracts::settings::normalize_disabled_plugins(std::mem::take(&mut next.disabled_plugins));
+        Self::normalize_for_write(&mut next); // 补丁路径与整份保存共用同一条写入归一。
         validate_preferences(&next)?;
         self.commit(&mut current, next)
+    }
+
+    /// 写入归一：任何保存入口都先把可丢弃的集合字段收敛到合法形态，再校验与落盘。
+    ///
+    /// 目前收口两处：停用名单与岛卡顺序；读取侧的反序列化另有同一套规则，用于手改文件。
+    fn normalize_for_write(preferences: &mut ApplicationPreferences)
+    {
+        preferences.disabled_plugins = crate::contracts::settings::normalize_disabled_plugins(std::mem::take(&mut preferences.disabled_plugins));
+        preferences.island_card_order = crate::contracts::settings::normalize_island_card_order(std::mem::take(&mut preferences.island_card_order));
     }
 
     /// 两种保存入口共用唯一的落盘与成功提交逻辑；调用方必须持有偏好锁。

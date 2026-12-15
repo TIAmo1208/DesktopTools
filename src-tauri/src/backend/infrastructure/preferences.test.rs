@@ -28,6 +28,24 @@ fn plugin_directory_defaults_resolves_and_persists()
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+/// 岛卡顺序在写入时归一：非法、重复与超出上限的标识既不进内存也不落盘。
+#[test]
+fn island_card_order_is_normalized_on_write()
+{
+    let directory = std::env::temp_dir().join(format!("desktop-tools-island-order-{}", std::process::id())); // 本测试独占配置。
+    let path = directory.join("settings.json"); // 普通偏好文件。
+    let state = SettingsState::load(path.clone()).unwrap();
+    let mut preferences = state.preferences().unwrap();
+    preferences.island_card_order = ["official.weather", "bad", "official.weather", "plugin.x"].into_iter().map(str::to_string).collect(); // 夹杂非法项与重复项。
+    let saved = state.save(preferences).unwrap();
+    let expected = ["official.weather", "plugin.x"].into_iter().map(str::to_string).collect::<Vec<_>>();
+    assert_eq!(saved.island_card_order, expected, "非法与重复项在写入时丢弃");
+    assert_eq!(SettingsState::load(path.clone()).unwrap().preferences().unwrap().island_card_order, expected, "落盘后读回同一份");
+    state.update(|next| { next.island_card_order = ["nope", "plugin.y"].into_iter().map(str::to_string).collect(); Ok(()) }).unwrap();
+    assert_eq!(SettingsState::load(path).unwrap().preferences().unwrap().island_card_order, ["plugin.y".to_string()], "补丁路径与整份保存共用归一");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 /// 天气显示偏好沿用真实保存入口，缺失字段默认关闭且不接受伪布尔值。
 #[test]
 fn weather_visibility_defaults_and_persists()
