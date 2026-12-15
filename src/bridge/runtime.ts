@@ -140,7 +140,8 @@ export const installPluginEventBridge = (): void => {
     bridge.onPluginEvent = (handler) => {
         let stop: UnlistenFn | undefined; // 已建立的监听。
         let closed = false; // 监听建立完成前就退订。
-        void tauriListen<PluginHostEvent>("plugin-event", (event) => handler(event.payload)).then((unlisten) => {
+        // 走同一个运行时桥：原生注入时用它的 listen，纯页面环境回落到 Tauri 事件。
+        void listenRuntime<PluginHostEvent>("plugin-event", handler).then((unlisten) => {
             if (closed) unlisten();
             else stop = unlisten;
         });
