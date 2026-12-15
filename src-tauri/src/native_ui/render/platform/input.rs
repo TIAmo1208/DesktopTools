@@ -541,7 +541,7 @@ impl Selection
         self.click_identity(target, additive, |anchor, target| range.then(|| Self::range_within(scene, anchor, &hit.id, target)).flatten())
     }
 
-    /// 容器提供自己的可见顺序，共用单选、切换和范围锚点规则。
+/// 容器提供自己的可见顺序，共用单选、切换和范围锚点规则。
     pub(super) fn click_identity(&mut self, target: String, additive: bool, span: impl FnOnce(&str, &str) -> Option<Vec<String>>) -> bool {
         if let Some(anchor) = self.anchor.as_deref()
             && let Some(range) = span(anchor, &target)
@@ -572,8 +572,14 @@ impl Selection
         changed
     }
 
-    /// 容器全选只传入当前可操作的可见顺序。
-    pub(super) fn select_all(&mut self, ids: Vec<String>) { self.anchor = ids.first().cloned(); self.items = ids; }
+    /// 全选给定范围：只在当前可操作的可见顺序内取值，锚点落到第一项；返回是否真的变了。
+    pub(super) fn select_all(&mut self, ids: Vec<String>) -> bool
+    {
+        let changed = self.items != ids;
+        self.anchor = ids.first().cloned();
+        self.items = ids;
+        changed
+    }
 
     /// 刷新或筛选后不复活已隐藏的身份。
     pub(super) fn retain_ids(&mut self, keep: impl Fn(&str) -> bool) {
@@ -846,6 +852,24 @@ pub struct ItemPress
     pub collapse_on_release: bool,
 }
 
+/// 全选的范围：焦点在围栏内时只收该围栏成员，否则收本屏全部项目本体与围栏成员。
+///
+/// 组件、门户与背景不参与选择，所以它们的焦点等于「整个桌面」。
+pub fn select_all_scope(scene: &HitScene, focused: Option<&str>) -> Vec<String>
+{
+    let entries = scene.entries();
+    if let Some(fence) = focused.and_then(|id| entries.iter().find(|entry| entry.id == id && entry.kind == TargetKind::Fence))
+    {
+        return fence.members.iter().map(|(member, _)| member.clone()).collect();
+    }
+    entries.iter().flat_map(|entry| match entry.kind
+    {
+        TargetKind::Item => vec![entry.id.clone()],
+        TargetKind::Fence => entry.members.iter().map(|(member, _)| member.clone()).collect(),
+        _ => Vec::new(),
+    }).collect()
+}
+
 /// 选择与按下：返回选择是否变化，以及需要拖动的冻结快照。
 pub fn select_and_press(hits: &HitScene, selection: &mut Selection, hit: Option<&Hit>, origin: (f32, f32), additive: bool, range: bool) -> (bool, Option<ItemPress>)
 {
@@ -1038,6 +1062,30 @@ mod tests
     fn clipped(id: &str, rect: Rect, clip: Rect, kind: TargetKind, priority: i32, z: i32, members: &[(&str, Rect)]) -> HitEntry
     {
         HitEntry::new(id, kind, rect, 0., members.iter().map(|(id, rect)| (id.to_string(), *rect)).collect(), priority, z, Some(clip))
+    }
+
+    /// Ctrl+A 的范围：焦点在围栏内只收该围栏成员，否则收项目本体与全部围栏成员。
+    #[test]
+    fn select_all_scope_follows_the_focused_container()
+    {
+        let fence = entry("f", 0., 0., 200., 200., 28., 1000, &[("m1", Rect::new(10., 30., 40., 40.)), ("m2", Rect::new(60., 30., 40., 40.))]);
+        let other = entry("g", 300., 0., 200., 200., 28., 1000, &[("m3", Rect::new(310., 30., 40., 40.))]);
+        let item = clipped("item", Rect::new(600., 0., 60., 60.), Rect::new(600., 0., 60., 60.), TargetKind::Item, 70, 1, &[]);
+        let scene = HitScene::new(vec![fence, other, item], None);
+        assert_eq!(select_all_scope(&scene, Some("f")), ["m1".to_string(), "m2".to_string()], "焦点围栏只选自身成员");
+        let desktop = select_all_scope(&scene, None); // 没有焦点容器时选整屏。
+        assert_eq!(desktop.len(), 4, "项目本体与全部围栏成员都进范围：{desktop:?}");
+        for id in ["m1", "m2", "m3", "item"]
+        {
+            assert!(desktop.contains(&id.to_string()), "{id} 应在全选范围里");
+        }
+        assert_eq!(select_all_scope(&scene, Some("item")), desktop, "焦点在项目上不缩小范围");
+        let mut selection = Selection::default();
+        assert!(selection.select_all(desktop.clone()), "从空选择开始算一次变化");
+        assert_eq!(selection.ids().len(), 4);
+        assert!(!selection.select_all(desktop), "同一范围再选一次不算变化");
+        assert!(selection.select_all(vec!["item".to_string()]), "缩短范围算变化");
+        assert_eq!(selection.ids(), ["item".to_string()], "旧选择被整批替换");
     }
 
     /// 单选：点项目只选它；点围栏成员选成员本身而不是容器；点标题或背景清空。

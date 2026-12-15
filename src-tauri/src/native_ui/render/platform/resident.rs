@@ -5418,10 +5418,22 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         screens[index].dirty = true;
                         continue;
                     }
+                    // Ctrl+A：焦点在收集箱里时按内容全选，否则按焦点范围全选桌面项目。
                     if wp == 0x41 && unsafe { GetKeyState(0x11) } < 0 && shared.menu.is_none()
-                        && let Some(id) = screens[index].session.focus.focused_id()
-                        && shared.session.content.as_mut().is_some_and(|c| c.select_all_collect(id)) {
-                        screens[index].dirty = true;
+                    {
+                        let focused = screens[index].session.focus.focused_id().map(str::to_string); // 焦点容器身份。
+                        if focused.as_deref().is_some_and(|id| shared.session.content.as_mut().is_some_and(|content| content.select_all_collect(id)))
+                        {
+                            screens[index].dirty = true;
+                            continue;
+                        }
+                        let screen = &mut screens[index];
+                        let commands = screen.session.select_all(&screen.hits); // 只读命中图，选择与播报在会话内判定。
+                        if commands.is_empty()
+                        {
+                            continue;
+                        }
+                        shared.apply_session_commands(screen, commands);
                         continue;
                     }
                     // Esc 取消进行中的格子手势：只清状态不提交（旧页面 pointercancel 同义）。

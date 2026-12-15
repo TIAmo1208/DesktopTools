@@ -5,7 +5,7 @@ use crate::native_ui::render::{
     content::{Content, collect_bands, collect_scroll_from_pointer, weather_bar_fraction, weather_bar_grab},
     draw::Rect,
     geometry::HostGeometry,
-    input::{FocusAction, FocusState, Hit, HitRegion, HitScene, ItemPress, Selection, TargetKind, select_and_press},
+    input::{FocusAction, FocusState, Hit, HitRegion, HitScene, ItemPress, Selection, TargetKind, select_all_scope, select_and_press},
     portal_tile::{self, PortalHit, PortalLayout, PortalView},
     workspace_scene::{component_content_box, component_control_at, component_hover_control_at, music_control_at, portal_content_box},
 };
@@ -267,6 +267,17 @@ impl SurfaceSession
             _ => None,
         };
         self.finish_selection(hits, hit, changed, commands);
+    }
+
+    /// Ctrl+A：按焦点范围全选；选择真的变了才重建命中并播报，命令由适配器执行。
+    pub(super) fn select_all(&mut self, hits: &HitScene) -> Vec<Command>
+    {
+        let scope = select_all_scope(hits, self.focus.focused_id()); // 焦点在围栏内只收该围栏成员。
+        if !self.selection.select_all(scope)
+        {
+            return Vec::new();
+        }
+        vec![Command::Invalidate, Command::Window(WindowCommand::Announce(selection_summary(self.selection.ids())))]
     }
 
     /// 右键不准备拖动或框选，只更新选择与焦点。
