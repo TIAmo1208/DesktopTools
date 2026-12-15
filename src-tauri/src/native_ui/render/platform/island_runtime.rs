@@ -624,6 +624,14 @@ fn refresh_card_folds(projection: &mut IslandProjection, previous: &ApplicationP
     for card in &mut projection.cards { card.collapsed = session.get(&card.id).copied().unwrap_or_else(|| island_sources::card_collapsed(p, &card.id)); }
 }
 
+/// 退出展开态时丢掉「记忆收起状态」关闭的卡的本次选择：这类卡只记一次展开内的操作，不跨胶囊往返。
+fn drop_session_folds(projection: &mut IslandProjection, session: &mut std::collections::HashMap<String, bool>)
+{
+    session.clear();
+    let previous = projection.preferences.clone(); // 同一份偏好同时充当「上一次」，只剩默认值一路参与合成。
+    refresh_card_folds(projection, &previous, session);
+}
+
 fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc::Sender<Signal>) -> Result<(), String>
 {
     let (mut devices, mut painter) = graphics()?;
@@ -924,6 +932,12 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
             }
         }
         let visibility = Visibility { enabled: projection.preferences.island_enabled && !invalid_state, hide_on_fullscreen: projection.preferences.island_hide_on_fullscreen, locked: policy.locked, fullscreen: policy.fullscreen, screenshot: screenshot && screenshot_hide_enabled(cfg!(debug_assertions), projection.preferences.island_hide_on_screenshot) };
+        // 退回胶囊就丢弃「记忆收起状态」关闭的卡的本次选择：下次展开按默认收起重算。
+        if surface.as_ref().is_some_and(|s| s.window.state() == IslandState::Collapsed) && !session_folds.is_empty()
+        {
+            drop_session_folds(&mut projection, &mut session_folds);
+            refresh = true;
+        }
         // 依据绘制器已采纳的字体，而非可能在另一条信号中更新的投影快照。
         if refresh {
             match painter.apply_theme_font(Some(&app), &projection.preferences) {
@@ -1015,6 +1029,20 @@ mod tests
         refresh_card_folds(&mut p, &stale, &mut session);
         assert!(p.cards[0].collapsed);
     }
+    /// 记忆关闭的卡只在本次展开内保持：退回胶囊后按「默认收起」重算，不再沿用上一次展开的选择。
+    #[test]
+    fn capsule_return_drops_session_only_folds()
+    {
+        let id = "official.weather";
+        let mut p = IslandProjection { preferences: Default::default(), cards: vec![island_sources::CardProjection { id: id.into(), title: "天气".into(), collapsed: false, body: CardBody::Weather(serde_json::Value::Null) }], music: Default::default(), messages: vec![] }; // 本次展开里用户点开了这张卡。
+        p.preferences.island_card_collapse_memory.insert(id.into(), false); // 设置里关掉了记忆。
+        p.preferences.island_card_default_collapsed.insert(id.into(), true); // 默认收起。
+        let mut session = std::collections::HashMap::from([(id.into(), false)]); // 只在本次展开有效的选择。
+        drop_session_folds(&mut p, &mut session);
+        assert!(session.is_empty(), "退回胶囊丢弃会话选择");
+        assert!(p.cards[0].collapsed, "下次展开按默认收起重建");
+    }
+
     #[test]
     fn lost_surface_answers_queued_commands_before_shutdown()
     {

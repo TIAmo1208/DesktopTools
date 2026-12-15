@@ -721,6 +721,21 @@ mod tests
         assert!(card_collapsed(&preferences, "plugin.demo"));
     }
 
+    /// 真机当前配置：五张卡记忆全关，只有天气设了默认收起，其余按各自内置默认。
+    #[test]
+    fn memory_off_profile_follows_defaults_not_last_saved_state()
+    {
+        let flag = |value: bool| -> std::collections::BTreeMap<String, bool> { [("official.weather".to_string(), value)].into_iter().collect() };
+        let memory_off: std::collections::BTreeMap<String, bool> = ["official.collect-box", "official.island-messages", "official.music-control", "official.weather", "plugin.dsh-status"].into_iter().map(|id| (id.to_string(), false)).collect(); // 设置里逐卡关掉记忆。
+        let saved: std::collections::BTreeMap<String, bool> = [("official.island-messages", true), ("official.weather", true), ("plugin.dsh-status", false)].into_iter().map(|(id, value)| (id.to_string(), value)).collect(); // 记忆开启时留下的旧值。
+        let preferences = ApplicationPreferences { island_card_collapse_memory: memory_off, island_card_default_collapsed: flag(true), island_card_collapsed: saved, island_collect_collapsed_default: true, ..Default::default() };
+        assert!(card_collapsed(&preferences, "official.weather"), "天气设了默认收起");
+        assert!(card_collapsed(&preferences, "official.collect-box"), "收集箱按内置默认收起");
+        assert!(card_collapsed(&preferences, "official.island-messages"), "消息卡按内置默认收起");
+        assert!(!card_collapsed(&preferences, "official.music-control"), "音乐卡没有默认收起，仍展开");
+        assert!(!card_collapsed(&preferences, "plugin.dsh-status"), "插件卡没有默认收起，仍展开");
+    }
+
     #[test]
     fn plugin_summary_is_single_line_bounded_and_accepts_both_existing_shapes()
     {
