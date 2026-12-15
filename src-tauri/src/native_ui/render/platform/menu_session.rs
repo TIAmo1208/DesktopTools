@@ -66,7 +66,7 @@ impl MenuSession
                 return None;
             }
         };
-        let colors = theme::resolve(prefs).menu;
+        let colors = theme::resolve_for(prefs, theme::ThemeScope::Interface).menu;
         let params = UiParams::load(prefs);
         let list = model.draw_with_params(&style, &colors, &params);
         match show(model.rect(), screen.dpi, screen.offset_px, list)
@@ -126,7 +126,7 @@ impl MenuSession
                 return false;
             }
         };
-        let colors = theme::resolve(prefs).menu;
+        let colors = theme::resolve_for(prefs, theme::ThemeScope::Interface).menu;
         let model = MenuState::from_layout(entries, layout);
         let list = model.draw(&style, &colors);
         match show(model.rect(), self.screen.dpi, self.screen.offset_px, list)

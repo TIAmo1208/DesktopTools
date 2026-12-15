@@ -2663,7 +2663,7 @@ impl Shared
     fn child_menu_draw_list(&self) -> Option<super::draw::DrawList>
     {
         let menu = &self.menu.as_ref()?.child.as_ref()?.model;
-        let colors = super::theme::resolve(&self.p).menu;
+        let colors = super::theme::resolve_for(&self.p, super::theme::ThemeScope::Interface).menu;
         let params = crate::native_ui::render::ui_params::UiParams::load(&self.p);
         Some(menu.draw_with_params(&MenuStyle::default(), &colors, &params))
     }
@@ -2748,7 +2748,7 @@ impl Shared
     fn menu_draw_list(&self) -> Option<super::draw::DrawList>
     {
         let menu = &self.menu.as_ref()?.root.model;
-        let colors = super::theme::resolve(&self.p).menu;
+        let colors = super::theme::resolve_for(&self.p, super::theme::ThemeScope::Interface).menu;
         let params = crate::native_ui::render::ui_params::UiParams::load(&self.p);
         Some(menu.draw_with_params(&MenuStyle::default(), &colors, &params))
     }

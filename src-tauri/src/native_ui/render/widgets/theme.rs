@@ -80,6 +80,7 @@ pub(in crate::native_ui::render) enum ThemeScope
 {
     Desktop,
     Island,
+    Interface,
 }
 
 impl ThemeScope
@@ -90,6 +91,7 @@ impl ThemeScope
         {
             Self::Desktop => 0,
             Self::Island => 1,
+            Self::Interface => 2,
         }
     }
 }
@@ -105,7 +107,7 @@ struct CachedTheme
 /// 解析当前偏好对应的桌面主题：读当前主题插件的 `theme.json`，失败回落到内置值。
 pub(super) fn resolve(p: &ApplicationPreferences) -> NativeTheme { resolve_for(p, ThemeScope::Desktop) }
 
-/// 按作用域解析主题；linked 时两个作用域都取顶层 interface canonical，separate 时各取各组。
+/// 按作用域解析主题；linked 时三个作用域都取顶层 interface canonical，separate 时各取各组。
 pub(in crate::native_ui::render) fn resolve_for(p: &ApplicationPreferences, scope: ThemeScope) -> NativeTheme
 {
     // 「跟随系统」的深浅值随系统切换：把它并进缓存键，系统变化后的下一次解析不读旧主题。
@@ -113,8 +115,8 @@ pub(in crate::native_ui::render) fn resolve_for(p: &ApplicationPreferences, scop
     let (mode, custom_accent, use_windows_accent) = scope_appearance(p, scope);
     let accent = effective_accent(use_windows_accent, &custom_accent);
     let key = format!("{scope:?}|{}|{}|{:?}|{}|{}", p.theme_plugin_id.as_deref().unwrap_or("-"), accent.to_hex_rgb(), mode as u8, p.plugin_directory, system_dark);
-    // 两个作用域各一格：桌面每帧解析与浮岛重开解析交错时不会互相踢缓存或串色。
-    static CACHE: Mutex<[Option<CachedTheme>; 2]> = Mutex::new([None, None]);
+    // 三个作用域各一格：桌面每帧解析、浮岛重开与菜单弹出交错时不会互相踢缓存或串色。
+    static CACHE: Mutex<[Option<CachedTheme>; 3]> = Mutex::new([None, None, None]);
     let slot = scope.index();
     {
         let cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
@@ -150,6 +152,8 @@ fn scope_appearance(p: &ApplicationPreferences, scope: ThemeScope) -> (Applicati
             let appearance = p.resolved_island_appearance();
             (appearance.theme, appearance.accent_color, appearance.use_windows_accent_color)
         }
+        // 界面与菜单组：菜单、悬浮菜单与设置页共用同一组顶层外观字段。
+        ThemeScope::Interface => (p.theme, p.accent_color.clone(), p.use_windows_accent_color),
     }
 }
 
@@ -529,6 +533,20 @@ mod tests
         let fallback = theme_from_scope(&legacy, ThemeScope::Island, None, true);
         assert!(fallback.dark, "旧配置岛外观缺失时回落桌面深色");
         assert_eq!(fallback.palette.resolve_name("--fence-focus-border"), Some(Color::rgba(0x11, 0x11, 0x11, 0xff)));
+    }
+
+    /// 菜单读「界面与菜单」组：分开模式下桌面网格组另换一套深浅，菜单配色仍取界面组。
+    #[test]
+    fn menu_colors_follow_the_interface_group_not_the_desktop_grid()
+    {
+        let mut p = ApplicationPreferences { appearance_mode: crate::contracts::settings::AppearanceMode::Separate, theme: ApplicationTheme::Light, accent_color: "#123456".into(), use_windows_accent_color: false, desktop_appearance: crate::contracts::settings::DesktopAppearance { theme: ApplicationTheme::Dark, accent_color: "#111111".into(), use_windows_accent_color: false }, ..Default::default() };
+        let interface = resolve_for(&p, ThemeScope::Interface);
+        let desktop = resolve_for(&p, ThemeScope::Desktop);
+        assert!(!interface.dark && desktop.dark, "界面组浅色、桌面组深色各自生效");
+        assert_ne!(interface.menu.surface, desktop.menu.surface, "菜单配色取界面组，不取桌面网格");
+        p.desktop_appearance = crate::contracts::settings::DesktopAppearance { theme: ApplicationTheme::Light, accent_color: "#00ff00".into(), use_windows_accent_color: false };
+        let after = resolve_for(&p, ThemeScope::Interface);
+        assert_eq!((after.dark, after.menu.surface), (interface.dark, interface.menu.surface), "只改桌面组不影响菜单配色");
     }
 
     /// Windows 强调色只在开关开启时覆盖自定义色；系统色缓存变化会改变桌面有效色。
