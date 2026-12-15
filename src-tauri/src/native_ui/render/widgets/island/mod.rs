@@ -2723,7 +2723,7 @@ mod tests
     #[test]
     fn active_spectrum_refresh_preserves_hover_and_finishes_expand()
     {
-        use crate::{backend::features::notifications::IslandMessage, native_ui::render::{island_content::AnchorKind, island_messages::IslandMessages, island_runtime::build_config, island_sources::{CardBody, CardProjection, IslandProjection}}};
+        use crate::{backend::features::notifications::IslandMessage, native_ui::render::{island_content::AnchorKind, island_runtime::build_config, island_sources::{CardBody, CardProjection, IslandProjection}}};
         let _serial = ISLAND_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let _apartment = ComApartment::enter().expect("COM");
         let mut devices = Devices::new().unwrap();
@@ -2741,9 +2741,8 @@ mod tests
         projection.music.view.has_session = true;
         projection.music.view.playback = "playing".into();
         projection.music.view.lyrics = vec![("合成歌词甲".into(), None), ("合成歌词乙".into(), None)];
-        let local = IslandMessages::new(|| {});
         let theme = crate::native_ui::render::theme::builtin(&Default::default());
-        let config = build_config(&projection, &local, &[], false, &mut painter, &mut Vec::new()).unwrap();
+        let config = build_config(&projection, &[], false, &mut painter, &mut Vec::new()).unwrap();
         let target = window_pixels(&geometry(&config, IslandState::Collapsed, work).unwrap(), pixel, dpi);
         let window = IslandWindow::open_with_sampler(config, IslandState::Collapsed, theme.clone(), &mut painter, &mut devices, pixel, work, dpi, CursorSampler::script(vec![(300., 25.)])).unwrap();
         window.use_authoritative_actions();
@@ -2775,7 +2774,7 @@ mod tests
         let mut refresh = |i, projection: &mut IslandProjection| {
             projection.music.view.bins = vec![i; 32];
             projection.music.view.current_lyric = Some(usize::from(i % 2));
-            let config = build_config(projection, &local, &[], window.state() != IslandState::Collapsed, &mut painter, &mut order).unwrap();
+            let config = build_config(projection, &[], window.state() != IslandState::Collapsed, &mut painter, &mut order).unwrap();
             window.replace(config, theme.clone()).unwrap();
         };
         refresh(1, &mut projection);

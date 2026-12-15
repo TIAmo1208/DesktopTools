@@ -189,15 +189,15 @@ pub(crate) struct PluginAnchor
     pub uri: Option<String>,
 }
 
-/// 摘要所有者优先于实例快照兼容字段；从未发布时回落清单名称。
-pub(crate) fn plugin_anchors(projection: &IslandProjection, summaries: &super::island_messages::IslandMessages) -> Vec<PluginAnchor>
+/// 摘要取组件实例自己的声明（各板块内部实现）；从未声明时回落清单名称。
+pub(crate) fn plugin_anchors(projection: &IslandProjection) -> Vec<PluginAnchor>
 {
     projection
         .cards
         .iter()
         .filter_map(|card| {
             let CardBody::Plugin(plugin) = &card.body else { return None };
-            match summaries.summary_for(&plugin.component_id).or(plugin.declared_summary.as_ref())
+            match plugin.declared_summary.as_ref()
             {
                 Some(super::island_messages::PluginSummaryState::Hidden) => None,
                 Some(super::island_messages::PluginSummaryState::Visible { text, status, uri }) => Some(PluginAnchor { component_id: plugin.component_id.clone(), text: text.clone(), status: status.clone(), uri: uri.clone() }),
@@ -692,16 +692,18 @@ mod tests
     }
 
     #[test]
-    fn plugin_anchor_summary_distinguishes_fallback_visible_and_hidden()
+    fn plugin_anchor_summary_uses_declared_state_and_falls_back_to_catalog_name()
     {
-        let plugin = PluginSummary { component_id: "plugin.demo".into(), instance_id: "island.plugin.demo".into(), name: "演示".into(), summary: "兼容摘要".into(), declared_summary: None, ready: true };
-        let projection = IslandProjection { preferences: Default::default(), cards: vec![CardProjection { id: "plugin.demo".into(), title: "演示".into(), collapsed: false, body: CardBody::Plugin(plugin) }], music: Default::default(), messages: vec![] };
-        let mut summaries = super::super::island_messages::IslandMessages::new(|| {});
-        assert_eq!(plugin_anchors(&projection, &summaries)[0].text, "兼容摘要");
-        summaries.summary("plugin.demo", Some("正式摘要"), Some("pending"), None).unwrap();
-        assert_eq!(plugin_anchors(&projection, &summaries)[0].text, "正式摘要");
-        summaries.summary("plugin.demo", None, None, None).unwrap();
-        assert!(plugin_anchors(&projection, &summaries).is_empty());
+        use super::super::island_messages::PluginSummaryState;
+        // 摘要只取组件实例自己的声明，浮岛不另存一份。
+        let anchor_text = |declared: Option<PluginSummaryState>| {
+            let plugin = PluginSummary { component_id: "plugin.demo".into(), instance_id: "island.plugin.demo".into(), name: "演示".into(), summary: "兼容摘要".into(), declared_summary: declared, ready: true };
+            let projection = IslandProjection { preferences: Default::default(), cards: vec![CardProjection { id: "plugin.demo".into(), title: "演示".into(), collapsed: false, body: CardBody::Plugin(plugin) }], music: Default::default(), messages: vec![] };
+            plugin_anchors(&projection)
+        };
+        assert_eq!(anchor_text(None)[0].text, "兼容摘要", "从未声明时回落清单名");
+        assert_eq!(anchor_text(Some(PluginSummaryState::Visible { text: "正式摘要".into(), status: Some("pending".into()), uri: None }))[0].text, "正式摘要");
+        assert!(anchor_text(Some(PluginSummaryState::Hidden)).is_empty(), "显式隐藏的插件不出现在锚点表");
     }
 
     #[test]

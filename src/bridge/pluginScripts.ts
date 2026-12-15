@@ -25,7 +25,6 @@ export interface PluginShellContext extends PluginCapabilityContext {
     menu?: {
         register: (items: readonly PluginMenuEntry[]) => () => void; // 注册格子右键菜单项，返回只撤下本次注册的清理函数。
     }; // 只在 renderTile 期间使用。
-    setIslandSummary?: (text: string | null, status?: string, navigation?: { uri: string }) => void; // 浮岛卡摘要/状态/可选导航；null 显式隐藏锚点。
 }
 
 /** 一个插件自己的设置行。 */

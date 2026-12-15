@@ -367,7 +367,7 @@ fn edge(value: &str) -> IslandEdge
     }
 }
 
-pub(super) fn build_config(projection: &IslandProjection, local_messages: &super::island_messages::IslandMessages, plugin_notices: &[super::island_messages::PluginNotice], _reading: bool, painter: &mut Painter, anchor_order: &mut Vec<island_content::AnchorKind>) -> windows::core::Result<IslandConfig>
+pub(super) fn build_config(projection: &IslandProjection, plugin_notices: &[super::island_messages::PluginNotice], _reading: bool, painter: &mut Painter, anchor_order: &mut Vec<island_content::AnchorKind>) -> windows::core::Result<IslandConfig>
 {
     let p = &projection.preferences;
     let music_visible = p.island_anchor_visible.get("music").copied().unwrap_or(true);
@@ -378,7 +378,7 @@ pub(super) fn build_config(projection: &IslandProjection, local_messages: &super
     let reading_messages = messages(true);
     let collapsed_messages = messages(false);
     let lyric = projection.music.view.current_lyric.and_then(|i| projection.music.view.lyrics.get(i)).map(|line| line.0.clone());
-    let (plugin_ids, plugins) = island_sources::plugin_anchors(projection, local_messages).into_iter().filter(|plugin| crate::contracts::settings::island_plugin_anchor_visible(p, &plugin.component_id)).map(|plugin| (plugin.component_id, plugin.text)).unzip();
+    let (plugin_ids, plugins) = island_sources::plugin_anchors(projection).into_iter().filter(|plugin| crate::contracts::settings::island_plugin_anchor_visible(p, &plugin.component_id)).map(|plugin| (plugin.component_id, plugin.text)).unzip();
     let mut input = CapsuleInput {
         clock: format!("{:02}:{:02}", chrono::Local::now().hour(), chrono::Local::now().minute()),
         music: MusicInput { session: music_visible && projection.music.view.has_session, playing: projection.music.view.playback == "playing", lyric, title: (!projection.music.view.title.is_empty()).then(|| projection.music.view.title.clone()), artwork: projection.music.view.artwork.clone(), anchor_artwork: projection.music.anchor_artwork.clone() },
@@ -441,7 +441,7 @@ pub(super) fn build_config(projection: &IslandProjection, local_messages: &super
         let mut prepared = IslandCard::prepared(&card.id, &card.title, body, card.collapsed);
         if let CardBody::Plugin(plugin) = &card.body && plugin.component_id == "plugin.dsh-status" && plugin.ready
         {
-            if let Some(super::island_messages::PluginSummaryState::Visible { status, uri, .. }) = local_messages.summary_for(&plugin.component_id).or(plugin.declared_summary.as_ref()) && status.as_deref() != Some("failed") { prepared.open_uri = uri.clone(); }
+            if let Some(super::island_messages::PluginSummaryState::Visible { status, uri, .. }) = plugin.declared_summary.as_ref() && status.as_deref() != Some("failed") { prepared.open_uri = uri.clone(); }
         }
         cards.push(prepared);
     }
@@ -470,10 +470,10 @@ fn primary_work() -> Result<(PixelRect, Rect, DpiScale), String>
     Ok((px, Rect::new(0., 0., monitor.work_width as f32 / dpi.scale(), monitor.work_height as f32 / dpi.scale()), dpi))
 }
 
-fn open_surface(app: &AppHandle, sender: &mpsc::Sender<Signal>, projection: &IslandProjection, local_messages: &super::island_messages::IslandMessages, plugin_notices: &[super::island_messages::PluginNotice], state: IslandState, painter: &mut Painter, devices: &mut Devices, visible: bool, anchor_order: &mut Vec<island_content::AnchorKind>) -> windows::core::Result<Surface>
+fn open_surface(app: &AppHandle, sender: &mpsc::Sender<Signal>, projection: &IslandProjection, plugin_notices: &[super::island_messages::PluginNotice], state: IslandState, painter: &mut Painter, devices: &mut Devices, visible: bool, anchor_order: &mut Vec<island_content::AnchorKind>) -> windows::core::Result<Surface>
 {
     let (px, dip, dpi) = primary_work().map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))?;
-    let config = build_config(projection, local_messages, plugin_notices, state != IslandState::Collapsed, painter, anchor_order)?;
+    let config = build_config(projection, plugin_notices, state != IslandState::Collapsed, painter, anchor_order)?;
     let window = IslandWindow::open(config, state, theme_with_overrides(&projection.preferences), painter, devices, px, dip, dpi)?;
     let drop = window.register_drop(Arc::new(RuntimeDropPort { inner: crate::backend::app::desktop_drop::AppDesktopDrop { app: app.clone() }, sender: sender.clone() })).map_err(|e| crate::log_warn!("原生浮岛：OLE 注册降级：{e}")).ok();
     window.use_authoritative_actions();
@@ -680,7 +680,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
         }
         if Instant::now() >= retry_open_at && lifecycle.reconcile(visibility, false, false) == LifecycleAction::Open
         {
-            match open_surface(&app, &sender, &projection, &local_messages, &plugin_notices, reopen_state, &mut painter, &mut devices, visibility.visible(), &mut anchor_order)
+            match open_surface(&app, &sender, &projection, &plugin_notices, reopen_state, &mut painter, &mut devices, visibility.visible(), &mut anchor_order)
             {
                 Ok(next) => surface = Some(next),
                 Err(error) if device_lost(&error) => { recovery = Some(error); continue; }
@@ -885,8 +885,6 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
                     weather_epoch.invalidate(); // 此次完整重投影已包含当前绑定的初读。
                     let previous = std::mem::replace(&mut projection, next).preferences;
                     refresh_card_folds(&mut projection, &previous, &mut session_folds);
-                    let ids = projection.cards.iter().filter_map(|c| if matches!(c.body, CardBody::Plugin(_)) { Some(c.id.as_str()) } else { None }).collect::<Vec<_>>();
-                    local_messages.retain_summaries(ids);
                     plugin_notices = local_messages.view(now, reading);
                     message_deadline = local_messages.next_deadline(now, reading);
                     refresh = true;
@@ -950,7 +948,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
                 {
                     s.window.set_motion_enabled(effective_motion(&projection.preferences, system_motion));
                     let reading = s.window.state() != IslandState::Collapsed;
-                    if let Err(error) = build_config(&projection, &local_messages, &plugin_notices, reading, &mut painter, &mut anchor_order).and_then(|config| s.window.replace(config, theme_with_overrides(&projection.preferences)))
+                    if let Err(error) = build_config(&projection, &plugin_notices, reading, &mut painter, &mut anchor_order).and_then(|config| s.window.replace(config, theme_with_overrides(&projection.preferences)))
                     {
                         if device_lost(&error) { recovery = Some(error); }
                         else { crate::log_warn!("原生浮岛：刷新失败：{error}"); }

@@ -391,7 +391,7 @@ _避免使用_：插件设置、插件目录
 _避免使用_：插件停用、失效插件、删除插件设置（应说「卸载并清理配置」）
 
 **插件能力上下文**：
-插件作者在 `renderTile` 与设置条目里拿到的宿主能力集合。按实例已授权能力裁剪：`plugin-credential` 提供 `setCredential`/`clearCredential`，`plugin-credential-exchange` 提供 `exchangeCredential`（宿主按实例授权访问本机回环地址并直接落槽，只回 `{ stored: true }`，插件与页面都拿不到明文），`publish-island-message` 提供 `publishIslandMessage`，`open-uri` 提供 `openUri`（只接受 `dsh:`/`https:` 协议白名单）；插件摘要可带 `navigation.uri`，宿主据此让锚点与消息条目可点击，未声明时保持只读，`loopback-channel` 提供 `registerLoopbackChannel`/`readLoopbackChannel`/`requestLoopback` 三件。未声明能力对应函数为 `undefined`；实例身份由宿主补齐，插件不能指定别的实例。桌面格子、浮岛卡与插件设置条目共用同一组函数。决策见 [ADR-0051](docs/adr/0051-DSH接入改为插件与通用能力.md)。
+插件作者在 `renderTile` 与设置条目里拿到的宿主能力集合。按实例已授权能力裁剪：`plugin-credential` 提供 `setCredential`/`clearCredential`，`plugin-credential-exchange` 提供 `exchangeCredential`（宿主按实例授权访问本机回环地址并直接落槽，只回 `{ stored: true }`，插件与页面都拿不到明文），`publish-island-message` 提供 `publishIslandMessage`，`open-uri` 提供 `openUri`（只接受 `dsh:`/`https:` 协议白名单）；摘要没有单独的发布入口，浮岛只读组件实例自己声明的 `islandSummary`（各板块内部实现），其中可带 `navigation.uri`，宿主据此让锚点可点击，未声明时保持只读，`loopback-channel` 提供 `registerLoopbackChannel`/`readLoopbackChannel`/`requestLoopback` 三件。未声明能力对应函数为 `undefined`；实例身份由宿主补齐，插件不能指定别的实例。桌面格子、浮岛卡与插件设置条目共用同一组函数。决策见 [ADR-0051](docs/adr/0051-DSH接入改为插件与通用能力.md)。
 _避免使用_：插件直接访问页面全局、按实例名自称能力、把秘密经 IPC 回传页面
 
 ### 浮岛
@@ -407,7 +407,7 @@ _避免使用_：桌面小部件、悬浮窗、桌面格子（浮岛不是工作
 **浮岛卡**：
 清单声明 `island` 的官方能力或插件在浮岛中的呈现单元。音乐、收集箱与天气由用户加入 `islandCardOrder` 后显示；消息卡使用稳定身份 `official.island-messages`，是否显示与首次初始化分别由 `islandMessageCardVisible`、`islandMessageCardInitialized` 记录。运行时按清单、卡片顺序与停用名单合成 `island.<componentId>` 实例，不进工作区快照、不占 `maxTiles`、不参与布局撤销；顺序只存 `islandCardOrder`，最多 32 项，只保留合法 `official.*` / `plugin.*` 身份并去重。逐卡收起、记忆和默认值仍使用同一组岛偏好，收集箱与消息卡默认收起。
 
-原生官方卡读取既有业务事实：音乐读媒体会话、时间轴、歌词与频谱；天气只保存来源和城市标识并解析现有预报；收集箱读取最近条目与缩略图；消息卡读取 ToastManager 的活动投影。动作必须回到既有领域入口，不允许在绘制层复制队列或文件事实。插件卡继续按岛实例做能力校验，但当前原生呈现只保证清单名与可选单行摘要；完整 `renderTile`、`renderIslandHover`、`setIslandSummary(null)` 隐藏、状态/导航与插件动作树尚未全部等价，不能写成已完整支持。胶囊与 hover 的逐功能显示见「上浮岛显示」，完整降级边界见 [ADR-0058](docs/adr/0058-浮岛呈现层迁原生.md)。
+原生官方卡读取既有业务事实：音乐读媒体会话、时间轴、歌词与频谱；天气只保存来源和城市标识并解析现有预报；收集箱读取最近条目与缩略图；消息卡读取 ToastManager 的活动投影。动作必须回到既有领域入口，不允许在绘制层复制队列或文件事实。插件卡继续按岛实例做能力校验；卡面与锚点摘要只读组件实例自己声明的 `islandSummary`/`islandSnapshot`（空正文表示显式隐藏锚点，从未声明回落清单名），浮岛不另存摘要表，也没有 `setIslandSummary` 入口。完整 `renderTile` 内容、`renderIslandHover` 与插件动作树尚未等价，不能写成已完整支持。胶囊与 hover 的逐功能显示见「上浮岛显示」，完整降级边界见 [ADR-0058](docs/adr/0058-浮岛呈现层迁原生.md)。
 
 媒体数据只认一处来源：会话监听、权威快照、曲目身份判定与封面解码都由媒体模块提供，桌面音乐格与浮岛共用同一份解析，字段名、默认值与「同一首」的判定不会分叉。绘制不跟着统一：尺寸、裁剪、动画、暂停恢复与重绘时机各自决定，浮岛隐藏时不必跟桌面格子一起画。歌曲信息、歌词与进度、频谱的更新频率不同，各自发信号是合理的；不按「桌面」与「浮岛」复制两套业务信号。
 浮岛消息泵每分发一条消息就解释当步留下的卡片动作；需要直接进入下一轮的动作不提前消耗本轮后续的重绘、投放反馈或切态请求。
