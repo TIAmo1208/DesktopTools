@@ -585,6 +585,27 @@ fn sample() -> ForegroundSnapshot
 /// 宽整数支持负坐标与跨屏窗口。
 fn covers(bounds: RECT, x: i32, y: i32, width: u32, height: u32) -> bool { bounds.left <= x && bounds.top <= y && i64::from(bounds.right) >= i64::from(x) + i64::from(width) && i64::from(bounds.bottom) >= i64::from(y) + i64::from(height) }
 
+/// 诊断探针：按当前真实前台采样算一次暂停判定，不建窗口、不改任何全局状态。
+///
+/// 供 `--refresh-policy-probe` 使用：肉眼看不到「桌面有没有刷新」，就看这一行的判定事实。
+pub(crate) fn probe_foreground(pause_on_fullscreen: bool, pause_on_focus: bool) -> serde_json::Value
+{
+    let snapshot = sample();
+    let (all, hosts) = paused_by_policy(&snapshot, PausePolicy { on_fullscreen: pause_on_fullscreen, on_focus: pause_on_focus });
+    let mut paused = hosts.into_iter().collect::<Vec<_>>(); // 稳定输出顺序，便于逐行比对。
+    paused.sort();
+    serde_json::json!({
+        "externalFocus": snapshot.external_focus,
+        "maximized": snapshot.maximized,
+        "fullscreen": snapshot.fullscreen,
+        "exclusiveFullscreen": snapshot.exclusive_fullscreen,
+        "coverage": snapshot.coverage.unwrap_or_default(),
+        "pausedAll": all,
+        "pausedHosts": paused,
+        "policy": { "onFullscreen": pause_on_fullscreen, "onFocus": pause_on_focus },
+    })
+}
+
 #[cfg(test)]
 #[path = "refresh_policy.test.rs"]
 mod tests;

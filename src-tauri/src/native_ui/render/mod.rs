@@ -149,6 +149,31 @@ pub use input::{InputReport, run_input};
 /// 菜单动作自检：无窗口、无桌面改动，只在进程内走菜单计划与动作解释。
 pub fn run_menu_selftest() -> serde_json::Value { crate::backend::commands::workspace_menu::selftest_report() }
 
+/// 刷新暂停探针：按真实前台反复采样并打印判定，不建窗口、不接管桌面。
+///
+/// 参数：`--times=` 采样次数（默认 12）、`--interval-ms=` 间隔（默认 500）、
+/// `--pause-on-fullscreen=0|1`、`--pause-on-focus=0|1`（默认都按设置默认值 1）。
+pub fn run_refresh_policy_probe(args: Vec<String>) -> Result<(), String>
+{
+    let number = |name: &str, fallback: usize| args.iter().find_map(|arg| arg.strip_prefix(&format!("--{name}=")).and_then(|value| value.parse::<usize>().ok())).unwrap_or(fallback);
+    let switch = |name: &str| args.iter().find_map(|arg| arg.strip_prefix(&format!("--{name}=")).map(|value| value != "0")).unwrap_or(true);
+    let times = number("times", 12).max(1);
+    let interval = std::time::Duration::from_millis(number("interval-ms", 500) as u64);
+    let (fullscreen, focus) = (switch("pause-on-fullscreen"), switch("pause-on-focus"));
+    for step in 0..times
+    {
+        let report = crate::backend::platform::windows::refresh_policy::probe_foreground(fullscreen, focus); // 每次都是新的真实采样。
+        println!("{}", serde_json::json!({ "step": step, "atMs": crate::backend::infrastructure::tools::time::next_timeline_timestamp(), "report": report }));
+        use std::io::Write;
+        let _ = std::io::stdout().flush(); // 后台运行时逐行可见。
+        if step + 1 < times
+        {
+            std::thread::sleep(interval);
+        }
+    }
+    Ok(())
+}
+
 pub use island::run_island;
 pub use music_tile::run_music;
 pub use portal_session::run_portal;
