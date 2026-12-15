@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 mod drop;
-pub(crate) use drop::{DropLayoutChange, DropTarget};
+pub(crate) use drop::{DropLayoutChange, DropTarget, open_with_at};
 mod appearance;
 use std::fs;
 use std::path::{Path, PathBuf};

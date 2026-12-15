@@ -1,5 +1,29 @@
 use super::*;
 
+/// 拖到程序图标上才进入「用该程序打开」：普通文件、非当前成员、被更高层挡住都不算。
+#[test]
+fn open_with_only_accepts_current_program_members()
+{
+    let mut snapshot: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 1, "revision": 0, "unclassifiedItems": [],
+        "fences": [{ "id": "fence", "title": "", "bounds": { "left": 0, "top": 0, "width": 200, "height": 200 }, "members": ["C:\\Tools\\Editor.exe"], "layoutMode": "tile", "scrollTop": 0, "collapsed": false, "lastExpandedHeight": 200, "zIndex": 1 }]
+    }))
+    .unwrap();
+    let point = WorkspacePoint { left: 55.0, top: 65.0 }; // 图标中央 50% 方框内。
+    let mut region = HitRegion { id: "C:\\Tools\\Editor.exe".into(), kind: "desktop-item".into(), left: 10.0, top: 20.0, width: 100.0, height: 100.0, priority: 2, target_path: None };
+    // 围栏成员里的程序：算打开目标。
+    assert_eq!(super::open_with_at(&point, &[region.clone()], &snapshot).as_deref(), Some("C:\\Tools\\Editor.exe"));
+    // 图标四周 25% 的边缘不抢插入热区：拖到那里仍然是左右/上下插入。
+    assert_eq!(super::open_with_at(&WorkspacePoint { left: 20.0, top: 30.0 }, &[region.clone()], &snapshot), None);
+    // 普通文件不是程序：仍按原插入语义。
+    region.id = "C:\\Docs\\说明.txt".into();
+    snapshot.fences[0].members = vec![region.id.clone()];
+    assert_eq!(super::open_with_at(&point, &[region.clone()], &snapshot), None);
+    // 不在当前快照里的旧命中区不能开程序。
+    region.id = "C:\\Tools\\Editor.exe".into();
+    assert_eq!(super::open_with_at(&point, &[region], &snapshot), None);
+}
+
 /// 原生内部投放按围栏可见排列落位，不恢复分散的旧桌面坐标。
 #[test]
 fn internal_drop_uses_rendered_group_geometry()

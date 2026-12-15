@@ -1,6 +1,40 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{WorkspaceError, WorkspaceItemPlacement, WorkspacePoint, WorkspaceSnapshot, grid_capacity, grid_position};
+use crate::contracts::HitRegion;
+
+/// 拖到应用/程序图标上：目标是「用这个程序打开拖来的文件」，既不插入也不移动。
+///
+/// 桌面项目的命中区 id 就是绝对路径（`stable_reference`），所以判定只看扩展名，
+/// 不在 OLE 回调里做 Shell 解析。命中区还必须对得上当前快照成员，避免拿旧区误开程序。
+/// 来源不参与判定：从桌面内部拖到程序图标中央同样用该程序打开，与从资源管理器拖进来一致。
+/// 命中范围只取图标**中央 50% 的方框**：左右各 25%、上下各 25% 留给插入热区，
+/// 否则压在整个图标上都算「打开程序」，桌面上（快捷方式占多数）的左右插入会等于消失。
+///
+/// 插入热区是渲染端发布的插入槽（`fence-slot`，见 [`crate::backend::drop_bridge::fence_insertion`]）：
+/// 槽内除这个中央方框以外的区域全部算插入，所以「插入 > 拖放打开」成立——只有在方框里才打开程序。
+pub(crate) fn open_with_at(pointer: &WorkspacePoint, regions: &[HitRegion], snapshot: &WorkspaceSnapshot) -> Option<String>
+{
+    let region = regions.iter().filter(|region| pointer.left >= region.left && pointer.left < region.left + region.width && pointer.top >= region.top && pointer.top < region.top + region.height).max_by_key(|region| region.priority)?;
+    if region.kind != "desktop-item"
+    {
+        return None;
+    }
+    if (pointer.left - region.left - region.width / 2.0).abs() > region.width * 0.25 || (pointer.top - region.top - region.height / 2.0).abs() > region.height * 0.25
+    {
+        return None; // 图标四周留给插入，只有压中心才是程序目标。
+    }
+    let program = is_program_path(&region.id)?;
+    let known = snapshot.unclassified_items.iter().any(|item| item.stable_reference == region.id) || snapshot.fences.iter().any(|fence| fence.members.contains(&region.id));
+    known.then_some(program)
+}
+
+/// 会双击启动进程的扩展名；其余（文档、快捷方式之外的普通文件）不算应用目标。
+fn is_program_path(path: &str) -> Option<String>
+{
+    let extension = std::path::Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+    matches!(extension.as_str(), "exe" | "com" | "bat" | "cmd" | "lnk" | "url").then(|| path.to_owned())
+}
 
 /// 释放时固定的共享目标和源视图空间意图，文件完成后不重新命中。
 #[derive(Clone, Debug)]

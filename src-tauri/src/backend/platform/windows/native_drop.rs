@@ -106,7 +106,7 @@ pub(crate) fn install(hwnd: HWND, app: tauri::AppHandle, scene: DropSceneHandle,
         let scroll=input.scrolls.first().cloned();
         // 指针压在程序图标中央：内部拖动与外部投放一致，用该程序打开拖来的文件，不改布局也不动文件。
         // 拖到自己身上（指针还压着自己）不算：那是放下就结束的原地拖动。
-        if let Some(program)=crate::backend::app::desktop_drop::open_with_at(&input.pointer,&input.regions,&snap).filter(|program|!session.item_ids.iter().any(|id| id==program))
+        if let Some(program)=crate::backend::features::workspace::open_with_at(&input.pointer,&input.regions,&snap).filter(|program|!session.item_ids.iter().any(|id| id==program))
         {
             crate::log_info!("原生投放：用 {program} 打开 {} 项（桌面内部拖动）",session.item_ids.len());
             super::shell::open_with_program(&program,&session.item_ids)?;
@@ -180,7 +180,7 @@ pub(crate) fn install(hwnd: HWND, app: tauri::AppHandle, scene: DropSceneHandle,
                     if c.component_id == "official.music-control" { (DROPIMAGE_COPY,"播放媒体",String::new()) } else { (DROPIMAGE_COPY,"收入到收集箱",String::new()) }
                 // 落点中心是程序图标就提示「用程序打开」：来源不参与判定，桌面内部拖动同样成立；
                 // 指针压着被拖的那一枚自己时不算，那是原地放下。
-                } else if let Some(program) = crate::backend::app::desktop_drop::open_with_at(&crate::contracts::WorkspacePoint { left: point.0, top: point.1 }, &g.regions, snapshot).filter(|program| !g.dragged.iter().any(|id| id == program)) {
+                } else if let Some(program) = crate::backend::features::workspace::open_with_at(&crate::contracts::WorkspacePoint { left: point.0, top: point.1 }, &g.regions, snapshot).filter(|program| !g.dragged.iter().any(|id| id == program)) {
                     // 落点就是程序图标：画出图标自身，不再画插在线——松手是打开程序，不是插入。
                     let label = std::path::Path::new(&program).file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
                     hint = (DROPIMAGE_COPY, "用 %1 打开", label);
@@ -269,7 +269,7 @@ fn complete(port: &Arc<dyn crate::backend::drop_bridge::DesktopDropPort>, app: &
     let snapshot = port.snapshot()?;
     // 拖到应用/程序图标上：交给程序自己打开，既不移动文件也不改布局。
     // 判定只看扩展名与当前快照成员，不做 Shell 解析，回调里不留 IO。
-    if let Some(program) = crate::backend::app::desktop_drop::open_with_at(&input.pointer, &input.regions, &snapshot)
+    if let Some(program) = crate::backend::features::workspace::open_with_at(&input.pointer, &input.regions, &snapshot)
     {
         crate::log_info!("原生投放：用 {program} 打开 {} 项", sources.len());
         return match super::shell::open_with_program(&program, &sources)
