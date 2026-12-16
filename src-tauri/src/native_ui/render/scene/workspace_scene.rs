@@ -447,7 +447,7 @@ pub fn run_actions(plugin_dir: Option<&std::path::Path>) -> Result<serde_json::V
     {
         let geometry = monitor_geometry(monitor);
         let frames = stage.frames_for(&monitor.id);
-        let hits = super::input::HitScene::new(scene_hits(&scene, &settings, &monitor.id, geometry, None, frames), None);
+        let hits = super::input::HitScene::new(scene_hits(&scene, &settings, &monitor.id, geometry, None, frames, &super::ui_params::UiParams::load(&settings)), None);
         let Some(tiles) = frames
         else
         {
@@ -537,7 +537,9 @@ mod assembly;
 mod hit;
 use shell::{local_rect, component_bounds, portal_style, collapse_button, header_buttons, component_view, shell_rects, shell_with_commands, draw_component_header, draw_fence_header, FenceHeaderStyle};
 pub(super) use shell::{component_bounds_live, content_area, component_area, component_content_box, component_minimum, fence_minimum, weather_mode_size, portal_content_box, portal_header_command_at, HeaderCommand, fence_commands_rect, fence_header_buttons, fence_header_button_at, fence_title_rect, collect_header_layout, collect_sort_button, component_closed_height};
-pub(super) use assembly::{draw_snapshot, draw_snapshot_with_plugins, Block, scene_blocks, scene_blocks_with_titles, draw_with_content, draw_with_focus_content_and_plugins, draw_with_focus, draw_with_focus_content_thumbs_plugins_selected, draw_with_focus_content_thumbs_plugins_selected_cached, focus_border_hex, BlockKeys, SceneCache, fence_viewport, fence_scrollbar, tile_frame};
+pub(super) use assembly::{draw_snapshot, draw_snapshot_with_plugins, Block, scene_blocks_with_titles, scene_blocks_with_params, draw_with_content, draw_with_focus_content_and_plugins, draw_with_focus, draw_with_focus_content_thumbs_plugins_selected, draw_with_focus_content_thumbs_plugins_selected_cached, focus_border_hex, BlockKeys, SceneCache, fence_viewport, fence_scrollbar, tile_frame};
+#[cfg(any(test, feature = "ui-workbench"))]
+pub(super) use assembly::scene_blocks;
 #[cfg(test)]
 pub(super) use assembly::fence_grid;
 pub(super) use hit::{control_at, component_control_at, component_hover_control_at, music_control_at, scene_hits, intersect};

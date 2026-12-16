@@ -102,7 +102,7 @@ pub(in crate::native_ui::render) fn music_control_at(s: &WorkspaceSnapshot, p: &
 }
 
 /// 命中场景：直接由 [`scene_blocks`] 的**同一个顺序**生成，不再单独排序。
-pub(in crate::native_ui::render) fn scene_hits(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, plugins: Option<&PluginTiles>) -> Vec<crate::native_ui::render::input::HitEntry>
+pub(in crate::native_ui::render) fn scene_hits(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, plugins: Option<&PluginTiles>, params: &crate::native_ui::render::ui_params::UiParams) -> Vec<crate::native_ui::render::input::HitEntry>
 {
     use crate::native_ui::render::input::{HitEntry, TargetKind};
     let (width, height) = g.dip_size();
@@ -110,7 +110,7 @@ pub(in crate::native_ui::render) fn scene_hits(s: &WorkspaceSnapshot, p: &Applic
     let mut entries: Vec<HitEntry> = Vec::new();
     // 背景：整块表面、最低优先级，对应前端 `workspace-background`（priority 1）。
     entries.push(HitEntry::new("workspace-background", TargetKind::Background, viewport, 0., Vec::new(), 1, i32::MIN, Some(viewport)));
-    for block in scene_blocks(s, p, id, g, None, None, plugins, focus)
+    for block in scene_blocks_with_params(s, p, id, g, None, None, None, plugins, focus, params)
     {
         // 成员与格子的命中范围都要和可见区域（内容框 / 视口）求交，不用未裁剪矩形。
         let mut clipped_member_frames=Vec::new();

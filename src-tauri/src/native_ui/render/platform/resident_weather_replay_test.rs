@@ -40,7 +40,7 @@ fn item_drag_offset_uses_full_source_row_even_when_clipped_at_both_dpis(){
     let prefs=crate::contracts::settings::ApplicationPreferences::default();
     for dpi in [96,144]{let scale=DpiScale::new(dpi);let work=PixelRect::from_xywh(1200,60,1200,850);let geometry=HostGeometry::for_work_area(work,scale);
         let blocks=scene_blocks(&scene,&prefs,"A",geometry,None,None,None,None);let full=blocks.iter().flat_map(|b|&b.members).find(|(id,_)|id=="row").unwrap().1;
-        let hits=HitScene::new(scene_hits(&scene,&prefs,"A",geometry,None,None),None);
+        let hits=HitScene::new(scene_hits(&scene,&prefs,"A",geometry,None,None,&crate::native_ui::render::ui_params::UiParams::load(&prefs)),None);
         let visible=hits.entries().into_iter().flat_map(|e|&e.members).find(|(id,_)|id=="row").unwrap().1;
         assert!(visible.y>full.y,"必须是部分裁剪样本：{full:?} {visible:?}");
         assert!(!matches!(hits.hit(visible.x+10.,visible.y-1.).map(|h|h.region),Some(crate::native_ui::render::input::HitRegion::Member(_))),"保留原框不能扩大被裁掉的命中区域");

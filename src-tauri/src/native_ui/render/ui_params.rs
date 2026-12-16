@@ -86,10 +86,6 @@ impl UiParams
         Self { values, #[cfg(debug_assertions)] record: Default::default(), #[cfg(debug_assertions)] recorded: true }
     }
 
-    /// 清空读取记录：场景重建时重新收集本场景真正读到的键。
-    #[cfg(debug_assertions)]
-    pub(in crate::native_ui::render) fn clear_record(&self) { *self.record.borrow_mut() = Record::default(); }
-
     /// 长度类取值（DIP）：覆盖 > 主题 > 调用处默认；越界值回退默认并记一次诊断。
     pub(in crate::native_ui::render) fn len(&self, key: &str, base: f32, min: f32, max: f32) -> f32
     {
@@ -202,6 +198,44 @@ impl UiParams
     pub(in crate::native_ui::render) fn merged_ui(&self) -> BTreeMap<String, f32> { self.values.iter().map(|(key, resolved)| (key.clone(), resolved.value)).collect() }
 }
 
+/// 一屏参数快照的合成指纹：完整偏好（设置层及场景输入）、实际解析主题、调参版本三者任一变化即重建。
+#[derive(Clone, Debug)]
+struct Fingerprint
+{
+    settings: ApplicationPreferences,
+    theme: super::theme::NativeTheme,
+    tuning: u64,
+}
+
+/// 每屏一个的 UI 参数快照：吞四层来源与三个指纹，调用方只取只读视图，不再关心何时失效。
+#[derive(Clone, Debug, Default)]
+pub(in crate::native_ui::render) struct UiParamsCache
+{
+    fingerprint: Option<Fingerprint>,
+    snapshot: Option<UiParams>,
+}
+
+impl UiParamsCache
+{
+    /// 按当前设置、主题与调参版本同步；返回本次是否重建了快照。
+    pub(in crate::native_ui::render) fn sync(&mut self, p: &ApplicationPreferences) -> bool
+    {
+        let theme = super::theme::resolve(p);
+        let tuning = super::tuning::revision();
+        let changed = self.fingerprint.as_ref().is_none_or(|fingerprint| fingerprint.settings != *p || fingerprint.theme != theme || fingerprint.tuning != tuning);
+        if changed
+        {
+            let snapshot = UiParams::build(&p.ui_params, &theme.ui, &super::tuning::overrides());
+            self.fingerprint = Some(Fingerprint { settings: p.clone(), theme, tuning });
+            self.snapshot = Some(snapshot);
+        }
+        changed
+    }
+
+    /// 克隆共享读取记录的句柄（轻量）；尚未同步时回落为空快照，保持初始化前的只读安全。
+    pub(in crate::native_ui::render) fn snapshot(&self) -> UiParams { self.snapshot.clone().unwrap_or_default() }
+}
+
 /// 全局键前缀：去掉组件 id 后仍以这些段开头的键对所有桌面格子生效。
 fn is_global_key(key: &str) -> bool { key.starts_with("official.card.") || key.starts_with("official.title.") }
 
@@ -312,6 +346,26 @@ mod tests
         assert_eq!(reads.len(), 1);
         assert_eq!(reads[0], (key.to_string(), 12., 12., 8., 24.));
         assert!(params.reads_for("official.music-control").is_empty());
+    }
+
+    /// 每屏快照自带指纹：设置或主题变化时内部重建，重复同步不重建且保留读取记录。
+    #[test]
+    fn cached_snapshot_rebuilds_only_when_fingerprint_changes()
+    {
+        let key = "official.weather.card.radius";
+        let mut cache = UiParamsCache::default();
+        let preferences = ApplicationPreferences::default();
+        assert!(cache.sync(&preferences));
+        assert_eq!(cache.snapshot().len(key, 8., 0., 32.), 8.);
+        assert!(!cache.sync(&preferences), "相同指纹重复同步不重建");
+        let mut changed = preferences.clone();
+        changed.ui_params.insert(key.to_string(), 12.);
+        assert!(cache.sync(&changed), "设置层变化应重建");
+        assert_eq!(cache.snapshot().len(key, 8., 0., 32.), 12.);
+        let mut themed = changed.clone();
+        themed.desktop_appearance.theme = crate::contracts::settings::ApplicationTheme::Light;
+        assert!(cache.sync(&themed), "主题外观变化应重建");
+        assert!(!cache.sync(&themed));
     }
 
     /// 设置层介于默认值与主题之间：主题压过设置，本地参数压过全部。

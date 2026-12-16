@@ -1,4 +1,5 @@
 use super::*;
+use crate::native_ui::render::ui_params::UiParams;
 
 /// 一次预报只失效仍绑定这个来源+城市的实例；重复包及切换后的迟到包不覆盖画面。
 #[test]
@@ -549,7 +550,7 @@ fn hourly_strip_is_a_draggable_scroll_surface_not_only_the_thin_bar()
     assert_eq!(control(row_press).as_deref(), Some("weather-scrollbar"), "小时列可开始滚动拖动");
     assert_eq!(control((track.x + track.width / 2., track.y + track.height / 2.)).as_deref(), Some("weather-scrollbar"), "细线轨道同样可拖");
     // 常驻只查最上层组件：命中图必须把同一块天气登记在该点上，否则控件永远不可达。
-    let top = HitScene::new(scene_hits(&scene, &p, "A", g, None, None), None).hit(row_press.0, row_press.1).expect("小时列应命中组件");
+    let top = HitScene::new(scene_hits(&scene, &p, "A", g, None, None, &UiParams::load(&p)), None).hit(row_press.0, row_press.1).expect("小时列应命中组件");
     assert_eq!((top.kind, top.id.as_str()), (TargetKind::Component, INSTANCE), "命中图最上层应是天气组件");
     assert_eq!(control((area.x + 8., area.y + 8.)).as_deref(), None, "当前天气区不接管滚动");
     // 细线离外壳底边还有内边距：下方的抓取带同样能起拖；最后 4 DIP 留给缩放手柄，不能被滚动条吃掉。

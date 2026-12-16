@@ -1872,7 +1872,7 @@ pub fn identity_scene(s: &crate::contracts::WorkspaceSnapshot) -> crate::contrac
 /// 返回 0 表示「过滤后只剩背景」，该屏不可验、不绘制。
 pub fn screen_target_count(scene: &crate::contracts::WorkspaceSnapshot, prefs: &crate::contracts::settings::ApplicationPreferences, monitor_id: &str, geometry: crate::native_ui::render::geometry::HostGeometry) -> usize
 {
-    crate::native_ui::render::workspace_scene::scene_hits(scene, prefs, monitor_id, geometry, None, None).iter().filter(|entry| entry.kind != super::input::TargetKind::Background).count()
+    crate::native_ui::render::workspace_scene::scene_hits(scene, prefs, monitor_id, geometry, None, None, &crate::native_ui::render::ui_params::UiParams::load(prefs)).iter().filter(|entry| entry.kind != super::input::TargetKind::Background).count()
 }
 
 /// 可验结论只由「确认状态」正向导出：默认 false，只有全部条件成立才为 true。
@@ -2025,7 +2025,7 @@ pub fn run_input() -> Result<InputReport>
                 return DrawList::new();
             };
             // 绘制键恒等：按运行屏 id 取条目（身份场景里没有投射，不会串屏）。
-            let entries = scene_hits(effective, &prefs, &monitor_id, geometry, focus.focused_id(), None);
+            let entries = scene_hits(effective, &prefs, &monitor_id, geometry, focus.focused_id(), None, &crate::native_ui::render::ui_params::UiParams::load(&prefs));
             if entries.iter().filter(|entry| entry.kind != TargetKind::Background).count() == 0
             {
                 frame_failed.set(true);

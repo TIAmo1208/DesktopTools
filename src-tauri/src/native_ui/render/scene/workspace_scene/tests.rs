@@ -1,6 +1,7 @@
 use super::super::geometry::{DpiScale, PixelRect};
 use super::assembly::draw_with_focus_and_plugins;
 use super::*;
+use crate::native_ui::render::ui_params::UiParams;
 
 /// 门户与天气共享双槽外框，只交换功能顺序；绘制不得另算按钮矩形。
 #[test]
@@ -274,7 +275,7 @@ fn draw_and_hit_share_one_block_order()
     let blocks = scene_blocks(&scene, &p, "A", g, None, None, None, None);
     let block_ids: Vec<&str> = blocks.iter().map(|block| block.id.as_str()).collect();
     assert_eq!(block_ids, vec!["low", "high"]);
-    let hits = scene_hits(&scene, &p, "A", g, None, None);
+    let hits = scene_hits(&scene, &p, "A", g, None, None, &UiParams::load(&p));
     let hit_ids: Vec<&str> = hits.iter().skip(1).map(|entry| entry.id.as_str()).collect();
     assert_eq!(hit_ids, block_ids, "命中条目顺序必须与绘制顺序一致（除背景外）");
     assert_eq!(HitScene::new(hits, None).hit(100.0, 100.0).unwrap().id, "high");
@@ -282,7 +283,7 @@ fn draw_and_hit_share_one_block_order()
     // 焦点 low：块整体移到末尾，命中也是 low 最先，重叠区不再点到 high。
     let focused_blocks = scene_blocks(&scene, &p, "A", g, None, None, None, Some("low"));
     assert_eq!(focused_blocks.last().map(|block| block.id.as_str()), Some("low"));
-    let focused_hits = scene_hits(&scene, &p, "A", g, Some("low"), None);
+    let focused_hits = scene_hits(&scene, &p, "A", g, Some("low"), None, &UiParams::load(&p));
     assert_eq!(focused_hits.last().map(|entry| entry.id.as_str()), Some("low"));
     assert_eq!(HitScene::new(focused_hits, Some("low")).hit(100.0, 100.0).unwrap().id, "low", "焦点格置顶后应吃掉重叠区命中");
 
@@ -305,7 +306,7 @@ fn members_are_clipped_to_content_and_viewport()
     })).unwrap();
     let p = ApplicationPreferences::default();
     let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
-    let entries = scene_hits(&scene, &p, "A", g, None, None);
+    let entries = scene_hits(&scene, &p, "A", g, None, None, &UiParams::load(&p));
     let fence = entries.iter().find(|entry| entry.id == "f").expect("围栏条目");
     assert!(!fence.members.is_empty(), "至少应有可见成员");
     // 内容框按**实际绘制矩形**（已钳进工作区）推出，而不是按快照里的原始 bounds。
@@ -400,8 +401,8 @@ fn focus_glow_uses_theme_light()
     assert!(halos[0].width > 300., "冷光应画在块外侧：{:?}", halos[0]);
     // 冷光只影响绘制：命中条目与无主题时一致。
     let plain = ApplicationPreferences::default();
-    let themed_hits: Vec<_> = scene_hits(&scene, &themed, "A", g, Some("f"), None).iter().map(|entry| (entry.id.clone(), entry.rect)).collect();
-    let plain_hits: Vec<_> = scene_hits(&scene, &plain, "A", g, Some("f"), None).iter().map(|entry| (entry.id.clone(), entry.rect)).collect();
+    let themed_hits: Vec<_> = scene_hits(&scene, &themed, "A", g, Some("f"), None, &UiParams::load(&themed)).iter().map(|entry| (entry.id.clone(), entry.rect)).collect();
+    let plain_hits: Vec<_> = scene_hits(&scene, &plain, "A", g, Some("f"), None, &UiParams::load(&plain)).iter().map(|entry| (entry.id.clone(), entry.rect)).collect();
     assert_eq!(plain_hits, themed_hits, "冷光不得改变命中矩形");
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -435,8 +436,8 @@ fn decoration_changes_drawing_but_not_hit_geometry()
     let plain_list = draw_snapshot(&scene, &plain, "A", g);
     assert!(!plain_list.commands().iter().any(|command| matches!(command, DrawCommand::FillLinearGradient { .. })), "无装饰时不发渐变指令");
     // 命中几何与装饰无关：同一份场景的命中条目矩形完全一致。
-    let plain_hits: Vec<_> = scene_hits(&scene, &plain, "A", g, None, None).iter().map(|entry| (entry.id.clone(), entry.rect)).collect();
-    let themed_hits: Vec<_> = scene_hits(&scene, &themed, "A", g, None, None).iter().map(|entry| (entry.id.clone(), entry.rect)).collect();
+    let plain_hits: Vec<_> = scene_hits(&scene, &plain, "A", g, None, None, &UiParams::load(&plain)).iter().map(|entry| (entry.id.clone(), entry.rect)).collect();
+    let themed_hits: Vec<_> = scene_hits(&scene, &themed, "A", g, None, None, &UiParams::load(&themed)).iter().map(|entry| (entry.id.clone(), entry.rect)).collect();
     assert_eq!(plain_hits, themed_hits, "装饰不得改变命中矩形");
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -533,7 +534,7 @@ fn plugin_actions_are_hittable_inside_the_content_box()
         crate::native_ui::render_tree::layout::ActionHit { action: "overflow".into(), rect: crate::native_ui::render_tree::draw::Rect::new(170.0, 70.0, 40.0, 30.0), path: "$[1]".into() }, // 右下超出内容盒。
     ];
     tiles.insert("c1", crate::native_ui::render_tree::tile::TileFrame { draw: DrawList::new(), actions, stats: crate::native_ui::render_tree::node::TreeStats::default(), rejection: None, opacity_motion: None });
-    let hits = scene_hits(&scene, &p, "A", g, None, Some(&tiles));
+    let hits = scene_hits(&scene, &p, "A", g, None, Some(&tiles), &UiParams::load(&p));
     let hit_scene = HitScene::new(hits, None);
     // 内容盒 = (10, 34, 180, 80)：动作 (4,4) 落到 (14,38)，中心 (34,50)。
     assert_eq!(hit_scene.hit(34.0, 50.0).unwrap().region.as_str(), "action:refresh");
@@ -610,7 +611,7 @@ fn click_on_plugin_action_rerenders_the_instance()
     let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
     let mut tiles = PluginTiles::new();
     tiles.insert("c1", stage.render_with_events("c1", &[]).expect("首帧应渲染成功"));
-    let hits = HitScene::new(scene_hits(&scene, &p, "A", g, None, Some(&tiles)), None);
+    let hits = HitScene::new(scene_hits(&scene, &p, "A", g, None, Some(&tiles), &UiParams::load(&p)), None);
     let action_rect = tiles.get("c1").expect("应有帧").actions.first().cloned().expect("应声明动作区");
     // 内容盒与 slots 使用同一矩形：命中中心后应判定为动作区，而不是内容区。
     let hit = hits.hit(10.0 + action_rect.rect.x + action_rect.rect.width / 2.0, 34.0 + action_rect.rect.y + action_rect.rect.height / 2.0).expect("应命中插件格子");
@@ -891,7 +892,7 @@ fn theme_shadow_precedes_surfaces_and_stays_outside_tile()
     let p = ApplicationPreferences { theme_plugin_id: Some("plugin.test-shadow".into()), plugin_directory: root.to_string_lossy().to_string(), ..Default::default() };
     let list = draw_snapshot(&scene, &p, "A", g);
     let commands = list.commands();
-    let tiles: Vec<Rect> = scene_hits(&scene, &p, "A", g, None, None).iter().filter(|entry| entry.id == "upper" || entry.id == "lower").map(|entry| entry.rect).collect();
+    let tiles: Vec<Rect> = scene_hits(&scene, &p, "A", g, None, None, &UiParams::load(&p)).iter().filter(|entry| entry.id == "upper" || entry.id == "lower").map(|entry| entry.rect).collect();
     assert!(list.is_balanced(), "投影的裁剪层成对闭合");
     assert_eq!(tiles.len(), 2, "两块格子都应有命中矩形");
     // 表面（外壳填充/描边）之前只能是投影：裁剪带、切片、成对出栈。
@@ -1046,7 +1047,7 @@ fn desktop_item_top_hits_content_and_selects_while_tiles_keep_the_default_header
             { "stableReference": item, "monitorId": "A", "position": { "left": 40.0, "top": 40.0 }, "zIndex": 0 }
         ]
     })).unwrap();
-    let hits = HitScene::new(scene_hits(&scene, &p, "A", g, None, None), None);
+    let hits = HitScene::new(scene_hits(&scene, &p, "A", g, None, None, &UiParams::load(&p)), None);
     let entry = hits.entries().into_iter().find(|entry| entry.kind == TargetKind::Item).expect("应命中桌面项目");
     assert_eq!(entry.header, 0., "桌面项目没有标题轨道");
     // 图标上半截（矩形顶部 4 DIP）：修复前会落进补出来的 28 DIP 标题带。
@@ -1063,7 +1064,7 @@ fn desktop_item_top_hits_content_and_selects_while_tiles_keep_the_default_header
         "tileAppearances": { "fence:f": { "title": null, "titleMode": "hover", "buttonMode": "hover", "collapsed": false, "autoExpand": false } },
         "fences": [{ "id": "f", "title": "资料", "monitorId": "A", "bounds": { "left": 40.0, "top": 40.0, "width": 300.0, "height": 200.0 }, "members": [], "layoutMode": "tile", "scrollTop": 0, "collapsed": false, "lastExpandedHeight": 200.0, "zIndex": 1 }]
     })).unwrap();
-    let tile_hits = HitScene::new(scene_hits(&tile, &p, "A", g, None, None), None);
+    let tile_hits = HitScene::new(scene_hits(&tile, &p, "A", g, None, None, &UiParams::load(&p)), None);
     let fence = tile_hits.entries().into_iter().find(|entry| entry.id == "f").expect("应命中围栏");
     assert_eq!(fence.header, HEADER, "悬浮标题围栏仍补默认标题带");
     let band = tile_hits.hit(fence.rect.x + fence.rect.width / 2., fence.rect.y + 4.).expect("标题带应可命中");

@@ -34,7 +34,7 @@ impl Fixture
         .expect("控件样例场景");
         let prefs = ApplicationPreferences { collect_enabled: true, weather_enabled: true, font_size: 13, ..Default::default() };
         let desktop = HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, 900, 600), DpiScale::new(96));
-        let hits = HitScene::new(scene_hits(&scene, &prefs, MONITOR, desktop, None, None), None);
+        let hits = HitScene::new(scene_hits(&scene, &prefs, MONITOR, desktop, None, None, &crate::native_ui::render::ui_params::UiParams::load(&prefs)), None);
         Self { scene, prefs, desktop, hits }
     }
 
@@ -174,7 +174,7 @@ fn covered_component_neither_presses_nor_scrolls()
     let (_, thumb) = content.collect_scrollbar(collect_bands(area).0, INSTANCE).unwrap();
     let point = center(thumb);
     assert_eq!(fixture.old_control(content, point).as_deref(), Some("scrollbar"));
-    let mut entries = scene_hits(&fixture.scene, &fixture.prefs, MONITOR, fixture.desktop, None, None);
+    let mut entries = scene_hits(&fixture.scene, &fixture.prefs, MONITOR, fixture.desktop, None, None, &crate::native_ui::render::ui_params::UiParams::load(&fixture.prefs));
     entries.push(HitEntry::new("cover", TargetKind::Fence, area, 0., vec![], 50, 100, None));
     fixture.hits = HitScene::new(entries, None);
     assert_eq!(fixture.hits.hit(point.0, point.1).unwrap().id, "cover");

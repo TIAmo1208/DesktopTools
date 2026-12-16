@@ -39,18 +39,17 @@ pub(in crate::native_ui::render) struct SceneCache
     /// 诊断计数：本帧真正重建/复用的内容块数。
     pub rebuilt: u64,
     pub reused: u64,
-    /// 每屏 UI 参数快照：块缓存重建或调参版本变化时换新；读取记录随快照存活。
-    params: crate::native_ui::render::ui_params::UiParams,
-    /// 快照对应的调参覆盖版本。
-    params_revision: u64,
+    /// 每屏 UI 参数快照：自带设置/主题/调参三指纹，变化时内部重建并让块缓存失效。
+    params: crate::native_ui::render::ui_params::UiParamsCache,
 }
 
 impl SceneCache
 {
     /// 开始一帧：全局输入直接比较（不做序列化）；不一致就整屏重装。返回缓存是否仍可用。
-    fn begin(&mut self, s: &WorkspaceSnapshot, g: HostGeometry, focus: Option<&str>, expanded: Option<&str>) -> bool
+    fn begin(&mut self, s: &WorkspaceSnapshot, g: HostGeometry, focus: Option<&str>, expanded: Option<&str>, p: &ApplicationPreferences) -> bool
     {
-        let reusable = self.revision == s.revision && self.geometry == Some(g) && self.focus.as_deref() == focus && self.expanded.as_deref() == expanded;
+        let params_changed = self.params.sync(p);
+        let reusable = self.revision == s.revision && self.geometry == Some(g) && self.focus.as_deref() == focus && self.expanded.as_deref() == expanded && !params_changed;
         self.revision = s.revision;
         self.focus = focus.map(str::to_string);
         self.geometry = Some(g);
@@ -73,8 +72,19 @@ impl SceneCache
         self.fence_rows.clear();
     }
 
-    /// 本屏参数快照（克隆共享读取记录）：调参浮层按需读取。
-    pub(in crate::native_ui::render) fn params(&self) -> UiParams { self.params.clone() }
+    /// 同步参数快照：三指纹变化时重建参数并整屏失效，外部调用方只需传当前偏好并标脏。
+    pub(in crate::native_ui::render) fn sync_params(&mut self, p: &ApplicationPreferences) -> bool
+    {
+        let changed = self.params.sync(p);
+        if changed
+        {
+            self.clear();
+        }
+        changed
+    }
+
+    /// 本屏参数只读快照（克隆共享读取记录）：绘制、命中与调参浮层按需读取。
+    pub(in crate::native_ui::render) fn params(&self) -> UiParams { self.params.snapshot() }
 }
 
 /// 内容块各自的脏来源指纹：只有它变化时才重建对应块。
@@ -224,6 +234,7 @@ impl FenceRows {
 /// 唯一排序点：`(z, priority)` 稳定升序。绘制按这个 Vec 顺序拼指令，命中按它的**逆序**查找，
 /// 所以「谁画在上面」与「谁先被点到」永远一致（同层门户在组件之后画 ⇒ 门户先命中）。
 /// 焦点块整体移到末尾：内容与边框一起上移，命中也随之最先命中焦点块。
+#[cfg_attr(not(any(test, feature = "ui-workbench")), allow(dead_code))]
 pub(in crate::native_ui::render) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>) -> Vec<Block>
 {
     scene_blocks_with_titles(s, p, id, g, content, None, thumbs, plugins, focus)
@@ -232,10 +243,14 @@ pub(in crate::native_ui::render) fn scene_blocks(s: &WorkspaceSnapshot, p: &Appl
 /// 带外壳标题悬停句柄的场景组装；宿主绘制与需要标题态的夹具走这一入口，命中与普通静态入口不带标题句柄。
 pub(in crate::native_ui::render) fn scene_blocks_with_titles(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, titles: Option<&crate::native_ui::render::headers::HeaderCommands>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>) -> Vec<Block>
 {
-    // 命中/几何路径只消费块的矩形与顺序；圆角/投影只进绘制列表，P0 不需要读主题或覆盖文件。
-    // P1 接入「布局+命中」字段后，这里要改用与绘制共享的场景快照（见方案 §4.4）。
-    let params = UiParams::baseline();
-    scene_blocks_with_music(s, p, id, g, content, titles, thumbs, plugins, focus, None, &params)
+    let params = UiParams::load(p);
+    scene_blocks_with_params(s, p, id, g, content, titles, thumbs, plugins, focus, &params)
+}
+
+/// 以指定参数快照装配场景：宿主命中与绘制共用同一份每屏快照，不再在命中路径另造基线。
+pub(in crate::native_ui::render) fn scene_blocks_with_params(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, titles: Option<&crate::native_ui::render::headers::HeaderCommands>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, params: &UiParams) -> Vec<Block>
+{
+    scene_blocks_with_music(s, p, id, g, content, titles, thumbs, plugins, focus, None, params)
 }
 
 /// 只有正在呈现的常驻帧提供采样器；诊断与命中重建不能推进动效状态。
@@ -278,16 +293,8 @@ pub(in crate::native_ui::render) fn scene_blocks_cached(s: &WorkspaceSnapshot, p
 #[allow(clippy::too_many_arguments)]
 fn scene_blocks_cached_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, titles: Option<&crate::native_ui::render::headers::HeaderCommands>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, expanded: Option<&str>, sample: Option<&mut MusicPainter<'_>>, cache: &mut SceneCache, keys: &BlockKeys, live: Option<(&str, crate::contracts::WorkspaceRect)>, hover: (Option<&str>, bool)) -> Vec<Block>
 {
-    let reusable = cache.begin(s, g, focus, expanded);
-    let revision = crate::native_ui::render::tuning::revision();
-    if !reusable || cache.params_revision != revision
-    {
-        cache.params = UiParams::load(p);
-        #[cfg(debug_assertions)]
-        cache.params.clear_record();
-        cache.params_revision = revision;
-    }
-    let params = cache.params.clone();
+    let _ = cache.begin(s, g, focus, expanded, p);
+    let params = cache.params.snapshot();
     scene_blocks_impl(SceneFrame { scene: s, prefs: p, monitor: id, geometry: g, content, titles, thumbs, plugins, focus, sample, cache: Some(cache), keys: Some(keys), live, hover: hover.0, hover_selected: hover.1, params: &params })
 }
 
@@ -801,7 +808,7 @@ pub(in crate::native_ui::render) fn draw_with_focus_content_thumbs_plugins_selec
 {
     let hover_selected = hover.is_some_and(|member| selected.iter().any(|id| id == member));
     let blocks = scene_blocks_cached_inner(s, p, id, g, content, titles, thumbs, plugins, focus, expanded, sample, cache, keys, live, (hover, hover_selected));
-    let params = cache.params.clone();
+    let params = cache.params.snapshot();
     let rebuilt = cache.rebuilt;
     let list = finish_blocks(blocks, p, g, focus, selected, &params);
     // 只在真正重建的帧跑诊断：复用帧没有重新读取记录，避免把已读键误报成未读。
@@ -965,7 +972,7 @@ mod block_cache_tests
         let bar = fence_scrollbar(&prefs, &scene.fences[0], block.content_clip.unwrap()).unwrap();
         assert_eq!(block.actions, [(FENCE_SCROLLBAR_ACTION.to_string(), bar.track)]);
         assert!(block.list.commands().iter().any(|cmd| matches!(cmd, DrawCommand::FillRoundRect { rect, .. } if *rect == bar.thumb)));
-        let hit = HitScene::new(super::super::scene_hits(&scene, &prefs, "A", g, None, None), None);
+        let hit = HitScene::new(super::super::scene_hits(&scene, &prefs, "A", g, None, None, &UiParams::load(&prefs)), None);
         let y = bar.track.bottom() - 1.;
         assert_eq!(hit.hit(bar.track.x + 1., y).unwrap().region, HitRegion::Action(FENCE_SCROLLBAR_ACTION.into()));
         let grab = bar.thumb.height / 2.;

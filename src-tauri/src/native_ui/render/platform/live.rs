@@ -98,7 +98,7 @@ impl Scene
     fn hits(&self, f: Option<&str>) -> HitScene
     {
         let plugins = self.plugins.borrow();
-        clipped(scene_hits(&self.s, &self.p, &self.id, self.desktop, f, plugins.frames_for(&self.id)), self.crop, f)
+        clipped(scene_hits(&self.s, &self.p, &self.id, self.desktop, f, plugins.frames_for(&self.id), &crate::native_ui::render::ui_params::UiParams::load(&self.p)), self.crop, f)
     }
     fn frame(&self, f: Option<&str>) -> DrawList
     {

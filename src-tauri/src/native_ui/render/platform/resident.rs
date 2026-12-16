@@ -255,6 +255,13 @@ fn invalidate_screen_scene(scene_cache: &mut SceneCache, dirty: &mut bool)
     *dirty = true;
 }
 
+/// 主题/偏好/调参变化只标脏并同步参数快照；参数指纹变化时由 SceneCache 内部清块，不再由宿主手工清缓存。
+fn sync_screen_scene(scene_cache: &mut SceneCache, dirty: &mut bool, p: &ApplicationPreferences)
+{
+    let _ = scene_cache.sync_params(p);
+    *dirty = true;
+}
+
 impl Screen
 {
     /// 当前宿主屏作为打开菜单的坐标和动作上下文。
@@ -2022,7 +2029,9 @@ impl Shared
 
     /// 重算命中场景：焦点与插件帧变化后调用，绘制与命中继续同源。
     fn refresh_hits(&self, screen: &mut Screen)    {
-        screen.hits = HitScene::new(scene_hits(&self.s, &self.p, &screen.monitor, screen.desktop, screen.session.focus.focused_id(), self.plugins.borrow().frames_for(&screen.monitor)), screen.session.focus.focused_id());
+        let _ = screen.scene_cache.sync_params(&self.p);
+        let params = screen.scene_cache.params();
+        screen.hits = HitScene::new(scene_hits(&self.s, &self.p, &screen.monitor, screen.desktop, screen.session.focus.focused_id(), self.plugins.borrow().frames_for(&screen.monitor), &params), screen.session.focus.focused_id());
         // 投放几何与命中同源：命中图更新后整体替换，OLE 线程只读这份快照。
         if let Ok(mut scene) = screen.drop_scene.lock()
         {
@@ -4527,7 +4536,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         shared.plugins = std::cell::RefCell::new(PluginStage::load(&shared.s, &shared.p, None));
                         if let Some(preview) = &mut shared.preview { preview.set_theme(&shared.p); }
                         for screen in &mut screens {
-                            invalidate_screen_scene(&mut screen.scene_cache, &mut screen.dirty);
+                            sync_screen_scene(&mut screen.scene_cache, &mut screen.dirty, &shared.p);
                         }
                         crate::log_info!("原生常驻：桌面按系统深浅色重建，深色={}", shared.system_dark);
                     }
@@ -5666,7 +5675,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             tuning_revision = next_tuning;
             for screen in screens.iter_mut()
             {
-                invalidate_screen_scene(&mut screen.scene_cache, &mut screen.dirty);
+                sync_screen_scene(&mut screen.scene_cache, &mut screen.dirty, &shared.p);
             }
         }
         let (push_reload, push_repaint) = take_pushes();
@@ -5687,7 +5696,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             for screen in &mut screens
             {
                 shared.refresh_hits(screen);
-                invalidate_screen_scene(&mut screen.scene_cache, &mut screen.dirty);
+                sync_screen_scene(&mut screen.scene_cache, &mut screen.dirty, &shared.p);
             }
         }
         if ACCENT_CHANGED.swap(false, Ordering::SeqCst)
@@ -5699,7 +5708,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             }
             for screen in &mut screens
             {
-                invalidate_screen_scene(&mut screen.scene_cache, &mut screen.dirty);
+                sync_screen_scene(&mut screen.scene_cache, &mut screen.dirty, &shared.p);
             }
         }
         // 后台重载结果：接管场景、内容、插件与命中，全部在桌面线程上做廉价替换。
@@ -6761,7 +6770,7 @@ mod tests
             let collapse = block.list.boxes().iter().find(|(key, _, _)| *key == keys::FRAME_HEADER_COLLAPSE).map(|(_, rect, _)| *rect).expect("标题应画折叠按钮");
             let point = (collapse.x + collapse.width / 2., collapse.y + collapse.height / 2.);
             // 命中优先级：按钮所在点必须先归这个组件（标题带不能被下方成员或桌面抢走）。
-            let hits = HitScene::new(crate::native_ui::render::workspace_scene::scene_hits(&scene, &p, "A", g, None, None), None);
+            let hits = HitScene::new(crate::native_ui::render::workspace_scene::scene_hits(&scene, &p, "A", g, None, None, &crate::native_ui::render::ui_params::UiParams::load(&p)), None);
             let top = hits.hit(point.0, point.1).expect("折叠按钮处应能命中");
             assert_eq!((top.kind, top.id.as_str()), (TargetKind::Component, instance.as_str()), "{component_id} 折叠按钮应命中组件标题带");
             let control = if component_id == "official.music-control"
@@ -6836,7 +6845,7 @@ mod tests
             "fences": [{ "id": "f", "title": "资料", "monitorId": "A", "bounds": { "left": 40, "top": 40, "width": 300, "height": 200 }, "members": members, "layoutMode": "tile", "scrollTop": 0, "collapsed": false, "lastExpandedHeight": 200, "zIndex": 1 }]
         }))
         .expect("围栏场景应可反序列化");
-        let hits = HitScene::new(scene_hits(&scene, &p, "A", g, None, None), None);
+        let hits = HitScene::new(scene_hits(&scene, &p, "A", g, None, None, &crate::native_ui::render::ui_params::UiParams::load(&p)), None);
         let entry = hits.entries().into_iter().find(|entry| entry.kind == TargetKind::Fence).expect("应命中围栏");
         let content = crate::native_ui::render::draw::Rect::new(entry.rect.x + 2., entry.rect.y + 2. + entry.header, entry.rect.width - 4., entry.rect.height - entry.header - 4.);
         // 命中条目只保留可见成员；滚动上限要按快照里的全部成员算，和围栏绘制读同一份 `f.members`。
@@ -7131,7 +7140,7 @@ mod hover_expand_tests
         let prefs = ApplicationPreferences { collect_enabled: true, ..Default::default() };
         let desktop = HostGeometry::for_work_area(PixelRect::new(0, 0, 900, 600), DpiScale::new(96));
         let point = (298., 300.);
-        let hit_scene = |snapshot: &WorkspaceSnapshot, focus: Option<&str>| HitScene::new(scene_hits(snapshot, &prefs, "A", desktop, focus, None), focus);
+        let hit_scene = |snapshot: &WorkspaceSnapshot, focus: Option<&str>| HitScene::new(scene_hits(snapshot, &prefs, "A", desktop, focus, None, &crate::native_ui::render::ui_params::UiParams::load(&prefs)), focus);
         let closed_hits = hit_scene(&snapshot, None);
         let closed = closed_hits.rect_of("c1").unwrap();
         assert!(!closed.contains(point.0, point.1));
@@ -7175,7 +7184,7 @@ mod hover_expand_tests
         let desktop_session = DesktopSession { content: Some(content) };
         let mut surface = SurfaceSession::default();
         surface.focus.set(Some("c1".into()));
-        let hits = HitScene::new(scene_hits(&snapshot, &prefs, "A", desktop, Some("c1"), None), Some("c1"));
+        let hits = HitScene::new(scene_hits(&snapshot, &prefs, "A", desktop, Some("c1"), None, &crate::native_ui::render::ui_params::UiParams::load(&prefs)), Some("c1"));
         let hit = hits.hit(point_dip.0, point_dip.1).unwrap();
         assert_eq!(hit.id, "c1");
         for _ in 0..2
@@ -8000,7 +8009,7 @@ mod debug_release_tests
         .expect("围栏与门户场景");
         let p = ApplicationPreferences::default();
         let g = HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, 1920, 1080), DpiScale::new(96));
-        let hits = scene_hits(&scene, &p, "A", g, None, None);
+        let hits = scene_hits(&scene, &p, "A", g, None, None, &crate::native_ui::render::ui_params::UiParams::load(&p));
         let entries: Vec<&HitEntry> = hits.iter().collect();
         let gesture = |point: (f32, f32)| gesture_at(&entries, point, |_| Some(false)).map(|(_, kind)| kind);
         for id in ["f", "p"]

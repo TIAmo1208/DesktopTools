@@ -478,7 +478,7 @@ mod tests
         .unwrap();
         let prefs = ApplicationPreferences { folder_portal_enabled: true, font_size: 13, ..Default::default() };
         let desktop = HostGeometry::for_work_area(PixelRect::new(0, 0, 900, 600), DpiScale::new(96));
-        let hits = HitScene::new(scene_hits(&scene, &prefs, "A", desktop, None, None), None);
+        let hits = HitScene::new(scene_hits(&scene, &prefs, "A", desktop, None, None, &crate::native_ui::render::ui_params::UiParams::load(&prefs)), None);
         let area = portal_content_box(&scene, &prefs, "A", desktop, ID).unwrap();
         let center = |rect: Rect| (rect.x + rect.width / 2., rect.y + rect.height / 2.);
         let fixture = |state: PortalState| {
@@ -554,7 +554,7 @@ mod tests
         .unwrap();
         let prefs = ApplicationPreferences { collect_enabled: true, ..Default::default() };
         let geometry = HostGeometry::for_work_area(PixelRect::new(0, 0, 900, 600), DpiScale::new(96));
-        let hits = HitScene::new(scene_hits(&scene, &prefs, "A", geometry, None, None), None);
+        let hits = HitScene::new(scene_hits(&scene, &prefs, "A", geometry, None, None, &crate::native_ui::render::ui_params::UiParams::load(&prefs)), None);
         let area = collect_bands(component_content_box(&scene, &prefs, "A", geometry, ID).unwrap()).0;
         let desktop = DesktopSession { content: Some(geometry_content("collect-box", "展开", ID).unwrap()) };
         let content = desktop.content.as_ref().unwrap();
