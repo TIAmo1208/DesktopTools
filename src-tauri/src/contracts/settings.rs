@@ -135,6 +135,7 @@ pub struct ApplicationPreferences
     pub collect_enabled: bool,                 // 收集箱格子显隐。
     pub collect_auto_save_on_exit: bool,       // 编辑窗退出时自动保存。
     pub collect_image_import_mode: String,     // 图片收入方式：copy、move 或 link。
+    pub collect_file_copy_move_limit_bytes: u64, // 收集箱图片复制/移动大小限制（字节）；超过时改走映射，0 表示不限制。
     pub collect_image_preview_width: u16,      // 列表图片宽度，单位 DIP。
     pub music_show_source: bool,               // 音乐控制显示媒体来源。
     pub music_lyrics_enabled: bool,            // 音乐控制显示歌词，默认开启。
@@ -228,6 +229,7 @@ impl Default for ApplicationPreferences
             collect_enabled: true,
             collect_auto_save_on_exit: false,
             collect_image_import_mode: "copy".to_string(),
+            collect_file_copy_move_limit_bytes: 32 * 1024 * 1024,
             collect_image_preview_width: 78,
             music_show_source: true,
             music_lyrics_enabled: true,

@@ -289,8 +289,11 @@ fn receive_collect(app: &AppHandle, target: Option<&str>, content: crate::backen
     use crate::backend::features::{collect, notifications::{ToastManager, ToastRequest}};
     let preferences = app.state::<crate::preferences::SettingsState>().preferences()?;
     let config = crate::preferences::resolve_config_directory(&preferences.config_directory)?;
+    let external = names.is_none(); // 收集项内部复制不受偏好与大小限制影响；外部拖入按当前图片收入方式与大小限制执行。
+    let effective_mode = if external { preferences.collect_image_import_mode.clone() } else { mode.to_string() };
+    let limit_bytes = if external { preferences.collect_file_copy_move_limit_bytes } else { 0 };
     // 外部文件用真实路径数，内部收集项复制和纯文本保留原反馈策略。
-    let total = match &content { collect::IncomingContent::Files(paths) if names.is_none() && (1..=512).contains(&paths.len()) => paths.len(), _ => 0 };
+    let total = match &content { collect::IncomingContent::Files(paths) if external && (1..=512).contains(&paths.len()) => paths.len(), _ => 0 };
     let key = (total > 0).then(|| format!("collect-drop:{}", crate::backend::infrastructure::tools::time::next_timeline_timestamp()));
     let publish = |kind: &str, text: String, progress: Option<f64>| {
         let request = ToastRequest { r#type: kind.into(), content: text, source: "收集箱".into(), dedupe_key: key.clone(), loading: Some(progress.is_some()), duration_ms: if progress.is_some() { 120_000 } else { 4000 }, progress };
@@ -300,7 +303,7 @@ fn receive_collect(app: &AppHandle, target: Option<&str>, content: crate::backen
     let mut last = (std::time::Instant::now(), 0u8);
     let result = crate::backend::commands::collect::with_collect_editor_state(app, &collect::directory(&config), target, |editing| {
         if let Some(names) = names { return collect::receive_items(&config, target, &names, editing); }
-        collect::receive_with_progress(&config, target, content, mode, editing, |done| {
+        collect::receive_with_progress(&config, target, content, &effective_mode, limit_bytes, editing, |done| {
             if total == 0 { return; }
             let percent = (done * 100 / total) as u8;
             if crate::preferences::install_progress_due(false, last.0.elapsed().as_millis(), percent.saturating_sub(last.1)) {

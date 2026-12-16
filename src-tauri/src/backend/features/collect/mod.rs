@@ -196,8 +196,15 @@ pub fn save(config: &Path, name: &str, content: &str) -> io::Result<()>
     result
 }
 
-/// 按当前收入方式处理一份外部图片，并返回可写入 Markdown 的引用路径。
-pub fn import_resource(config: &Path, name: &str, source: &Path, mode: &str) -> io::Result<String>
+/// 测试用的不限制大小包装；生产入口按当前偏好传入限制。
+#[cfg(test)]
+fn import_resource(config: &Path, name: &str, source: &Path, mode: &str) -> io::Result<String>
+{
+    import_resource_with_limit(config, name, source, mode, 0)
+}
+
+/// 带复制/移动大小限制的图片收入：copy/move 超过限制时与 link 一样只返回源文件的绝对路径，不复制也不移动。
+pub fn import_resource_with_limit(config: &Path, name: &str, source: &Path, mode: &str, limit_bytes: u64) -> io::Result<String>
 {
     let resource_dir = resource_directory(config, name)?; // 先校验所属收集项，再执行源文件操作。
     let source = source.canonicalize()?;
@@ -205,13 +212,14 @@ pub fn import_resource(config: &Path, name: &str, source: &Path, mode: &str) -> 
     {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "图片路径无效"));
     }
-    if mode == "link"
-    {
-        return Ok(source.to_string_lossy().into_owned());
-    }
-    if mode != "copy" && mode != "move"
+    if mode != "copy" && mode != "move" && mode != "link"
     {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "图片收入方式无效"));
+    }
+    let over_limit = mode != "link" && limit_bytes > 0 && fs::metadata(&source)?.len() > limit_bytes; // 0 表示不限制；link 本来就不复制移动。
+    if mode == "link" || over_limit
+    {
+        return Ok(source.to_string_lossy().into_owned());
     }
     fs::create_dir_all(&resource_dir)?;
     let file_name = source.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "图片文件名无效"))?;
@@ -234,8 +242,8 @@ pub fn import_resource(config: &Path, name: &str, source: &Path, mode: &str) -> 
     Ok(format!("{}/{}", resource_dir.file_name().unwrap().to_string_lossy(), target.file_name().unwrap().to_string_lossy()))
 }
 
-/// 将 Markdown 图片引用解析为本地文件后收入当前条目的资源目录。
-pub fn import_rendered_resource(config: &Path, name: &str, reference: &str, mode: &str) -> io::Result<String>
+/// 渲染后图片引用按文件收入：超限时同样退为指向源文件的绝对路径引用。
+pub fn import_rendered_resource_with_limit(config: &Path, name: &str, reference: &str, mode: &str, limit_bytes: u64) -> io::Result<String>
 {
     let reference = reference.trim();
     let source = if Path::new(reference).is_absolute()
@@ -246,7 +254,7 @@ pub fn import_rendered_resource(config: &Path, name: &str, reference: &str, mode
     {
         directory(config).join(reference)
     };
-    import_resource(config, name, &source, mode)
+    import_resource_with_limit(config, name, &source, mode, limit_bytes)
 }
 
 /// 将剪贴板图片字节写入条目资源目录。

@@ -265,7 +265,7 @@ pub(crate) fn route_collect(command: &str, app: &AppHandle, runtime: &DesktopHos
             let mode: String = command_argument(&arguments, "mode", "图片收入方式无效").map_err(serialize_error)?;
             let preferences = app.state::<crate::preferences::SettingsState>().preferences().map_err(serialize_error)?;
             let path = crate::preferences::resolve_config_directory(&preferences.config_directory).map_err(serialize_error)?;
-            crate::backend::features::collect::import_resource(&path, &name, std::path::Path::new(&source), &mode).map_err(|error| serialize_error(DesktopHostError::invalid_readiness(error.to_string()))).and_then(serialize_result)
+            crate::backend::features::collect::import_resource_with_limit(&path, &name, std::path::Path::new(&source), &mode, preferences.collect_file_copy_move_limit_bytes).map_err(|error| serialize_error(DesktopHostError::invalid_readiness(error.to_string()))).and_then(serialize_result)
         })()),
         "write_collect_resource" => Some((|| -> Result<Value, Value> {
             let name: String = command_argument(&arguments, "name", "收集项名称无效").map_err(serialize_error)?;
@@ -281,7 +281,7 @@ pub(crate) fn route_collect(command: &str, app: &AppHandle, runtime: &DesktopHos
             let mode: String = command_argument(&arguments, "mode", "图片收入方式无效").map_err(serialize_error)?;
             let preferences = app.state::<crate::preferences::SettingsState>().preferences().map_err(serialize_error)?;
             let path = crate::preferences::resolve_config_directory(&preferences.config_directory).map_err(serialize_error)?;
-            crate::backend::features::collect::import_rendered_resource(&path, &name, &reference, &mode).map_err(|error| serialize_error(DesktopHostError::invalid_readiness(error.to_string()))).and_then(serialize_result)
+            crate::backend::features::collect::import_rendered_resource_with_limit(&path, &name, &reference, &mode, preferences.collect_file_copy_move_limit_bytes).map_err(|error| serialize_error(DesktopHostError::invalid_readiness(error.to_string()))).and_then(serialize_result)
         })()),
         "set_collect_item_pinned" => Some((|| -> Result<Value, Value> {
             let name: String = command_argument(&arguments, "name", "收集项名称无效").map_err(serialize_error)?;

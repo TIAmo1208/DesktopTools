@@ -29,6 +29,43 @@ export interface GridPreferences {
 export const DEFAULT_DESKTOP_GRID: GridPreferences = { width: 68, height: 90, columnGap: 10, rowGap: 8 }; // 桌面默认步进 78 × 98。
 export const DEFAULT_FENCE_GRID: GridPreferences = { width: 68, height: 90, columnGap: 6, rowGap: 8 }; // 围栏平铺默认值。
 
+/** 收集箱图片复制/移动大小限制的默认值（32 MiB），沿用旧图片上限并作为默认映射阈值。 */
+export const DEFAULT_COLLECT_COPY_MOVE_LIMIT_BYTES = 32 * 1024 * 1024;
+
+/** 解析「文件复制/移动大小限制」输入：支持 K/KB/KiB/M/MB/MiB/G/GB（1024 进制、大小写不敏感、容忍空格），留空或 0 表示不限制；非法输入返回 undefined。 */
+export const parseCollectCopyMoveLimit = (input: string): number | undefined => {
+    const text = input.trim();
+    if (!text) return 0;
+    const match = /^(\d+(?:\.\d+)?)\s*(kib|kb|k|mib|mb|m|gb|g)?$/i.exec(text);
+    if (!match) return undefined;
+    const unit = (match[2] ?? "").toUpperCase();
+    const factor =
+        unit === "K" || unit === "KB" || unit === "KIB"
+            ? 1024
+            : unit === "M" || unit === "MB" || unit === "MIB"
+              ? 1024 * 1024
+              : unit === "G" || unit === "GB"
+                ? 1024 * 1024 * 1024
+                : 1;
+    const bytes = Number(match[1]) * factor;
+    return Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : undefined;
+};
+
+/** 将字节数格式化为标准写法：尽可能用最大的整除单位（如 2 MB），0 显示为空表示不限制。 */
+export const formatCollectCopyMoveLimit = (bytes: number): string => {
+    if (bytes === 0) return "";
+    if (!Number.isSafeInteger(bytes) || bytes < 0) return "";
+    const units: readonly [number, string][] = [
+        [1024 * 1024 * 1024, "GB"],
+        [1024 * 1024, "MB"],
+        [1024, "KB"],
+    ];
+    for (const [factor, label] of units) {
+        if (bytes >= factor && bytes % factor === 0) return `${bytes / factor} ${label}`;
+    }
+    return `${bytes} B`;
+};
+
 /** 验证网格配置，不接受非有限值、小数或越界尺寸。 */
 export const parseGridPreferences = (value: unknown): GridPreferences => {
     if (typeof value !== "object" || value === null) throw new Error("网格配置无效");
@@ -155,6 +192,7 @@ export interface ApplicationPreferences {
     collectEnabled: boolean; // 收集箱格子显隐。
     collectAutoSaveOnExit: boolean; // 编辑窗退出时自动保存。
     collectImageImportMode: "copy" | "move" | "link"; // 图片收入方式。
+    collectFileCopyMoveLimitBytes: number; // 收集箱图片复制/移动大小限制（字节）；超过时改走映射，0 表示不限制。
     collectImagePreviewWidth: number; // 列表图片宽度，单位 DIP。
     musicShowSource: boolean; // 音乐格子显示媒体来源。
     musicLyricsEnabled: boolean; // 音乐格子显示歌词。
@@ -279,6 +317,16 @@ export const parsePreferences = (value: unknown): ApplicationPreferences => {
     )
         throw new Error("图片收入方式无效");
     const collectImageImportMode = (candidate.collectImageImportMode as "copy" | "move" | "link" | undefined) ?? "copy";
+    const collectFileCopyMoveLimitBytes =
+        candidate.collectFileCopyMoveLimitBytes === undefined
+            ? DEFAULT_COLLECT_COPY_MOVE_LIMIT_BYTES
+            : candidate.collectFileCopyMoveLimitBytes; // 缺失配置沿用旧图片上限作为默认阈值。
+    if (
+        typeof collectFileCopyMoveLimitBytes !== "number" ||
+        !Number.isSafeInteger(collectFileCopyMoveLimitBytes) ||
+        collectFileCopyMoveLimitBytes < 0
+    )
+        throw new Error("文件复制/移动大小限制必须为非负安全整数（字节）");
     const collectImagePreviewWidth = candidate.collectImagePreviewWidth === undefined ? 78 : candidate.collectImagePreviewWidth; // 缺失配置使用当前默认值。
     if (
         typeof collectImagePreviewWidth !== "number" ||
@@ -356,6 +404,7 @@ export const parsePreferences = (value: unknown): ApplicationPreferences => {
         fenceGrid: parseGridPreferences(candidate.fenceGrid === undefined ? DEFAULT_FENCE_GRID : candidate.fenceGrid),
         ...features,
         collectImageImportMode,
+        collectFileCopyMoveLimitBytes,
         collectImagePreviewWidth,
         musicSpectrumDevice,
         musicSpectrumBars,

@@ -243,9 +243,19 @@ pub fn save_collect_item(app: AppHandle, settings: State<'_, SettingsState>, nam
     Ok(())
 }
 #[tauri::command]
-pub fn import_collect_resource(settings: State<'_, SettingsState>, name: String, source: String, mode: String) -> Result<String, String> { collect::import_resource(Path::new(&config(&settings)?), &name, Path::new(&source), &mode).map_err(|e| format!("收入图片失败：{e}")) }
+pub fn import_collect_resource(settings: State<'_, SettingsState>, name: String, source: String, mode: String) -> Result<String, String>
+{
+    let preferences = settings.preferences()?;
+    let config = crate::preferences::resolve_config_directory(&preferences.config_directory)?;
+    collect::import_resource_with_limit(Path::new(&config), &name, Path::new(&source), &mode, preferences.collect_file_copy_move_limit_bytes).map_err(|e| format!("收入图片失败：{e}"))
+}
 #[tauri::command]
-pub fn import_collect_rendered_resource(settings: State<'_, SettingsState>, name: String, reference: String, mode: String) -> Result<String, String> { collect::import_rendered_resource(Path::new(&config(&settings)?), &name, &reference, &mode).map_err(|e| format!("收入图片失败：{e}")) }
+pub fn import_collect_rendered_resource(settings: State<'_, SettingsState>, name: String, reference: String, mode: String) -> Result<String, String>
+{
+    let preferences = settings.preferences()?;
+    let config = crate::preferences::resolve_config_directory(&preferences.config_directory)?;
+    collect::import_rendered_resource_with_limit(Path::new(&config), &name, &reference, &mode, preferences.collect_file_copy_move_limit_bytes).map_err(|e| format!("收入图片失败：{e}"))
+}
 #[tauri::command]
 pub fn write_collect_resource(settings: State<'_, SettingsState>, name: String, file_name: String, bytes: Vec<u8>) -> Result<String, String> { collect::write_resource_bytes(Path::new(&config(&settings)?), &name, &file_name, &bytes).map_err(|e| format!("写入图片资源失败：{e}")) }
 #[tauri::command]

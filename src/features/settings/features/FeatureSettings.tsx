@@ -2,7 +2,13 @@ import { useEffect, useRef, useState, type RefObject } from "react";
 import { WeatherSettings } from "../weather/WeatherSettings";
 import { listAudioOutputDevices, listenAudioDeviceChanges, setAudioDeviceWatch } from "../../../bridge/audio";
 import type { AudioOutputDevice } from "../../../contracts/audio";
-import { islandAnchorVisible, type ApplicationPreferences } from "../../../contracts/settings";
+import {
+    DEFAULT_COLLECT_COPY_MOVE_LIMIT_BYTES,
+    formatCollectCopyMoveLimit,
+    islandAnchorVisible,
+    parseCollectCopyMoveLimit,
+    type ApplicationPreferences,
+} from "../../../contracts/settings";
 import type { FolderPortalInstance, WorkspaceCommand, WorkspaceSnapshot } from "../../../contracts/workspace";
 import { SettingsSwitch } from "../ui";
 import { MusicLyricsRow, MusicSpectrumBarsRow, MusicSpectrumFpsRow, MusicSpectrumRow } from "../ui";
@@ -116,6 +122,13 @@ export const FeatureSettings = ({
     };
     const [imageWidth, setImageWidth] = useState(String(preferences?.collectImagePreviewWidth ?? 78)); // 输入草稿提交前允许暂时为空。
     useEffect(() => setImageWidth(String(preferences?.collectImagePreviewWidth ?? 78)), [preferences?.collectImagePreviewWidth, disabled]);
+    const [copyMoveLimit, setCopyMoveLimit] = useState(
+        formatCollectCopyMoveLimit(preferences?.collectFileCopyMoveLimitBytes ?? DEFAULT_COLLECT_COPY_MOVE_LIMIT_BYTES),
+    ); // 大小限制输入草稿；提交后显示为最大整除单位的规范写法。
+    useEffect(
+        () => setCopyMoveLimit(formatCollectCopyMoveLimit(preferences?.collectFileCopyMoveLimitBytes ?? DEFAULT_COLLECT_COPY_MOVE_LIMIT_BYTES)),
+        [preferences?.collectFileCopyMoveLimitBytes, disabled],
+    );
     const portals = workspace?.folderPortals ?? []; // 当前已创建的文件夹映射。
     const portalTitle = (portal: FolderPortalInstance) => portal.rootPath.split(/[\\/]/).filter(Boolean).pop() ?? portal.rootPath; // 路径末级作为用户可见标题。
     const remap = async (portalId: string) => {
@@ -335,6 +348,35 @@ export const FeatureSettings = ({
                             <option value="move">移动到资源目录</option>
                             <option value="link">只保存原路径链接</option>
                         </select>
+                    </label>
+                    <label className="feature-settings__row">
+                        <span className="feature-settings__row-title">
+                            文件复制/移动大小限制
+                            <small>支持 K/KB、M/MB、G/GB 等（1024 进制），留空或 0 表示不限制</small>
+                        </span>
+                        <input
+                            type="text"
+                            className="feature-settings__size-input"
+                            inputMode="text"
+                            placeholder="不限制"
+                            title="例如 2 MB、512 KB、1.5 GB；留空或 0 表示不限制"
+                            disabled={unavailable}
+                            value={copyMoveLimit}
+                            onChange={(event) => setCopyMoveLimit(event.currentTarget.value)}
+                            onKeyDown={(event) => {
+                                if (event.key === "Enter") event.currentTarget.blur();
+                            }}
+                            onBlur={() => {
+                                const bytes = parseCollectCopyMoveLimit(copyMoveLimit); // 失焦或 Enter 提交；非法输入恢复已保存值。
+                                const saved = preferences?.collectFileCopyMoveLimitBytes ?? DEFAULT_COLLECT_COPY_MOVE_LIMIT_BYTES;
+                                if (bytes === undefined) {
+                                    setCopyMoveLimit(formatCollectCopyMoveLimit(saved));
+                                    return;
+                                }
+                                if (bytes !== saved) onPreferences({ collectFileCopyMoveLimitBytes: bytes });
+                                setCopyMoveLimit(formatCollectCopyMoveLimit(bytes));
+                            }}
+                        />
                     </label>
                     <div className="feature-settings__row">
                         <span>编辑窗退出时自动保存</span>

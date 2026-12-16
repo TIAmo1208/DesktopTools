@@ -141,6 +141,9 @@ import {
     ISLAND_PLUGIN_ANCHOR_LIMIT,
     parsePreferences,
     parseSettingsSnapshot,
+    DEFAULT_COLLECT_COPY_MOVE_LIMIT_BYTES,
+    formatCollectCopyMoveLimit,
+    parseCollectCopyMoveLimit,
     resolveAnimationsEnabled,
     resolvedIslandAppearance,
 } from "./settings.ts";
@@ -394,4 +397,34 @@ test("三组外观默认分开，旧配置岛外观回落桌面且解析不写�
         islandAppearance: { theme: "system", accentColor: "#778899", useWindowsAccentColor: true },
     });
     assert.deepEqual(resolvedIslandAppearance(separateIsland), { theme: "system", accentColor: "#778899", useWindowsAccentColor: true });
+});
+
+test("文件复制/移动大小限制按 1024 进制解析、归一显示并校验偏好", () => {
+    assert.equal(DEFAULT_COLLECT_COPY_MOVE_LIMIT_BYTES, 32 * 1024 * 1024);
+    assert.equal(parseCollectCopyMoveLimit(""), 0);
+    assert.equal(parseCollectCopyMoveLimit("   "), 0);
+    assert.equal(parseCollectCopyMoveLimit("0"), 0);
+    assert.equal(parseCollectCopyMoveLimit("0 MB"), 0);
+    assert.equal(parseCollectCopyMoveLimit("2MB"), 2 * 1024 * 1024);
+    assert.equal(parseCollectCopyMoveLimit(" 2 mb "), 2 * 1024 * 1024);
+    assert.equal(parseCollectCopyMoveLimit("2 MB"), 2 * 1024 * 1024);
+    assert.equal(parseCollectCopyMoveLimit("2048 KB"), 2 * 1024 * 1024);
+    assert.equal(parseCollectCopyMoveLimit("2 MiB"), 2 * 1024 * 1024);
+    assert.equal(parseCollectCopyMoveLimit("1 gb"), 1024 * 1024 * 1024);
+    assert.equal(parseCollectCopyMoveLimit("1G"), 1024 * 1024 * 1024);
+    assert.equal(parseCollectCopyMoveLimit("512 K"), 512 * 1024);
+    assert.equal(parseCollectCopyMoveLimit("1.5 MB"), 1536 * 1024);
+    assert.equal(parseCollectCopyMoveLimit("4096"), 4096);
+    for (const bad of ["-1", "1.5 B", "abc", "2 TB", "2 MBB", "1e3", "NaN"]) assert.equal(parseCollectCopyMoveLimit(bad), undefined, bad);
+    assert.equal(formatCollectCopyMoveLimit(0), "");
+    assert.equal(formatCollectCopyMoveLimit(2 * 1024 * 1024), "2 MB");
+    assert.equal(formatCollectCopyMoveLimit(2048 * 1024), "2 MB");
+    assert.equal(formatCollectCopyMoveLimit(1536 * 1024), "1536 KB");
+    assert.equal(formatCollectCopyMoveLimit(2 * 1024 * 1024 * 1024), "2 GB");
+    assert.equal(formatCollectCopyMoveLimit(333), "333 B");
+    const defaults = parsePreferences({ theme: "system", doubleClickToOpen: true });
+    assert.equal(defaults.collectFileCopyMoveLimitBytes, DEFAULT_COLLECT_COPY_MOVE_LIMIT_BYTES);
+    assert.equal(parsePreferences({ ...defaults, collectFileCopyMoveLimitBytes: 0 }).collectFileCopyMoveLimitBytes, 0);
+    assert.equal(parsePreferences({ ...defaults, collectFileCopyMoveLimitBytes: 5 * 1024 * 1024 }).collectFileCopyMoveLimitBytes, 5 * 1024 * 1024);
+    for (const bad of [-1, 1.5, "32 MB", null]) assert.throws(() => parsePreferences({ ...defaults, collectFileCopyMoveLimitBytes: bad }));
 });

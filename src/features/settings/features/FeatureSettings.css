@@ -70,8 +70,13 @@
     margin-left: auto;
 }
 
-/* 数值控件保持紧凑宽度并沿用设置主题。 */
-.feature-settings input[type="number"] {
+/* 行标题占据余宽；大小限制输入与数字框同尺寸但更宽以容纳单位。 */
+.feature-settings__row-title {
+    flex: 1;
+    min-width: 0;
+}
+.feature-settings input[type="number"],
+.feature-settings input.feature-settings__size-input {
     width: 88px;
     min-height: 38px;
     padding: 6px 12px;
@@ -80,6 +85,9 @@
     color: var(--color-text);
     background: var(--color-subtle);
     font: inherit;
+}
+.feature-settings input.feature-settings__size-input {
+    width: 110px;
 }
 
 /* 功能说明在操作按钮左侧保持可收缩布局。 */

@@ -98,6 +98,40 @@ pub(crate) fn create_image(config: &Path, display_name: &str, bytes: &[u8]) -> i
     }
 }
 
+/// 按收入方式复制或移动一份外部图片文件到 `collect` 根目录，不读取整图字节并保留原格式。
+pub(crate) fn import_image(config: &Path, display_name: &str, source: &Path, mode: &str) -> io::Result<CollectItem>
+{
+    if mode != "copy" && mode != "move"
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "图片收入方式无效"));
+    }
+    if !source.is_file()
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "图片路径无效"));
+    }
+    let root = directory(config); // 独立图片只落在 collect 根目录。
+    fs::create_dir_all(&root)?;
+    let display = if is_image_path(Path::new(display_name))
+    {
+        display_name.to_string()
+    }
+    else
+    {
+        format!("{display_name}.png")
+    }; // 与 create_image 共用同一显示名规则。
+    let requested = image_file(config, &display)?; // 校验文件名且不接受外部路径。
+    let target = super::unique_resource_path(&root, requested.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "图片文件名无效"))?); // 同名加后缀，保留现有文件。
+    if mode == "copy"
+    {
+        fs::copy(source, &target)?;
+    }
+    else
+    {
+        crate::backend::platform::windows::move_resource_file(source, &target)?;
+    }
+    get_item(config, &target.file_name().unwrap().to_string_lossy())
+}
+
 pub(crate) fn create_mapping(config: &Path, display_name: &str, source_path: &str) -> io::Result<CollectItem>
 {
     let name = new_item_name(config);

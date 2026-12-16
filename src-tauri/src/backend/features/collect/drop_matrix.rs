@@ -25,7 +25,7 @@ fn temp_files_and_real_shortcuts_have_observable_drop_outcomes() {
     let missing=source.join("missing.txt");let bad=receive(&config,None,as_files(&missing),"copy",false).unwrap();assert_eq!((bad.processed,bad.failures.len()),(0,1));assert_eq!(list_existing(&config).unwrap().len(),3);
     // 批次中首项失败也要推进下一项；完成数以最终结果区分收入和跳过。
     let mut counts = Vec::new();
-    let mixed = receive_with_progress(&config, None, IncomingContent::Files(vec![missing.to_string_lossy().into(), source.to_string_lossy().into(), file.to_string_lossy().into()]), "copy", false, |done| counts.push(done)).unwrap();
+    let mixed = receive_with_progress(&config, None, IncomingContent::Files(vec![missing.to_string_lossy().into(), source.to_string_lossy().into(), file.to_string_lossy().into()]), "copy", 0, false, |done| counts.push(done)).unwrap();
     assert_eq!((counts, mixed.processed, mixed.skipped, mixed.failures.len()), (vec![1, 2], 1, 1, 1));
     // 音乐验到正式格式白名单，不能声称默认播放器已经播放。
     assert!(shell::drop_content::file_targets(&paths(&wav)).contains(&shell::drop_content::MEDIA));

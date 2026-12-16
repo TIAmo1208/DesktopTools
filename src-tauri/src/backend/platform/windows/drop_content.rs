@@ -9,7 +9,6 @@ pub(crate) const COLLECT: &str = "official.collect-box"; // 收集内容策略�
 pub(crate) const MEDIA: &str = "official.music-control"; // 默认关联打开策略身份。
 const IMAGE_LIMIT: usize = 32 * 1024 * 1024; // 外部图像原始字节上限。
 const PIXEL_LIMIT: usize = 64 * 1024 * 1024; // 解码像素上限。
-const TEXT_LIMIT: usize = 1024 * 1024; // UTF-16 原始正文上限。
 
 /// 进入时固定的格式摘要，移动期间不读取外部正文。
 #[derive(Clone, Default)]
@@ -121,8 +120,8 @@ pub(crate) fn offer(data: &IDataObject, paths: &[String]) -> ContentOffer
     ContentOffer { files, targets: if image.is_some() || link.is_some() || text { vec![COLLECT] } else { Vec::new() }, image, link, text, ..Default::default() }
 }
 
-/// 在 OLE 有效生命周期内复制外部内存，所有路径配对释放存储介质。
-fn read_bytes(data: &IDataObject, id: u16, limit: usize) -> Result<Vec<u8>, String>
+/// 在 OLE 有效生命周期内复制外部内存，所有路径配对释放存储介质；`limit` 仅用于仍有固定上限的图像表示。
+fn read_bytes(data: &IDataObject, id: u16, limit: Option<usize>) -> Result<Vec<u8>, String>
 {
     let mut medium = unsafe { data.GetData(&format(id)) }.map_err(|error| format!("读取拖入数据失败：{error}"))?; // GetData 交付的有界外部介质。
     let result = (|| {
@@ -132,7 +131,7 @@ fn read_bytes(data: &IDataObject, id: u16, limit: usize) -> Result<Vec<u8>, Stri
         }
         let memory = unsafe { medium.u.hGlobal }; // 仅在介质类型验证后访问联合体。
         let size = unsafe { GlobalSize(memory) }; // 在构造切片前验证长度。
-        if size == 0 || size > limit
+        if size == 0 || limit.is_some_and(|limit| size > limit)
         {
             return Err("拖入数据为空或超过大小限制".into());
         }
@@ -141,7 +140,9 @@ fn read_bytes(data: &IDataObject, id: u16, limit: usize) -> Result<Vec<u8>, Stri
         {
             return Err("无法读取拖入数据内存".into());
         }
-        let bytes = unsafe { std::slice::from_raw_parts(pointer, size) }.to_vec(); // 业务只接收自有数据。
+        let mut bytes = Vec::new(); // 业务只接收自有数据；先按声明大小预留，内存不足时返回错误而不是终止进程。
+        bytes.try_reserve_exact(size).map_err(|_| "拖入数据过大，内存不足".to_string())?;
+        bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(pointer, size) });
         let _ = unsafe { GlobalUnlock(memory) };
         Ok(bytes)
     })();
@@ -159,10 +160,10 @@ pub(crate) fn extract(data: &IDataObject, paths: Vec<String>, offer: &ContentOff
     }
     if let Some(id) = offer.image
     {
-        let bytes = read_bytes(data, id, IMAGE_LIMIT)?; // 在回调内取得字节，后台再验证、转换图像。
+        let bytes = read_bytes(data, id, Some(IMAGE_LIMIT))?; // 在回调内取得字节，后台再验证、转换图像。
         return Ok(IncomingContent::Image { bytes, dib: id == 8 || id == 17 });
     }
-    let bytes = read_bytes(data, offer.link.unwrap_or(13), TEXT_LIMIT)?; // URL 优先于普通文字。
+    let bytes = read_bytes(data, offer.link.unwrap_or(13), None)?; // 纯文本与链接不套用大小限制，URL 优先于普通文字。
     if !bytes.len().is_multiple_of(2)
     {
         return Err("拖入文本编码无效".into());
@@ -361,7 +362,8 @@ mod tests
             let offered = offer(&source, &[]); // 只有文字时接收收集箱。
             assert_eq!(offered.targets, [COLLECT]);
             assert!(matches!(extract(&data, vec![], &offered).unwrap(), crate::backend::features::collect::IncomingContent::Text(text) if text == "中文与 emoji 📥"));
-            assert!(read_bytes(&data, 13, 2).is_err());
+            assert!(read_bytes(&data, 13, Some(2)).is_err());
+            assert!(read_bytes(&data, 13, None).is_ok(), "纯文本不套用固定大小限制");
             let url = unsafe { RegisterClipboardFormatW(w!("UniformResourceLocatorW")) } as u16; // 多表示链接。
             put(url, &"https://example.com/\0".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
             assert!(matches!(extract(&source, vec![], &offer(&source, &[])).unwrap(), crate::backend::features::collect::IncomingContent::Link(_)));
