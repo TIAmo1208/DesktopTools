@@ -3759,7 +3759,7 @@ fn deactivate(shared: &mut Shared, screen: &mut Screen, close_menu: bool)
 {
     // 左键仍按下：拖动/缩放/框选/滚动条归鼠标捕获（按下时 `SetCapture`），焦点被系统收回时要继续，
     // 只在松键（`WM_LBUTTONUP`）收尾；否则按住移动的整条链路会在第一帧静默失效。
-    let held = unsafe { GetKeyState(0x01) } < 0;
+    let held = unsafe { GetAsyncKeyState(0x01) } < 0; // 鼠标按键读全局键态：失活时本线程队列可能收不到别处的松键。
     screen.session.focus.set(None);
     if let (Some((instance, _)), Some(content)) = (screen.hovered_control.take(), shared.session.content.as_ref())
     {
@@ -4917,8 +4917,9 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         continue;
                     }
                     // Ctrl 切换加选、Shift 在容器内扩选；两者都不按则单选。
-                    let additive = unsafe { GetKeyState(0x11) } < 0;
-                    let range = unsafe { GetKeyState(0x10) } < 0;
+                    // 修饰键用 GetAsyncKeyState 读全局键态：鼠标点击时宿主不一定持有键盘焦点，GetKeyState 读本线程队列会漏掉其它线程接收的 Ctrl/Shift。
+                    let additive = unsafe { GetAsyncKeyState(0x11) } < 0;
+                    let range = unsafe { GetAsyncKeyState(0x10) } < 0;
                     // 围栏标题单击：三枚按钮共用同一条 24×24 命中几何。折叠/平铺直接下命令；
                     // 排序按钮在按钮下沿弹出下拉菜单（名称升序/名称降序/手动，当前项打勾），不循环。
                     // 标题带空白处与间隙不切换折叠（与旧基线一致：只有按钮切换）；双击文本走重命名入口。
@@ -4941,6 +4942,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     let event = SurfaceEvent::Select(SelectEvent { point_dip: (x, y), hit: hit.as_ref(), ctrl: additive, shift: range, now_ms: header_now_ms, hits: &screen.hits });
                     let (outcome, commands) = shared.session.step(&mut screen.session, &event);
                     shared.apply_session_commands(screen, commands);
+                    crate::log_debug!("原生常驻：桌面选择点击，命中={:?}，ctrl={additive}，shift={range}，选择数={}", hit.as_ref().map(|hit| (hit.id.as_str(), hit.kind.as_str())), screen.session.selection.len());
                     if outcome == StepOutcome::Consumed { continue; }
                     // 焦点命令可能更新层级：用重建后的命中图判定控件按下与滚动条抓取。
                     shared.control_step(screen, (x, y), ControlInput::Down);
@@ -5112,8 +5114,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     // `--tuning`：Ctrl/Shift+滚轮调整浮层选中的键；未按修饰键时原样落到正式滚动路径。
                     if crate::native_ui::render::tuning::enabled()
                     {
-                        let ctrl = unsafe { GetKeyState(0x11) } < 0;
-                        let shift = unsafe { GetKeyState(0x10) } < 0;
+                        let ctrl = unsafe { GetAsyncKeyState(0x11) } < 0;
+                        let shift = unsafe { GetAsyncKeyState(0x10) } < 0;
                         if (ctrl || shift)
                             && let Some(hovered) = screens[index].hovered.clone()
                             && let Some(component_id) = shared.s.components.iter().find(|component| component.instance_id == hovered).map(|component| component.component_id.clone())
@@ -5175,7 +5177,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                             || screens[index].session.marquee.is_some()
                             || screens[index].session.scroll_drag.is_some()
                             || screens[index].fence_scroll_drag.is_some();
-                        match capture_change_action(unsafe { GetKeyState(0x01) } < 0, tracked, unsafe { GetCapture() } == screens[index].hwnd)
+                        match capture_change_action(unsafe { GetAsyncKeyState(0x01) } < 0, tracked, unsafe { GetCapture() } == screens[index].hwnd)
                         {
                             CaptureAction::Keep => continue,
                             CaptureAction::Recapture =>
@@ -5238,8 +5240,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     {
                         Some(hit) if matches!(hit.region, HitRegion::Member(_)) || hit.kind == TargetKind::Item =>
                         {
-                            let ctrl = unsafe { GetKeyState(0x11) } < 0;
-                            let shift = unsafe { GetKeyState(0x10) } < 0;
+                            let ctrl = unsafe { GetAsyncKeyState(0x11) } < 0;
+                            let shift = unsafe { GetAsyncKeyState(0x10) } < 0;
                             let commands = screen.session.context_select(&screen.hits, hit, ctrl, shift);
                             shared.apply_session_commands(screen, commands);
                             let ids = screen.session.selection.ids();
@@ -5530,6 +5532,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     // IFileOperation，放后台线程，桌面消息循环不等文件操作；结果由 Shell 变化协调回传。
                     if let Some(ids) = delete_request(wp as u16, screen.session.selection.ids())
                     {
+                        crate::log_info!("原生常驻：删除请求，选择数={}，项目={:?}", ids.len(), ids);
                         if let Some(app) = shared.app.clone()
                         {
                             screen.session.selection.clear();
