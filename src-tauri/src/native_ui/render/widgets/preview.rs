@@ -19,9 +19,9 @@ pub(crate) struct PreviewFrame
     pub bgra: Vec<u8>,
 }
 
-/// 单边最大像素。
+/// 整幅解码路径的单边最大像素；非隔行 PNG 流式采样不持有整幅源图，不受此限制。
 const MAX_SIDE: u32 = 4096;
-/// 总像素上限（约 1600 万，解码内存 64 MiB 量级）。
+/// 整幅解码路径的总像素上限（约 1600 万，解码内存 64 MiB 量级）；流式 PNG 只受目标尺寸约束。
 const MAX_PIXELS: u64 = 4096 * 4096;
 
 /// 解码一张图片的首帧；格式不支持、尺寸超限、文件损坏或不是图片都返回可读原因。
@@ -42,7 +42,7 @@ pub(crate) fn decode_preview_sized(path:&Path, target:(u32,u32))->Result<Preview
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let header=decoder.read_header_info().map_err(|e|format!("读取 PNG 尺寸失败：{e}"))?;
     let (w,h)=(header.width,header.height);
-    if w==0 || h==0 || w>MAX_SIDE || h>MAX_SIDE || u64::from(w)*u64::from(h)>MAX_PIXELS {return Err("图片尺寸超限".into());}
+    if w==0 || h==0 {return Err("PNG 尺寸无效".into());}
     // Adam7 跨行拼装，动图首帧还涉及偏移和混合；交给已有的有界首帧解码器。
     let mut rows=decoder.read_info().map_err(|e|format!("读取 PNG 失败：{e}"))?;
     if rows.info().interlaced || rows.info().animation_control.is_some() {drop(rows);input.rewind().map_err(|e|e.to_string())?;return decode_reader_sized(image::ImageReader::with_format(input,image::ImageFormat::Png),Some(target));}
@@ -147,6 +147,20 @@ mod tests
         let frame = result.unwrap();
         assert_eq!((frame.width, frame.height, frame.bgra.len()), (1040, 520, 1040 * 520 * 4));
         assert_eq!(&frame.bgra[..4], &[30, 20, 10, 255]);
+    }
+
+    /// 4600×2587 的非隔行 RGBA PNG 超过旧的 4096 源边长限制，仍按目标上限流式缩成缩略图。
+    #[test]
+    fn wide_non_interlaced_png_streams_to_target_size()
+    {
+        let path = std::env::temp_dir().join(format!("desktop-tools-preview-large-{}.png", std::process::id()));
+        image::RgbaImage::from_pixel(4600, 2587, image::Rgba([200, 100, 50, 128])).save(&path).unwrap();
+        let frame = decode_first_frame(&path);
+        std::fs::remove_file(&path).unwrap();
+        let frame = frame.unwrap();
+        assert_eq!((frame.width, frame.height, frame.bgra.len()), (1040, 585, 1040 * 585 * 4));
+        assert_eq!(&frame.bgra[..4], &[25, 50, 100, 128]);
+        assert_eq!(&frame.bgra[frame.bgra.len() - 4..], &[25, 50, 100, 128]);
     }
 
     /// 奇数尺寸、透明通道：不缩放时逐像素一致，缩小时取预览像素中心对应的源像素。
