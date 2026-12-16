@@ -354,6 +354,7 @@ mod tests
     /// 真 WebView2 载入离线构建，检查编辑器正文而不是只看窗口句柄。仅在定向验收时运行。
     #[test]
     #[ignore = "需要本机构建的前端和 WebView2"]
+    #[allow(deprecated)] // 手动分步驱动 WebView2 轮询需要 run_iteration，不能换成阻塞到退出的 run_return。
     fn editor_offline_opens_fixture_in_webview()
     {
         let root = std::env::temp_dir().join(format!("desktop-tools-editor-offline-{}", std::process::id()));

@@ -74,7 +74,7 @@ fn collect_collapsed_header_layout_centres_one_or_two_lines()
     assert!(near(single.sort.x, 338.) && near(single.sort.y, 16.) && near(single.sort.width, 24.), "{:?}", single.sort);
     assert!(near(single.create.x, 364.) && near(single.create.y, 16.), "{:?}", single.create);
     assert!(near(single.collapse.x, 390.) && near(single.collapse.y, 16.) && near(single.collapse.width, 24.), "{:?}", single.collapse);
-    assert!(near(single.commands.width, 76.) && near(single.collapse.right(), 414.), "三枚按钮 + 两个 2 DIP 间距共 76：{:?}", single.commands);
+    assert!(near(single.collapse.right() - single.sort.x, 76.) && near(single.collapse.right(), 414.), "三枚按钮 + 两个 2 DIP 间距共 76：{:?}", single);
     let double = collect_header_layout(r, 52., 13., true);
     assert!(near(double.title.y, 8.3), "两行块整体居中：{:?}", double.title);
     let subtitle = double.subtitle.expect("有摘要应给第二行");

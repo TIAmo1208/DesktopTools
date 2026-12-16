@@ -42,9 +42,9 @@ pub const THUMB_PIXELS: u32 = 48;
 pub struct ItemFact
 {
     /// Shell 给出的系统显示名。
-    pub name: String,
+    pub(crate) name: String,
     /// 系统图标（解码后的预乘 BGRA）；取不到时只显示占位。
-    pub icon: Option<Arc<ShellImage>>,
+    pub(crate) icon: Option<Arc<ShellImage>>,
 }
 
 /// 一次取图的读数（诊断与记录用）。
@@ -294,7 +294,7 @@ impl Thumbs
     pub fn label(&self, reference: &str) -> Option<&str> { self.facts.get(reference).map(|fact| fact.name.as_str()) }
 
     /// 绘制用查询：命中缩略图或系统图标就返回；文件未就绪时返回 `None`（先画占位），目录与快捷方式直接给图标。
-    pub fn image(&self, reference: &str) -> Option<Arc<ShellImage>>
+    pub(crate) fn image(&self, reference: &str) -> Option<Arc<ShellImage>>
     {
         let image = if let Some(thumbnail) = self.runtime.cached(reference)
         {

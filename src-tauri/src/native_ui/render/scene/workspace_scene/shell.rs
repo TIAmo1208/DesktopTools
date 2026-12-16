@@ -218,8 +218,6 @@ pub(in crate::native_ui::render) struct CollectHeaderLayout
     pub title: Rect,
     /// 折叠摘要盒（12px × 1.2），没有摘要时为 `None`。
     pub subtitle: Option<Rect>,
-    /// 工具列（三枚 24 DIP 按钮 + 两个 2 DIP 间距）。
-    pub commands: Rect,
     /// 折叠按钮（工具列最后一枚）。
     pub collapse: Rect,
     /// 排序按钮（工具列第一枚）。
@@ -271,7 +269,7 @@ pub(in crate::native_ui::render) fn collect_header_layout(r: Rect, track: f32, s
     let title = Rect::new(x, top, (commands.x - 2. - x).max(0.), line);
     let subtitle_rect = subtitle.then(|| Rect::new(x, top + line + 6., title.width, sub_line));
     let [collapse, sort, create] = collect_header_buttons(commands);
-    CollectHeaderLayout { title, subtitle: subtitle_rect, commands, collapse, sort, create }
+    CollectHeaderLayout { title, subtitle: subtitle_rect, collapse, sort, create }
 }
 
 /// 返回顺序按命令索引（折叠、排序、布局）；视觉顺序按旧界面（排序、布局、折叠）。

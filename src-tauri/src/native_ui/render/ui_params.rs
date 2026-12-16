@@ -30,7 +30,7 @@ struct Resolved
 
 /// 一次场景装配的只读参数快照；绘制与命中读同一份，不在帧内再查全局状态。
 #[derive(Clone, Debug, Default)]
-pub(in crate::native_ui::render) struct UiParams
+pub struct UiParams
 {
     /// 键 → 生效值；只有数值类型，颜色/字体在后续阶段按需加。
     values: BTreeMap<String, Resolved>,

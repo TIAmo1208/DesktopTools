@@ -16,7 +16,7 @@ const FALLBACK_ACCENT: Color = Color::rgba(0x25, 0x63, 0xeb, 0xff); // 与偏好
 
 /// 一次解析出的原生主题：围栏颜色表、项目名称阴影开关、自绘菜单颜色与 UI 参数。
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct NativeTheme
+pub struct NativeTheme
 {
     pub palette: TokenPalette,
     pub dark: bool, // 实际深浅：跟随系统时已展开，绘制方不再自己判断偏好。
@@ -29,7 +29,7 @@ pub(super) struct NativeTheme
 
 /// 已解析的主题装饰：颜色与数值都过了注册校验，绘制方直接消费；缺省即不装饰。
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct NativeDecor
+pub struct NativeDecor
 {
     pub fill: Option<Color>,                  // 表面填充色。
     pub border: Option<Color>,                // 边框色。
@@ -47,7 +47,7 @@ pub(super) struct NativeDecor
 
 /// 自绘菜单的一套颜色；主题只声明表面/边框/文字与悬停底色四项，其余沿用内置。
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct MenuColors
+pub struct MenuColors
 {
     pub surface: Color,
     pub border: Color,

@@ -91,10 +91,8 @@ impl SceneCache
 #[derive(Clone, Default)]
 pub(in crate::native_ui::render) struct BlockKeys
 {
-    pub scene: u64,
     pub music: u64,
     pub clock: u64,
-    pub plugins: u64,
     pub weather: std::collections::HashMap<String, u64>,
     pub collect: std::collections::HashMap<String, u64>,
     pub portal: std::collections::HashMap<String, u64>,
@@ -1004,7 +1002,7 @@ mod block_cache_tests
         let p = crate::contracts::settings::ApplicationPreferences { weather_enabled: true, ..Default::default() };
         let g = HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, 1920, 1080), DpiScale::new(96));
         let mut cache = SceneCache::default();
-        let mut keys = BlockKeys { scene: 7, clock: 1, music: 1, ..Default::default() };
+        let mut keys = BlockKeys { clock: 1, music: 1, ..Default::default() };
         keys.weather.insert("weather".into(), 10);
         keys.collect.insert("collect".into(), 20);
         keys.portal.insert("p1".into(), 30);
@@ -1036,7 +1034,7 @@ mod block_cache_tests
         let p = crate::contracts::settings::ApplicationPreferences { weather_enabled: true, ..Default::default() };
         let g = HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, 1920, 1080), DpiScale::new(96));
         let mut cache = SceneCache::default();
-        let keys = BlockKeys { scene: 7, weather: std::iter::once(("weather".to_string(), 10)).collect(), ..Default::default() };
+        let keys = BlockKeys { weather: std::iter::once(("weather".to_string(), 10)).collect(), ..Default::default() };
         let rect_of = |blocks: &Vec<Block>| blocks.iter().find(|block| block.id == "weather").map(|block| block.rect).expect("天气块应存在");
 
         let persisted = scene_blocks_cached(&scene, &p, "A", g, None, None, None, None, None, None, &mut cache, &keys, None, None);
@@ -1098,7 +1096,7 @@ mod block_cache_tests
         let p = ApplicationPreferences { weather_enabled: true, font_size: 11, ..Default::default() };
         let g = HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, 1920, 1080), DpiScale::new(96));
         let mut cache = SceneCache::default();
-        let keys = BlockKeys { scene: 7, weather: std::iter::once(("weather".to_string(), 10)).collect(), ..Default::default() };
+        let keys = BlockKeys { weather: std::iter::once(("weather".to_string(), 10)).collect(), ..Default::default() };
         let mut draw = |live: Option<(&str, crate::contracts::WorkspaceRect)>| scene_blocks_cached(&scene, &p, "A", g, Some(&content), None, None, None, None, None, &mut cache, &keys, live, None);
         let width = |blocks: &Vec<Block>| blocks.iter().find(|block| block.id == "weather").map(|block| block.rect.width).unwrap_or(0.);
         // 可见小时列数 = 块里画出的 “HH:00” 条数（被裁剪的小时不发指令）。
@@ -1142,7 +1140,7 @@ mod block_cache_tests
         let p = ApplicationPreferences::default();
         let g = HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, 1920, 1080), DpiScale::new(96));
         let mut cache = SceneCache::default();
-        let keys = BlockKeys { scene: 7, portal: std::iter::once(("p".to_string(), 10)).collect(), ..Default::default() };
+        let keys = BlockKeys { portal: std::iter::once(("p".to_string(), 10)).collect(), ..Default::default() };
         let rect_of = |blocks: &Vec<Block>, id: &str| blocks.iter().find(|block| block.id == id).map(|block| block.rect).expect("块应存在");
         let members_of = |blocks: &Vec<Block>| blocks.iter().find(|block| block.id == "f").map(|block| block.members.len()).unwrap_or(0);
 

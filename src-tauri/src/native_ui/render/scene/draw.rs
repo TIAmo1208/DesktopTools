@@ -181,7 +181,7 @@ pub struct ImageRef(std::sync::Arc<crate::backend::platform::windows::shell_imag
 impl ImageRef
 {
     /// 包装一份 Shell 图像（像素只复制一次，之后共享同一个 `Arc`）。
-    pub fn new(image: std::sync::Arc<crate::backend::platform::windows::shell_image::ShellImage>) -> Self { Self(image) }
+    pub(crate) fn new(image: std::sync::Arc<crate::backend::platform::windows::shell_image::ShellImage>) -> Self { Self(image) }
 
     /// 像素宽。
     pub fn width(&self) -> u32 { self.0.width.max(0) as u32 }

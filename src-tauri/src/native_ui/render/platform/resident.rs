@@ -3566,7 +3566,7 @@ static MUSIC_BLOCK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// 内容块各自的脏来源指纹：只有对应功能区变化时才重建那一块。
 fn block_keys(shared: &Shared, content: Option<&crate::native_ui::render::content::Content>) -> BlockKeys
 {
-    let mut keys = BlockKeys { scene: shared.s.revision, ..Default::default() };
+    let mut keys = BlockKeys::default();
     if let Some(content) = content
     {
         keys.clock = content.clock_key();
@@ -7093,7 +7093,7 @@ mod hover_expand_tests
         let snapshot = scene();
         let prefs = ApplicationPreferences::default();
         let desktop = HostGeometry::for_work_area(PixelRect::new(0, 0, 1920, 1080), DpiScale::new(96));
-        let keys = BlockKeys { scene: snapshot.revision, ..Default::default() };
+        let keys = BlockKeys::default();
         let draw = |cache: &mut SceneCache| draw_with_focus_content_thumbs_plugins_selected_cached(&snapshot, &prefs, "A", desktop, None, None, None, None, None, None, &[], None, cache, &keys, None, None);
         let mut cache = SceneCache::default();
         draw(&mut cache);
