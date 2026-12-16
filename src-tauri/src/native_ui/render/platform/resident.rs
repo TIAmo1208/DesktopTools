@@ -6043,6 +6043,9 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 diag_skipped += 1;
                 screen.music_frame_due = None;
                 screen.anim_dirty = false;
+                // 暂停或不可见期间不画是设计行为，这段墙钟时间不能算进「通知→首帧」；
+                // 丢弃这条采样，等下一次真正该画的通知重新计时。
+                pending_frame = None;
                 continue;
             }
             let painted_at = Instant::now();
