@@ -352,29 +352,19 @@ fn drop_fence_at(point: &WorkspacePoint, regions: &[HitRegion], snapshot: &crate
     }
 }
 
-/// 桌面项目按当前主导轴确定四向插入。
+/// 桌面项目按当前主导轴确定四向插入；只有指针真正压在未归类项目的网格命中单元内才触发。
 ///
-/// 指针落在图标之间的间隙里时用最近的图标：间隙本来没有命中区，早先会静默退化成
-/// 「追加到末尾」，看着像插入失效。外扩半个图标正好覆盖相邻图标之间的空隙，
-/// 所以指针不必压在图标上；中心也不再留死区，拖到图标正中一样给出方向。
+/// 空白桌面（含图标之间的间隙与项目外侧）不猜相邻项目：不返回插入意图，由网格吸附落到指针附近最近空格，
+/// 避免明明有空位却把文件插到相邻项目右侧。拖动的项目自身不参与目标判定。
 fn drop_grid_insertion_at(point: &WorkspacePoint, regions: &[HitRegion], dragged: &[String]) -> Option<(String, String)>
 {
     let x = point.left; // 已确认的工作区 DIP 横坐标。
     let y = point.top; // 已确认的工作区 DIP 纵坐标。
-    // 只把桌面项目当命中：桌面上还有一个铺满的 `workspace-background` 区，它优先级最低但确实
-    // 包含指针，先按优先级取「最高命中」会拿到背景、`or_else` 就不会触发，间隙插入等于失效。
-    let inside = |region: &HitRegion| region.kind == "desktop-item" && x >= region.left && x < region.left + region.width && y >= region.top && y < region.top + region.height;
-    let spread = |region: &HitRegion| x >= region.left - region.width / 2.0 && x < region.left + region.width * 1.5 && y >= region.top - region.height / 2.0 && y < region.top + region.height * 1.5;
-    let region = regions.iter().filter(|region| inside(region)).max_by_key(|region| region.priority).or_else(|| {
-        regions.iter().filter(|region| region.kind == "desktop-item" && !dragged.contains(&region.id) && spread(region)).min_by_key(|region| {
-            let (dx, dy) = (x - region.left - region.width / 2.0, y - region.top - region.height / 2.0);
-            ((dx * dx + dy * dy) * 1000.0) as i64 // 只比较远近，取整足够且能被 `min_by_key` 使用。
-        })
-    })?;
-    if region.kind != "desktop-item" || dragged.contains(&region.id)
-    {
-        return None;
-    }
+    // 只把未拖动桌面项目的实际命中单元当目标：铺满的 `workspace-background` 优先级更低，不会被这里选中。
+    let region = regions
+        .iter()
+        .filter(|region| region.kind == "desktop-item" && !dragged.contains(&region.id) && x >= region.left && x < region.left + region.width && y >= region.top && y < region.top + region.height)
+        .max_by_key(|region| region.priority)?;
     let dx = x - region.left - region.width / 2.0;
     let dy = y - region.top - region.height / 2.0;
     let direction = if dx.abs() >= dy.abs()

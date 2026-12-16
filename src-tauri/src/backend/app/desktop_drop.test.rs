@@ -1,5 +1,20 @@
 use super::*;
 
+/// 只有指针真正压在未归类项目的网格单元内才触发四向插入；外侧空白与图标间隙走最近空格吸附。
+#[test]
+fn desktop_insertion_requires_pointer_on_item_cell()
+{
+    let item = |id: &str, left: f64, top: f64| HitRegion { id: id.into(), kind: "desktop-item".into(), left, top, width: 68.0, height: 90.0, priority: 70, target_path: None };
+    let regions = vec![item("a", 100.0, 100.0)];
+    let at = |x: f64, y: f64| super::drop_grid_insertion_at(&WorkspacePoint { left: x, top: y }, &regions, &[]);
+    assert_eq!(at(150.0, 140.0), Some(("a".into(), "right".into())));
+    assert_eq!(at(110.0, 140.0), Some(("a".into(), "left".into())));
+    assert_eq!(at(134.0, 120.0), Some(("a".into(), "up".into())));
+    assert_eq!(at(175.0, 140.0), None, "项目右侧的空白（旧外扩半格范围）必须落回网格吸附");
+    assert_eq!(at(100.0, 195.0), None, "项目下方的空白必须落回网格吸附");
+    assert_eq!(super::drop_grid_insertion_at(&WorkspacePoint { left: 150.0, top: 140.0 }, &regions, &["a".into()]), None, "拖动项目自身不参与插入目标");
+}
+
 /// 验证已转换的 DIP、遮挡和失效成员不会误命中围栏。
 #[test]
 fn drop_fence_uses_confirmed_geometry_and_current_membership()
