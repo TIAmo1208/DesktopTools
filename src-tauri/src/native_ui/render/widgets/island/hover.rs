@@ -291,26 +291,6 @@ impl Hover
         previous != (self.close_feedback,self.scrolling_row.map(|r|r.0),self.text_offset)
     }
 
-    #[cfg(test)]
-    pub(super) fn act(&mut self, action: Hit) -> bool
-    {
-        match action
-        {
-            Hit::TogglePlayback if self.selected.and_then(|i| self.anchors.get(i)) == Some(&AnchorKind::Music) =>
-            {
-                self.input.music.playing = !self.input.music.playing;
-                true
-            }
-            Hit::Dismiss(i) if self.selected.and_then(|i| self.anchors.get(i)) == Some(&AnchorKind::Messages) && i < self.notices.len().min(5) =>
-            {
-                self.notices.remove(i);
-                self.input.messages.count = self.input.messages.count.saturating_sub(1);
-                self.input.messages.text = self.notices.first().map(|n| n.1.clone());
-                true
-            }
-            _ => false,
-        }
-    }
     pub(super) fn paint(&self, list: &mut DrawList, r: Rect, text: Color, border: Color, scale: f32)
     {
         let image = |l: &mut DrawList, rect: Rect, s: &'static str, color: Color| l.push(DrawCommand::Image { rect, image: capsule::icon(s, color, scale * rect.width / 20.) });

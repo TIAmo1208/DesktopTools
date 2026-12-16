@@ -27,7 +27,8 @@ fn longest_visible_detail_sets_width_until_removed_and_all_anchors_fit()
     assert_eq!(h.width, 392.);
     h.enter();
     assert_eq!(h.selected, Some(0));
-    assert!(h.act(Hit::Dismiss(0)));
+    h.notices.clear();
+    h.input.messages = MessageInput::default();
     h.input.plugins.truncate(2);
     h.refresh(false, measure).unwrap();
     assert!(h.width < 392.);
@@ -45,9 +46,8 @@ fn music_controls_do_not_share_capsule_expansion_and_disabled_controls_stay_iner
     {
         let b = h.control(r, i, true);
         assert_eq!(h.hit(r, b.x + 2., b.y + 2.), action);
-        assert_eq!(h.act(action), action == Hit::TogglePlayback);
     }
-    assert!(!h.input.music.playing);
+    assert!(h.input.music.playing, "悬停命中只返回动作，播放态由 live_input 动作回调修改");
     assert_eq!(h.hit(r, r.x + 4., r.y + r.height / 2.), Hit::Body);
 }
 #[test]

@@ -476,30 +476,6 @@ impl Weather
     /// 只替换合成快照中的城市绑定，不改变天气是否就绪。
     pub(super) fn override_fixture_city(&mut self, sample: &str) { if let Some(city) = self.title.as_mut() { *city = sample.into(); } }
 
-    /// 天气块的内容指纹：只有这些事实变化时才重建该块的绘制列表。
-    pub(super) fn fingerprint(&self) -> u64
-    {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.font.to_bits().hash(&mut hasher);
-        self.source.key().hash(&mut hasher);
-        self.fixed.map(mode_label).hash(&mut hasher);
-        mode_label(self.last_mode.get()).hash(&mut hasher);
-        self.code.hash(&mut hasher);
-        self.temperature.hash(&mut hasher);
-        self.condition.hash(&mut hasher);
-        self.today_range.hash(&mut hasher);
-        self.title.hash(&mut hasher);
-        self.detail.hash(&mut hasher);
-        self.footer.hash(&mut hasher);
-        self.failure.hash(&mut hasher);
-        self.hourly_error.hash(&mut hasher);
-        self.daily_error.hash(&mut hasher);
-        for hour in &self.hours { (hour.time.as_str(), hour.code.as_deref(), hour.temperature.as_str()).hash(&mut hasher); }
-        for day in &self.days { (day.weekday.as_str(), day.description.as_str(), day.code.as_deref(), day.range.as_str(), day.is_today).hash(&mut hasher); }
-        hasher.finish()
-    }
-
 }
 
 /// 天气夹具：`forecast = true` 时当前天气、12 小时与 7 天预报都有数据；
