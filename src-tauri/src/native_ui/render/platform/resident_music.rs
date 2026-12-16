@@ -298,6 +298,7 @@ impl MusicRuntime
                 self.busy = false;
             }
             let f = update.facts;
+            let previous_session = content.music_session.clone(); // 旧会话身份用于判断是否切歌与是否保留频谱。
             self.starts = f.starts;
             self.anchor = update.anchor;
             self.position = f.position;
@@ -309,17 +310,18 @@ impl MusicRuntime
                 view.enabled = [false; 3];
             }
             view.bands = Some(bands.into());
-            if content.music_session == f.session && view.playback == "playing"
+            if previous_session == f.session && view.playback == "playing"
             {
-                view.bins = std::mem::take(&mut content.music.bins);
+                view.bins = content.music.bins.clone(); // 同一会话播放中沿用上一份频谱；比较内容是否变化前不先取空。
             }
-            if content.music_session != f.session || content.music.title != view.title || content.music.artist != view.artist
+            if previous_session != f.session || content.music.title != view.title || content.music.artist != view.artist
             {
                 content.music_song_key = format!("{}\0{}\0{}", f.session, view.title, view.artist);
             }
+            let changed = previous_session != f.session || content.music != view; // 静默复核返回相同事实时不标脏，避免暂停时每秒重绘整屏。
             content.music_session = f.session;
             content.music = view;
-            dirty = true;
+            dirty |= changed;
         }
         if !self.config.present
         {

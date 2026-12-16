@@ -75,6 +75,9 @@ pub fn request_convergence()
     }
 }
 
+/// 有媒体会话时每秒复核一次：网易云不投递会话级属性/播放状态事件，停止依赖 30 秒兜底才能看到外部播放状态变化。
+fn monitor_idle(has_media: bool) -> Duration { Duration::from_secs(if has_media { 1 } else { 2 }) }
+
 // 保留 COM 会话对象并分配代次，避免同一应用的不同会话被视作同一目标。
 static CURRENT_SESSION: Mutex<(u64, Option<Session>)> = Mutex::new((0, None));
 /// 读取线程内缓存的当前会话属性：身份、属性版本、标题、艺人、封面。
@@ -225,7 +228,7 @@ pub fn start_monitor(app: tauri::AppHandle, read_preferences: crate::preferences
         }
         let (sender, receiver) = mpsc::sync_channel(8); // 保留少量事件类型，读取仍由单一工作线程串行执行。
         let _ = MONITOR_SIGNAL.set(sender.clone());
-        crate::log_info!("媒体：事件线程已启动（当前会话 + 会话集合 + 属性事件，30 秒兜底复核）");
+        crate::log_info!("媒体：事件线程已启动（当前会话 + 会话集合 + 属性事件；无会话 2 秒、有会话 1 秒复核）");
         let mut manager_subscription: Option<(SessionManager, i64, i64)> = None; // 管理器与当前会话、会话集合令牌。
         let mut manager_epoch: u64 = 0; // 当前订阅对应的管理器代次。
         let mut session_subscription: Option<(Session, i64, i64)> = None; // 当前会话的媒体与播放事件。
@@ -311,7 +314,7 @@ pub fn start_monitor(app: tauri::AppHandle, read_preferences: crate::preferences
                 MonitorWake::Signal(signal) => signal.force_properties(),
                 MonitorWake::Deadline =>
                 {
-                    crate::log_debug!("媒体：定时复核（无会话 2 秒 / 有会话 30 秒）");
+                    crate::log_debug!("媒体：定时复核（无会话 2 秒 / 有会话 1 秒）");
                     true
                 }
                 MonitorWake::Retry => false,
@@ -324,7 +327,6 @@ pub fn start_monitor(app: tauri::AppHandle, read_preferences: crate::preferences
             .unwrap_or_else(|error| serde_json::json!({ "media": null, "error": error })); // 故障参与事件发布。
             let failed = current.get("error").is_some();
             let has_media = !current["media"].is_null(); // 本轮是否已有会话：决定空闲等待的长短。
-            let playing = current["media"]["playback"].as_str() == Some("playing"); // 播放中要每秒复读时间轴。
             if let Some(error) = current.get("error").and_then(|value| value.as_str())
             {
                 crate::log_warn!("媒体：本次读取失败：{error}");
@@ -336,7 +338,7 @@ pub fn start_monitor(app: tauri::AppHandle, read_preferences: crate::preferences
             let mut cache = MEDIA_CACHE.lock().unwrap_or_else(|error| error.into_inner()); // 更新缓存后再广播。
             if cache.as_ref() != Some(&current)
             {
-                crate::log_debug!("媒体：权威快照更新，会话存在={}，来源={}，标题长度={}，艺人长度={}，封面存在={}", !current["media"].is_null(), current["media"]["source"].as_str().unwrap_or("<无>"), current["media"]["title"].as_str().unwrap_or_default().chars().count(), current["media"]["artist"].as_str().unwrap_or_default().chars().count(), current["media"]["artworkUrl"].is_string()); // 只记录字段是否完整，不记录曲目正文或图片数据。
+                crate::log_debug!("媒体：权威快照更新，会话存在={}，来源={}，播放状态={}，标题长度={}，艺人长度={}，封面存在={}", !current["media"].is_null(), current["media"]["source"].as_str().unwrap_or("<无>"), current["media"]["playback"].as_str().unwrap_or("<无>"), current["media"]["title"].as_str().unwrap_or_default().chars().count(), current["media"]["artist"].as_str().unwrap_or_default().chars().count(), current["media"]["artworkUrl"].is_string()); // 只记录字段是否完整，不记录曲目正文或图片数据。
                 if let Some(error) = current.get("error").and_then(|value| value.as_str())
                 {
                     let _ = crate::backend::infrastructure::tools::log::warn(format!("媒体同步失败：{error}"));
@@ -378,10 +380,9 @@ pub fn start_monitor(app: tauri::AppHandle, read_preferences: crate::preferences
             }
             else
             {
-                // 播放中每秒复读一次时间轴：GSMTC 的 TimelinePropertiesChanged 在多数播放器上并不按时触发，
-                // 浮岛没有桌面那样的逐帧外推，只能靠这里把歌词刷新推到每秒一次。其余状态用长间隔。
-                let idle = if !has_media { 2 } else if playing { 1 } else { 30 };
-                match receiver.recv_timeout(Duration::from_secs(idle))
+                // 网易云等播放器不会投递会话级播放/属性事件；有会话就每秒完整复核，播放、暂停、切歌与时间轴都及时刷新。
+                let idle = monitor_idle(has_media);
+                match receiver.recv_timeout(idle)
                 {
                     Ok(signal) => MonitorWake::Signal(signal),
                     Err(mpsc::RecvTimeoutError::Timeout) => MonitorWake::Deadline,
@@ -672,7 +673,6 @@ pub fn execute_action(action: &str, expected_session: &str) -> Result<(), String
     {
         return Err("媒体动作或会话参数无效".to_string());
     }
-    let converge = matches!(action, "previous" | "next"); // 切歌后系统属性可能分阶段到达。
     let action = action.to_string(); // 发送到工作线程的明确动作。
     let expected_session = expected_session.to_string(); // 用户点击时的会话代次。
     if ACTION_BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err()
@@ -742,11 +742,12 @@ pub fn execute_action(action: &str, expected_session: &str) -> Result<(), String
         }
         let _ = reply.send(result);
     });
-    let result = response.recv_timeout(Duration::from_secs(5)).map_err(|_| "媒体动作结果未确认，正在重新同步媒体".to_string())?;
-    if converge && result.is_ok()
+    let result = match response.recv_timeout(Duration::from_secs(5))
     {
-        request_convergence();
-    }
+        Ok(outcome) => outcome, // 动作线程在期限内返回的实际结果。
+        Err(_) => Err("媒体动作结果未确认，正在重新同步媒体".to_string()),
+    };
+    request_convergence(); // 所有动作（含播放/暂停）成功、失败或结果未确认都回读：播放器状态可能已改变或变更稍后到达。
     result
 }
 
@@ -855,6 +856,14 @@ mod empty_session_tests
         assert_eq!(super::project_timeline(true, 999_000_000, 1_000_000_000, updated, 1_000_000).2, 100_000.0);
         // updated 为 0 但 end 有效：不猜测推进。
         assert!(!super::project_timeline(true, 0, 1_000_000_000, 0, 1_000_000).0);
+    }
+
+    /// 已有媒体会话时每秒复核，不因播放器停在暂停态退到长间隔。
+    #[test]
+    fn existing_media_session_rechecks_every_second()
+    {
+        assert_eq!(super::monitor_idle(true), std::time::Duration::from_secs(1), "暂停态播放器也必须有短复核周期");
+        assert_eq!(super::monitor_idle(false), std::time::Duration::from_secs(2), "无会话时继续等待播放器出现");
     }
 
     /// 有限收敛在连续相同快照时提前停止，变化持续时最多执行到 3 秒检查。
