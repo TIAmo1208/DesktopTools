@@ -234,9 +234,30 @@ pub(in crate::native_ui::render) fn scene_blocks(s: &WorkspaceSnapshot, p: &Appl
 
 /// 只有正在呈现的常驻帧提供采样器；诊断与命中重建不能推进动效状态。
 pub(in crate::native_ui::render) type MusicPainter<'a> = dyn FnMut(&str, &crate::native_ui::render::music_tile::MusicLayout, Color, Color) -> (DrawList, [Rect; 3]) + 'a;
+
+/// 一帧场景组装所需的全部输入；只在本轮有效，按「这一帧画什么、带哪些运行态」成束传递。
+struct SceneFrame<'a, 'm: 'a>
+{
+    scene: &'a WorkspaceSnapshot,
+    prefs: &'a ApplicationPreferences,
+    monitor: &'a str,
+    geometry: HostGeometry,
+    content: Option<&'a crate::native_ui::render::content::Content>,
+    thumbs: Option<&'a Thumbs>,
+    plugins: Option<&'a PluginTiles>,
+    focus: Option<&'a str>,
+    sample: Option<&'a mut MusicPainter<'m>>,
+    cache: Option<&'a mut SceneCache>,
+    keys: Option<&'a BlockKeys>,
+    live: Option<(&'a str, crate::contracts::WorkspaceRect)>,
+    hover: Option<&'a str>,
+    hover_selected: bool,
+    params: &'a UiParams,
+}
+
 fn scene_blocks_with_music(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, sample: Option<&mut MusicPainter<'_>>, params: &UiParams) -> Vec<Block>
 {
-    scene_blocks_impl(s, p, id, g, content, thumbs, plugins, focus, sample, None, None, None, (None, false), params)
+    scene_blocks_impl(SceneFrame { scene: s, prefs: p, monitor: id, geometry: g, content, thumbs, plugins, focus, sample, cache: None, keys: None, live: None, hover: None, hover_selected: false, params })
 }
 
 /// 逐块复用入口：全局输入不变时，内容块按各自脏来源指纹决定重建还是复用（仅测试直接使用）。
@@ -260,12 +281,12 @@ fn scene_blocks_cached_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences, 
         cache.params_revision = revision;
     }
     let params = cache.params.clone();
-    scene_blocks_impl(s, p, id, g, content, thumbs, plugins, focus, sample, Some(cache), Some(keys), live, hover, &params)
+    scene_blocks_impl(SceneFrame { scene: s, prefs: p, monitor: id, geometry: g, content, thumbs, plugins, focus, sample, cache: Some(cache), keys: Some(keys), live, hover: hover.0, hover_selected: hover.1, params: &params })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn scene_blocks_impl(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, mut sample: Option<&mut MusicPainter<'_>>, mut cache: Option<&mut SceneCache>, keys: Option<&BlockKeys>, live: Option<(&str, crate::contracts::WorkspaceRect)>, (hover, hover_selected): (Option<&str>, bool), params: &UiParams) -> Vec<Block>
+fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
 {
+    let SceneFrame { scene: s, prefs: p, monitor: id, geometry: g, content, thumbs, plugins, focus, mut sample, mut cache, keys, live, hover, hover_selected, params } = frame;
     if let Some(state) = cache.as_mut()
     {
         state.rebuilt = 0;
