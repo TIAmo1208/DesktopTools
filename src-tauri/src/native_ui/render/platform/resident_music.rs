@@ -314,6 +314,7 @@ impl MusicRuntime
             {
                 view.bins = content.music.bins.clone(); // 同一会话播放中沿用上一份频谱；比较内容是否变化前不先取空。
             }
+            view.current_lyric = content.music.current_lyric; // 歌词索引由下方时间轴重算；比较源事实时先保留旧值，避免静默复核误判变化。
             if previous_session != f.session || content.music.title != view.title || content.music.artist != view.artist
             {
                 content.music_song_key = format!("{}\0{}\0{}", f.session, view.title, view.artist);
@@ -342,7 +343,15 @@ impl MusicRuntime
                 dirty = true;
             }
         }
-        if !self.starts.is_empty()
+        if self.starts.is_empty()
+        {
+            if content.music.current_lyric.is_some()
+            {
+                content.music.current_lyric = None; // 新曲目暂无歌词或歌词被清空时撤下旧高亮。
+                dirty = true;
+            }
+        }
+        else
         {
             let mut position = self.position + if self.advancing { self.anchor.elapsed().as_secs_f64() * 1000. } else { 0. };
             if self.duration > 0.
