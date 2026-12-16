@@ -3880,7 +3880,8 @@ pub fn spawn_native_desktop(app: tauri::AppHandle)
                 let _ = app.listen(event, move |_| request_reload_kinds(kinds));
             }
             // 桌面项目快照变化：事件只当通知，事实取内存里的权威快照（不解析客户端可伪造的载荷），
-            // 交给单线程后台准备；绘制泵既不枚举也不解码。
+            // 交给单线程后台准备；绘制泵既不枚举也不解码。场景重载由随后的工作区快照事件按类别触发，
+            // 这里不再抢先请求一次全类别内容重读，否则参考事实的旧场景重载会占住在途槽，拖慢新文件上屏。
             start_facts_worker();
             let facts_app = app.clone();
             let _ = app.listen(crate::contracts::DESKTOP_ITEM_SNAPSHOT_CHANGED_EVENT, move |_| {
@@ -3893,7 +3894,6 @@ pub fn spawn_native_desktop(app: tauri::AppHandle)
                 FACTS_LATEST.store(snapshot.revision, Ordering::SeqCst);
                 *FACTS_QUEUE.lock().unwrap_or_else(|error| error.into_inner()) = Some((snapshot.revision, snapshot.items));
                 FACTS_WAKE.notify_one();
-                request_reload();
             });
             let settings_app = app.clone();
             app.listen("preferences-changed", move |_| {
@@ -4244,6 +4244,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
     // [时序] 后台重读的起点与已采纳待呈现的那一批：通知→读取→采纳→首帧连成一条实测。
     let mut reload_spawned_at: Option<Instant> = None;
     let mut pending_frame: Option<(Instant, u8, Option<Instant>, Option<Instant>)> = None;
+    let mut pending_paint_left: usize = 0; // 当前已采纳快照还剩几屏要尝试绘制；全部无可见变化则丢弃该采样。
     let mut next_screen = 0; // 上次服务的下一屏优先，持续活动的首屏不能饿死副屏。
     let exit;
     loop
@@ -5809,6 +5810,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             shared.reloads += 1;
             diag_reload_ms = diag_reload_ms.max(adopted_at.elapsed().as_millis());
             pending_frame = Some((adopted_at, kinds, take_notice(), reload_spawned_at.take()));
+            pending_paint_left = screens.len(); // 采纳后所有屏都标脏，逐屏尝试绘制直到有可见提交或全部同帧。
             // Explorer 可能在 Shell 变化后把图标重新显示出来：按事件确认后再压一次。
             if takeover_guard.reassert_hidden()
             {
@@ -6049,6 +6051,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 // 暂停或不可见期间不画是设计行为，这段墙钟时间不能算进「通知→首帧」；
                 // 丢弃这条采样，等下一次真正该画的通知重新计时。
                 pending_frame = None;
+                pending_paint_left = 0;
                 continue;
             }
             let painted_at = Instant::now();
@@ -6066,18 +6069,30 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             screen.anim_dirty = false;
             let paint_cost = painted_at.elapsed().as_millis();
             // [时序] 一条通知到用户真正看见的完整链路：通知、读取合并、采纳、首帧各一段，缺哪段就查哪段。
-            if painted && let Some((adopted, kinds, notice, spawned)) = pending_frame.take()
+            if painted
             {
-                crate::log_info!(
-                    "[时序] 通知→首帧={:?} 通知→采纳={:?} 读取合并={:?} 采纳→绘制={}ms 本帧绘制={}ms 显示器={} 类别={:#04x}",
-                    notice.map(|at| at.elapsed().as_millis()),
-                    notice.map(|at| adopted.saturating_duration_since(at).as_millis()),
-                    spawned.map(|at| at.elapsed().as_millis()),
-                    adopted.elapsed().as_millis(),
-                    paint_cost,
-                    screen.monitor,
-                    kinds
-                );
+                pending_paint_left = 0;
+                if let Some((adopted, kinds, notice, spawned)) = pending_frame.take()
+                {
+                    crate::log_info!(
+                        "[时序] 通知→首帧={:?} 通知→采纳={:?} 读取合并={:?} 采纳→绘制={}ms 本帧绘制={}ms 显示器={} 类别={:#04x}",
+                        notice.map(|at| at.elapsed().as_millis()),
+                        notice.map(|at| adopted.saturating_duration_since(at).as_millis()),
+                        spawned.map(|at| at.elapsed().as_millis()),
+                        adopted.elapsed().as_millis(),
+                        paint_cost,
+                        screen.monitor,
+                        kinds
+                    );
+                }
+            }
+            else if pending_frame.is_some()
+            {
+                pending_paint_left = pending_paint_left.saturating_sub(1);
+                if pending_paint_left == 0
+                {
+                    pending_frame = None; // 全部屏尝试后没有任何可见提交：这不是可归因于该通知的首帧，丢弃采样。
+                }
             }
             // 合成提交变慢时先把动画帧降频，避免「每帧都卡」把输入拖死。
             if paint_cost > 120

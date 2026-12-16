@@ -252,6 +252,7 @@ pub fn start_desktop_item_change_monitor(app: AppHandle, changes: Receiver<Shell
                 },
                 None => match changes.recv() { Ok(change) => change, Err(_) => return },
             };
+            let first_at = std::time::Instant::now(); // 第一条 Shell 变化到达合并线程的时刻。
             app.state::<DesktopItemState>().images.invalidate(); // 立即拒绝旧图像结果，不等待通知合并完成。
             // 当前合并窗口内收集的精确重命名事实；来源关闭时协调线程直接结束。
             let merged = merge_change_window(first_change, SHELL_CHANGE_MERGE_BUDGET, || match changes.recv_timeout(SHELL_CHANGE_MERGE_WINDOW)
@@ -265,6 +266,7 @@ pub fn start_desktop_item_change_monitor(app: AppHandle, changes: Receiver<Shell
                 return;
             }
             renames.extend(merged.renames);
+            let merged_at = std::time::Instant::now(); // 合并窗口等待结束的时刻。
             // 无后续通知也能重试；持续失败时退避到 30 秒，断开事件源立即退出。
             retry = Some(retry.map_or(Duration::from_secs(1), |delay| (delay * 2).min(Duration::from_secs(30))));
             // Shell 最终事实重新枚举后的桌面项目快照。
@@ -278,6 +280,7 @@ pub fn start_desktop_item_change_monitor(app: AppHandle, changes: Receiver<Shell
                     continue;
                 }
             };
+            let refreshed_at = std::time::Instant::now(); // Shell 枚举完成时刻。
             if let Err(error) = app.emit(DESKTOP_ITEM_SNAPSHOT_CHANGED_EVENT, &item_snapshot) {
                 crate::log_warn!("Shell：桌面事实事件发布失败：{error}");
             }
@@ -292,10 +295,12 @@ pub fn start_desktop_item_change_monitor(app: AppHandle, changes: Receiver<Shell
                     continue;
                 }
             };
+            let reconciled_at = std::time::Instant::now(); // 工作区协调与落盘完成时刻。
             if let Err(error) = app.state::<DesktopItemState>().reconcile_operation_history(&item_snapshot, &renames) {
                 crate::log_error!("Shell：操作历史对账失败，错误：{}", error.message);
             }
             let _ = app.emit(WORKSPACE_SNAPSHOT_CHANGED_EVENT, &workspace_snapshot);
+            crate::log_info!("Shell：桌面变化协调耗时，合并等待={}ms，枚举={}ms，协调落盘={}ms，合并之后到协调完成={}ms，项目={}，布局修订={}", merged_at.duration_since(first_at).as_millis(), refreshed_at.duration_since(merged_at).as_millis(), reconciled_at.duration_since(refreshed_at).as_millis(), reconciled_at.duration_since(merged_at).as_millis(), item_snapshot.items.len(), workspace_snapshot.revision);
             crate::log_debug!("Shell：桌面变化已协调，重命名={}，项目={}，布局修订={}", renames.len(), item_snapshot.items.len(), workspace_snapshot.revision);
             renames.clear();
             retry = None;
