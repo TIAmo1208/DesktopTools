@@ -840,7 +840,10 @@ impl IslandWindow
         register_island_class(instance)?;
         let geometry = geometry(&config, state, work_dip).map_err(|reason| Error::new(E_FAIL, reason))?;
         let (x, y, width, height) = window_pixels(&geometry, work_px, dpi);
-        let hwnd = unsafe { CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP, ISLAND_CLASS, &HSTRING::from("原生浮岛"), WS_POPUP, x, y, width, height, None, None, Some(instance), None) }?;
+        // 置顶必须写进创建样式：显示路径未必走到 `SetWindowPos(HWND_TOPMOST)`，
+        // 缺这一位时窗口生下来就不是置顶层（外部读数 ExStyle=0x8200080 缺 0x8）。
+        // 菜单弹层、预览窗、重命名框与 Toast 四个置顶窗口同样是创建时写死。
+        let hwnd = unsafe { CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST, ISLAND_CLASS, &HSTRING::from("原生浮岛"), WS_POPUP, x, y, width, height, None, None, Some(instance), None) }?;
         let mut guard = IslandGuard::new(hwnd);
         let host = SurfaceHost::attach(hwnd, HostGeometry::for_work_area(PixelRect::new(x, y, x + width, y + height), dpi), &devices.composition)?;
         let mut hover = HoverState::new();
