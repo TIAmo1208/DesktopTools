@@ -14,6 +14,16 @@ use crate::backend::features::workspace::WorkspaceState;
 
 use super::workspace::{reconcile_workspace_environment, reconcile_workspace_items};
 
+/// 异常路径仍发布当前工作区快照，让常驻场景保有一次重载兜底（正常路径由协调后的新快照触发）。
+fn publish_workspace_fallback(app: &AppHandle)
+{
+    if let Some(workspace) = app.try_state::<WorkspaceState>()
+        && let Ok(snapshot) = workspace.snapshot()
+    {
+        let _ = app.emit(WORKSPACE_SNAPSHOT_CHANGED_EVENT, &snapshot);
+    }
+}
+
 /// 异步读取可见项目图像，等待只发生在 transport 工作池。
 #[tauri::command]
 pub async fn get_desktop_item_image(app: AppHandle, item_id: String, pixels: u32) -> Result<Option<String>, DesktopItemError> { tauri::async_runtime::spawn_blocking(move || app.state::<DesktopItemState>().image(item_id, pixels)).await.map_err(|error| DesktopItemError::shell_operation_failed(&error))? }
@@ -32,7 +42,15 @@ pub(crate) fn execute_get_desktop_item_snapshot(app: &AppHandle, state: &Desktop
         DesktopItemError::event_publish_failed(&error)
     })?;
     // 已按正式宿主网格协调的工作区快照。
-    let workspace_snapshot = reconcile_workspace_items(workspace, runtime, &snapshot).map_err(|error| DesktopItemError::workspace_reconciliation_failed(&error))?;
+    let workspace_snapshot = match reconcile_workspace_items(workspace, runtime, &snapshot)
+    {
+        Ok(snapshot) => snapshot,
+        Err(error) =>
+        {
+            publish_workspace_fallback(app); // 协调失败时仍让常驻按现有工作区快照重载一次，避免只剩图标事实更新。
+            return Err(DesktopItemError::workspace_reconciliation_failed(&error));
+        }
+    };
     app.emit(WORKSPACE_SNAPSHOT_CHANGED_EVENT, &workspace_snapshot).map_err(|error| DesktopItemError::event_publish_failed(&error))?;
 
     Ok(snapshot)
@@ -284,7 +302,10 @@ pub fn start_desktop_item_change_monitor(app: AppHandle, changes: Receiver<Shell
             if let Err(error) = app.emit(DESKTOP_ITEM_SNAPSHOT_CHANGED_EVENT, &item_snapshot) {
                 crate::log_warn!("Shell：桌面事实事件发布失败：{error}");
             }
-            let Some(host) = app.try_state::<Arc<DesktopHostRuntime>>() else { continue };
+            let Some(host) = app.try_state::<Arc<DesktopHostRuntime>>() else {
+                publish_workspace_fallback(&app); // 宿主未就绪也保留已有工作区快照的重载兜底。
+                continue;
+            };
             // 精确重命名和最终枚举共同产生的权威工作区快照。
             let workspace_snapshot = match reconcile_workspace_environment(&app.state::<WorkspaceState>(), &host, &item_snapshot, true, &renames)
             {
@@ -292,6 +313,7 @@ pub fn start_desktop_item_change_monitor(app: AppHandle, changes: Receiver<Shell
                 Err(error) =>
                 {
                     crate::log_error!("Shell：变化协调更新工作区失败，错误：{}", error.message);
+                    publish_workspace_fallback(&app); // 协调失败不发新快照，但仍通知常驻按当前快照兜底重载。
                     continue;
                 }
             };
