@@ -60,9 +60,6 @@ pub(super) struct Content
     pub(super) music_song_key: String, // 随媒体事件更新，动画帧只借用，不逐帧拼接标题。
     /// 上次实际布局的模式，只属于这个实例，不在两屏之间传递滞回状态。
     music_modes: std::cell::RefCell<HashMap<String, (super::music_tile::MusicLayoutKind, super::music_tile::LyricsPlacement)>>,
-    // 外壳句柄的只读借用：只有绘制路径经内容参数取它，宿主与命中已直接读外壳的同一份。
-    // 剩下的这层转发要等场景参数束落地才能去掉——单独删字段会给绘制入口再加第 15 个参数。
-    pub(super) header_commands: std::sync::Arc<crate::native_ui::render::headers::HeaderCommands>,
     pub(super) music_focus: Option<(String, usize)>, // Tab 到达的可用按钮，鼠标按下清除键盘环。
     clock: std::cell::RefCell<String>, // 本地时间文本：输入原型按秒刷新（页面同样走定时器）。
     /// 测试格子的只读计数：（布局修订、桌面项目数、围栏数、组件数）；旧 `DebugTest` 里原生仍能给出的事实。

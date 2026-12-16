@@ -226,10 +226,16 @@ impl FenceRows {
 /// 焦点块整体移到末尾：内容与边框一起上移，命中也随之最先命中焦点块。
 pub(in crate::native_ui::render) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>) -> Vec<Block>
 {
+    scene_blocks_with_titles(s, p, id, g, content, None, thumbs, plugins, focus)
+}
+
+/// 带外壳标题悬停句柄的场景组装；宿主绘制与需要标题态的夹具走这一入口，命中与普通静态入口不带标题句柄。
+pub(in crate::native_ui::render) fn scene_blocks_with_titles(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, titles: Option<&crate::native_ui::render::headers::HeaderCommands>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>) -> Vec<Block>
+{
     // 命中/几何路径只消费块的矩形与顺序；圆角/投影只进绘制列表，P0 不需要读主题或覆盖文件。
     // P1 接入「布局+命中」字段后，这里要改用与绘制共享的场景快照（见方案 §4.4）。
     let params = UiParams::baseline();
-    scene_blocks_with_music(s, p, id, g, content, thumbs, plugins, focus, None, &params)
+    scene_blocks_with_music(s, p, id, g, content, titles, thumbs, plugins, focus, None, &params)
 }
 
 /// 只有正在呈现的常驻帧提供采样器；诊断与命中重建不能推进动效状态。
@@ -243,6 +249,7 @@ struct SceneFrame<'a, 'm: 'a>
     monitor: &'a str,
     geometry: HostGeometry,
     content: Option<&'a crate::native_ui::render::content::Content>,
+    titles: Option<&'a crate::native_ui::render::headers::HeaderCommands>,
     thumbs: Option<&'a Thumbs>,
     plugins: Option<&'a PluginTiles>,
     focus: Option<&'a str>,
@@ -255,21 +262,21 @@ struct SceneFrame<'a, 'm: 'a>
     params: &'a UiParams,
 }
 
-fn scene_blocks_with_music(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, sample: Option<&mut MusicPainter<'_>>, params: &UiParams) -> Vec<Block>
+fn scene_blocks_with_music(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, titles: Option<&crate::native_ui::render::headers::HeaderCommands>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, sample: Option<&mut MusicPainter<'_>>, params: &UiParams) -> Vec<Block>
 {
-    scene_blocks_impl(SceneFrame { scene: s, prefs: p, monitor: id, geometry: g, content, thumbs, plugins, focus, sample, cache: None, keys: None, live: None, hover: None, hover_selected: false, params })
+    scene_blocks_impl(SceneFrame { scene: s, prefs: p, monitor: id, geometry: g, content, titles, thumbs, plugins, focus, sample, cache: None, keys: None, live: None, hover: None, hover_selected: false, params })
 }
 
 /// 逐块复用入口：全局输入不变时，内容块按各自脏来源指纹决定重建还是复用（仅测试直接使用）。
 #[cfg(test)]
 pub(in crate::native_ui::render) fn scene_blocks_cached(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, expanded: Option<&str>, sample: Option<&mut MusicPainter<'_>>, cache: &mut SceneCache, keys: &BlockKeys, live: Option<(&str, crate::contracts::WorkspaceRect)>, hover: Option<&str>) -> Vec<Block>
 {
-    scene_blocks_cached_inner(s, p, id, g, content, thumbs, plugins, focus, expanded, sample, cache, keys, live, (hover, false))
+    scene_blocks_cached_inner(s, p, id, g, content, None, thumbs, plugins, focus, expanded, sample, cache, keys, live, (hover, false))
 }
 
 /// 逐块复用入口的共用实现：块缓存重建或调参版本变化时换一份参数快照，块与快照同生命周期。
 #[allow(clippy::too_many_arguments)]
-fn scene_blocks_cached_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, expanded: Option<&str>, sample: Option<&mut MusicPainter<'_>>, cache: &mut SceneCache, keys: &BlockKeys, live: Option<(&str, crate::contracts::WorkspaceRect)>, hover: (Option<&str>, bool)) -> Vec<Block>
+fn scene_blocks_cached_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, titles: Option<&crate::native_ui::render::headers::HeaderCommands>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, expanded: Option<&str>, sample: Option<&mut MusicPainter<'_>>, cache: &mut SceneCache, keys: &BlockKeys, live: Option<(&str, crate::contracts::WorkspaceRect)>, hover: (Option<&str>, bool)) -> Vec<Block>
 {
     let reusable = cache.begin(s, g, focus, expanded);
     let revision = crate::native_ui::render::tuning::revision();
@@ -281,12 +288,12 @@ fn scene_blocks_cached_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences, 
         cache.params_revision = revision;
     }
     let params = cache.params.clone();
-    scene_blocks_impl(SceneFrame { scene: s, prefs: p, monitor: id, geometry: g, content, thumbs, plugins, focus, sample, cache: Some(cache), keys: Some(keys), live, hover: hover.0, hover_selected: hover.1, params: &params })
+    scene_blocks_impl(SceneFrame { scene: s, prefs: p, monitor: id, geometry: g, content, titles, thumbs, plugins, focus, sample, cache: Some(cache), keys: Some(keys), live, hover: hover.0, hover_selected: hover.1, params: &params })
 }
 
 fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
 {
-    let SceneFrame { scene: s, prefs: p, monitor: id, geometry: g, content, thumbs, plugins, focus, mut sample, mut cache, keys, live, hover, hover_selected, params } = frame;
+    let SceneFrame { scene: s, prefs: p, monitor: id, geometry: g, content, titles, thumbs, plugins, focus, mut sample, mut cache, keys, live, hover, hover_selected, params } = frame;
     if let Some(state) = cache.as_mut()
     {
         state.rebuilt = 0;
@@ -325,7 +332,7 @@ fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
         // 手势期的围栏用临时边界排版：拖边过程中成员网格按新尺寸实时重排，释放才写回持久布局。
         let live_bounds = live.filter(|(live_id, _)| *live_id == f.id).map(|(_, bounds)| bounds);
         // 固定按钮偏好时工具列常显；其余跟随标题悬停轨道，展开态保持透明。
-        let commands_opacity = Some(if a.is_some_and(|a| a.button_mode != Default::default()) { 1. } else { content.map_or(0., |data| data.header_commands.opacity(&f.id)) });
+        let commands_opacity = Some(if a.is_some_and(|a| a.button_mode != Default::default()) { 1. } else { titles.map_or(0., |titles| titles.opacity(&f.id)) });
         let (mut l, r, header) = shell_with_commands(
             p,
             g,
@@ -378,12 +385,12 @@ fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
             l.push(DrawCommand::PopClip);
         }
         // 悬浮标题围栏没有标题轨道：工具列悬停时临时覆盖在内容顶部 28 DIP，内容不动。
-        if header == 0. && content.is_some_and(|data| data.header_commands.presented(&f.id))
+        if header == 0. && titles.is_some_and(|titles| titles.presented(&f.id))
         {
             l.append(&super::shell::header_band(r, HEADER, p.corner_radius.min(8) as f32, theme.decor.bevel, theme.palette.resolve_name("--fence-surface").unwrap_or(Color(0x20262894))));
             let label = a.and_then(|a| a.title.as_deref()).unwrap_or(&f.title).to_string();
             // 悬浮标题只取原始轨道：固定按钮偏好只让命令组常显 1，标题仍按 200ms 轨道淡入淡出。
-            let title_opacity = content.map_or(0., |data| data.header_commands.opacity(&f.id));
+            let title_opacity = titles.map_or(0., |titles| titles.opacity(&f.id));
             let title_size = params.len_scoped("fence", "title.fontSize", super::title_size_base("fence", p), 6., 32.);
             let title_weight = params.len_scoped("fence", "title.fontWeight", theme.decor.title_weight.unwrap_or(650) as f32, 100., 900.) as u16;
             draw_fence_header(&mut l, r, HEADER, label, title_size, title_weight, text, commands_opacity.unwrap_or(0.), title_opacity, FenceHeaderStyle { collapsed, sort: f.sort_mode, list_layout: f.layout_mode == FenceLayoutMode::List }, g.dpi.scale());
@@ -452,9 +459,9 @@ fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
         let subtitle: Option<&str> = peek.map(|(_, summary)| summary).filter(|summary| !summary.is_empty());
         let music = c.component_id == "official.music-control";
         let collect = c.component_id == "official.collect-box";
-        let hot_header = content.is_some_and(|data| data.header_commands.presented(&c.instance_id));
+        let hot_header = titles.is_some_and(|titles| titles.presented(&c.instance_id));
         let commands_opacity = (music || weather || collect).then(|| {
-            if a.is_some_and(|a| a.button_mode != Default::default()) { 1. } else { content.map_or(0., |data| data.header_commands.opacity(&c.instance_id)) }
+            if a.is_some_and(|a| a.button_mode != Default::default()) { 1. } else { titles.map_or(0., |titles| titles.opacity(&c.instance_id)) }
         });
         let (mut l, r, header) = shell_with_commands(
             p,
@@ -543,7 +550,7 @@ fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
             let band_radius = params.len_scoped(&c.component_id, "card.radius", super::card_radius_base(&c.component_id, p), 0., CARD_RADIUS_MAX);
             l.append(&super::shell::header_band(r, HEADER, band_radius, theme.decor.bevel, theme.palette.resolve_name("--fence-surface").unwrap_or(Color(0x20262894))));
             // 悬浮标题只取原始轨道：固定按钮偏好只让命令组常显 1，标题仍按 200ms 轨道淡入淡出。
-            let title_opacity = content.map_or(0., |data| data.header_commands.opacity(&c.instance_id));
+            let title_opacity = titles.map_or(0., |titles| titles.opacity(&c.instance_id));
             let title_size = params.len_scoped(&c.component_id, "title.fontSize", super::title_size_base(&c.component_id, p), 6., 32.);
             let title_weight = params.len_scoped(&c.component_id, "title.fontWeight", theme.decor.title_weight.unwrap_or(650) as f32, 100., 900.) as u16;
             draw_component_header(&mut l, r, HEADER, a.and_then(|a| a.title.as_deref()).unwrap_or(title_text).to_string(), title_size, title_weight, text, commands_opacity.unwrap_or(0.), title_opacity, false, g.dpi.scale(), detail_enabled.map(Companion::Detail));
@@ -574,7 +581,7 @@ fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
         {
             let label = Path::new(&portal.root_path).file_name().and_then(|v| v.to_str()).unwrap_or("文件夹门户");
             let appearance = &portal.appearance;
-            let sampled = content.map_or(0., |data| data.header_commands.opacity(&portal.id));
+            let sampled = titles.map_or(0., |titles| titles.opacity(&portal.id));
             let view = content.and_then(|data| data.portal_view(&portal.id));
             let companion = (!appearance.collapsed).then(|| Companion::View(view.as_ref().map_or(crate::native_ui::render::portal_tile::PortalViewMode::List, |view| view.view)));
             // 和其它格子共用标题外壳与工具组，仅提供视图切换动作。
@@ -683,7 +690,7 @@ pub(in crate::native_ui::render) fn draw_with_content(s: &WorkspaceSnapshot, p: 
 pub(in crate::native_ui::render) fn draw_with_content_with_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>) -> DrawList
 {
     let params = UiParams::load(p);
-    let blocks = scene_blocks_with_music(s, p, id, g, content, thumbs, plugins, None, None, &params);
+    let blocks = scene_blocks_with_music(s, p, id, g, content, None, thumbs, plugins, None, None, &params);
     let mut list = join(blocks, p, &params);
     #[cfg(debug_assertions)]
     report_params(&params, s, p, id);
@@ -781,7 +788,7 @@ fn draw_with_focus_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: 
 pub(in crate::native_ui::render) fn draw_with_focus_content_thumbs_plugins_selected(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, selected: &[String], sample: Option<&mut MusicPainter<'_>>) -> DrawList
 {
     let params = UiParams::load(p);
-    let blocks = scene_blocks_with_music(s, p, id, g, content, thumbs, plugins, focus, sample, &params);
+    let blocks = scene_blocks_with_music(s, p, id, g, content, None, thumbs, plugins, focus, sample, &params);
     let list = finish_blocks(blocks, p, g, focus, selected, &params);
     #[cfg(debug_assertions)]
     report_params(&params, s, p, id);
@@ -790,10 +797,10 @@ pub(in crate::native_ui::render) fn draw_with_focus_content_thumbs_plugins_selec
 
 /// 逐块复用入口：块由缓存决定，焦点/选择/叠加仍走同一个收尾，避免描边重复追加。
 #[allow(clippy::too_many_arguments)]
-pub(in crate::native_ui::render) fn draw_with_focus_content_thumbs_plugins_selected_cached(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, expanded: Option<&str>, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, selected: &[String], sample: Option<&mut MusicPainter<'_>>, cache: &mut SceneCache, keys: &BlockKeys, live: Option<(&str, crate::contracts::WorkspaceRect)>, hover: Option<&str>) -> DrawList
+pub(in crate::native_ui::render) fn draw_with_focus_content_thumbs_plugins_selected_cached(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, expanded: Option<&str>, content: Option<&crate::native_ui::render::content::Content>, titles: Option<&crate::native_ui::render::headers::HeaderCommands>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, selected: &[String], sample: Option<&mut MusicPainter<'_>>, cache: &mut SceneCache, keys: &BlockKeys, live: Option<(&str, crate::contracts::WorkspaceRect)>, hover: Option<&str>) -> DrawList
 {
     let hover_selected = hover.is_some_and(|member| selected.iter().any(|id| id == member));
-    let blocks = scene_blocks_cached_inner(s, p, id, g, content, thumbs, plugins, focus, expanded, sample, cache, keys, live, (hover, hover_selected));
+    let blocks = scene_blocks_cached_inner(s, p, id, g, content, titles, thumbs, plugins, focus, expanded, sample, cache, keys, live, (hover, hover_selected));
     let params = cache.params.clone();
     let rebuilt = cache.rebuilt;
     let list = finish_blocks(blocks, p, g, focus, selected, &params);

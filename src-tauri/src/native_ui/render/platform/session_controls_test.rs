@@ -44,14 +44,14 @@ impl Fixture
     fn step(&self, desktop: &DesktopSession, surface: &mut SurfaceSession, input: ControlInput, point_dip: (f32, f32)) -> Vec<Command>
     {
         let top = if matches!(input, ControlInput::Drag) { None } else { self.hits.hit(point_dip.0, point_dip.1) };
-        let view = ControlView { scene: &self.scene, prefs: &self.prefs, monitor: MONITOR, desktop: self.desktop, point_dip, top: top.as_ref(), music_buttons: None };
+        let view = ControlView { scene: &self.scene, prefs: &self.prefs, monitor: MONITOR, desktop: self.desktop, point_dip, top: top.as_ref(), music_buttons: None, titles: None };
         let (outcome, commands) = desktop.step(surface, &SurfaceEvent::Control { input, view });
         assert_eq!(outcome, StepOutcome::FallThrough);
         commands
     }
 
     /// 旧路径的控件命中直接走场景布局，而不经过会话。
-    fn old_control(&self, content: &Content, point: (f32, f32)) -> Option<String> { component_control_at(&self.scene, &self.prefs, self.desktop, &self.scene.components[0], content, point) }
+    fn old_control(&self, content: &Content, point: (f32, f32)) -> Option<String> { component_control_at(&self.scene, &self.prefs, self.desktop, &self.scene.components[0], content, None, point) }
 }
 
 fn center(rect: Rect) -> (f32, f32) { (rect.x + rect.width / 2., rect.y + rect.height / 2.) }

@@ -542,7 +542,7 @@ fn hourly_strip_is_a_draggable_scroll_surface_not_only_the_thin_bar()
     }).expect("应画出小时条轨道");
     assert!((painted.x - track.x).abs() < 0.01 && (painted.width - track.width).abs() < 0.01, "轨道绘制与命中同源：{painted:?} / {track:?}");
     assert!(painted.y >= track.y && painted.bottom() <= track.bottom(), "细线在 24 DIP 可抓取轨道内：{painted:?} / {track:?}");
-    let control = |point: (f32, f32)| component_control_at(&scene, &p, g, component, &content, point);
+    let control = |point: (f32, f32)| component_control_at(&scene, &p, g, component, &content, None, point);
     // 真机按下落在小时列的时间行上：必须登记成滚动条控件，scroll_drag 才会启动。
     let row_press = (hourly.x + 60., hourly.y + 48.);
     assert!(content.weather_hourly_contains(INSTANCE, area, row_press), "按下点应在小时模块内");
@@ -569,7 +569,7 @@ fn hourly_strip_is_a_draggable_scroll_surface_not_only_the_thin_bar()
     few.font = 13.;
     few.hours.truncate(2);
     let few_content = Content { weather: HashMap::from([(INSTANCE.into(), few)]), ..Default::default() };
-    assert_eq!(component_control_at(&scene, &p, g, component, &few_content, row_press).as_deref(), None, "没有溢出时不接管拖动");
+    assert_eq!(component_control_at(&scene, &p, g, component, &few_content, None, row_press).as_deref(), None, "没有溢出时不接管拖动");
 }
 
 /// 同一实例调大再还原：真实绘制结果与小时条命中一起重新排版，不沿用低档。

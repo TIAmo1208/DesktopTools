@@ -1857,12 +1857,11 @@ fn object_monitor<'a>(scene: &'a WorkspaceSnapshot, id: &str) -> Option<&'a str>
 }
 
 /// 常驻宿主与离屏输入诊断共用状态装配；诊断不接管 Explorer、不创建正式应用。
-fn shared_state(s: WorkspaceSnapshot, p: ApplicationPreferences, mut content: Option<Content>, plugins: std::cell::RefCell<PluginStage>, app: Option<tauri::AppHandle>) -> Shared
+fn shared_state(s: WorkspaceSnapshot, p: ApplicationPreferences, content: Option<Content>, plugins: std::cell::RefCell<PluginStage>, app: Option<tauri::AppHandle>) -> Shared
 {
     let mut music = app.clone().map(MusicRuntime::new);
     // 首份内容与后续重读都挂到同一份外壳状态上，动画不会因为换内容而重启。
     let titles = std::sync::Arc::new(crate::native_ui::render::headers::HeaderCommands::default());
-    if let Some(content) = &mut content { content.header_commands = titles.clone(); }
     if let Some(runtime) = &mut music { runtime.configure(&s, &p); }
     Shared {
         music,
@@ -2097,7 +2096,7 @@ impl Shared
     fn control_view<'a>(&'a self, screen: &'a Screen, point_dip: (f32, f32), top: Option<&'a Hit>) -> ControlView<'a>
     {
         let music_buttons = top.and_then(|hit| screen.music_motion.get(&hit.id)).and_then(|(_, buttons)| *buttons);
-        ControlView { scene: &self.s, prefs: &self.p, monitor: &screen.monitor, desktop: screen.desktop, point_dip, top, music_buttons }
+        ControlView { scene: &self.s, prefs: &self.p, monitor: &screen.monitor, desktop: screen.desktop, point_dip, top, music_buttons, titles: Some(&self.titles) }
     }
 
     /// 悬停与松开仍走旧分派，但与按下共享会话中的控件命中。
@@ -2113,7 +2112,7 @@ impl Shared
     {
         let top = if matches!(input, ControlInput::Drag) { None } else { screen.hits.hit(point.0, point.1) };
         let music_buttons = top.as_ref().and_then(|hit| screen.music_motion.get(&hit.id)).and_then(|(_, buttons)| *buttons);
-        let view = ControlView { scene: &self.s, prefs: &self.p, monitor: &screen.monitor, desktop: screen.desktop, point_dip: point, top: top.as_ref(), music_buttons };
+        let view = ControlView { scene: &self.s, prefs: &self.p, monitor: &screen.monitor, desktop: screen.desktop, point_dip: point, top: top.as_ref(), music_buttons, titles: Some(&self.titles) };
         let (outcome, commands) = self.session.step(&mut screen.session, &SurfaceEvent::Control { input, view });
         debug_assert_eq!(outcome, StepOutcome::FallThrough);
         self.apply_session_commands(screen, commands);
@@ -3618,7 +3617,7 @@ fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, dev
         // 手势期（缩放与移动）都把临时边界交给装配：内容按当前矩形重排/跟随位置；
         // 缩放直接呈现这帧实时重排的内容，移动的源块随后由冻结帧接手（跨屏时交给目标屏）。
         let live = screen.tile_drag.as_ref().map(|gesture| (gesture.id.as_str(), gesture.current));
-        draw_with_focus_content_thumbs_plugins_selected_cached(&shared.s,&shared.p,&screen.monitor,screen.desktop,screen.session.focus.focused_id(),expanded,content,thumbs,plugins.frames_for(&screen.monitor),screen.session.selection.ids(),Some(&mut sample),&mut screen.scene_cache,&keys,live,screen.hover_member.as_deref())
+        draw_with_focus_content_thumbs_plugins_selected_cached(&shared.s,&shared.p,&screen.monitor,screen.desktop,screen.session.focus.focused_id(),expanded,content,Some(&shared.titles),thumbs,plugins.frames_for(&screen.monitor),screen.session.selection.ids(),Some(&mut sample),&mut screen.scene_cache,&keys,live,screen.hover_member.as_deref())
     };
     screen.music_motion.retain(|_,(_,buttons)|buttons.is_some());
     // 频谱帧间隔取设置里的「刷新帧率」：这里是原生侧唯一的节奏来源，不能写死 16ms，
@@ -5776,7 +5775,6 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 {
                     partial.apply_display_preferences(&shared.p);
                     partial.portals_mut().defer_reads(|| request_reload_kinds(crate::native_ui::render::content::RELOAD_PORTAL));
-                    partial.header_commands = shared.titles.clone();
                     shared.session.content = Some(partial);
                 }
             }
@@ -5907,10 +5905,10 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 screen.dirty = true;
             }
         }
-        let header_active = shared.session.content.as_mut().is_some_and(|content| {
+        let header_active = shared.session.content.is_some() && {
             let animate = if shared.p.follow_system_reduced_motion { shared.system_animated } else { shared.p.interface_animations };
-            content.header_commands.sample(header_now_ms, animate, |screen| screens[screen].anim_dirty = true)
-        });
+            shared.titles.sample(header_now_ms, animate, |screen| screens[screen].anim_dirty = true)
+        };
         if let (Some(music), Some(content)) = (&mut shared.music, &mut shared.session.content)
             && music.update(content, shared.p.music_spectrum_bars)
         {
@@ -6717,7 +6715,7 @@ mod tests
         assert!(sort.x < create.x && create.x < collapse.x, "排序/新建/折叠从左到右：{sort:?} {create:?} {collapse:?}");
         assert!((collapse.right() - sort.x - 76.).abs() < 0.01, "工具列共 76 DIP：{sort:?} {collapse:?}");
         let center = |r: crate::native_ui::render::draw::Rect| (r.x + r.width / 2., r.y + r.height / 2.);
-        let control = |content: &crate::native_ui::render::content::Content, rect| component_control_at(&scene, &p, g, component, content, center(rect));
+        let control = |content: &crate::native_ui::render::content::Content, rect| component_control_at(&scene, &p, g, component, content, None, center(rect));
         assert_eq!(control(&ready, collapse).as_deref(), Some("collect-collapse"), "折叠按钮命中同源");
         assert_eq!(control(&ready, create).as_deref(), Some("collect-create"), "新建按钮命中同源");
         assert_eq!(control(&ready, sort).as_deref(), Some("collect-sort"), "排序按钮命中同源");
@@ -6736,7 +6734,7 @@ mod tests
     fn component_collapse_buttons_draw_hit_and_release_the_same_button()
     {
         use crate::native_ui::render::geometry_dump::keys;
-        use crate::native_ui::render::workspace_scene::{component_control_at, music_control_at, scene_blocks};
+        use crate::native_ui::render::workspace_scene::{component_control_at, music_control_at};
         let g = HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, 900, 560), DpiScale::new(96));
         let p = ApplicationPreferences { weather_enabled: true, music_enabled: true, collect_enabled: true, ..Default::default() };
         for (component_id, expected) in [
@@ -6756,8 +6754,9 @@ mod tests
             })).expect("组件场景应可反序列化");
             // 指针停在标题带：命令组已呈现（与真实悬停同一条 200ms 轨道），固定标题下按钮才可见可点。
             let content = crate::native_ui::render::content::Content::default();
-            content.header_commands.pin_hover(0, &instance);
-            let blocks = scene_blocks(&scene, &p, "A", g, Some(&content), None, None, None);
+            let titles = crate::native_ui::render::headers::HeaderCommands::default();
+            titles.pin_hover(0, &instance);
+            let blocks = crate::native_ui::render::workspace_scene::scene_blocks_with_titles(&scene, &p, "A", g, Some(&content), Some(&titles), None, None, None);
             let block = blocks.iter().find(|block| block.id == instance).expect("应装配出组件块");
             let collapse = block.list.boxes().iter().find(|(key, _, _)| *key == keys::FRAME_HEADER_COLLAPSE).map(|(_, rect, _)| *rect).expect("标题应画折叠按钮");
             let point = (collapse.x + collapse.width / 2., collapse.y + collapse.height / 2.);
@@ -6767,12 +6766,12 @@ mod tests
             assert_eq!((top.kind, top.id.as_str()), (TargetKind::Component, instance.as_str()), "{component_id} 折叠按钮应命中组件标题带");
             let control = if component_id == "official.music-control"
             {
-                music_control_at(&scene, &p, g, &instance, &content, point, None)
+                music_control_at(&scene, &p, g, &instance, &content, Some(&titles), point, None)
             }
             else
             {
                 let component = scene.components.iter().find(|component| component.instance_id == instance).expect("组件实例");
-                component_control_at(&scene, &p, g, component, &content, point)
+                component_control_at(&scene, &p, g, component, &content, Some(&titles), point)
             };
             assert_eq!(control.as_deref(), Some(expected), "{component_id} 折叠按钮的命中控件应与绘制盒一致");
             assert_eq!(control_release(expected), Some(ControlRelease::Collapse), "{component_id} 松开应提交折叠");
@@ -7086,7 +7085,7 @@ mod hover_expand_tests
         let prefs = ApplicationPreferences::default();
         let desktop = HostGeometry::for_work_area(PixelRect::new(0, 0, 1920, 1080), DpiScale::new(96));
         let keys = BlockKeys { scene: snapshot.revision, ..Default::default() };
-        let draw = |cache: &mut SceneCache| draw_with_focus_content_thumbs_plugins_selected_cached(&snapshot, &prefs, "A", desktop, None, None, None, None, None, &[], None, cache, &keys, None, None);
+        let draw = |cache: &mut SceneCache| draw_with_focus_content_thumbs_plugins_selected_cached(&snapshot, &prefs, "A", desktop, None, None, None, None, None, None, &[], None, cache, &keys, None, None);
         let mut cache = SceneCache::default();
         draw(&mut cache);
         let warm_blocks = cache.rebuilt;
@@ -7183,7 +7182,7 @@ mod hover_expand_tests
         {
             let event = SurfaceEvent::Select(SelectEvent { point_dip, hit: Some(&hit), ctrl: false, shift: false, now_ms: 0, hits: &hits });
             desktop_session.step(&mut surface, &event);
-            let view = ControlView { scene: &snapshot, prefs: &prefs, monitor: "A", desktop, point_dip, top: Some(&hit), music_buttons: None };
+            let view = ControlView { scene: &snapshot, prefs: &prefs, monitor: "A", desktop, point_dip, top: Some(&hit), music_buttons: None, titles: None };
             let (_, commands) = desktop_session.step(&mut surface, &SurfaceEvent::Control { input: ControlInput::Down, view });
             assert!(commands.contains(&Command::Window(WindowCommand::Capture)));
             let root = HWND(2usize as *mut _);

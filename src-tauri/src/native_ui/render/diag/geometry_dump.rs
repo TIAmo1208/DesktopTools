@@ -526,8 +526,8 @@ fn draw_fixture_screen(screen: &str, state: &str, width: u32, height: u32, prefe
 {
     let bounds = WorkspaceRect { left: 0., top: 0., width: width.into(), height: height.into() };
     let snapshot = fixture_snapshot(screen, state, bounds);
-    let content = fixture_content(screen, state)?;
-    let block = super::workspace_scene::scene_blocks(&snapshot, preferences, MONITOR, geometry, content.as_ref(), None, None, None).pop().ok_or("正式夹具没有产生绘制块")?;
+    let (content, titles) = fixture_content(screen, state)?;
+    let block = super::workspace_scene::scene_blocks_with_titles(&snapshot, preferences, MONITOR, geometry, content.as_ref(), titles.as_ref(), None, None, None).pop().ok_or("正式夹具没有产生绘制块")?;
     let hits = fixture_hits::targets(screen, &block, content.as_ref(), preferences, &snapshot, geometry);
     let list = if (screen, state) == ("fence", "选中") { draw_selected_fixture(&snapshot, preferences, geometry) } else { block.list };
     Ok((list, hits))
@@ -544,8 +544,8 @@ fn draw_selected_fixture(snapshot: &WorkspaceSnapshot, preferences: &Application
 fn draw_scene(screen: &str, state: &str, bounds: WorkspaceRect, preferences: &ApplicationPreferences, geometry: HostGeometry) -> Result<(DrawList, Rect), String>
 {
     let snapshot = fixture_snapshot(screen, state, bounds);
-    let content = fixture_content(screen, state)?;
-    let blocks = super::workspace_scene::scene_blocks(&snapshot, preferences, MONITOR, geometry, content.as_ref(), None, None, None);
+    let (content, titles) = fixture_content(screen, state)?;
+    let blocks = super::workspace_scene::scene_blocks_with_titles(&snapshot, preferences, MONITOR, geometry, content.as_ref(), titles.as_ref(), None, None, None);
     let mut list = DrawList::new();
     let mut tile = Rect::new(0.0, 0.0, bounds.width as f32, bounds.height as f32);
     for block in &blocks
@@ -557,22 +557,28 @@ fn draw_scene(screen: &str, state: &str, bounds: WorkspaceRect, preferences: &Ap
 }
 
 /// 单一合成内容来源；预览和几何导出不各造一套媒体会话。
-fn fixture_content(screen: &str, state: &str) -> Result<Option<super::content::Content>, String>
+fn fixture_content(screen: &str, state: &str) -> Result<(Option<super::content::Content>, Option<crate::native_ui::render::headers::HeaderCommands>), String>
 {
     if screen == "fence"
     {
-        // 悬停态的语义是「工具列可见」：把同一份 HeaderCommands 推进到稳定悬停，
+        // 悬停态的语义是「工具列可见」：把独立于内容的外壳 HeaderCommands 推进到稳定悬停，
         // 不伪造指针坐标，也不改变选中集合。
         let content = super::content::Content::default();
-        if state == "悬停"
+        let titles = if state == "悬停"
         {
-            content.header_commands.pin_hover(0, instance_id("fence"));
+            let titles = crate::native_ui::render::headers::HeaderCommands::default();
+            titles.pin_hover(0, instance_id("fence"));
+            Some(titles)
         }
-        return Ok(Some(content));
+        else
+        {
+            None
+        };
+        return Ok((Some(content), titles));
     }
     let mut content = super::content::geometry_content(screen, state, instance_id(screen))?;
     if screen == "music" { content.music = music_view(state); }
-    Ok(Some(content))
+    Ok((Some(content), None))
 }
 
 /// 组件实例标识（夹具内部固定值）。

@@ -3,32 +3,32 @@ use crate::native_ui::render::content::collect_bands;
 
 /// 指针落在哪个可交互控件上：收集箱滚动条滑块、天气翻页按钮（只返回可用控件）。
 /// 诊断与常驻运行器共用；命中几何与绘制都从同一个内容盒算出。
-pub(in crate::native_ui::render) fn control_at(s: &WorkspaceSnapshot, p: &ApplicationPreferences, monitor: &str, desktop: HostGeometry, content: &crate::native_ui::render::content::Content, point: (f32, f32)) -> Option<(String, String)>
+pub(in crate::native_ui::render) fn control_at(s: &WorkspaceSnapshot, p: &ApplicationPreferences, monitor: &str, desktop: HostGeometry, content: &crate::native_ui::render::content::Content, titles: Option<&crate::native_ui::render::headers::HeaderCommands>, point: (f32, f32)) -> Option<(String, String)>
 {
     // 诊断窗口共用此入口处理悬停和控件底色；它另有轨道按下处理。
-    s.components.iter().filter(|c| c.projection_monitor_id.as_deref().unwrap_or(&c.monitor_id) == monitor).find_map(|c| component_hover_control_at(s, p, desktop, c, content, point).map(|control| (c.instance_id.clone(), control)))
+    s.components.iter().filter(|c| c.projection_monitor_id.as_deref().unwrap_or(&c.monitor_id) == monitor).find_map(|c| component_hover_control_at(s, p, desktop, c, content, titles, point).map(|control| (c.instance_id.clone(), control)))
 }
 
 /// 常驻只检查最上层命中的实例，覆盖天气的其他格子不能把点击透传给天气。
-pub(in crate::native_ui::render) fn component_control_at(s: &WorkspaceSnapshot, p: &ApplicationPreferences, desktop: HostGeometry, component: &crate::contracts::ComponentInstanceSnapshot, content: &crate::native_ui::render::content::Content, point: (f32, f32)) -> Option<String>
+pub(in crate::native_ui::render) fn component_control_at(s: &WorkspaceSnapshot, p: &ApplicationPreferences, desktop: HostGeometry, component: &crate::contracts::ComponentInstanceSnapshot, content: &crate::native_ui::render::content::Content, titles: Option<&crate::native_ui::render::headers::HeaderCommands>, point: (f32, f32)) -> Option<String>
 {
-    component_control_at_inner(s, p, desktop, component, content, point, true)
+    component_control_at_inner(s, p, desktop, component, content, titles, point, true)
 }
 
 /// 常驻悬停仍只强调滑块；按下允许轨道跳转，但不让整条轨道都触发悬停底色。
-pub(in crate::native_ui::render) fn component_hover_control_at(s: &WorkspaceSnapshot, p: &ApplicationPreferences, desktop: HostGeometry, component: &crate::contracts::ComponentInstanceSnapshot, content: &crate::native_ui::render::content::Content, point: (f32, f32)) -> Option<String>
+pub(in crate::native_ui::render) fn component_hover_control_at(s: &WorkspaceSnapshot, p: &ApplicationPreferences, desktop: HostGeometry, component: &crate::contracts::ComponentInstanceSnapshot, content: &crate::native_ui::render::content::Content, titles: Option<&crate::native_ui::render::headers::HeaderCommands>, point: (f32, f32)) -> Option<String>
 {
-    component_control_at_inner(s, p, desktop, component, content, point, false)
+    component_control_at_inner(s, p, desktop, component, content, titles, point, false)
 }
 
-fn component_control_at_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences, desktop: HostGeometry, component: &crate::contracts::ComponentInstanceSnapshot, content: &crate::native_ui::render::content::Content, point: (f32, f32), allow_collect_track: bool) -> Option<String>
+fn component_control_at_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences, desktop: HostGeometry, component: &crate::contracts::ComponentInstanceSnapshot, content: &crate::native_ui::render::content::Content, titles: Option<&crate::native_ui::render::headers::HeaderCommands>, point: (f32, f32), allow_collect_track: bool) -> Option<String>
 {
     let instance = &component.instance_id;
     let appearance = s.tile_appearances.get(&format!("component:{instance}"));
     let collapsed = appearance.is_some_and(|a| a.collapsed);
     let (r, header) = shell_rects(component_bounds(component, appearance, p), desktop, appearance, collapsed, component_closed_height(&component.component_id));
     if component.component_id == "official.weather" && p.weather_enabled {
-        let hot = content.header_commands.presented(instance);
+        let hot = titles.is_some_and(|titles| titles.presented(instance));
         if (header > 0. || hot) && point.1 < r.y + 2. + HEADER {
             if hot || appearance.is_some_and(|a| a.button_mode != Default::default()) {
                 let (collapse, detail) = header_buttons(r, true);
@@ -42,7 +42,7 @@ fn component_control_at_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences,
     // 收集箱标题工具列：排序 / 新建 / 折叠三枚按钮与绘制同一份工具列几何（排序、新建、折叠的视觉顺序）。
     // 悬停淡入只影响可见性，不改变热区；新建按钮在首次读取成功前不可用（旧界面 `disabled={!toolbar.ready}`）。
     // 排序按钮在按钮下沿弹出排序/筛选菜单（会话内排序 + 写回组件 state 的筛选）。
-    if component.component_id == "official.collect-box" && (header > 0. || content.header_commands.presented(instance))
+    if component.component_id == "official.collect-box" && (header > 0. || titles.is_some_and(|titles| titles.presented(instance)))
     {
         let layout = collect_header_layout(r, header, p.font_size as f32, false);
         if layout.collapse.contains(point.0, point.1) { return Some("collect-collapse".into()); }
@@ -85,13 +85,13 @@ fn component_control_at_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences,
 }
 
 /// 只在顶层命中确属音乐实例时查询。把会话代次和明确动作编码进按下凭据，换播放器或播放状态时释放不会误控。
-pub(in crate::native_ui::render) fn music_control_at(s: &WorkspaceSnapshot, p: &ApplicationPreferences, g: HostGeometry, instance: &str, content: &crate::native_ui::render::content::Content, point: (f32, f32), painted: Option<[Rect;3]>) -> Option<String>
+pub(in crate::native_ui::render) fn music_control_at(s: &WorkspaceSnapshot, p: &ApplicationPreferences, g: HostGeometry, instance: &str, content: &crate::native_ui::render::content::Content, titles: Option<&crate::native_ui::render::headers::HeaderCommands>, point: (f32, f32), painted: Option<[Rect;3]>) -> Option<String>
 {
     let c = s.components.iter().find(|c| c.instance_id == instance && c.component_id == "official.music-control")?;
     let appearance = s.tile_appearances.get(&format!("component:{instance}"));
     let collapsed = appearance.is_some_and(|a| a.collapsed);
     let (r, header) = shell_rects(component_bounds(c, appearance, p), g, appearance, collapsed, HEADER);
-    let visible = header > 0. || content.header_commands.presented(instance);
+    let visible = header > 0. || titles.is_some_and(|titles| titles.presented(instance));
     if visible && collapse_button(r).contains(point.0, point.1) { return Some("music-collapse".into()); }
     if visible && point.1 < r.y + 2. + HEADER { return None; }
     let area = component_area(&c.component_id, r, header);

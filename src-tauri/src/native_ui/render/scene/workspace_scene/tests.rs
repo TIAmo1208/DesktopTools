@@ -121,8 +121,9 @@ fn hover_title_takes_the_raw_header_track_not_the_button_preference()
         {
             let scene = header_scene(target, "hover", button_mode);
             let content = super::super::content::Content::default();
-            let title_at = |content: &super::super::content::Content, track: f32, phase: &str| {
-                let blocks = scene_blocks(&scene, &p, "A", g, Some(content), None, None, None);
+            let titles = crate::native_ui::render::headers::HeaderCommands::default();
+            let title_at = |titles: &crate::native_ui::render::headers::HeaderCommands, track: f32, phase: &str| {
+                let blocks = scene_blocks_with_titles(&scene, &p, "A", g, Some(&content), Some(titles), None, None, None);
                 let block = blocks.iter().find(|block| block.id == id).unwrap_or_else(|| panic!("{target}/{button_mode} 应有块 {id}"));
                 // 终态 1 不建层（固定标题的像素基线依赖这一点），中间帧才有一层。
                 let depth = if track < 1. { 1 } else { 0 };
@@ -130,30 +131,31 @@ fn hover_title_takes_the_raw_header_track_not_the_button_preference()
                 assert_layer(&block.list, keys::FRAME_HEADER_COMMANDS, (button_opacity(track), 1), &format!("{target}/{button_mode} {phase} 命令组不透明度"));
             };
             // 进入：起点 0、中间帧取轨道值。
-            content.header_commands.pointer(0, Some(id), false, 0);
-            content.header_commands.sample(0, true, |_| {});
-            title_at(&content, 0., "进入首帧");
-            content.header_commands.sample(100, true, |_| {});
-            let mid = content.header_commands.opacity(id);
+            titles.pointer(0, Some(id), false, 0);
+            titles.sample(0, true, |_| {});
+            title_at(&titles, 0., "进入首帧");
+            titles.sample(100, true, |_| {});
+            let mid = titles.opacity(id);
             assert!(mid > 0. && mid < 1., "{target}/{button_mode} 进入中间帧应在 0 与 1 之间：{mid}");
-            title_at(&content, mid, "进入中间帧");
+            title_at(&titles, mid, "进入中间帧");
             // 端点 1。
-            content.header_commands.sample(1000, true, |_| {});
-            title_at(&content, 1., "进入端点");
+            titles.sample(1000, true, |_| {});
+            title_at(&titles, 1., "进入端点");
             // 退出：中间帧逐步回落，端点后覆盖层消失由 presented 决定。
-            content.header_commands.pointer(0, None, true, 1000);
-            content.header_commands.sample(1100, true, |_| {});
-            let out = content.header_commands.opacity(id);
+            titles.pointer(0, None, true, 1000);
+            titles.sample(1100, true, |_| {});
+            let out = titles.opacity(id);
             assert!(out > 0. && out < 1., "{target}/{button_mode} 退出中间帧应在 0 与 1 之间：{out}");
-            title_at(&content, out, "退出中间帧");
+            title_at(&titles, out, "退出中间帧");
         }
         // 固定标题：标题恒 1 且不建层（像素与改动前一致），命令组照旧遵守偏好/轨道。
         let scene = header_scene("music", "fixed", button_mode);
         let content = super::super::content::Content::default();
-        content.header_commands.pointer(0, Some("m1"), false, 0);
-        content.header_commands.sample(100, true, |_| {});
-        let mid = content.header_commands.opacity("m1");
-        let blocks = scene_blocks(&scene, &p, "A", g, Some(&content), None, None, None);
+        let titles = crate::native_ui::render::headers::HeaderCommands::default();
+        titles.pointer(0, Some("m1"), false, 0);
+        titles.sample(100, true, |_| {});
+        let mid = titles.opacity("m1");
+        let blocks = scene_blocks_with_titles(&scene, &p, "A", g, Some(&content), Some(&titles), None, None, None);
         let block = blocks.iter().find(|block| block.id == "m1").expect("固定标题音乐块");
         assert_layer(&block.list, keys::FRAME_HEADER_TITLE, (1., 0), &format!("music/{button_mode} 固定标题"));
         assert_layer(&block.list, keys::FRAME_HEADER_COMMANDS, (button_opacity(mid), 1), &format!("music/{button_mode} 固定标题命令组"));

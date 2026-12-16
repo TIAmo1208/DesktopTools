@@ -150,6 +150,7 @@ pub(super) struct ControlView<'a>
     pub(super) point_dip: (f32, f32),
     pub(super) top: Option<&'a Hit>,
     pub(super) music_buttons: Option<[Rect; 3]>,
+    pub(super) titles: Option<&'a crate::native_ui::render::headers::HeaderCommands>,
 }
 
 impl ControlView<'_>
@@ -168,15 +169,15 @@ impl ControlView<'_>
         let instance = &component.instance_id;
         let control = if component.component_id == "official.music-control"
         {
-            music_control_at(self.scene, self.prefs, self.desktop, instance, content, self.point_dip, self.music_buttons)
+            music_control_at(self.scene, self.prefs, self.desktop, instance, content, self.titles, self.point_dip, self.music_buttons)
         }
         else if pressed
         {
-            component_control_at(self.scene, self.prefs, self.desktop, component, content, self.point_dip)
+            component_control_at(self.scene, self.prefs, self.desktop, component, content, self.titles, self.point_dip)
         }
         else
         {
-            component_hover_control_at(self.scene, self.prefs, self.desktop, component, content, self.point_dip)
+            component_hover_control_at(self.scene, self.prefs, self.desktop, component, content, self.titles, self.point_dip)
         }?;
         Some((instance.clone(), control))
     }
@@ -564,11 +565,11 @@ mod tests
         let mut surface = SurfaceSession::default();
         let step = |surface: &mut SurfaceSession, input: ControlInput, point_dip: (f32, f32)| {
             let top = hits.hit(point_dip.0, point_dip.1);
-            let view = ControlView { scene: &scene, prefs: &prefs, monitor: "A", desktop: geometry, point_dip, top: top.as_ref(), music_buttons: None };
+            let view = ControlView { scene: &scene, prefs: &prefs, monitor: "A", desktop: geometry, point_dip, top: top.as_ref(), music_buttons: None, titles: None };
             desktop.step(surface, &SurfaceEvent::Control { input, view }).1
         };
         let top = hits.hit(lower.0, lower.1);
-        let hover = ControlView { scene: &scene, prefs: &prefs, monitor: "A", desktop: geometry, point_dip: lower, top: top.as_ref(), music_buttons: None };
+        let hover = ControlView { scene: &scene, prefs: &prefs, monitor: "A", desktop: geometry, point_dip: lower, top: top.as_ref(), music_buttons: None, titles: None };
         assert_eq!(hover.control_under(content, false), None, "轨道不改变悬停高亮");
         assert_eq!(step(&mut surface, ControlInput::Down, lower), [Command::Window(WindowCommand::Capture), Command::Invalidate]);
         let max = content.collect_scroll_max(area, ID);

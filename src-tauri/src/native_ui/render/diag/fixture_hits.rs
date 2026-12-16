@@ -67,12 +67,12 @@ pub(super) fn targets(component: &str, b: &Block, content: Option<&Content>, pre
     }
     let Some(c) = snapshot.components.iter().find(|c| c.instance_id == b.id) else { return out; };
     let area = workspace_scene::component_area(&c.component_id, b.rect, b.header);
-    let control = |r| workspace_scene::component_control_at(snapshot, prefs, g, c, data, center(r));
+    let control = |r| workspace_scene::component_control_at(snapshot, prefs, g, c, data, None, center(r));
     let collapse = b.list.boxes().iter().find(|(k, _, _)| k == "frame.header.collapse").map(|(_, r, _)| *r);
     match component {
         "music" => {
             let buttons = data.music_layout(&b.id, area, prefs, &crate::native_ui::render::ui_params::UiParams::baseline()).buttons;
-            let hit = |r| workspace_scene::music_control_at(snapshot, prefs, g, &b.id, data, center(r), Some(buttons));
+            let hit = |r| workspace_scene::music_control_at(snapshot, prefs, g, &b.id, data, None, center(r), Some(buttons));
             if let Some(r) = collapse && hit(r).as_deref() == Some("music-collapse") { add("frame.header.collapse".into(), Role::Button, r, tile); }
             for (i, (key, rect)) in ["music.previous", "music.play-pause", "music.next"].into_iter().zip(buttons).enumerate() {
                 if let Some(r) = intersect(rect, area).and_then(|r| intersect(r, tile))

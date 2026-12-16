@@ -122,7 +122,7 @@ const TIMER_LEAVE: usize = 1;
 /// 指针落在哪个可交互控件上（共用实现见 `workspace_scene::control_at`）。
 fn control_at(scene: &Scene, content: &Content, point: (f32, f32)) -> Option<(String, String)>
 {
-    super::workspace_scene::control_at(&scene.s, &scene.p, &scene.id, scene.desktop, content, point)
+    super::workspace_scene::control_at(&scene.s, &scene.p, &scene.id, scene.desktop, content, None, point)
 }
 
 /// 仅显式验收用：在 HWND 所属 GUI 线程逐个定向投递，不走系统输入流，不调用焦点状态机。
