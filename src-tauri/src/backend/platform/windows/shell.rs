@@ -1022,10 +1022,7 @@ pub fn delete_desktop_items(owner: &ShellMenuOwner, references: &[String], perma
         let item = resolve_shell_item(reference)?; // 当前等待删除的真实 Shell 项目。
         unsafe { operation.DeleteItem(&item, &sink) }.map_err(|error| format!("提交 Shell 删除失败，项目={reference}，错误={error}"))?;
     }
-    let result = perform_file_operation(&operation, if permanent { ShellOperationKind::PermanentDelete } else { ShellOperationKind::Recycle }, !permanent, permanent, None, results)?;
-    let succeeded = result.items.iter().filter(|item| item.succeeded).count(); // Shell 回执中确认成功的项目数。
-    crate::log_info!("Shell：桌面删除完成，请求={}，回执项目={}，成功={}，失败={}，消息={}", references.len(), result.items.len(), succeeded, result.items.len().saturating_sub(succeeded), result.message);
-    Ok(result)
+    perform_file_operation(&operation, if permanent { ShellOperationKind::PermanentDelete } else { ShellOperationKind::Recycle }, !permanent, permanent, None, results)
 }
 
 /// 使用新的 IFileOperation 执行统一时间线的重命名、移动或回收补偿。

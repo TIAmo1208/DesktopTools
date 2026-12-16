@@ -312,11 +312,7 @@ pub fn start_monitor(app: tauri::AppHandle, read_preferences: crate::preferences
             let force_properties = match wake
             {
                 MonitorWake::Signal(signal) => signal.force_properties(),
-                MonitorWake::Deadline =>
-                {
-                    crate::log_debug!("媒体：定时复核（无会话 2 秒 / 有会话 1 秒）");
-                    true
-                }
+                MonitorWake::Deadline => true,
                 MonitorWake::Retry => false,
             };
             let current = match subscribed
@@ -338,7 +334,7 @@ pub fn start_monitor(app: tauri::AppHandle, read_preferences: crate::preferences
             let mut cache = MEDIA_CACHE.lock().unwrap_or_else(|error| error.into_inner()); // 更新缓存后再广播。
             if cache.as_ref() != Some(&current)
             {
-                crate::log_debug!("媒体：权威快照更新，会话存在={}，来源={}，播放状态={}，标题长度={}，艺人长度={}，封面存在={}", !current["media"].is_null(), current["media"]["source"].as_str().unwrap_or("<无>"), current["media"]["playback"].as_str().unwrap_or("<无>"), current["media"]["title"].as_str().unwrap_or_default().chars().count(), current["media"]["artist"].as_str().unwrap_or_default().chars().count(), current["media"]["artworkUrl"].is_string()); // 只记录字段是否完整，不记录曲目正文或图片数据。
+                crate::log_debug!("媒体：权威快照更新，会话存在={}，来源={}，标题长度={}，艺人长度={}，封面存在={}", !current["media"].is_null(), current["media"]["source"].as_str().unwrap_or("<无>"), current["media"]["title"].as_str().unwrap_or_default().chars().count(), current["media"]["artist"].as_str().unwrap_or_default().chars().count(), current["media"]["artworkUrl"].is_string()); // 只记录字段是否完整，不记录曲目正文或图片数据。
                 if let Some(error) = current.get("error").and_then(|value| value.as_str())
                 {
                     let _ = crate::backend::infrastructure::tools::log::warn(format!("媒体同步失败：{error}"));

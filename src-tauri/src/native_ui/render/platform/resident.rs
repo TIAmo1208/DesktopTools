@@ -4943,7 +4943,6 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     let event = SurfaceEvent::Select(SelectEvent { point_dip: (x, y), hit: hit.as_ref(), ctrl: additive, shift: range, now_ms: header_now_ms, hits: &screen.hits });
                     let (outcome, commands) = shared.session.step(&mut screen.session, &event);
                     shared.apply_session_commands(screen, commands);
-                    crate::log_debug!("原生常驻：桌面选择点击，命中={:?}，ctrl={additive}，shift={range}，选择数={}", hit.as_ref().map(|hit| (hit.id.as_str(), hit.kind.as_str())), screen.session.selection.len());
                     if outcome == StepOutcome::Consumed { continue; }
                     // 焦点命令可能更新层级：用重建后的命中图判定控件按下与滚动条抓取。
                     shared.control_step(screen, (x, y), ControlInput::Down);
@@ -5533,7 +5532,6 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     // IFileOperation，放后台线程，桌面消息循环不等文件操作；结果由 Shell 变化协调回传。
                     if let Some(ids) = delete_request(wp as u16, screen.session.selection.ids())
                     {
-                        crate::log_info!("原生常驻：删除请求，选择数={}，项目={:?}", ids.len(), ids);
                         if let Some(app) = shared.app.clone()
                         {
                             screen.session.selection.clear();
