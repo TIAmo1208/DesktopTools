@@ -2064,7 +2064,7 @@ impl Shared
     {
         let hit = screen.hits.hit(point.0, point.1)?;
         if hit.kind != TargetKind::Portal { return None; }
-        let opacity = self.session.content.as_ref().map_or(0., |content| content.header_commands.opacity(&hit.id));
+        let opacity = self.titles.opacity(&hit.id); // 直接读外壳持有的句柄，不经内容转一层。
         let command = super::workspace_scene::portal_header_command_at(&self.s, screen.desktop, &hit.id, point, opacity)?;
         Some((hit.id, command))
     }
@@ -3566,7 +3566,7 @@ fn block_keys(shared: &Shared, content: Option<&crate::native_ui::render::conten
         for component in &shared.s.components
         {
             // 标题工具的淡入淡出是逐帧动画：把当前不透明度折进块指纹，动画期间该块重建。
-            let opacity = content.header_commands.opacity(&component.instance_id).to_bits() as u64;
+            let opacity = shared.titles.opacity(&component.instance_id).to_bits() as u64;
             match component.component_id.as_str()
             {
                 "official.weather" => { keys.weather.insert(component.instance_id.clone(), content.weather_key(&component.instance_id) ^ opacity); }
@@ -3576,7 +3576,7 @@ fn block_keys(shared: &Shared, content: Option<&crate::native_ui::render::conten
         }
         for portal in &shared.s.folder_portals
         {
-            let opacity = content.header_commands.opacity(&portal.id).to_bits() as u64;
+            let opacity = shared.titles.opacity(&portal.id).to_bits() as u64;
             keys.portal.insert(portal.id.clone(), content.portal_key(&portal.id) ^ opacity.rotate_left(32));
         }
     }
@@ -4538,7 +4538,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     let menu_owner = shared.hover_expand.as_ref().map(|(id, _)| id.as_str()).filter(|id| shared.menu_owner() == Some(*id)).map(str::to_owned);
                     let (expanded_changed, preview_held) = step_hover_expand(&mut shared.s, &mut shared.hover_expand, &mut shared.hover_expand_suppressed, menu_owner.as_deref(), covered_owner);
                     if preview_held { continue; }
-                    if let Some(content) = &mut shared.session.content { content.header_commands.pointer(index, None, true, header_now_ms); }
+                    shared.titles.pointer(index, None, true, header_now_ms); // 标题轨道归外壳，与内容是否已建无关。
                     screens[index].hovered = None;
                     let screen = &mut screens[index];
                     screen.dirty |= screen.hover_member.take().is_some() | screen.fence_scroll_hover.take().is_some();
@@ -4610,13 +4610,11 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         screen.dirty = true; // 成员变更只更新绘制，不重建命中图。
                     }
                     let hovered = hit.map(|hit| hit.id);
-                    if let Some(content) = &mut shared.session.content {
-                        // 音乐/天气与围栏共用同一条 200ms 标题轨道。
-                        let hot = hovered.as_deref().filter(|id| header_hot(&shared.s, &screen.hits, id, y));
-                        // 初次进入即绘制悬浮标题的起始帧，后续只有采样值变化才标脏。
-                        if hot.is_some_and(|id| !content.header_commands.presented(id)) { screen.dirty = true; }
-                        content.header_commands.pointer(index, hot, false, header_now_ms);
-                    }
+                    // 音乐/天气与围栏共用同一条 200ms 标题轨道。
+                    let hot = hovered.as_deref().filter(|id| header_hot(&shared.s, &screen.hits, id, y));
+                    // 初次进入即绘制悬浮标题的起始帧，后续只有采样值变化才标脏。
+                    if hot.is_some_and(|id| !shared.titles.presented(id)) { screen.dirty = true; }
+                    shared.titles.pointer(index, hot, false, header_now_ms);
                     if hovered != screen.hovered
                     {
                         screen.hovered = hovered.clone();
@@ -5368,7 +5366,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         && let Some(title_rect) = super::workspace_scene::fence_title_rect(&shared.s, &shared.p, screen.desktop, &hit.id)
                         && title_rect.contains(x, y)
                         && (fence_title_mode(&shared.s, &hit.id) != crate::contracts::TileTitleMode::Hover
-                            || shared.session.content.as_ref().is_some_and(|content| content.header_commands.presented(&hit.id)))
+                            || shared.titles.presented(&hit.id))
                     {
                         let (desktop, dpi, offset_px) = (screen.desktop, screen.dpi, screen.work_offset);
                         shared.start_fence_rename(&hit.id.clone(), &screen.monitor, desktop, dpi, offset_px);
