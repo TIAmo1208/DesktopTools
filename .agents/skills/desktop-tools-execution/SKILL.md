@@ -39,7 +39,7 @@ whenToUse: 在 E:\Project\WebView\DesktopTools 改代码、跑验证、同步事
 - 主题/插件改动后先 `npm run sync:plugin`；开发运行扫描 `build/target/debug/plugin`。
 - 跑开发版前先退出已安装实例：互斥体 `Local\DesktopTools.DesktopMenu.Instance` 被占用时，开发版会静默退出（exit 0，日志止于「初始化完成」）。
 - 断言页依赖 `npm run dev` 的 `127.0.0.1:1420`；被其他进程占用时运行器会打印 PID 并以退出码 2 结束，按环境问题处理。
-- 长时间、执行完成会自动回复的任务启动后台任务后直接结束本轮，等待完成通知在下一轮续接；严禁使用延时等待（`sleep`/`Start-Sleep`）、`job_output wait` 或反复轮询；中间状态写 JSONL/日志落盘。
+- 长时间、执行完成会自动回复的任务启动后不要阻塞等待：可结束本轮等完成通知在下一轮续接，也可继续执行其他不争用同一构建目录或任务结果的工作；严禁使用延时等待（`sleep`/`Start-Sleep`）、`job_output wait` 或反复轮询；中间状态写 JSONL/日志落盘。
 
 ## 4. 停止与升级
 

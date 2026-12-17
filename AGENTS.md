@@ -45,7 +45,7 @@ Desktop Tools 是 Windows 桌面内容工作区（Tauri + React）：前端负�
 
 ## 工具与环境事实
 
-- 长时间、执行完成会自动回复的任务（例如后台构建）启动后直接结束本轮，等待完成通知在下一轮续接；严禁用 `sleep`、`Start-Sleep`、`job_output wait` 或轮询延时等待。
+- 长时间、执行完成会自动回复的任务（例如后台构建）启动后不要阻塞等待：可以结束本轮等完成通知在下一轮续接，也可以继续处理其他不争用同一构建目录或任务结果的工作；严禁用 `sleep`、`Start-Sleep`、`job_output wait` 或轮询延时等待。
 - 读文件用 `ops_read_files` / `ops_inspect_local_file`：官方 `read` 可能被 dsh-ops 替换；`.dsh` 下是 symlink，读取用其真实路径。
 - 进程与端口、`wmic` 挂起、后台任务完成通知等本机环境事实见 `docs/agents/环境前提.md`。
 - 修复默认 1 个实现 + 1 个不同模型审核；只有 ≥3 条独立只读流，或文件范围不重叠的并行模块，才开 AgentTeams。
