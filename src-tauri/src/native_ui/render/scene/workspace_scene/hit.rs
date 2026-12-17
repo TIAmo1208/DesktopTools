@@ -112,6 +112,8 @@ pub(in crate::native_ui::render) fn scene_hits(s: &WorkspaceSnapshot, p: &Applic
     entries.push(HitEntry::new("workspace-background", TargetKind::Background, viewport, 0., Vec::new(), 1, i32::MIN, Some(viewport)));
     for block in scene_blocks(s, p, id, g, None, None, None, plugins, focus, params)
     {
+        // 命中只消费布局半，绘制指令整组丢弃。
+        let Block { layout: block, .. } = block;
         // 成员与格子的命中范围都要和可见区域（内容框 / 视口）求交，不用未裁剪矩形。
         let mut clipped_member_frames=Vec::new();
         let members = block

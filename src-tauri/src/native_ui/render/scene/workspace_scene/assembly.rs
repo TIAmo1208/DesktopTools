@@ -2,9 +2,9 @@ use super::*;
 use super::shell::{Companion, header_commands_opacity};
 use crate::native_ui::render::ui_params::UiParams;
 
-/// 绘制与命中共用的块：`order` 只在 [`scene_blocks`] 里算一次，绘制顺序与命中优先级都来自它。
+/// 块的布局半：身份、矩形、成员、动作、优先级与裁剪框；命中与绘制顺序都只依赖这些字段。
 #[derive(Clone)]
-pub(in crate::native_ui::render) struct Block
+pub(in crate::native_ui::render) struct BlockLayout
 {
     pub id: String,
     pub kind: crate::native_ui::render::input::TargetKind,
@@ -15,9 +15,29 @@ pub(in crate::native_ui::render) struct Block
     pub content_clip: Option<Rect>,   // 围栏内容框；命中用它裁成员。
     pub priority: i32,                // 与前端 `data-hit-priority` 一致的优先级。
     pub z: i32,                       // 与前端计算的 z-index 一致的层级。
-    pub list: DrawList,               // 该块的绘制指令。
     /// 组件类型 id：`ui` 参数按键覆盖外壳圆角与投影；围栏/门户为 `None`。
     pub component_id: Option<String>,
+}
+
+/// 绘制与命中共用的块：`order` 只在 [`scene_blocks`] 里算一次，绘制顺序与命中优先级都来自它的布局半。
+#[derive(Clone)]
+pub(in crate::native_ui::render) struct Block
+{
+    /// 布局半：矩形、成员、动作、优先级与裁剪。
+    pub layout: BlockLayout,
+    /// 绘制半：该块的绘制指令。
+    pub list: DrawList,               // 该块的绘制指令。
+}
+
+impl std::ops::Deref for Block
+{
+    type Target = BlockLayout;
+    fn deref(&self) -> &Self::Target { &self.layout }
+}
+
+impl std::ops::DerefMut for Block
+{
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.layout }
 }
 
 /// 逐块复用的场景缓存：全局输入不变时，未变的内容块直接复用上一帧的绘制列表。
@@ -308,7 +328,7 @@ fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
         if hover == Some(item.stable_reference.as_str()) { draw_item_hover(&mut l, rect, theme.palette.resolve_name("--color-focus").unwrap_or(text), hover_selected); }
         draw_item(&mut l, &item.stable_reference, rect, false, text, item_shadow, thumbs);
         // 未归类桌面项在前端是 `desktop-item`，优先级 70（比围栏/门户/组件本体都高）。
-        blocks.push(Block { id: item.stable_reference.clone(), kind: TargetKind::Item, rect, header: 0., members: Vec::new(), actions: Vec::new(), content_clip: None, priority: 70, z: item.z_index as i32, list: l, component_id: None });
+        blocks.push(Block { layout: BlockLayout { id: item.stable_reference.clone(), kind: TargetKind::Item, rect, header: 0., members: Vec::new(), actions: Vec::new(), content_clip: None, priority: 70, z: item.z_index as i32, component_id: None }, list: l });
     }
     for f in &s.fences
     {
@@ -385,7 +405,7 @@ fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
             draw_fence_header(&mut l, r, HEADER, label, title_size, title_weight, text, commands_opacity.unwrap_or(0.), title_opacity, FenceHeaderStyle { collapsed, sort: f.sort_mode, list_layout: f.layout_mode == FenceLayoutMode::List }, g.dpi.scale());
         }
         // 围栏本体：`1000 + 持久 z`、优先级 50。
-        blocks.push(Block { id: f.id.clone(), kind: TargetKind::Fence, rect: r, header, members, actions, content_clip, priority: 50, z: TILE_Z_BASE + f.z_index as i32, list: l, component_id: None });
+        blocks.push(Block { layout: BlockLayout { id: f.id.clone(), kind: TargetKind::Fence, rect: r, header, members, actions, content_clip, priority: 50, z: TILE_Z_BASE + f.z_index as i32, component_id: None }, list: l });
     }
     for c in &s.components
     {
@@ -545,7 +565,7 @@ fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
             draw_component_header(&mut l, r, HEADER, a.and_then(|a| a.title.as_deref()).unwrap_or(title_text).to_string(), title_size, title_weight, text, commands_opacity.unwrap_or(0.), title_opacity, false, g.dpi.scale(), detail_enabled.map(Companion::Detail));
         }
         // 组件本体是 `data-hit-kind="component"`、优先级 60；顶层组件没有自己的 z-index，按 0 计。
-        let block = Block { id: c.instance_id.clone(), kind: TargetKind::Component, rect: r, header, members: Vec::new(), actions, content_clip, priority: 60, z: 0, list: l, component_id: Some(c.component_id.clone()) };
+        let block = Block { layout: BlockLayout { id: c.instance_id.clone(), kind: TargetKind::Component, rect: r, header, members: Vec::new(), actions, content_clip, priority: 60, z: 0, component_id: Some(c.component_id.clone()) }, list: l };
         if let (Some(state), Some(key)) = (cache.as_deref_mut(), block_key)
         {
             state.blocks.insert(block.id.clone(), (key, block.clone()));
@@ -619,7 +639,7 @@ fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
                 draw_component_header(&mut l, r, HEADER, appearance.title.as_deref().unwrap_or(label).to_owned(), size, weight, text, header_commands_opacity(appearance, true, sampled), sampled, appearance.collapsed, g.dpi.scale(), companion);
             }
             // 门户同样是 `1000 + 持久 z`、优先级 60（与组件同优先级，靠插入顺序决定先后：门户在后）。
-            let block = Block { id: portal.id.clone(), kind: TargetKind::Portal, rect: r, header, members: Vec::new(), actions: Vec::new(), content_clip, priority: 60, z: TILE_Z_BASE + portal.z_index as i32, list: l, component_id: None };
+            let block = Block { layout: BlockLayout { id: portal.id.clone(), kind: TargetKind::Portal, rect: r, header, members: Vec::new(), actions: Vec::new(), content_clip, priority: 60, z: TILE_Z_BASE + portal.z_index as i32, component_id: None }, list: l };
             if let (Some(state), Some(key)) = (cache.as_deref_mut(), portal_key)
             {
                 state.blocks.insert(block.id.clone(), (key, block.clone()));
@@ -806,24 +826,25 @@ fn finish_blocks(mut blocks: Vec<Block>, p: &ApplicationPreferences, g: HostGeom
     {
         for block in blocks.iter_mut()
         {
-            if block.kind == crate::native_ui::render::input::TargetKind::Item && selected.iter().any(|id| id == &block.id)
+            let Block { layout: info, list } = block;
+            if info.kind == crate::native_ui::render::input::TargetKind::Item && selected.iter().any(|id| id == &info.id)
             {
-                block.list.push(item_outline(block.rect, 2., accent));
+                list.push(item_outline(info.rect, 2., accent));
             }
             let mut clipping = false;
-            for (member, rect) in &block.members
+            for (member, rect) in &info.members
             {
                 if selected.iter().any(|id| id == member)
                 {
-                    if let Some(clip) = block.content_clip && !clipping
+                    if let Some(clip) = info.content_clip && !clipping
                     {
-                        block.list.push(DrawCommand::PushClip { rect: clip });
+                        list.push(DrawCommand::PushClip { rect: clip });
                         clipping = true;
                     }
-                    block.list.push_tagged(crate::native_ui::render::geometry_dump::keys::FENCE_ITEM_SELECTION, item_outline(*rect, 2., accent));
+                    list.push_tagged(crate::native_ui::render::geometry_dump::keys::FENCE_ITEM_SELECTION, item_outline(*rect, 2., accent));
                 }
             }
-            if clipping { block.list.push(DrawCommand::PopClip); }
+            if clipping { list.push(DrawCommand::PopClip); }
         }
     }
     let mut list = join(blocks, p, params);
@@ -873,7 +894,7 @@ mod block_cache_tests
         list.push(DrawCommand::PushClip { rect: clip });
         draw_item_hover(&mut list, row, Color(0xffffffff), true);
         list.push(DrawCommand::PopClip);
-        let block = Block { id: "f".into(), kind: crate::native_ui::render::input::TargetKind::Fence, rect: Rect::new(0., 0., 130., 100.), header: 15., members: vec![("item".into(), row)], actions: vec![], content_clip: Some(clip), priority: 50, z: 1, list, component_id: None };
+        let block = Block { layout: BlockLayout { id: "f".into(), kind: crate::native_ui::render::input::TargetKind::Fence, rect: Rect::new(0., 0., 130., 100.), header: 15., members: vec![("item".into(), row)], actions: vec![], content_clip: Some(clip), priority: 50, z: 1, component_id: None }, list };
         let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 400, 300), DpiScale::new(96));
         let list = finish_blocks(vec![block], &ApplicationPreferences::default(), g, None, &["item".into()], &UiParams::baseline());
         let i = (0..list.len()).find(|i| list.tag_at(*i) == Some(crate::native_ui::render::geometry_dump::keys::FENCE_ITEM_SELECTION)).unwrap();
