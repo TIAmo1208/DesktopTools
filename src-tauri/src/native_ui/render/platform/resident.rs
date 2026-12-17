@@ -185,6 +185,30 @@ pub(crate) fn take_weather_forecasts() -> Vec<std::sync::Arc<serde_json::Value>>
 pub(crate) fn take_island_weather_forecasts() -> Vec<std::sync::Arc<serde_json::Value>> { WEATHER_FORECASTS_ISLAND.lock().ok().and_then(|mut slot| slot.take()).into_iter().collect() }
 
 /// 一屏的运行状态：窗口、几何、焦点与命中。
+/// 命中图上次重算的输入签名：工作区修订、显示器几何、焦点、偏好与插件帧任何一项变化都必须重算。
+#[derive(Clone, PartialEq)]
+struct HitInputs
+{
+    revision: u64,
+    geometry: HostGeometry,
+    focus: Option<String>,
+    preferences: ApplicationPreferences,
+    plugins: Option<crate::native_ui::render_tree::PluginTiles>,
+}
+
+impl HitInputs
+{
+    fn capture(revision: u64, geometry: HostGeometry, focus: Option<&str>, preferences: &ApplicationPreferences, plugins: Option<&crate::native_ui::render_tree::PluginTiles>) -> Self
+    {
+        Self { revision, geometry, focus: focus.map(str::to_string), preferences: preferences.clone(), plugins: plugins.cloned() }
+    }
+
+    fn same_as(&self, revision: u64, geometry: HostGeometry, focus: Option<&str>, preferences: &ApplicationPreferences, plugins: Option<&crate::native_ui::render_tree::PluginTiles>) -> bool
+    {
+        self.revision == revision && self.geometry == geometry && self.focus.as_deref() == focus && self.preferences == *preferences && self.plugins.as_ref() == plugins
+    }
+}
+
 struct Screen
 {
     hwnd: HWND,
@@ -194,6 +218,7 @@ struct Screen
     /// 选择、焦点、项目按压与框选由会话唯一持有；窗口不保存副本。
     session: SurfaceSession,
     hits: HitScene,
+    hit_inputs: Option<HitInputs>,
     hovered: Option<String>,
     work_dip: super::draw::Rect,
     work_offset: (i32, i32),
@@ -2029,9 +2054,20 @@ impl Shared
 
     /// 重算命中场景：焦点与插件帧变化后调用，绘制与命中继续同源。
     fn refresh_hits(&self, screen: &mut Screen)    {
-        let _ = screen.scene_cache.sync_params(&self.p);
-        let params = screen.scene_cache.params();
-        screen.hits = HitScene::new(scene_hits(&self.s, &self.p, &screen.monitor, screen.desktop, screen.session.focus.focused_id(), self.plugins.borrow().frames_for(&screen.monitor), &params), screen.session.focus.focused_id());
+        let params_changed = screen.scene_cache.sync_params(&self.p);
+        let focus = screen.session.focus.focused_id();
+        let plugins = self.plugins.borrow();
+        let tiles = plugins.frames_for(&screen.monitor);
+        let changed = !screen.hit_inputs.as_ref().is_some_and(|inputs| inputs.same_as(self.s.revision, screen.desktop, focus, &self.p, tiles));
+        if changed || params_changed
+        {
+            let params = screen.scene_cache.params();
+            screen.hits = HitScene::new(scene_hits(&self.s, &self.p, &screen.monitor, screen.desktop, focus, tiles, &params), focus);
+        }
+        if changed
+        {
+            screen.hit_inputs = Some(HitInputs::capture(self.s.revision, screen.desktop, focus, &self.p, tiles));
+        }
         // 投放几何与命中同源：命中图更新后整体替换，OLE 线程只读这份快照。
         if let Ok(mut scene) = screen.drop_scene.lock()
         {
@@ -4123,6 +4159,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             dpi,
             session: SurfaceSession::default(),
             hits: empty_hits,
+            hit_inputs: None,
             hovered: None,
             work_dip: crate::native_ui::render::draw::Rect::new(0., 0., desktop.dip_size().0, desktop.dip_size().1),
             work_offset: (work.left, work.top),
@@ -8124,5 +8161,30 @@ mod collect_saved_tests
         assert_eq!(replay_after_reload(Some((7, bodies.clone())), Some(8)), None, "更新的批次代表新事实，不能被旧正文盖住");
         assert_eq!(replay_after_reload(Some((7, bodies)), None), None, "结果没对应上在途批次就不贴回");
         assert_eq!(replay_after_reload::<Vec<(String, String)>>(None, Some(8)), None, "没有快保存就没有要贴回的");
+    }
+}
+
+#[cfg(test)]
+mod hit_inputs_tests
+{
+    use super::*;
+
+    /// 命中图复用只允许在修订、几何、焦点、偏好与插件帧全部相同时；任一项变化都必须重算。
+    #[test]
+    fn hit_inputs_match_only_when_all_scene_inputs_are_unchanged()
+    {
+        let geometry = HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, 800, 600), DpiScale::new(96));
+        let preferences = ApplicationPreferences::default();
+        let inputs = HitInputs::capture(7, geometry, None, &preferences, None);
+        assert!(inputs.same_as(7, geometry, None, &preferences, None));
+        assert!(!inputs.same_as(8, geometry, None, &preferences, None), "工作区修订变化必须重算");
+        assert!(!inputs.same_as(7, geometry, Some("slot"), &preferences, None), "焦点变化必须重算");
+        let mut changed = preferences.clone();
+        changed.font_size = changed.font_size.wrapping_add(1);
+        assert!(!inputs.same_as(7, geometry, None, &changed, None), "偏好变化必须重算");
+        let tiles = crate::native_ui::render_tree::PluginTiles::new();
+        assert!(!inputs.same_as(7, geometry, None, &preferences, Some(&tiles)), "插件帧出现必须重算");
+        let with_tiles = HitInputs::capture(7, geometry, None, &preferences, Some(&tiles));
+        assert!(with_tiles.same_as(7, geometry, None, &preferences, Some(&tiles)));
     }
 }
