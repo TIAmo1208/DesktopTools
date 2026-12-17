@@ -929,11 +929,7 @@ impl IslandWindow
             let rt = unsafe { &mut *self.runtime };
             // 消息循环自己的节拍：与注入时钟分开，否则测试脚本会被泵的每次迭代取走，定时器时间戳不再是确定序列。
             let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
-            if rt.pending_seek.as_ref().is_some_and(|(_, deadline)| now >= *deadline)
-            {
-                rt.pending_seek = None;
-                rt.expanded.dirty = true;
-            }
+            deferred::expire_pending_seek(rt, now);
 
             let rt = unsafe { &mut *self.runtime };
             let painter = rt.painter;
@@ -941,96 +937,8 @@ impl IslandWindow
             {
                 continue;
             }
-
-            if std::mem::take(&mut rt.repaint_hover) && self.state() == IslandState::Compact
-            {
-                // 在途帧链会重定向；没有帧链时立即落位。
-                self.refresh_geometry()?;
-            }
-            let rt = unsafe { &mut *self.runtime };
-            rt.expanded.update_preview(&rt.config.cards, now);
-            if rt.hover.current == IslandState::Expanded && rt.expanded.collapse
-            {
-                self.switch(IslandState::Collapsed, "展开透明区")?;
-            }
-            else if rt.expanded.dirty
-            {
-                rt.refresh_expanded()?;
-                self.publish_frame()?;
-            }
-            if let Some(kind) = unsafe { (*self.runtime).drop_changed.take() }
-            {
-                let rt = unsafe { &mut *self.runtime };
-                rt.drop_kind = kind;
-                rt.config.hover_content.receiving = (kind != 0).then_some(kind == 1);
-                let painter = unsafe { &mut *rt.painter };
-                rt.config.capsule = rt.config.hover_content.refresh(rt.config.edge.horizontal(), |s, n| painter.measure_caption_width(s, n, 400))?;
-                rt.hover.pending = None;
-                rt.hover_margin_since = None;
-                rt.expanded.dwell = Default::default();
-                if kind != 0 && self.state() == IslandState::Collapsed
-                {
-                    self.switch(IslandState::Compact, "OLE 接收锚点")?;
-                }
-                else if rt.geometry.state == IslandState::Expanded
-                {
-                    rt.config.cards.retain(|c| c.id != "drop-receive");
-                    if kind != 0
-                    {
-                        rt.config.cards.insert(0, IslandCard::prepared("drop-receive", "拖入", cards::Body::Plugin(if kind == 1 { "松开加入收集箱" } else { "无法接收" }.into()), false));
-                    }
-                    rt.refresh_expanded()?;
-                    self.publish_frame()?;
-                }
-                else if kind == 0
-                {
-                    let mut cursor = POINT::default();
-                    let mut win = RECT::default();
-                    let inside = unsafe { GetCursorPos(&mut cursor).is_ok() && GetWindowRect(self.hwnd, &mut win).is_ok() } && cursor.x >= win.left && cursor.x < win.right && cursor.y >= win.top && cursor.y < win.bottom;
-                    self.switch(if inside { IslandState::Compact } else { IslandState::Collapsed }, "投放结束按实际光标回落")?;
-                }
-                else
-                {
-                    self.apply_geometry_and_paint()?;
-                }
-            }
-            self.drag_if_due(now)?;
-            self.tick_compact_pointer(now)?;
-            if unsafe { std::mem::take(&mut (*self.runtime).pending_expand) } && self.state() != IslandState::Expanded
-            {
-                self.switch(IslandState::Expanded, "胶囊整条单击")?;
-            }
-            let pending = unsafe { (*self.runtime).pending_poll };
-            if pending
-            {
-                unsafe {
-                    (*self.runtime).pending_poll = false;
-                }
-                let _ = self.tick_polling(now)?;
-            }
-            self.advance_motion(now)?;
-            let rt = unsafe { &mut *self.runtime };
-            if unsafe { IsWindowVisible(self.hwnd).as_bool() } {
-                // hover 面板里的 loading 行同样要转：档位变了才重绘，复用同一条 16ms 循环。
-                if rt.geometry.state == IslandState::Compact && rt.motion.is_none() {
-                    let h = &mut rt.config.hover_content;
-                    let changed = h.sample_pointer(rt.geometry.cards[0],rt.last_pointer,rt.press.map(|(_,_,hit)|hit),now,rt.motion_enabled);
-                    let step = if rt.motion_enabled && h.has_loading_row() { notice_glyph::loading_step() % 36 } else { 0 };
-                    if changed || h.loading_step != step { h.loading_step=step; self.publish_frame()?; }
-                }
-                if rt.geometry.state == IslandState::Collapsed { self.advance_capsule(now)?; }
-                else if rt.geometry.state == IslandState::Expanded && rt.motion.is_none() && !rt.expanded.blocked() {
-                    let c = &rt.config.capsule;
-                    let elapsed = c.timeline.map_or(0, |(pos, span)| pos.saturating_sub(span.map_or(0, |s| s.0)).saturating_add(if c.advancing { now.saturating_sub(c.sampled_at) } else { 0 }));
-                    let mut changed=false;
-                    for card in &mut rt.config.cards { if !card.folded && let cards::Body::Music(m) = &mut card.body {
-                        let excess = (m.lyric_width-368.).max(0.);
-                        let offset = if rt.motion_enabled && excess>0. { let t = (elapsed as f32 * 0.02) % (excess*2.); t.min(excess*2.-t) } else {0.};
-                        if (offset-m.lyric_offset).abs() >= 0.25 || (offset == 0. && m.lyric_offset != 0.) { m.lyric_offset=offset; changed=true; }
-                    }}
-                    if changed { self.publish_card("official.music-control")?; }
-                }
-            }
+            deferred::apply_interaction_stage(self, rt, now)?;
+            deferred::apply_visible_stage(self, rt, now)?;
             if !dispatched { std::thread::sleep(std::time::Duration::from_millis(5)); }
         }
         Ok(())

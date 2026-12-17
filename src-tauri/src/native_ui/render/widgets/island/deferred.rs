@@ -1,7 +1,8 @@
-//! 浮岛延迟槽位的阶段解释器；只处理卡片动作这一刀。
+//! 浮岛延迟槽位的阶段解释器：窗口过程只登记意图，消息泵每轮按卡片动作、交互阶段、可见帧阶段顺序执行。
 
 use super::super::island_sources::IslandAction;
-use super::{Hit, IslandRuntime, IslandState, RuntimeAction, accessibility, cards};
+use super::{Hit, IslandCard, IslandRuntime, IslandState, IslandWindow, RuntimeAction, accessibility, cards};
+use windows::Win32::{Foundation::{POINT, RECT}, UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect, IsWindowVisible}};
 use windows::core::Result;
 
 /// 动作解释后是否继续当前轮余下阶段。
@@ -169,4 +170,117 @@ pub(super) fn explain_card_actions(rt: &mut IslandRuntime, measure: impl FnMut(&
     rt.expanded.dirty = rt.hover.current == IslandState::Expanded;
     rt.events.push(format!("[cards] 诊断快照操作 {action:?}"));
     Ok(CardActionOutcome::Proceed)
+}
+
+/// 到期的拖动预览草稿超时后清位并标脏展开内容。
+pub(super) fn expire_pending_seek(rt: &mut IslandRuntime, now: u64)
+{
+    if rt.pending_seek.as_ref().is_some_and(|(_, deadline)| now >= *deadline)
+    {
+        rt.pending_seek = None;
+        rt.expanded.dirty = true;
+    }
+}
+
+/// 交互阶段：落实悬停重排、展开脏标志、投放变化、拖动、透明边距回落、展开切换、轮询与转场推进。
+pub(super) fn apply_interaction_stage(window: &IslandWindow, rt: &mut IslandRuntime, now: u64) -> Result<()>
+{
+    if std::mem::take(&mut rt.repaint_hover) && window.state() == IslandState::Compact
+    {
+        // 在途帧链会重定向；没有帧链时立即落位。
+        window.refresh_geometry()?;
+    }
+    rt.expanded.update_preview(&rt.config.cards, now);
+    if rt.hover.current == IslandState::Expanded && rt.expanded.collapse
+    {
+        window.switch(IslandState::Collapsed, "展开透明区")?;
+    }
+    else if rt.expanded.dirty
+    {
+        rt.refresh_expanded()?;
+        window.publish_frame()?;
+    }
+    if let Some(kind) = rt.drop_changed.take()
+    {
+        rt.drop_kind = kind;
+        rt.config.hover_content.receiving = (kind != 0).then_some(kind == 1);
+        let painter = unsafe { &mut *rt.painter };
+        rt.config.capsule = rt.config.hover_content.refresh(rt.config.edge.horizontal(), |s, n| painter.measure_caption_width(s, n, 400))?;
+        rt.hover.pending = None;
+        rt.hover_margin_since = None;
+        rt.expanded.dwell = Default::default();
+        if kind != 0 && window.state() == IslandState::Collapsed
+        {
+            window.switch(IslandState::Compact, "OLE 接收锚点")?;
+        }
+        else if rt.geometry.state == IslandState::Expanded
+        {
+            rt.config.cards.retain(|c| c.id != "drop-receive");
+            if kind != 0
+            {
+                rt.config.cards.insert(0, IslandCard::prepared("drop-receive", "拖入", cards::Body::Plugin(if kind == 1 { "松开加入收集箱" } else { "无法接收" }.into()), false));
+            }
+            rt.refresh_expanded()?;
+            window.publish_frame()?;
+        }
+        else if kind == 0
+        {
+            let mut cursor = POINT::default();
+            let mut win = RECT::default();
+            let inside = unsafe { GetCursorPos(&mut cursor).is_ok() && GetWindowRect(window.hwnd, &mut win).is_ok() } && cursor.x >= win.left && cursor.x < win.right && cursor.y >= win.top && cursor.y < win.bottom;
+            window.switch(if inside { IslandState::Compact } else { IslandState::Collapsed }, "投放结束按实际光标回落")?;
+        }
+        else
+        {
+            window.apply_geometry_and_paint()?;
+        }
+    }
+    window.drag_if_due(now)?;
+    window.tick_compact_pointer(now)?;
+    if std::mem::take(&mut rt.pending_expand) && window.state() != IslandState::Expanded
+    {
+        window.switch(IslandState::Expanded, "胶囊整条单击")?;
+    }
+    if rt.pending_poll
+    {
+        rt.pending_poll = false;
+        let _ = window.tick_polling(now)?;
+    }
+    window.advance_motion(now)?;
+    Ok(())
+}
+
+/// 可见帧阶段：只推进可见窗口里的悬停采样、胶囊滚动与展开音乐歌词滚动。
+pub(super) fn apply_visible_stage(window: &IslandWindow, rt: &mut IslandRuntime, now: u64) -> Result<()>
+{
+    if !unsafe { IsWindowVisible(window.hwnd).as_bool() }
+    {
+        return Ok(());
+    }
+    // hover 面板里的 loading 行同样要转：档位变了才重绘，复用同一条 16ms 循环。
+    if rt.geometry.state == IslandState::Compact && rt.motion.is_none()
+    {
+        let h = &mut rt.config.hover_content;
+        let changed = h.sample_pointer(rt.geometry.cards[0], rt.last_pointer, rt.press.map(|(_, _, hit)| hit), now, rt.motion_enabled);
+        let step = if rt.motion_enabled && h.has_loading_row() { super::notice_glyph::loading_step() % 36 } else { 0 };
+        if changed || h.loading_step != step { h.loading_step = step; window.publish_frame()?; }
+    }
+    if rt.geometry.state == IslandState::Collapsed { window.advance_capsule(now)?; }
+    else if rt.geometry.state == IslandState::Expanded && rt.motion.is_none() && !rt.expanded.blocked()
+    {
+        let c = &rt.config.capsule;
+        let elapsed = c.timeline.map_or(0, |(pos, span)| pos.saturating_sub(span.map_or(0, |s| s.0)).saturating_add(if c.advancing { now.saturating_sub(c.sampled_at) } else { 0 }));
+        let mut changed = false;
+        for card in &mut rt.config.cards
+        {
+            if !card.folded && let cards::Body::Music(m) = &mut card.body
+            {
+                let excess = (m.lyric_width - 368.).max(0.);
+                let offset = if rt.motion_enabled && excess > 0. { let t = (elapsed as f32 * 0.02) % (excess * 2.); t.min(excess * 2. - t) } else { 0. };
+                if (offset - m.lyric_offset).abs() >= 0.25 || (offset == 0. && m.lyric_offset != 0.) { m.lyric_offset = offset; changed = true; }
+            }
+        }
+        if changed { window.publish_card("official.music-control")?; }
+    }
+    Ok(())
 }
