@@ -662,6 +662,19 @@ impl PendingCardReads
     }
 }
 
+/// 浮岛可见性合成：各自独立的开关、系统锁屏/全屏策略与截图隐藏信号只在这一处合并。
+fn island_visibility(preferences: &ApplicationPreferences, invalid_state: bool, policy: &crate::backend::platform::windows::refresh_policy::ForegroundSnapshot, screenshot_hidden: bool) -> Visibility
+{
+    let prefs = preferences;
+    Visibility {
+        enabled: prefs.island_enabled && !invalid_state,
+        hide_on_fullscreen: prefs.island_hide_on_fullscreen,
+        locked: policy.locked,
+        fullscreen: policy.fullscreen,
+        screenshot: screenshot_hidden && screenshot_hide_enabled(cfg!(debug_assertions), prefs.island_hide_on_screenshot),
+    }
+}
+
 /// 截图隐藏状态机：隐藏信号开始计时，见到前台后再消失或超过 1200ms 后恢复显示。
 #[derive(Default)]
 struct ScreenshotHide
@@ -734,7 +747,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
 
     loop
     {
-        let visibility = Visibility { enabled: projection.preferences.island_enabled && !invalid_state, hide_on_fullscreen: projection.preferences.island_hide_on_fullscreen, locked: policy.locked, fullscreen: policy.fullscreen, screenshot: screenshot.is_hidden() && screenshot_hide_enabled(cfg!(debug_assertions), projection.preferences.island_hide_on_screenshot) };
+        let visibility = island_visibility(&projection.preferences, invalid_state, &policy, screenshot.is_hidden());
         if let Some(error) = recovery.take()
         {
             if let Some(old) = surface.take()
@@ -988,7 +1001,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
             let foreground = crate::backend::platform::windows::refresh_policy::screenshot_foreground();
             screenshot.update(foreground, Instant::now());
         }
-        let visibility = Visibility { enabled: projection.preferences.island_enabled && !invalid_state, hide_on_fullscreen: projection.preferences.island_hide_on_fullscreen, locked: policy.locked, fullscreen: policy.fullscreen, screenshot: screenshot.is_hidden() && screenshot_hide_enabled(cfg!(debug_assertions), projection.preferences.island_hide_on_screenshot) };
+        let visibility = island_visibility(&projection.preferences, invalid_state, &policy, screenshot.is_hidden());
         // 退回胶囊就丢弃「记忆收起状态」关闭的卡的本次选择：下次展开按默认收起重算。
         if surface.as_ref().is_some_and(|s| s.window.state() == IslandState::Collapsed) && !session_folds.is_empty()
         {
@@ -1064,6 +1077,23 @@ mod tests
     #[test]
     fn screenshot_hiding_requires_release_and_opt_in() {
         for debug in [true,false] { for pref in [true,false] { assert_eq!(screenshot_hide_enabled(debug,pref), !debug && pref); } }
+    }
+    #[test]
+    fn island_visibility_combines_enabled_and_policy() {
+        let mut preferences = ApplicationPreferences { island_enabled: true, island_hide_on_fullscreen: true, ..Default::default() };
+        let mut policy = crate::backend::platform::windows::refresh_policy::ForegroundSnapshot::default();
+        policy.locked = Some(false);
+        policy.fullscreen = Some(false);
+        assert!(island_visibility(&preferences, false, &policy, false).visible());
+        assert!(!island_visibility(&preferences, true, &policy, false).visible(), "无效状态强制隐藏");
+        policy.locked = Some(true);
+        assert!(!island_visibility(&preferences, false, &policy, false).visible(), "锁屏优先隐藏");
+        policy.locked = Some(false);
+        policy.fullscreen = Some(true);
+        assert!(!island_visibility(&preferences, false, &policy, false).visible(), "全屏按偏好隐藏");
+        preferences.island_enabled = false;
+        policy.fullscreen = Some(false);
+        assert!(!island_visibility(&preferences, false, &policy, false).visible(), "关闭浮岛即不可见");
     }
     #[test]
     fn screenshot_hide_state_clears_after_foreground_or_timeout() {
