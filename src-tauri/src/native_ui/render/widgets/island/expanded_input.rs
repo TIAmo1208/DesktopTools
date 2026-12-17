@@ -223,7 +223,7 @@ pub(super) fn drag_layers(rt: &mut IslandRuntime) -> Option<Vec<super::super::ho
         if height <= 0. { continue; }
         let visible = Rect::new(rect.x, y, rect.width, height);
         let local=Rect::new(0.,0.,rect.width,height);
-        let list=super::card_layer(&rt.config.cards[i],local,rt.geometry.radius,surface,text,border,rt.dpi,None,&rt.theme.ui);
+        let list=super::card_layer(&rt.config.cards[i],local,rt.geometry.radius,surface,text,border,rt.dpi,None,&rt.theme.ui,true,None);
         layers.push(StableLayer {id:format!("card:{}",rt.config.cards[i].id),rect:visible,list,opacity:1.});
     }
     if let Some(thumb) = rt.expanded.thumb(&rt.theme) {

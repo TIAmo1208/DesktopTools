@@ -551,12 +551,18 @@ fn paint_card_body(list: &mut DrawList, card: &IslandCard, rect: Rect, text: Col
     list.push(DrawCommand::PopClip);
 }
 
-/// 一张已展示卡片的纯图层片段：表面铺底后按同一矩形裁切绘制正文；滚动保留图层、单卡局部提交与拖动预览共用这一份顺序。
-fn card_layer(card: &IslandCard, rect: Rect, radius: f32, surface: Color, text: Color, border: Color, dpi: DpiScale, draft: Option<u64>, ui: &std::collections::BTreeMap<String, f32>) -> DrawList
+/// 一张已展示卡片的纯图层片段：表面铺底后按同一矩形裁切绘制正文；滚动保留图层、单卡局部提交、拖动预览与整帧绘制共用这一份顺序。
+/// `body_visible=false` 时只铺底不裁切正文；`inner_opacity` 给正文额外压一层透明度，外层淡入仍由调用者包裹。
+fn card_layer(card: &IslandCard, rect: Rect, radius: f32, surface: Color, text: Color, border: Color, dpi: DpiScale, draft: Option<u64>, ui: &std::collections::BTreeMap<String, f32>, body_visible: bool, inner_opacity: Option<f32>) -> DrawList
 {
     let mut list = DrawList::new();
     list.push(DrawCommand::FillRoundRect { rect, radius, color: surface });
-    paint_card_body(&mut list, card, rect, text, border, dpi, draft, ui);
+    if body_visible
+    {
+        if let Some(opacity) = inner_opacity { list.push(DrawCommand::PushOpacity { opacity }); }
+        paint_card_body(&mut list, card, rect, text, border, dpi, draft, ui);
+        if inner_opacity.is_some() { list.push(DrawCommand::PopOpacity); }
+    }
     list
 }
 
@@ -575,7 +581,7 @@ fn scroll_layers(rt: &IslandRuntime) -> Option<Vec<super::host::StableLayer>>
     {
         if rect.height > height || rect.height <= 0. || rect.width <= 0. { return None; }
         let local = Rect::new(0., 0., rect.width, rect.height);
-        let list = card_layer(card, local, rt.geometry.radius, surface, text, border, rt.dpi, None, &rt.theme.ui);
+        let list = card_layer(card, local, rt.geometry.radius, surface, text, border, rt.dpi, None, &rt.theme.ui, true, None);
         layers.push(StableLayer { id: format!("card:{}", card.id), list, rect, opacity: 1. });
     }
     layers.push(scrollbar_layer(thumb));
@@ -653,14 +659,9 @@ fn draw_with_draft(config: &IslandConfig, geometry: &IslandGeometry, theme: &sup
         let alpha = ink.alpha(index);
         let fading = alpha < 1.;
         if fading { list.push(DrawCommand::PushOpacity { opacity: alpha }); }
-        list.push(DrawCommand::FillRoundRect { rect, radius: geometry.radius, color: surface });
-        if rect.bottom() > 0. && rect.y < geometry.window.height
-        {
-            // 内容额外淡入一层，保留既有 reveal²。
-            if fading { list.push(DrawCommand::PushOpacity { opacity: alpha }); }
-            paint_card_body(&mut list, card, rect, text, theme.palette.resolve_name("--fence-border").unwrap_or(muted), dpi, draft, &theme.ui);
-            if fading { list.push(DrawCommand::PopOpacity); }
-        }
+        let visible = rect.bottom() > 0. && rect.y < geometry.window.height;
+        // 正文额外淡入一层，保留既有 reveal²；外层透明度包住整张卡。
+        list.append(&card_layer(card, rect, geometry.radius, surface, text, theme.palette.resolve_name("--fence-border").unwrap_or(muted), dpi, draft, &theme.ui, visible, fading.then_some(alpha)));
         if fading { list.push(DrawCommand::PopOpacity); }
         list.finish_block(&card.id);
     }
@@ -1586,9 +1587,7 @@ impl IslandWindow
         let border = rt.theme.palette.resolve_name("--fence-border").unwrap_or(muted);
         let surface = base_surface.with_alpha(IslandState::Expanded.surface_alpha());
         let visible = rect.bottom()>0. && rect.y<rt.geometry.window.height;
-        let list = if visible { card_layer(card,rect,rt.geometry.radius,surface,text,border,rt.dpi,live_input::draft(rt),&rt.theme.ui) } else {
-            let mut list=DrawList::new(); list.push(DrawCommand::FillRoundRect{rect,radius:rt.geometry.radius,color:surface}); list
-        };
+        let list = card_layer(card,rect,rt.geometry.radius,surface,text,border,rt.dpi,live_input::draft(rt),&rt.theme.ui,visible,None);
         let (x,y,w,h)=window_pixels(&rt.geometry,rt.work_px,rt.dpi);let key=HostGeometry::for_work_area(PixelRect::from_xywh(x,y,w,h),rt.dpi);
         let view=Rect::new(0.,0.,rt.geometry.window.width,rt.geometry.window.height);
         let result=rt.frames.flush_block(id,list,view,|list,rs|rt.host.submit_regions(key,unsafe{&mut *rt.painter},unsafe{&*rt.devices},list,Some(rs)))?;
