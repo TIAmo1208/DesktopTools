@@ -502,7 +502,7 @@ fn start_collect_drag(app: &AppHandle, owner: isize, name: String, image:super::
     }
 }
 
-fn persist(app: &AppHandle, owner: isize, local_messages: &mut super::island_messages::IslandMessages, projection: &mut IslandProjection, session_folds: &mut std::collections::HashMap<String, bool>, action: RuntimeAction)
+fn persist(app: &AppHandle, owner: isize, local_messages: &mut super::island_messages::IslandMessages, projection: &mut IslandProjection, session_folds: &mut SessionFolds, action: RuntimeAction)
 {
     let settings = app.state::<crate::preferences::SettingsState>();
     let saved = match action
@@ -555,7 +555,7 @@ fn persist(app: &AppHandle, owner: isize, local_messages: &mut super::island_mes
             };
             let saved = if current.island_card_collapse_memory.get(&id) == Some(&false)
             {
-                session_folds.insert(id.clone(), collapsed);
+                session_folds.set(id.clone(), collapsed);
                 current
             }
             else
@@ -566,7 +566,7 @@ fn persist(app: &AppHandle, owner: isize, local_messages: &mut super::island_mes
             };
             // 在处理下一个频谱或通知前采用实际保存结果，不等异步偏好回包。
             let previous = std::mem::replace(&mut projection.preferences, saved);
-            refresh_card_folds(projection, &previous, session_folds);
+            session_folds.apply(projection, &previous);
             return;
         }
     };
@@ -740,6 +740,24 @@ impl SurfaceRecovery
     fn record_rebuild(&mut self, now: Instant) { self.last_rebuild = Some(now); }
 }
 
+/// 本轮运行内的卡片收起选择：只对「不记忆」的卡生效，退出展开态即丢弃。
+#[derive(Default)]
+struct SessionFolds(std::collections::HashMap<String, bool>);
+
+impl SessionFolds
+{
+    /// 内容或设置重投影后按同一规则重算卡面折叠态。
+    fn apply(&mut self, projection: &mut IslandProjection, previous: &ApplicationPreferences) { refresh_card_folds(projection, previous, &mut self.0); }
+
+    /// 记录一次会话内折叠选择；是否保存由偏好决定，不写回这里。
+    fn set(&mut self, id: String, collapsed: bool) { self.0.insert(id, collapsed); }
+
+    fn is_empty(&self) -> bool { self.0.is_empty() }
+
+    /// 退出展开态时丢掉只属于本次展开的收起选择。
+    fn discard(&mut self, projection: &mut IslandProjection) { drop_session_folds(projection, &mut self.0); }
+}
+
 /// 浮岛可见性合成：各自独立的开关、系统锁屏/全屏策略与截图隐藏信号只在这一处合并。
 fn island_visibility(preferences: &ApplicationPreferences, invalid_state: bool, policy: &crate::backend::platform::windows::refresh_policy::ForegroundSnapshot, screenshot_hidden: bool) -> Visibility
 {
@@ -803,7 +821,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
     // 已由权威天气事件采纳的绑定：同绑定的在途磁盘读返回后不得覆盖它。
     let mut weather_epoch = WeatherReadEpoch::default();
     // 不记忆的卡只保留本次运行的选择，不能被频谱或通知刷新回默认态。
-    let mut session_folds = std::collections::HashMap::<String, bool>::new();
+    let mut session_folds = SessionFolds::default();
     let mut recovery = SurfaceRecovery::default();
     let mut retry_open_at = Instant::now(); // 显示器暂不可用等非设备错误不应永久停用。
     let mut policy = crate::backend::platform::windows::refresh_policy::foreground_snapshot();
@@ -915,7 +933,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
                     weather_epoch.invalidate();card_reads.require("official.weather");
                 }
                 let previous = std::mem::replace(&mut projection.preferences, p);
-                refresh_card_folds(&mut projection, &previous, &mut session_folds);
+                session_folds.apply(&mut projection, &previous);
                 refresh = true;
             }
             Ok(Signal::Policy(p)) =>
@@ -1044,7 +1062,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
                 {
                     weather_epoch.invalidate(); // 此次完整重投影已包含当前绑定的初读。
                     let previous = std::mem::replace(&mut projection, next).preferences;
-                    refresh_card_folds(&mut projection, &previous, &mut session_folds);
+                    session_folds.apply(&mut projection, &previous);
                     notice_projection.refresh(now, reading);
                     refresh = true;
                 }
@@ -1076,7 +1094,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
         // 退回胶囊就丢弃「记忆收起状态」关闭的卡的本次选择：下次展开按默认收起重算。
         if surface.as_ref().is_some_and(|s| s.window.state() == IslandState::Collapsed) && !session_folds.is_empty()
         {
-            drop_session_folds(&mut projection, &mut session_folds);
+            session_folds.discard(&mut projection);
             refresh = true;
         }
         // 依据绘制器已采纳的字体，而非可能在另一条信号中更新的投影快照。
