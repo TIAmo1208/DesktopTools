@@ -662,6 +662,49 @@ impl PendingCardReads
     }
 }
 
+/// 浮岛插件消息投影：消息队列、当前可见快照与下一截止时刻一起刷新，避免调用方各自配对。
+struct NoticeProjection
+{
+    messages: super::island_messages::IslandMessages,
+    notices: Vec<super::island_messages::PluginNotice>,
+    deadline: Option<u64>,
+}
+
+impl NoticeProjection
+{
+    fn new(messages: super::island_messages::IslandMessages) -> Self
+    {
+        let mut state = Self { messages, notices: Vec::new(), deadline: None };
+        state.refresh(now_millis(), false);
+        state
+    }
+
+    /// 按当前时刻与展开/收起态重算可见通知列表及下一次过期/内容切换截止时刻。
+    fn refresh(&mut self, now: u64, reading: bool)
+    {
+        self.notices = self.messages.view(now, reading);
+        self.deadline = self.messages.next_deadline(now, reading);
+    }
+
+    fn deadline_due(&self, now: u64) -> bool { self.deadline.is_some_and(|deadline| deadline <= now) }
+
+    /// 送入一条插件消息并按同一时刻重算投影；返回消息队列是否发生变化。
+    fn receive(&mut self, message: crate::contracts::IslandPluginMessage, visible: bool, now: u64, reading: bool) -> Result<bool, String>
+    {
+        let changed = self.messages.receive(message, visible)?;
+        self.refresh(now, reading);
+        Ok(changed)
+    }
+
+    /// 锁屏或隐藏时清掉隐藏期通知与截止时刻，恢复后不补弹历史消息。
+    fn hide(&mut self)
+    {
+        self.messages.clear_hidden();
+        self.notices.clear();
+        self.deadline = None;
+    }
+}
+
 /// 浮岛可见性合成：各自独立的开关、系统锁屏/全屏策略与截图隐藏信号只在这一处合并。
 fn island_visibility(preferences: &ApplicationPreferences, invalid_state: bool, policy: &crate::backend::platform::windows::refresh_policy::ForegroundSnapshot, screenshot_hidden: bool) -> Visibility
 {
@@ -737,11 +780,9 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
     let mut invalid_state = false;
     let mut reopen_state = IslandState::Collapsed;
     let wake = sender.clone();
-    let mut local_messages = super::island_messages::IslandMessages::new(move || {
+    let mut notice_projection = NoticeProjection::new(super::island_messages::IslandMessages::new(move || {
         let _ = wake.send(Signal::Source(SourceEvent::Refresh));
-    });
-    let mut plugin_notices = local_messages.view(now_millis(), false);
-    let mut message_deadline = local_messages.next_deadline(now_millis(), false);
+    }));
     // 胶囊/hover 锚点插入序：跨刷新保留，新锚点只追加到右端。
     let mut anchor_order: Vec<island_content::AnchorKind> = Vec::new();
 
@@ -768,7 +809,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
         }
         if Instant::now() >= retry_open_at && lifecycle.reconcile(visibility, false, false) == LifecycleAction::Open
         {
-            match open_surface(&app, &sender, &projection, &plugin_notices, reopen_state, &mut painter, &mut devices, visibility.visible(), &mut anchor_order)
+            match open_surface(&app, &sender, &projection, &notice_projection.notices, reopen_state, &mut painter, &mut devices, visibility.visible(), &mut anchor_order)
             {
                 Ok(next) => surface = Some(next),
                 Err(error) if device_lost(&error) => { recovery = Some(error); continue; }
@@ -791,7 +832,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
             }
             for a in s.window.drain_actions()
             {
-                persist(&app, s.window.hwnd.0 as isize, &mut local_messages, &mut projection, &mut session_folds, a);
+                persist(&app, s.window.hwnd.0 as isize, &mut notice_projection.messages, &mut projection, &mut session_folds, a);
             }
             let changes = s.window.take_runtime_changes();
             topology_changed = changes.0;
@@ -812,11 +853,10 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
 
         let reading = surface.as_ref().is_some_and(|s| s.window.state() != IslandState::Collapsed);
         let now = now_millis();
-        let deadline_due = message_deadline.is_some_and(|deadline| deadline <= now);
+        let deadline_due = notice_projection.deadline_due(now);
         if deadline_due
         {
-            plugin_notices = local_messages.view(now, reading);
-            message_deadline = local_messages.next_deadline(now, reading);
+            notice_projection.refresh(now, reading);
         }
         let signal = match receiver.recv_timeout(Duration::from_millis(16)) {
             Ok(Signal::SpectrumReady(slot)) => slot.lock().unwrap_or_else(|e|e.into_inner()).take().map(|bins| Signal::Source(SourceEvent::Spectrum(bins))).ok_or(mpsc::RecvTimeoutError::Timeout),
@@ -959,11 +999,9 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
             }
             Ok(Signal::Source(SourceEvent::PluginMessage(message))) =>
             {
-                let _ = local_messages.receive(message, visibility.visible());
                 let now = now_millis();
                 let reading = surface.as_ref().is_some_and(|s| s.window.state() != IslandState::Collapsed);
-                plugin_notices = local_messages.view(now, reading);
-                message_deadline = local_messages.next_deadline(now, reading);
+                let _ = notice_projection.receive(message, visibility.visible(), now, reading);
                 refresh = true;
             }
             Ok(Signal::Source(SourceEvent::Refresh)) => match island_sources::project(&app)
@@ -973,8 +1011,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
                     weather_epoch.invalidate(); // 此次完整重投影已包含当前绑定的初读。
                     let previous = std::mem::replace(&mut projection, next).preferences;
                     refresh_card_folds(&mut projection, &previous, &mut session_folds);
-                    plugin_notices = local_messages.view(now, reading);
-                    message_deadline = local_messages.next_deadline(now, reading);
+                    notice_projection.refresh(now, reading);
                     refresh = true;
                 }
                 Err(e) => crate::log_warn!("原生浮岛：重读投影失败：{e}"),
@@ -1032,7 +1069,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
                 {
                     s.window.set_motion_enabled(effective_motion(&projection.preferences, system_motion));
                     let reading = s.window.state() != IslandState::Collapsed;
-                    if let Err(error) = build_config(&projection, &plugin_notices, reading, &mut painter, &mut anchor_order).and_then(|config| s.window.replace(config, theme_with_overrides(&projection.preferences)))
+                    if let Err(error) = build_config(&projection, &notice_projection.notices, reading, &mut painter, &mut anchor_order).and_then(|config| s.window.replace(config, theme_with_overrides(&projection.preferences)))
                     {
                         if device_lost(&error) { recovery = Some(error); }
                         else { crate::log_warn!("原生浮岛：刷新失败：{error}"); }
@@ -1048,9 +1085,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
             }
             LifecycleAction::Hide =>
             {
-                local_messages.clear_hidden();
-                plugin_notices.clear();
-                message_deadline = None;
+                notice_projection.hide();
                 if let Some(s) = &surface
                 {
                     s.window.set_visible(false);
@@ -1128,6 +1163,15 @@ mod tests
         assert!(!reads.is_required("official.weather"));
         reads.require("official.weather");
         assert_eq!(reads.start_next(|_| true), Some("official.weather".into()));
+    }
+    #[test]
+    fn notice_projection_deadline_is_due_and_hide_clears_it() {
+        let mut projection = NoticeProjection { messages: super::super::island_messages::IslandMessages::new(|| {}), notices: Vec::new(), deadline: Some(50) };
+        assert!(!projection.deadline_due(49));
+        assert!(projection.deadline_due(50));
+        projection.hide();
+        assert!(!projection.deadline_due(100));
+        assert!(projection.notices.is_empty());
     }
     #[test]
     fn card_fold_survives_reprojection_without_writing_session_only_choices()
