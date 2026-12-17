@@ -2642,7 +2642,7 @@ mod tests
     #[test]
     fn active_spectrum_refresh_preserves_hover_and_finishes_expand()
     {
-        use crate::{backend::features::notifications::IslandMessage, native_ui::render::{island_content::AnchorKind, island_runtime::build_config, island_sources::{CardBody, CardProjection, IslandProjection}}};
+        use crate::{backend::features::notifications::IslandMessage, native_ui::render::{island_content::AnchorKind, island_runtime::{build_config, AnchorOrder}, island_sources::{CardBody, CardProjection, IslandProjection}}};
         let _serial = ISLAND_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let _apartment = ComApartment::enter().expect("COM");
         let mut devices = Devices::new().unwrap();
@@ -2661,7 +2661,7 @@ mod tests
         projection.music.view.playback = "playing".into();
         projection.music.view.lyrics = vec![("合成歌词甲".into(), None), ("合成歌词乙".into(), None)];
         let theme = crate::native_ui::render::theme::builtin(&Default::default());
-        let config = build_config(&projection, &[], false, &mut painter, &mut Vec::new()).unwrap();
+        let config = build_config(&projection, &[], false, &mut painter, &mut AnchorOrder::default()).unwrap();
         let target = window_pixels(&geometry(&config, IslandState::Collapsed, work).unwrap(), pixel, dpi);
         let window = IslandWindow::open_with_sampler(config, IslandState::Collapsed, theme.clone(), &mut painter, &mut devices, pixel, work, dpi, CursorSampler::script(vec![(300., 25.)])).unwrap();
         window.use_authoritative_actions();
@@ -2689,7 +2689,7 @@ mod tests
         let manual = rt().config.hover_content.anchor_rect(hover_card, 1);
         click(manual.x + 14., manual.y + 14.);
         assert_eq!(selected(), Some(AnchorKind::Music));
-        let mut order = Vec::new();
+        let mut order = AnchorOrder::default();
         let mut refresh = |i, projection: &mut IslandProjection| {
             projection.music.view.bins = vec![i; 32];
             projection.music.view.current_lyric = Some(usize::from(i % 2));

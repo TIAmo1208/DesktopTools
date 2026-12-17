@@ -367,7 +367,7 @@ fn edge(value: &str) -> IslandEdge
     }
 }
 
-pub(super) fn build_config(projection: &IslandProjection, plugin_notices: &[super::island_messages::PluginNotice], _reading: bool, painter: &mut Painter, anchor_order: &mut Vec<island_content::AnchorKind>) -> windows::core::Result<IslandConfig>
+pub(super) fn build_config(projection: &IslandProjection, plugin_notices: &[super::island_messages::PluginNotice], _reading: bool, painter: &mut Painter, anchor_order: &mut AnchorOrder) -> windows::core::Result<IslandConfig>
 {
     let p = &projection.preferences;
     let music_visible = p.island_anchor_visible.get("music").copied().unwrap_or(true);
@@ -388,8 +388,7 @@ pub(super) fn build_config(projection: &IslandProjection, plugin_notices: &[supe
         order: Vec::new(),
     };
     // 锚点按插入序排：跨刷新保留已出现锚点的相对位置，新锚点只追加到右端。
-    island_content::retain_anchor_order(anchor_order, &island_content::present_kinds(&input));
-    input.order.clone_from(anchor_order);
+    input.order = anchor_order.refresh(&input);
     // hover 行时间列：旧界面在来源与正文之后显示 hh:mm，空串会留下落单的分隔点。
     let clock = chrono::Local::now();
     let stamp = |ms| MessageRow::display_time(ms, clock);
@@ -470,7 +469,7 @@ fn primary_work() -> Result<(PixelRect, Rect, DpiScale), String>
     Ok((px, Rect::new(0., 0., monitor.work_width as f32 / dpi.scale(), monitor.work_height as f32 / dpi.scale()), dpi))
 }
 
-fn open_surface(app: &AppHandle, sender: &mpsc::Sender<Signal>, projection: &IslandProjection, plugin_notices: &[super::island_messages::PluginNotice], state: IslandState, painter: &mut Painter, devices: &mut Devices, visible: bool, anchor_order: &mut Vec<island_content::AnchorKind>) -> windows::core::Result<Surface>
+fn open_surface(app: &AppHandle, sender: &mpsc::Sender<Signal>, projection: &IslandProjection, plugin_notices: &[super::island_messages::PluginNotice], state: IslandState, painter: &mut Painter, devices: &mut Devices, visible: bool, anchor_order: &mut AnchorOrder) -> windows::core::Result<Surface>
 {
     let (px, dip, dpi) = primary_work().map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))?;
     let config = build_config(projection, plugin_notices, state != IslandState::Collapsed, painter, anchor_order)?;
@@ -705,6 +704,20 @@ impl NoticeProjection
     }
 }
 
+/// 浮岛锚点插入序：跨刷新保留已出现锚点，新锚点只追加到右端；窗口重建沿用同一份顺序。
+#[derive(Default)]
+pub(super) struct AnchorOrder(Vec<island_content::AnchorKind>);
+
+impl AnchorOrder
+{
+    /// 按当前输入保留已有锚点顺序并返回给胶囊配置，新锚点由输入追加。
+    fn refresh(&mut self, input: &island_content::CapsuleInput) -> Vec<island_content::AnchorKind>
+    {
+        island_content::retain_anchor_order(&mut self.0, &island_content::present_kinds(input));
+        self.0.clone()
+    }
+}
+
 /// 浮岛可见性合成：各自独立的开关、系统锁屏/全屏策略与截图隐藏信号只在这一处合并。
 fn island_visibility(preferences: &ApplicationPreferences, invalid_state: bool, policy: &crate::backend::platform::windows::refresh_policy::ForegroundSnapshot, screenshot_hidden: bool) -> Visibility
 {
@@ -784,7 +797,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
         let _ = wake.send(Signal::Source(SourceEvent::Refresh));
     }));
     // 胶囊/hover 锚点插入序：跨刷新保留，新锚点只追加到右端。
-    let mut anchor_order: Vec<island_content::AnchorKind> = Vec::new();
+    let mut anchor_order = AnchorOrder::default();
 
     loop
     {
