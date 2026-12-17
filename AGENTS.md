@@ -39,14 +39,15 @@ Desktop Tools 是 Windows 桌面内容工作区（Tauri + React）：前端负�
 
 ## 构建与门禁
 
-- 改动按影响跑测试；类型检查、受影响单测、全量测试与提交前空白检查的命令见 `docs/agents/构建运行.md`「门禁命令」。
-- 运行前提：设置窗读 `build/frontend`（改前端先 `npm run build`）；改主题/插件后 `npm run sync:plugin`；跑开发版前退出已安装实例；Rust 命令走 npm script（已注入 TMP）。TMP、互斥体、1420、0xC0000142 与后台句柄见 `docs/agents/环境前提.md`。
+- 测试分两层：功能测试是受影响范围的定向测试，修改时只执行受影响的功能测试；完成测试是全量 `npm test`，只在分支合并时的检查执行。类型检查、受影响功能测试、完成测试与提交前空白检查的命令见 `docs/agents/构建运行.md`「门禁命令」。
+- 运行前提：设置窗读 `build/frontend`（改前端先 `npm run build`）；改主题/插件后 `npm run sync:plugin`；跑开发版前退出已安装实例；Rust 命令走 npm script（已注入 TMP）。TMP、互斥体、1420、0xC0000142 与后台任务完成通知见 `docs/agents/环境前提.md`。
 - 提交前守卫：`npm run check:commit`（暂存空白检查 + `npm run typecheck`）；CI（`.github/workflows/quality.yml`）跑 `typecheck`、`npm test` 与浏览器断言（浏览器断言为观察态，暂不阻断）。本机 git 执行 shell 钩子会被沙箱拒绝，因此不安装 git hook。
 
 ## 工具与环境事实
 
+- 长时间、执行完成会自动回复的任务（例如后台构建）启动后直接结束本轮，等待完成通知在下一轮续接；严禁用 `sleep`、`Start-Sleep`、`job_output wait` 或轮询延时等待。
 - 读文件用 `ops_read_files` / `ops_inspect_local_file`：官方 `read` 可能被 dsh-ops 替换；`.dsh` 下是 symlink，读取用其真实路径。
-- 进程与端口、`wmic` 挂起、后台句柄不跨回合等本机环境事实见 `docs/agents/环境前提.md`。
+- 进程与端口、`wmic` 挂起、后台任务完成通知等本机环境事实见 `docs/agents/环境前提.md`。
 - 修复默认 1 个实现 + 1 个不同模型审核；只有 ≥3 条独立只读流，或文件范围不重叠的并行模块，才开 AgentTeams。
 
 ## 安全边界

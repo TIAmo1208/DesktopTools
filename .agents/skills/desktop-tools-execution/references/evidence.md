@@ -6,9 +6,9 @@
 
 | 层 | 命令 | 能证明 |
 | --- | --- | --- |
-| L0 单元/契约 | `node --test <受影响文件>`；提交前 `npm test` | 纯函数、契约、几何 |
+| L0 单元/契约 | `node --test <受影响文件>`；完成测试 `npm test` 只在分支合并检查 | 纯函数、契约、几何 |
 | L1 组件/UI 数值 | `npm run dev` 后 `npm run test:browser` 或 `--页 <子串>` | 真实 React 组件 + 真实 CSS 的计算样式与布局 |
-| L2 宿主原生 | `npm run test:rust` | Windows API 返回值、尺寸、命中区域 |
+| L2 宿主原生 | 受影响功能测试（如 `cargo test --lib <过滤>`）；完成测试 `npm run test:rust` 只在分支合并检查 | Windows API 返回值、尺寸、命中区域 |
 | L3-探针 | 开发宿主开 9223 后 `node scripts/取证探针.mjs --清单 <清单.mjs>` | 真实 WebView2 里的计算样式、计数、落盘偏好 |
 | L3 真机 | `.\scripts\后台启动程序.ps1 -Theme <主题>` | 真实宿主日志、退出码、进程状态 |
 | L4 性能 | 暂无脚本化入口 | 按待验证处理 |

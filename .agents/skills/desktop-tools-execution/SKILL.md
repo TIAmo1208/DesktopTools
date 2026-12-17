@@ -39,7 +39,7 @@ whenToUse: 在 E:\Project\WebView\DesktopTools 改代码、跑验证、同步事
 - 主题/插件改动后先 `npm run sync:plugin`；开发运行扫描 `build/target/debug/plugin`。
 - 跑开发版前先退出已安装实例：互斥体 `Local\DesktopTools.DesktopMenu.Instance` 被占用时，开发版会静默退出（exit 0，日志止于「初始化完成」）。
 - 断言页依赖 `npm run dev` 的 `127.0.0.1:1420`；被其他进程占用时运行器会打印 PID 并以退出码 2 结束，按环境问题处理。
-- 后台任务句柄不跨回合：长任务在同一回合内分块，或增量写 JSONL/日志后再汇总。
+- 长时间、执行完成会自动回复的任务启动后台任务后直接结束本轮，等待完成通知在下一轮续接；严禁使用延时等待（`sleep`/`Start-Sleep`）、`job_output wait` 或反复轮询；中间状态写 JSONL/日志落盘。
 
 ## 4. 停止与升级
 
@@ -51,6 +51,7 @@ whenToUse: 在 E:\Project\WebView\DesktopTools 改代码、跑验证、同步事
 
 ## 5. 收尾
 
+- 测试分两层：功能测试是受影响范围的定向测试，修改时只执行受影响的功能测试；完成测试（全量 `npm test` / `npm run test:rust`）只在分支合并时的检查执行。
 - 只结束本轮启动的开发服务器、无头 Edge、开发版实例与后台任务；确认 1420 无监听。
 - 只暂存通过验收的改动；同一行为变更与受影响的事实文档放在同一提交。
 - 验收记录写 `build/validation/记录/`，写清构建、命令、退出码、证据类型与未验证项。
