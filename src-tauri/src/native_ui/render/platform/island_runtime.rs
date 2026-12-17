@@ -718,6 +718,28 @@ impl AnchorOrder
     }
 }
 
+/// 浮岛图形设备恢复状态：设备丢失先登记待恢复错误，重建后十秒内再次丢失/创建失败则终止。
+#[derive(Default)]
+struct SurfaceRecovery
+{
+    pending: Option<windows::core::Error>,
+    last_rebuild: Option<Instant>,
+}
+
+impl SurfaceRecovery
+{
+    fn request(&mut self, error: windows::core::Error) { self.pending = Some(error); }
+
+    fn take(&mut self) -> Option<windows::core::Error> { self.pending.take() }
+
+    fn is_pending(&self) -> bool { self.pending.is_some() }
+
+    /// 设备重建后的十秒保护窗内不再重复恢复，避免丢失/重建循环。
+    fn cooldown_active(&self, now: Instant) -> bool { self.last_rebuild.is_some_and(|at| now.duration_since(at) < Duration::from_secs(10)) }
+
+    fn record_rebuild(&mut self, now: Instant) { self.last_rebuild = Some(now); }
+}
+
 /// 浮岛可见性合成：各自独立的开关、系统锁屏/全屏策略与截图隐藏信号只在这一处合并。
 fn island_visibility(preferences: &ApplicationPreferences, invalid_state: bool, policy: &crate::backend::platform::windows::refresh_policy::ForegroundSnapshot, screenshot_hidden: bool) -> Visibility
 {
@@ -782,8 +804,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
     let mut weather_epoch = WeatherReadEpoch::default();
     // 不记忆的卡只保留本次运行的选择，不能被频谱或通知刷新回默认态。
     let mut session_folds = std::collections::HashMap::<String, bool>::new();
-    let mut recovery = None;
-    let mut last_rebuild: Option<Instant> = None;
+    let mut recovery = SurfaceRecovery::default();
     let mut retry_open_at = Instant::now(); // 显示器暂不可用等非设备错误不应永久停用。
     let mut policy = crate::backend::platform::windows::refresh_policy::foreground_snapshot();
     let mut screenshot = ScreenshotHide::default();
@@ -810,14 +831,14 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
                 drop(old); // HWND 内持有指向设备/绘制器的指针，必须先销毁。
             }
             drop((painter, devices));
-            if last_rebuild.is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+            if recovery.cooldown_active(Instant::now())
             {
                 return Err(format!("设备重建后再次丢失：{error}"));
             }
             crate::log_warn!("原生浮岛：设备已失效，重建本线程设备链：{error}");
             (devices, painter) = graphics()?;
             painter.apply_theme_font(Some(&app), &projection.preferences).map_err(|e|e.to_string())?;
-            last_rebuild = Some(Instant::now());
+            recovery.record_rebuild(Instant::now());
             lifecycle = Lifecycle::default();
         }
         if Instant::now() >= retry_open_at && lifecycle.reconcile(visibility, false, false) == LifecycleAction::Open
@@ -825,8 +846,8 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
             match open_surface(&app, &sender, &projection, &notice_projection.notices, reopen_state, &mut painter, &mut devices, visibility.visible(), &mut anchor_order)
             {
                 Ok(next) => surface = Some(next),
-                Err(error) if device_lost(&error) => { recovery = Some(error); continue; }
-                Err(error) if last_rebuild.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) => return Err(format!("图形设备重建后创建浮岛失败：{error}")),
+                Err(error) if device_lost(&error) => { recovery.request(error); continue; }
+                Err(error) if recovery.cooldown_active(Instant::now()) => return Err(format!("图形设备重建后创建浮岛失败：{error}")),
                 Err(error) =>
                 {
                     crate::log_warn!("原生浮岛：创建窗口失败，稍后重试：{error}");
@@ -840,7 +861,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
         {
             if let Err(error) = s.window.pump_for(8)
             {
-                if device_lost(&error) { recovery = Some(error); }
+                if device_lost(&error) { recovery.request(error); }
                 else { crate::log_warn!("原生浮岛：处理帧失败：{error}"); }
             }
             for a in s.window.drain_actions()
@@ -855,7 +876,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
                 s.window.set_motion_enabled(effective_motion(&projection.preferences, system_motion));
             }
         }
-        if recovery.is_some() { continue; } // 尚未出队任何同步请求。
+        if recovery.is_pending() { continue; } // 尚未出队任何同步请求。
         if topology_changed
         {
             reopen_state = surface.as_ref().map(|s| s.window.state()).unwrap_or(IslandState::Collapsed);
@@ -911,7 +932,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
                     if let Some(s) = surface.as_ref()
                         && let Err(error) = s.window.replace_card_body("official.weather", Body::weather(&value, chrono::Utc::now()))
                     {
-                        if device_lost(&error) { recovery = Some(error); } else { crate::log_warn!("浮岛天气卡更新失败：{error}"); }
+                        if device_lost(&error) { recovery.request(error); } else { crate::log_warn!("浮岛天气卡更新失败：{error}"); }
                     }
                 }
             }
@@ -933,7 +954,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
                             CardBody::Collect { items,collapsed_count }=>{*collapsed_count=(p.island_collect_collapsed_count as usize).clamp(1,10); Some(Body::Collect {items:items.clone(),limit:*collapsed_count})},
                             _=>None,
                         };card.body=data;
-                        if let (Some(surface),Some(body))=(&surface,body) && let Err(error)=surface.window.replace_card_body(id,body) { if device_lost(&error){recovery=Some(error);}else{crate::log_warn!("浮岛卡片更新失败：{error}");} }
+                        if let (Some(surface),Some(body))=(&surface,body) && let Err(error)=surface.window.replace_card_body(id,body) { if device_lost(&error){recovery.request(error);}else{crate::log_warn!("浮岛卡片更新失败：{error}");} }
                     },Err(e)=>crate::log_warn!("浮岛 {id} 更新失败：{e}")}
                 }
             }
@@ -941,7 +962,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
             {
                 if projection.music.view.bins != bins {
                     if let Some(s) = surface.as_ref() && let Err(error) = s.window.update_spectrum(&bins) {
-                        if device_lost(&error) { recovery = Some(error); } else { crate::log_warn!("浮岛频谱更新失败：{error}"); }
+                        if device_lost(&error) { recovery.request(error); } else { crate::log_warn!("浮岛频谱更新失败：{error}"); }
                     }
                     projection.music.view.bins = bins;
                 }
@@ -982,7 +1003,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
                                 invalid_state = false;
                                 surface.as_ref().ok_or("原生浮岛尚未创建".to_string()).and_then(|surface| surface.window.switch(state, "兼容命令").map_err(|error| {
                                     let message = error.to_string();
-                                    if device_lost(&error) { recovery = Some(error); }
+                                    if device_lost(&error) { recovery.request(error); }
                                     message
                                 }))
                             }
@@ -1084,7 +1105,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
                     let reading = s.window.state() != IslandState::Collapsed;
                     if let Err(error) = build_config(&projection, &notice_projection.notices, reading, &mut painter, &mut anchor_order).and_then(|config| s.window.replace(config, theme_with_overrides(&projection.preferences)))
                     {
-                        if device_lost(&error) { recovery = Some(error); }
+                        if device_lost(&error) { recovery.request(error); }
                         else { crate::log_warn!("原生浮岛：刷新失败：{error}"); }
                     }
                 }
@@ -1185,6 +1206,19 @@ mod tests
         projection.hide();
         assert!(!projection.deadline_due(100));
         assert!(projection.notices.is_empty());
+    }
+    #[test]
+    fn surface_recovery_requests_once_and_respects_rebuild_cooldown() {
+        let start = Instant::now();
+        let mut recovery = SurfaceRecovery::default();
+        assert!(!recovery.is_pending() && !recovery.cooldown_active(start));
+        recovery.request(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "设备丢失"));
+        assert!(recovery.is_pending());
+        assert!(recovery.take().is_some());
+        assert!(!recovery.is_pending());
+        recovery.record_rebuild(start);
+        assert!(recovery.cooldown_active(start + Duration::from_secs(9)));
+        assert!(!recovery.cooldown_active(start + Duration::from_secs(10)));
     }
     #[test]
     fn card_fold_survives_reprojection_without_writing_session_only_choices()
