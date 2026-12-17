@@ -52,13 +52,14 @@ use super::{
     input::{DesktopCursor, FocusAction, Hit, HitRegion, HitScene, ItemPress, TargetKind, TileGestureKind, cursor_for, gesture_at, hover_identity, open_reference, preview_suppresses, tile_gesture_bounds},
     menu::{MenuEntry, MenuEvent, MenuStyle},
     menu_popup::MenuPopup,
-    rename_edit::{RENAME_BLUR, RENAME_CANCEL, RENAME_COMMIT, RenameColors, RenameEdit, color_ref, rename_pixels},
+    rename_edit::{RENAME_BLUR, RENAME_CANCEL, RENAME_COMMIT, RenameColors, RenameEdit, RenameTarget, color_ref, rename_pixels},
     painter::Painter,
     preview_hover::{HoverAction, HoverPreview},
     preview_window::{PreviewContent, PreviewState},
     thumbs::Thumbs,
-    workspace_scene::{component_content_box, config_dir, draw_with_focus_content_thumbs_plugins_selected_cached, portal_content_box, read_scene, scene_hits, BlockKeys, PluginStage, SceneCache},
+    workspace_scene::{component_content_box, config_dir, draw_with_focus_content_thumbs_plugins_selected_cached, item_name_rect, portal_content_box, read_scene, scene_hits, BlockKeys, PluginStage, SceneCache},
 };
+use crate::native_ui::render::draw::Rect;
 
 /// 一轮循环最长等待时间：既保证时钟按秒刷新，也让指针移动及时响应。
 const PUMP_MS: u32 = 16;
@@ -344,6 +345,36 @@ impl MenuTarget
 }
 
 /// 全部屏共享的状态：场景、内容、插件帧、预览与菜单。
+/// 桌面上某个文件/快捷方式的名称文本盒：未归类项取自身格子，围栏成员取所属围栏的成员格子与布局方式。
+fn desktop_item_name_rect(s: &WorkspaceSnapshot, hits: &HitScene, item_id: &str) -> Option<Rect>
+{
+    for entry in hits.entries()
+    {
+        if entry.kind == TargetKind::Item && entry.id == item_id
+        {
+            return Some(item_name_rect(entry.rect, false));
+        }
+        if let Some((_, cell)) = entry.members.iter().find(|(member, _)| member == item_id)
+        {
+            let list_mode = s.fences.iter().find(|fence| fence.id == entry.id && fence.members.iter().any(|member| member == item_id)).is_some_and(|fence| fence.layout_mode == crate::contracts::FenceLayoutMode::List);
+            return Some(item_name_rect(*cell, list_mode));
+        }
+    }
+    None
+}
+
+/// 重命名编辑窗预填的当前显示名：优先 Shell 已枚举的显示名，未就绪时退回引用末段。
+fn desktop_item_title(item_id: &str, thumbs: Option<&Thumbs>) -> String
+{
+    thumbs.and_then(|thumbs| thumbs.label(item_id)).map(str::to_string).unwrap_or_else(|| std::path::Path::new(item_id).file_name().and_then(|name| name.to_str()).map(str::to_string).unwrap_or_else(|| item_id.trim_start_matches(r"\\?\").to_string()))
+}
+
+/// 桌面项目提交前过滤空名与原值：两种情况都不发 Shell 请求，原名在画面上保持不变。
+fn desktop_rename_name<'a>(original_name: &str, text: &'a str) -> Option<&'a str>
+{
+    if text.trim().is_empty() || text == original_name { None } else { Some(text) }
+}
+
 struct Shared
 {
     s: WorkspaceSnapshot,
@@ -411,6 +442,8 @@ thread_local! {
 
 // 只保留最新一次完整设置广播，不在窗口回调中等待磁盘或 Shell。
 static PENDING_PREFERENCES: std::sync::Mutex<Option<ApplicationPreferences>> = std::sync::Mutex::new(None);
+/// 右键菜单「重命名」请求：后台菜单线程写入单个项目引用，由常驻循环打开编辑窗。
+static PENDING_RENAME_ITEM: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 /// 桌面项目快照里的最新已枚举事实：后台事件线程写入，常驻循环换进 `Thumbs`（绘制帧内不枚举）。
 static FACTS_QUEUE: std::sync::Mutex<Option<(u64, Vec<crate::contracts::DesktopItem>)>> = std::sync::Mutex::new(None);
 /// 唤醒图标事实准备线程。
@@ -2396,24 +2429,11 @@ impl Shared
         self.close_menu();
     }
 
-    /// 打开围栏标题重命名编辑窗：只有显式动作（菜单首项 / 标题双击 / F2）调用。
+    /// 打开一次重命名编辑窗：只有显式动作（菜单、标题双击、F2）调用，普通悬停与菜单不触碰焦点。
     ///
-    /// 普通悬停与菜单不触碰焦点；这里会激活编辑窗并把焦点交给系统 EDIT，中文组合交给输入法。
-    fn start_fence_rename(&mut self, fence_id: &str, monitor: &str, desktop: HostGeometry, dpi: DpiScale, offset_px: (i32, i32)) -> bool
+    /// 编辑窗会激活并把焦点交给系统 EDIT，中文组合交给输入法；同一时刻只保留一扇编辑窗。
+    fn open_rename_editor(&mut self, target: RenameTarget, title: &str, rect: Rect, monitor: &str, dpi: DpiScale, offset_px: (i32, i32)) -> bool
     {
-        let Some(rect) = super::workspace_scene::fence_title_rect(&self.s, &self.p, desktop, fence_id)
-        else
-        {
-            crate::log_warn!("原生常驻：找不到围栏标题位置，围栏={fence_id}");
-            return false;
-        };
-        let Some(fence) = self.s.fences.iter().find(|fence| fence.id == fence_id)
-        else
-        {
-            return false;
-        };
-        let title = fence.title.clone();
-        // 同一时刻只保留一扇编辑窗：旧会话在销毁前不会提交（它的消息代次已过期）。
         if let Some(edit) = self.rename_edit.take()
         {
             edit.close();
@@ -2431,37 +2451,73 @@ impl Shared
         let generation = self.rename_generation;
         let params = crate::native_ui::render::ui_params::UiParams::load(&self.p);
         let edit_font = params.len("edit.fence-title.fontSize", self.p.font_size as f32, 8., 32.).round() as u8;
-        match RenameEdit::open(fence_id, generation, &title, rename_pixels(rect, dpi.scale(), offset_px), dpi.scale(), &self.p.font_family, edit_font, colors)
+        let log_target = match &target
+        {
+            RenameTarget::Fence(fence_id) => format!("围栏={fence_id}"),
+            RenameTarget::DesktopItem { id, .. } => format!("项目={id}"),
+        };
+        match RenameEdit::open(target, generation, title, rename_pixels(rect, dpi.scale(), offset_px), dpi.scale(), &self.p.font_family, edit_font, colors)
         {
             Ok(edit) =>
             {
-                crate::log_info!("原生常驻：开始重命名围栏，围栏={fence_id}");
+                crate::log_info!("原生常驻：开始重命名，{log_target}");
                 self.rename_edit = Some(edit);
                 true
             }
             Err(error) =>
             {
-                crate::log_warn!("原生常驻：打开重命名编辑窗失败，围栏={fence_id}，原因={error}");
+                crate::log_warn!("原生常驻：打开重命名编辑窗失败，{log_target}，原因={error}");
                 false
             }
         }
     }
 
-    /// 结束一次重命名：提交走既有 `RenameFence`（空标题由领域层规范化为空串），取消只销毁窗口。
-    fn finish_fence_rename(&mut self, commit: bool)
+    /// 打开围栏标题重命名编辑窗。
+    fn start_fence_rename(&mut self, fence_id: &str, monitor: &str, desktop: HostGeometry, dpi: DpiScale, offset_px: (i32, i32)) -> bool
+    {
+        let Some(rect) = super::workspace_scene::fence_title_rect(&self.s, &self.p, desktop, fence_id)
+        else
+        {
+            crate::log_warn!("原生常驻：找不到围栏标题位置，围栏={fence_id}");
+            return false;
+        };
+        let Some(fence) = self.s.fences.iter().find(|fence| fence.id == fence_id)
+        else
+        {
+            return false;
+        };
+        let title = fence.title.clone();
+        self.open_rename_editor(RenameTarget::Fence(fence_id.to_string()), &title, rect, monitor, dpi, offset_px)
+    }
+
+    /// 打开桌面文件或快捷方式的内联重命名编辑窗，预填当前显示名。
+    fn start_desktop_item_rename(&mut self, item_id: &str, title: &str, rect: Rect, monitor: &str, dpi: DpiScale, offset_px: (i32, i32)) -> bool
+    {
+        self.open_rename_editor(RenameTarget::DesktopItem { id: item_id.to_string(), original_name: title.to_string() }, title, rect, monitor, dpi, offset_px)
+    }
+
+    /// 结束一次重命名：围栏提交走既有 `RenameFence`，桌面项目提交走既有 Shell 重命名；取消只销毁窗口。
+    ///
+    /// 桌面项目的名称只由 Shell 成功后的事件更新；取消、空名或 Shell 失败都不改本地场景，画面保持原名。
+    fn finish_rename(&mut self, commit: bool)
     {
         let Some(edit) = self.rename_edit.take()
         else
         {
             return;
         };
-        let fence_id = edit.fence_ref().to_string();
-        let title = commit.then(|| edit.text());
+        let target = edit.target().clone();
+        let text = commit.then(|| edit.text());
         edit.close();
-        let Some(title) = title
+        let log_target = match &target
+        {
+            RenameTarget::Fence(fence_id) => format!("围栏={fence_id}"),
+            RenameTarget::DesktopItem { id, .. } => format!("项目={id}"),
+        };
+        let Some(text) = text
         else
         {
-            crate::log_info!("原生常驻：围栏重命名已取消，围栏={fence_id}");
+            crate::log_info!("原生常驻：重命名已取消，{log_target}");
             return;
         };
         let Some(app) = self.app.clone()
@@ -2471,16 +2527,43 @@ impl Shared
             return;
         };
         use tauri::Manager;
-        let workspace = app.state::<crate::backend::features::workspace::WorkspaceState>();
-        match workspace.apply_on_monitor(None, crate::contracts::WorkspaceCommand::RenameFence { fence_id: fence_id.clone(), title })
+        match target
         {
-            Ok(next) =>
+            RenameTarget::Fence(fence_id) =>
             {
-                // 同一帧换进新快照：标题立刻上屏，不等每秒指纹轮询。
-                self.pending_adopt = Some(next);
-                crate::log_info!("原生常驻：围栏已重命名，围栏={fence_id}");
+                let workspace = app.state::<crate::backend::features::workspace::WorkspaceState>();
+                match workspace.apply_on_monitor(None, crate::contracts::WorkspaceCommand::RenameFence { fence_id: fence_id.clone(), title: text })
+                {
+                    Ok(next) =>
+                    {
+                        // 同一帧换进新快照：标题立刻上屏，不等每秒指纹轮询。
+                        self.pending_adopt = Some(next);
+                        crate::log_info!("原生常驻：围栏已重命名，围栏={fence_id}");
+                    }
+                    Err(error) => crate::log_warn!("原生常驻：重命名围栏失败，围栏={fence_id}，原因={}", error.message),
+                }
             }
-            Err(error) => crate::log_warn!("原生常驻：重命名围栏失败，围栏={fence_id}，原因={}", error.message),
+            RenameTarget::DesktopItem { id, original_name } =>
+            {
+                let Some(new_name) = desktop_rename_name(&original_name, &text)
+                else
+                {
+                    crate::log_info!("原生常驻：桌面项目名称未变化或为空，保持原名，项目={id}");
+                    return;
+                };
+                let state = app.state::<crate::backend::platform::shell::DesktopItemState>();
+                let workspace = app.state::<crate::backend::features::workspace::WorkspaceState>();
+                match crate::backend::commands::desktop_item::execute_rename_desktop_item(&state, &workspace, id.clone(), new_name.to_string())
+                {
+                    Ok(result) =>
+                    {
+                        // 不乐观改本地快照：Shell 成功后的变化通知再更新场景，失败时原名自然保留。
+                        crate::log_info!("原生常驻：桌面项目重命名已提交，项目={id}，{}", result.message);
+                        request_repaint();
+                    }
+                    Err(error) => crate::log_warn!("原生常驻：重命名桌面项目失败，项目={id}，原因={}", error.message),
+                }
+            }
         }
     }
 
@@ -2644,6 +2727,11 @@ impl Shared
                     Ok(_) => crate::log_info!("原生常驻：桌面项目已刷新并协调，显示器={}", monitor.id),
                     Err(error) => crate::log_warn!("原生常驻：刷新桌面项目失败：{}", error.message),
                 }
+            }
+            Ok(crate::backend::commands::workspace_menu::WorkspaceMenuAction::RenameItem { item_id }) =>
+            {
+                // 桌面项目通常经系统菜单发事件；自绘菜单若产生同一动作，也统一挂到常驻循环的编辑请求。
+                *PENDING_RENAME_ITEM.lock().unwrap_or_else(|error| error.into_inner()) = Some(item_id);
             }
             Ok(crate::backend::commands::workspace_menu::WorkspaceMenuAction::None) => {}
             Err(error) => crate::log_warn!("原生常驻：菜单动作无效：{}", error.message),
@@ -3946,6 +4034,13 @@ pub fn spawn_native_desktop(app: tauri::AppHandle)
                 let mut pending = PENDING_PREFERENCES.lock().unwrap_or_else(|e| e.into_inner());
                 if let Ok(p) = settings_app.state::<crate::preferences::SettingsState>().preferences() { *pending = Some(p); wake_pump(); }
             });
+            let _ = app.listen(crate::contracts::DESKTOP_RENAME_ITEM_EVENT, |event| {
+                if let Ok(item_id) = serde_json::from_str::<String>(event.payload())
+                {
+                    *PENDING_RENAME_ITEM.lock().unwrap_or_else(|error| error.into_inner()) = Some(item_id);
+                    wake_pump();
+                }
+            });
             let _ = app.listen(crate::contracts::APPLICATION_SNAPSHOT_CHANGED_EVENT, |_| request_repaint());
             let _ = app.listen("desktop-refresh-policy-changed", |_| request_repaint());
             let _ = app.listen("windows-accent-color-changed", |_| {
@@ -4403,7 +4498,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 {
                     Some(commit) =>
                     {
-                        shared.finish_fence_rename(commit);
+                        shared.finish_rename(commit);
                         true
                     }
                     None => false,
@@ -5598,14 +5693,28 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         }
                         continue;
                     }
-                    // F2：焦点在围栏上时打开重命名编辑窗（旧界面标题 F2 入口）；其它焦点保持原行为。
+                    // F2：围栏标题沿用原入口；单选的桌面文件/快捷方式在名称处打开内联编辑。
+                    // 编辑窗已打开、多选或焦点不在该项目上时都不抢 F2（避免与文本/菜单快捷键冲突）。
                     if wp as u16 == 0x71
+                        && shared.rename_edit.is_none()
                         && let Some(id) = screen.session.focus.focused_id().map(str::to_string)
-                        && shared.s.fences.iter().any(|fence| fence.id == id)
                     {
-                        let (desktop, dpi, offset_px) = (screen.desktop, screen.dpi, screen.work_offset);
-                        shared.start_fence_rename(&id, &screen.monitor, desktop, dpi, offset_px);
-                        continue;
+                        if shared.s.fences.iter().any(|fence| fence.id == id)
+                        {
+                            let (desktop, dpi, offset_px) = (screen.desktop, screen.dpi, screen.work_offset);
+                            shared.start_fence_rename(&id, &screen.monitor, desktop, dpi, offset_px);
+                            continue;
+                        }
+                        let selected = screen.session.selection.ids();
+                        let is_desktop_item = shared.s.unclassified_items.iter().any(|item| item.stable_reference == id) || shared.s.fences.iter().any(|fence| fence.members.iter().any(|member| member == &id));
+                        if selected.len() == 1 && selected[0] == id && is_desktop_item && let Some(rect) = desktop_item_name_rect(&shared.s, &screen.hits, &id)
+                        {
+                            let title = desktop_item_title(&id, thumbs.as_ref());
+                            let (dpi, offset_px) = (screen.dpi, screen.work_offset);
+                            let monitor = screen.monitor.clone();
+                            shared.start_desktop_item_rename(&id, &title, rect, &monitor, dpi, offset_px);
+                            continue;
+                        }
                     }
                     let reverse = unsafe { GetKeyState(0x10) } < 0;
                     if let Some(id) = screen.session.focus.focused_id() && shared.s.components.iter().any(|c| c.instance_id == id && c.component_id == "official.music-control")
@@ -5692,6 +5801,26 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             {
                 // 组件状态只影响天气视图与场景类内容（时钟/收集视图/调试计数）。
                 request_reload_kinds(crate::native_ui::render::content::RELOAD_WEATHER | crate::native_ui::render::content::RELOAD_SCENE);
+            }
+        }
+        // 系统右键菜单选中的「重命名」：按项目当前命中几何定位编辑窗，名称仍等 Shell 成功后更新。
+        if let Some(item_id) = PENDING_RENAME_ITEM.lock().unwrap_or_else(|error| error.into_inner()).take()
+        {
+            if shared.rename_edit.is_some()
+            {
+                crate::log_info!("原生常驻：已有重命名编辑窗，忽略新的重命名请求，项目={item_id}");
+            }
+            else if let Some(index) = screens.iter().position(|screen| desktop_item_name_rect(&shared.s, &screen.hits, &item_id).is_some())
+            {
+                let Some(rect) = screens.get(index).and_then(|screen| desktop_item_name_rect(&shared.s, &screen.hits, &item_id)) else { continue; };
+                let Some(screen) = screens.get(index) else { continue; };
+                let title = desktop_item_title(&item_id, thumbs.as_ref());
+                let (monitor, dpi, offset_px) = (screen.monitor.clone(), screen.dpi, screen.work_offset);
+                shared.start_desktop_item_rename(&item_id, &title, rect, &monitor, dpi, offset_px);
+            }
+            else
+            {
+                crate::log_warn!("原生常驻：找不到可重命名的桌面项目，项目={item_id}");
             }
         }
         if let Some((revision, facts, folders)) = FACTS_READY.lock().unwrap_or_else(|error| error.into_inner()).take()
@@ -8191,5 +8320,45 @@ mod hit_inputs_tests
         assert!(!inputs.same_as(&scene, geometry, None, &preferences, Some(&tiles)), "插件帧出现必须重算");
         let with_tiles = HitInputs::capture(&scene, geometry, None, &preferences, Some(&tiles));
         assert!(with_tiles.same_as(&scene, geometry, None, &preferences, Some(&tiles)));
+    }
+}
+
+#[cfg(test)]
+mod rename_entry_tests
+{
+    use super::super::input::HitEntry;
+    use super::*;
+
+    /// 内联编辑窗按实际名称盒定位：未归类项用平铺格，围栏成员用成员格并遵循围栏列表布局。
+    #[test]
+    fn desktop_item_rename_uses_draw_name_geometry()
+    {
+        let snapshot: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "revision": 1, "unclassifiedItems": [],
+            "fences": [{ "id": "f", "title": "工作", "monitorId": "A", "projectionMonitorId": null,
+                "projectionBounds": null, "bounds": { "left": 200, "top": 100, "width": 300, "height": 200 },
+                "members": ["fence-member"], "layoutMode": "list", "scrollTop": 0, "collapsed": false,
+                "lastExpandedHeight": 200, "zIndex": 1 }]
+        }))
+        .expect("围栏快照应可反序列化");
+        let tile = Rect::new(10., 20., 80., 80.);
+        let member = Rect::new(210., 140., 100., 60.);
+        let hits = HitScene::new(vec![
+            HitEntry::new("desktop-file", TargetKind::Item, tile, 0., Vec::new(), 70, 0, None),
+            HitEntry::new("f", TargetKind::Fence, Rect::new(200., 100., 300., 200.), 0., vec![("fence-member".to_string(), member)], 50, 0, None),
+        ], None);
+        assert_eq!(desktop_item_name_rect(&snapshot, &hits, "desktop-file"), Some(item_name_rect(tile, false)));
+        assert_eq!(desktop_item_name_rect(&snapshot, &hits, "fence-member"), Some(item_name_rect(member, true)));
+        assert_ne!(item_name_rect(member, true), item_name_rect(member, false), "列表与平铺的名称盒不同");
+        assert!(desktop_item_name_rect(&snapshot, &hits, "missing").is_none());
+    }
+
+    /// 取消语义在提交前就截住：空名与原值不发 Shell 请求；新名原样交给既有 Shell 重命名。
+    #[test]
+    fn desktop_rename_commit_filters_empty_and_unchanged_names()
+    {
+        assert_eq!(desktop_rename_name("旧名.txt", "   "), None);
+        assert_eq!(desktop_rename_name("旧名.txt", "旧名.txt"), None);
+        assert_eq!(desktop_rename_name("旧名.txt", "新名.txt"), Some("新名.txt"));
     }
 }

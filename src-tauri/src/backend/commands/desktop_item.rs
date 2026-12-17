@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::contracts::{DESKTOP_ITEM_SNAPSHOT_CHANGED_EVENT, DesktopItemError, DesktopItemSnapshot, ShellOperationResult, WORKSPACE_SNAPSHOT_CHANGED_EVENT, WorkspaceContextMenuTarget, WorkspaceSnapshot};
+use crate::contracts::{DESKTOP_ITEM_SNAPSHOT_CHANGED_EVENT, DESKTOP_RENAME_ITEM_EVENT, DesktopItemError, DesktopItemSnapshot, ShellOperationResult, WORKSPACE_SNAPSHOT_CHANGED_EVENT, WorkspaceContextMenuTarget, WorkspaceSnapshot};
 use crate::backend::app::host::DesktopHostRuntime;
 use crate::backend::platform::windows::NativeMenuTarget;
 use crate::backend::platform::windows::ShellChangeEvent;
@@ -222,6 +222,14 @@ pub(crate) fn show_workspace_context_menu_state(app: &AppHandle, state: &Desktop
     let command = match action
     {
         super::workspace_menu::WorkspaceMenuAction::None => return Ok(snapshot),
+        super::workspace_menu::WorkspaceMenuAction::RenameItem { item_id } =>
+        {
+            app.emit(DESKTOP_RENAME_ITEM_EVENT, &item_id).map_err(|error| {
+                crate::log_error!("菜单：发布桌面项目重命名请求失败，错误：{error}");
+                DesktopItemError::event_publish_failed(&error)
+            })?;
+            return Ok(snapshot); // 重命名由常驻层打开编辑窗并在提交时调用既有 Shell 重命名，此处不改布局。
+        }
         super::workspace_menu::WorkspaceMenuAction::Refresh =>
         {
             let item_snapshot = state.refresh()?; // 刷新后的 Shell 事实。

@@ -161,6 +161,8 @@ impl DesktopItemError
 
 /// 桌面项目快照变化事件名称。
 pub const DESKTOP_ITEM_SNAPSHOT_CHANGED_EVENT: &str = "desktop-item-snapshot-changed";
+/// 系统右键菜单选中「重命名」后请求常驻层打开编辑窗的事件名称。
+pub const DESKTOP_RENAME_ITEM_EVENT: &str = "desktop-rename-item-request";
 
 #[cfg(test)]
 #[path = "desktop_item.test.rs"]

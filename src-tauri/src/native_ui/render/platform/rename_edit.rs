@@ -1,4 +1,4 @@
-//! 围栏标题重命名：用户显式动作打开的**临时可激活**原生编辑窗。
+//! 围栏标题与桌面项目重命名：用户显式动作打开的**临时可激活**原生编辑窗。
 //!
 //! 只有重命名这一个动作会抢焦点（右键菜单首项、标题双击、F2）；悬停、菜单与其它瞬态弹层
 //! 仍使用不激活的置顶窗口（ADR-0040 / ADR-0053）。窗口是 `WS_POPUP + WS_EX_TOOLWINDOW | WS_EX_TOPMOST`，
@@ -237,12 +237,20 @@ pub(super) fn color_ref(color: crate::native_ui::render::draw::Color) -> u32
     ((value >> 24) & 0xFF) | (((value >> 16) & 0xFF) << 8) | (((value >> 8) & 0xFF) << 16)
 }
 
-/// 一次围栏标题编辑会话：窗口 + 系统 EDIT；提交/取消由常驻循环决定。
+/// 一次重命名编辑的目标：围栏标题，或桌面文件/快捷方式（保留进入编辑前的显示名用于无变化/失败判定）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RenameTarget
+{
+    Fence(String),
+    DesktopItem { id: String, original_name: String },
+}
+
+/// 一次重命名编辑会话：窗口 + 系统 EDIT；提交/取消由常驻循环决定。
 pub(super) struct RenameEdit
 {
     window: HWND,
     edit: HWND,
-    fence_id: String,
+    target: RenameTarget,
     /// 会话代次：与编辑窗过程放进队列的提交/取消消息配对。
     generation: u64,
 }
@@ -253,21 +261,21 @@ impl RenameEdit
     ///
     /// `pixels` 是标题文本盒的屏幕物理像素；`scale` 是该屏 DPI 缩放，用来算 1 DIP 边框与字体像素高。
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn open(fence_id: &str, generation: u64, title: &str, pixels: PixelRect, scale: f32, font_family: &str, font_size: u8, colors: RenameColors) -> Result<Self>
+    pub(super) fn open(target: RenameTarget, generation: u64, title: &str, pixels: PixelRect, scale: f32, font_family: &str, font_size: u8, colors: RenameColors) -> Result<Self>
     {
-        let edit = Self::create(fence_id, generation, title, pixels, scale, font_family, font_size, colors)?;
+        let edit = Self::create(target, generation, title, pixels, scale, font_family, font_size, colors)?;
         edit.reveal();
         Ok(edit)
     }
 
     /// 只创建隐藏窗口与系统 EDIT（不显示、不抢焦点）；显示与聚焦留给 [`Self::reveal`]。
     #[allow(clippy::too_many_arguments)]
-    fn create(fence_id: &str, generation: u64, title: &str, pixels: PixelRect, scale: f32, font_family: &str, font_size: u8, colors: RenameColors) -> Result<Self>
+    fn create(target: RenameTarget, generation: u64, title: &str, pixels: PixelRect, scale: f32, font_family: &str, font_size: u8, colors: RenameColors) -> Result<Self>
     {
         let instance = unsafe { GetModuleHandleW(None) }.map(|value| windows::Win32::Foundation::HINSTANCE(value.0))?;
         register_class(instance)?;
         let (style, ex_style) = window_styles();
-        let window = unsafe { CreateWindowExW(ex_style, RENAME_CLASS, w!("重命名围栏"), style, pixels.left, pixels.top, pixels.width(), pixels.height(), None, None, Some(instance), None) }.map_err(|error| Error::new(windows::Win32::Foundation::E_FAIL, format!("创建重命名编辑窗失败：{error}")))?;
+        let window = unsafe { CreateWindowExW(ex_style, RENAME_CLASS, w!("重命名"), style, pixels.left, pixels.top, pixels.width(), pixels.height(), None, None, Some(instance), None) }.map_err(|error| Error::new(windows::Win32::Foundation::E_FAIL, format!("创建重命名编辑窗失败：{error}")))?;
         let context = RenameContext { composing: false, generation, previous: None, font: HFONT::default(), theme_font: None, accent_brush: HBRUSH::default(), surface_brush: HBRUSH::default(), colors };
         unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, Box::into_raw(Box::new(context)) as isize) };
         // 1 DIP 边框由父窗口底色露出；子编辑框内缩同样的距离。
@@ -312,7 +320,7 @@ impl RenameEdit
             let _ = SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
             let _ = SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
         }
-        Ok(Self { window, edit, fence_id: fence_id.to_string(), generation })
+        Ok(Self { window, edit, target, generation })
     }
 
     /// 显示并抢一次前台/键盘焦点：只有用户显式重命名动作会走到这里。
@@ -341,8 +349,8 @@ impl RenameEdit
     /// 这条消息是否来自这次编辑会话（窗口或它的 EDIT 子窗口）。
     pub(super) fn owns(&self, hwnd: HWND) -> bool { hwnd == self.window || hwnd == self.edit }
 
-    /// 这次编辑所属的围栏。
-    pub(super) fn fence_ref(&self) -> &str { &self.fence_id }
+    /// 这次编辑的目标；提交时据此分派到围栏事务或 Shell 重命名。
+    pub(super) fn target(&self) -> &RenameTarget { &self.target }
 
     /// 这次编辑的会话代次。
     pub(super) fn generation(&self) -> u64 { self.generation }
@@ -377,7 +385,7 @@ mod tests
         let source=std::rc::Rc::new(PrivateFont::load(&write,&bytes)?);
         super::super::text_metrics::adopt_font(&source.family,Some(source.clone()));
         let colors=RenameColors {text:0,surface:0xffffff,accent:0};
-        let editor=RenameEdit::create("sample",1,"字体",PixelRect::from_xywh(-32000,-32000,160,24),1.,"主题对外别名",14,colors)?;
+        let editor=RenameEdit::create(RenameTarget::Fence("sample".into()),1,"字体",PixelRect::from_xywh(-32000,-32000,160,24),1.,"主题对外别名",14,colors)?;
         let mut actual=[0u16;64];
         unsafe {
             let dc=GetDC(Some(editor.edit)); let font=SendMessageW(editor.edit,WM_GETFONT,None,None);
@@ -408,12 +416,12 @@ mod tests
         assert_eq!(ex_style & WS_EX_TOOLWINDOW, WS_EX_TOOLWINDOW, "不进任务栏与 Alt+Tab");
         // 隐藏创建一次（不显示、不抢焦点）：真实走 CreateWindowExW + 系统 EDIT + 字体/画笔资源。
         let colors = RenameColors { text: 0x00F0EFE8, surface: 0x00282620, accent: 0x0090A0D0 };
-        let edit = RenameEdit::create("fence-test", 7, "旧标题", PixelRect::from_xywh(-32000, -32000, 120, 20), 1.0, "Segoe UI Variable", 13, colors).expect("隐藏创建重命名编辑窗");
+        let edit = RenameEdit::create(RenameTarget::Fence("fence-test".into()), 7, "旧标题", PixelRect::from_xywh(-32000, -32000, 120, 20), 1.0, "Segoe UI Variable", 13, colors).expect("隐藏创建重命名编辑窗");
         assert!(unsafe { IsWindow(Some(edit.window)) }.as_bool(), "编辑窗句柄有效");
         assert!(unsafe { IsWindow(Some(edit.edit)) }.as_bool(), "系统 EDIT 子窗口有效");
         assert!(!unsafe { IsWindowVisible(edit.window) }.as_bool(), "创建阶段不显示窗口，避免抢桌面焦点");
         assert_eq!(edit.text(), "旧标题", "预填当前标题");
-        assert_eq!(edit.fence_ref(), "fence-test");
+        assert_eq!(edit.target(), &RenameTarget::Fence("fence-test".into()));
         assert_eq!(edit.generation(), 7, "会话代次随消息配对");
         assert!(edit.owns(edit.edit) && edit.owns(edit.window) && !edit.owns(HWND::default()));
         assert!(!edit.is_foreground(), "创建阶段不抢前台；失焦提交因此不会把焦点交回宿主");

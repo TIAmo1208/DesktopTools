@@ -58,6 +58,28 @@ const ITEM_LIST_PAD: f32 = 4.;
 const ITEM_LIST_GAP: f32 = 8.;
 /// 占位圆角（自定：与门户缩略图一致的 4 DIP）。
 const ITEM_RADIUS: f32 = 4.;
+/// 桌面项目名称文本盒（工作区局部 DIP）：内联重命名编辑窗与绘制共用同一份几何。
+pub(in crate::native_ui::render) fn item_name_rect(cell: Rect, list_mode: bool) -> Rect
+{
+    let icon;
+    if list_mode
+    {
+        icon = Rect::new(cell.x + ITEM_LIST_PAD, cell.y + (cell.height - ITEM_LIST_ICON).max(0.) / 2., ITEM_LIST_ICON, ITEM_LIST_ICON.min(cell.height));
+    }
+    else
+    {
+        icon = Rect::new(cell.x + (cell.width - ITEM_TILE_ICON).max(0.) / 2., cell.y + ITEM_ICON_TOP, ITEM_TILE_ICON.min(cell.width), ITEM_TILE_ICON);
+    }
+    if list_mode
+    {
+        Rect::new(icon.right() + ITEM_LIST_GAP, cell.y, (cell.right() - icon.right() - ITEM_LIST_GAP).max(0.), cell.height)
+    }
+    else
+    {
+        let top = icon.bottom() + ITEM_NAME_GAP;
+        Rect::new(cell.x + 4., top, (cell.width - 8.).max(0.), (ITEM_NAME_FONT * 1.25 * f32::from(ITEM_NAME_LINES)).min((cell.bottom() - top).max(0.)))
+    }
+}
 fn fail(e: impl std::fmt::Display) -> Error { Error::new(E_FAIL, e.to_string()) }
 /// 名称文本：引用路径末段。
 ///
@@ -110,16 +132,7 @@ pub(super) fn draw_item_keyed(list: &mut DrawList, reference: &str, cell: Rect, 
         }
     }
     let name = thumbs.and_then(|thumbs| thumbs.label(reference)).map(str::to_string).unwrap_or_else(|| item_label(reference));
-    let name_rect = if list_mode
-    {
-        Rect::new(icon.right() + ITEM_LIST_GAP, cell.y, (cell.right() - icon.right() - ITEM_LIST_GAP).max(0.), cell.height)
-    }
-    else
-    {
-        let top = icon.bottom() + ITEM_NAME_GAP;
-        // 名称左右各留 4 DIP 内边距（页面 .desktop-item 的 4px 横内边距）。
-        Rect::new(cell.x + 4., top, (cell.width - 8.).max(0.), (ITEM_NAME_FONT * 1.25 * f32::from(ITEM_NAME_LINES)).min((cell.bottom() - top).max(0.)))
-    };
+    let name_rect = item_name_rect(cell, list_mode);
     if name_rect.width <= 0.0 || name_rect.height <= 0.0
     {
         return;

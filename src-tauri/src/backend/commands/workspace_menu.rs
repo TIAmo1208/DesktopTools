@@ -21,6 +21,8 @@ const OPEN_FENCE_BUTTON_MODE: u32 = 0x780F;
 const OPEN_FENCE_SORT: u32 = 0x7810;
 /// 打开围栏标题重命名编辑窗的命令编号（不是领域动作：编辑窗由常驻层创建，提交才走 `RenameFence`）。
 pub(crate) const RENAME_FENCE: u32 = 0x7811;
+/// 打开桌面文件/快捷方式重命名编辑窗的命令编号（提交走既有 Shell 重命名）。
+pub(crate) const RENAME_ITEM: u32 = 0x7812;
 /// 在菜单锚点创建围栏命令编号。
 const CREATE_FENCE: u32 = 0x7804;
 /// 在菜单锚点创建文件夹门户命令编号。
@@ -64,6 +66,8 @@ pub(crate) enum WorkspaceMenuAction
     Settings,
     /// 提交单次布局事务。
     Layout(WorkspaceCommand),
+    /// 为单个桌面文件或快捷方式请求常驻层打开重命名编辑窗。
+    RenameItem { item_id: String },
 }
 
 /// 集中菜单快照、可用项、坐标转换与选择结果解释。
@@ -128,6 +132,7 @@ pub(crate) fn menu_plan(snapshot: &WorkspaceSnapshot, target: WorkspaceContextMe
             }
             // 当前选择集合全部成员共同支持的产品命令。
             let mut commands = snapshot.fences.iter().take((REMOVE_FROM_FENCE - MOVE_TO_FENCE_FIRST) as usize).enumerate().map(|(index, fence)| NativeMenuCommand { id: MOVE_TO_FENCE_FIRST.saturating_add(index as u32), label: format!("移动到围栏：{}", fence.title), enabled: item_ids.iter().any(|item_id| !fence.members.contains(item_id)), checked: None, danger: false, separator_before: false }).collect::<Vec<_>>();
+            commands.insert(0, NativeMenuCommand { id: RENAME_ITEM, label: "重命名".to_string(), enabled: item_ids.len() == 1, checked: None, danger: false, separator_before: false });
             // 当前完整选择集合是否都具有移出围栏能力。
             let can_remove = item_ids.iter().all(|item_id| snapshot.fences.iter().any(|fence| fence.members.contains(item_id)));
             commands.push(NativeMenuCommand { id: REMOVE_FROM_FENCE, label: "移出围栏".to_string(), enabled: can_remove, checked: None, danger: false, separator_before: false });
@@ -183,6 +188,14 @@ pub(crate) fn action_for_choice(plan: &MenuPlan, selected: u32, snapshot: &Works
     if selected == OPEN_SETTINGS
     {
         return Ok(WorkspaceMenuAction::Settings);
+    }
+    if selected == RENAME_ITEM
+    {
+        if item_ids.len() != 1
+        {
+            return Err(DesktopItemError::invalid_selection("重命名只支持单选项目"));
+        }
+        return Ok(WorkspaceMenuAction::RenameItem { item_id: item_ids[0].clone() });
     }
 
     // 产品菜单动作提交后的单一布局事务。
@@ -285,6 +298,7 @@ pub(crate) fn selftest_report() -> serde_json::Value
                     Ok(WorkspaceMenuAction::Weather) => "weather",
                     Ok(WorkspaceMenuAction::FolderPortal) => "folder-portal",
                     Ok(WorkspaceMenuAction::Settings) => "settings",
+                    Ok(WorkspaceMenuAction::RenameItem { .. }) => "rename-item",
                     Ok(WorkspaceMenuAction::None) => "none",
                     Err(_) => "rejected",
                 },

@@ -306,6 +306,10 @@ pub(crate) fn execute_registered_desktop_menu(app: &tauri::AppHandle, selected: 
             // 与托盘、注册表菜单同一个窗口入口，不另开一套设置窗。
             crate::backend::app::tray::set_settings_visible(app, true).map_err(|error| error.to_string())?;
         }
+        workspace_menu::WorkspaceMenuAction::RenameItem { .. } =>
+        {
+            // 桌面项目重命名只在项目菜单中产生并由 Shell 菜单命令发布事件；背景菜单不承载此动作。
+        }
     }
     crate::log_info!("桌面菜单：注册动词执行完成，命令={selected}，显示器={}", monitor.id);
     Ok(())
