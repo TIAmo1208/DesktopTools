@@ -222,9 +222,8 @@ pub(super) fn drag_layers(rt: &mut IslandRuntime) -> Option<Vec<super::super::ho
         let height = rect.bottom().min(layout.column.height) - y;
         if height <= 0. { continue; }
         let visible = Rect::new(rect.x, y, rect.width, height);
-        let mut list = DrawList::new();
-        list.push(DrawCommand::FillRoundRect {rect:Rect::new(0.,0.,rect.width,height),radius:rt.geometry.radius,color:surface});
-        paint_card_body(&mut list,&rt.config.cards[i],Rect::new(0.,0.,rect.width,height),text,border,rt.dpi,None,&rt.theme.ui);
+        let local=Rect::new(0.,0.,rect.width,height);
+        let list=super::card_layer(&rt.config.cards[i],local,rt.geometry.radius,surface,text,border,rt.dpi,None,&rt.theme.ui);
         layers.push(StableLayer {id:format!("card:{}",rt.config.cards[i].id),rect:visible,list,opacity:1.});
     }
     if let Some(thumb) = rt.expanded.thumb(&rt.theme) {

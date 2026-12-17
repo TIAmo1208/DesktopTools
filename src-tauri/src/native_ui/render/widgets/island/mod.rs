@@ -551,6 +551,15 @@ fn paint_card_body(list: &mut DrawList, card: &IslandCard, rect: Rect, text: Col
     list.push(DrawCommand::PopClip);
 }
 
+/// 一张已展示卡片的纯图层片段：表面铺底后按同一矩形裁切绘制正文；滚动保留图层、单卡局部提交与拖动预览共用这一份顺序。
+fn card_layer(card: &IslandCard, rect: Rect, radius: f32, surface: Color, text: Color, border: Color, dpi: DpiScale, draft: Option<u64>, ui: &std::collections::BTreeMap<String, f32>) -> DrawList
+{
+    let mut list = DrawList::new();
+    list.push(DrawCommand::FillRoundRect { rect, radius, color: surface });
+    paint_card_body(&mut list, card, rect, text, border, dpi, draft, ui);
+    list
+}
+
 /// 已落位的可滚动静态卡按本地坐标录制，滚动只移动 visual。频谱、焦点覆盖和过高卡片保留原脏区路径。
 fn scroll_layers(rt: &IslandRuntime) -> Option<Vec<super::host::StableLayer>>
 {
@@ -566,9 +575,7 @@ fn scroll_layers(rt: &IslandRuntime) -> Option<Vec<super::host::StableLayer>>
     {
         if rect.height > height || rect.height <= 0. || rect.width <= 0. { return None; }
         let local = Rect::new(0., 0., rect.width, rect.height);
-        let mut list = DrawList::new();
-        list.push(DrawCommand::FillRoundRect { rect: local, radius: rt.geometry.radius, color: surface });
-        paint_card_body(&mut list, card, local, text, border, rt.dpi, None, &rt.theme.ui);
+        let list = card_layer(card, local, rt.geometry.radius, surface, text, border, rt.dpi, None, &rt.theme.ui);
         layers.push(StableLayer { id: format!("card:{}", card.id), list, rect, opacity: 1. });
     }
     layers.push(scrollbar_layer(thumb));
@@ -1574,12 +1581,14 @@ impl IslandWindow
         let rt=unsafe{&mut *self.runtime};
         if rt.geometry.state!=IslandState::Expanded || rt.motion.is_some() || rt.expanded.focus.is_some() || rt.expanded.blocked() || !rt.frames.last().is_some_and(|f| f.has_block(id)) {return self.publish_frame();}
         let Some(i)=rt.config.cards.iter().position(|c|c.id==id) else{return self.publish_frame()};
-        let card=&rt.config.cards[i]; let rect=rt.geometry.cards[i]; let mut list=DrawList::new();
+        let card=&rt.config.cards[i]; let rect=rt.geometry.cards[i];
         let (base_surface, text, muted) = fence_palette(&rt.theme);
         let border = rt.theme.palette.resolve_name("--fence-border").unwrap_or(muted);
         let surface = base_surface.with_alpha(IslandState::Expanded.surface_alpha());
-        list.push(DrawCommand::FillRoundRect{rect,radius:rt.geometry.radius,color:surface});
-        if rect.bottom()>0. && rect.y<rt.geometry.window.height {paint_card_body(&mut list,card,rect,text,border,rt.dpi,live_input::draft(rt),&rt.theme.ui);}
+        let visible = rect.bottom()>0. && rect.y<rt.geometry.window.height;
+        let list = if visible { card_layer(card,rect,rt.geometry.radius,surface,text,border,rt.dpi,live_input::draft(rt),&rt.theme.ui) } else {
+            let mut list=DrawList::new(); list.push(DrawCommand::FillRoundRect{rect,radius:rt.geometry.radius,color:surface}); list
+        };
         let (x,y,w,h)=window_pixels(&rt.geometry,rt.work_px,rt.dpi);let key=HostGeometry::for_work_area(PixelRect::from_xywh(x,y,w,h),rt.dpi);
         let view=Rect::new(0.,0.,rt.geometry.window.width,rt.geometry.window.height);
         let result=rt.frames.flush_block(id,list,view,|list,rs|rt.host.submit_regions(key,unsafe{&mut *rt.painter},unsafe{&*rt.devices},list,Some(rs)))?;
