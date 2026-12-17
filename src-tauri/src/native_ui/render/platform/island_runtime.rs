@@ -632,6 +632,36 @@ fn drop_session_folds(projection: &mut IslandProjection, session: &mut std::coll
     refresh_card_folds(projection, &previous, session);
 }
 
+/// 浮岛卡片后台读取队列：同一时刻只读一张卡，待读集合按 id 排序；在途读取期间新到的需求只登记不丢失。
+#[derive(Default)]
+struct PendingCardReads
+{
+    pending: std::collections::BTreeSet<&'static str>,
+    reading: bool,
+}
+
+impl PendingCardReads
+{
+    /// 登记一张卡的读取需求；重复登记只保留一份。
+    fn require(&mut self, id: &'static str) { self.pending.insert(id); }
+
+    /// 在途读取尚未结束时视为仍被需求覆盖，读回结果不得覆盖更新后的配置或事件。
+    fn is_required(&self, id: &str) -> bool { self.pending.contains(id) }
+
+    /// 本次后台读取已回包；清理在途标志（待读集合仍保留在途时登记的下一批）。
+    fn finish_read(&mut self) { self.reading = false; }
+
+    /// 取出下一张仍存在的卡并标记在途；不存在的卡只出队不启动线程。
+    fn start_next(&mut self, exists: impl FnOnce(&str) -> bool) -> Option<&'static str>
+    {
+        if self.reading { return None; }
+        let id = self.pending.pop_first()?;
+        if !exists(&id) { return None; }
+        self.reading = true;
+        Some(id)
+    }
+}
+
 /// 截图隐藏状态机：隐藏信号开始计时，见到前台后再消失或超过 1200ms 后恢复显示。
 #[derive(Default)]
 struct ScreenshotHide
@@ -678,8 +708,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
     let mut projection = island_sources::project(&app)?;
     // 浮岛只创建一次绘制器，启动时必须显式套用偏好字体，否则一直用系统界面字体。
     painter.apply_theme_font(Some(&app), &projection.preferences).map_err(|error| format!("浮岛绘制器字体初始化失败：{error}"))?;
-    let mut pending_cards = std::collections::BTreeSet::new();
-    let mut card_reading = false;
+    let mut card_reads = PendingCardReads::default();
     // 已由权威天气事件采纳的绑定：同绑定的在途磁盘读返回后不得覆盖它。
     let mut weather_epoch = WeatherReadEpoch::default();
     // 不记忆的卡只保留本次运行的选择，不能被频谱或通知刷新回默认态。
@@ -796,7 +825,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
                 let notified_change=changed(&p); // 即使已快速切回 A，中间 B 的通知也要作废旧 A 批次。
                 let p = app.state::<crate::preferences::SettingsState>().preferences().unwrap_or(p);
                 if notified_change || changed(&p) {
-                    weather_epoch.invalidate();pending_cards.insert("official.weather");
+                    weather_epoch.invalidate();card_reads.require("official.weather");
                 }
                 let previous = std::mem::replace(&mut projection.preferences, p);
                 refresh_card_folds(&mut projection, &previous, &mut session_folds);
@@ -825,13 +854,13 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
                 projection.music = island_sources::project_music();
                 refresh = true; // 音乐事件不重读天气、收集目录与缩略图。
             }
-            Ok(Signal::CardChanged(id)) => { if id=="official.weather" {weather_epoch.invalidate();} if projection.cards.iter().any(|c|c.id==id) { pending_cards.insert(id); } }
+            Ok(Signal::CardChanged(id)) => { if id=="official.weather" {weather_epoch.invalidate();} if projection.cards.iter().any(|c|c.id==id) { card_reads.require(id); } }
             Ok(Signal::CardLoaded(id,binding,started,loaded)) => {
-                card_reading=false;
-                // 不清 pending_cards：在途时到达的配置变化仍须启动下一批读取。
+                card_reads.finish_read();
+                // 不清 card_reads：在途时到达的配置变化仍须启动下一批读取。
                 let p=&projection.preferences;
-                if id=="official.weather" && (binding.0!=p.island_weather_source || binding.1!=p.island_weather_city_id) {pending_cards.insert(id);}
-                if (id!="official.weather" || weather_epoch.accepts(started,&binding,p)) && !pending_cards.contains(id) && let Some(card)=projection.cards.iter_mut().find(|c|c.id==id) {
+                if id=="official.weather" && (binding.0!=p.island_weather_source || binding.1!=p.island_weather_city_id) {card_reads.require(id);}
+                if (id!="official.weather" || weather_epoch.accepts(started,&binding,p)) && !card_reads.is_required(&id) && let Some(card)=projection.cards.iter_mut().find(|c|c.id==id) {
                     match loaded {Ok(mut data)=>{
                         let body=match &mut data {
                             CardBody::Weather(value)=>Some(Body::weather(value,chrono::Utc::now())),
@@ -944,9 +973,9 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
             Err(mpsc::RecvTimeoutError::Timeout) =>
             {}
         }
-        if !card_reading && let Some(id)=pending_cards.pop_first() && projection.cards.iter().any(|c|c.id==id) {
+        if let Some(id)=card_reads.start_next(|id| projection.cards.iter().any(|c|c.id==id)) {
             let started=weather_epoch.0;
-            card_reading=true; let app=app.clone();let p=projection.preferences.clone();let sender=sender.clone();
+            let app=app.clone();let p=projection.preferences.clone();let sender=sender.clone();
             std::thread::spawn(move||{
                 let read=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| if id=="official.weather" {
                     Ok(CardBody::Weather(island_sources::project_weather(&app,&p).unwrap_or_else(||serde_json::json!({}))))
@@ -1054,6 +1083,21 @@ mod tests
         state.set(true);
         state.set(false);
         assert!(!state.is_hidden());
+    }
+    #[test]
+    fn pending_card_reads_serialize_and_keep_inflight_requirements() {
+        let mut reads = PendingCardReads::default();
+        reads.require("official.weather");
+        reads.require("official.collect-box");
+        reads.require("official.weather");
+        assert_eq!(reads.start_next(|_| true), Some("official.collect-box".into()), "待读按 id 排序且一次只取一张");
+        assert!(reads.start_next(|_| true).is_none(), "在途读取未回包时不再启动第二张");
+        assert!(reads.is_required("official.weather"), "在途时到达的配置变化仍保留在待读集合");
+        reads.finish_read();
+        assert_eq!(reads.start_next(|id| id != "official.weather"), None, "卡片已移除时只出队不启动读取");
+        assert!(!reads.is_required("official.weather"));
+        reads.require("official.weather");
+        assert_eq!(reads.start_next(|_| true), Some("official.weather".into()));
     }
     #[test]
     fn card_fold_survives_reprojection_without_writing_session_only_choices()
