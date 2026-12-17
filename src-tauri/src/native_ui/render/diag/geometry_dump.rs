@@ -527,7 +527,7 @@ fn draw_fixture_screen(screen: &str, state: &str, width: u32, height: u32, prefe
     let bounds = WorkspaceRect { left: 0., top: 0., width: width.into(), height: height.into() };
     let snapshot = fixture_snapshot(screen, state, bounds);
     let (content, titles) = fixture_content(screen, state)?;
-    let block = super::workspace_scene::scene_blocks_with_titles(&snapshot, preferences, MONITOR, geometry, content.as_ref(), titles.as_ref(), None, None, None).pop().ok_or("正式夹具没有产生绘制块")?;
+    let block = super::workspace_scene::scene_blocks(&snapshot, preferences, MONITOR, geometry, content.as_ref(), titles.as_ref(), None, None, None, &crate::native_ui::render::ui_params::UiParams::load(preferences)).pop().ok_or("正式夹具没有产生绘制块")?;
     let hits = fixture_hits::targets(screen, &block, content.as_ref(), preferences, &snapshot, geometry);
     let list = if (screen, state) == ("fence", "选中") { draw_selected_fixture(&snapshot, preferences, geometry) } else { block.list };
     Ok((list, hits))
@@ -545,7 +545,7 @@ fn draw_scene(screen: &str, state: &str, bounds: WorkspaceRect, preferences: &Ap
 {
     let snapshot = fixture_snapshot(screen, state, bounds);
     let (content, titles) = fixture_content(screen, state)?;
-    let blocks = super::workspace_scene::scene_blocks_with_titles(&snapshot, preferences, MONITOR, geometry, content.as_ref(), titles.as_ref(), None, None, None);
+    let blocks = super::workspace_scene::scene_blocks(&snapshot, preferences, MONITOR, geometry, content.as_ref(), titles.as_ref(), None, None, None, &crate::native_ui::render::ui_params::UiParams::load(preferences));
     let mut list = DrawList::new();
     let mut tile = Rect::new(0.0, 0.0, bounds.width as f32, bounds.height as f32);
     for block in &blocks

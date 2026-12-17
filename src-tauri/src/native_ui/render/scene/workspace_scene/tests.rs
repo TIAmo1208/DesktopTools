@@ -129,7 +129,7 @@ fn hover_title_takes_the_raw_header_track_not_the_button_preference()
             let content = super::super::content::Content::default();
             let titles = crate::native_ui::render::headers::HeaderCommands::default();
             let title_at = |titles: &crate::native_ui::render::headers::HeaderCommands, track: f32, phase: &str| {
-                let blocks = scene_blocks_with_titles(&scene, &p, "A", g, Some(&content), Some(titles), None, None, None);
+                let blocks = scene_blocks(&scene, &p, "A", g, Some(&content), Some(titles), None, None, None, &UiParams::load(&p));
                 let block = blocks.iter().find(|block| block.id == id).unwrap_or_else(|| panic!("{target}/{button_mode} 应有块 {id}"));
                 // 终态 1 不建层（固定标题的像素基线依赖这一点），中间帧才有一层。
                 let depth = if track < 1. { 1 } else { 0 };
@@ -161,7 +161,7 @@ fn hover_title_takes_the_raw_header_track_not_the_button_preference()
         titles.pointer(0, Some("m1"), false, 0);
         titles.sample(100, true, |_| {});
         let mid = titles.opacity("m1");
-        let blocks = scene_blocks_with_titles(&scene, &p, "A", g, Some(&content), Some(&titles), None, None, None);
+        let blocks = scene_blocks(&scene, &p, "A", g, Some(&content), Some(&titles), None, None, None, &UiParams::load(&p));
         let block = blocks.iter().find(|block| block.id == "m1").expect("固定标题音乐块");
         assert_layer(&block.list, keys::FRAME_HEADER_TITLE, (1., 0), &format!("music/{button_mode} 固定标题"));
         assert_layer(&block.list, keys::FRAME_HEADER_COMMANDS, (button_opacity(mid), 1), &format!("music/{button_mode} 固定标题命令组"));
@@ -277,7 +277,7 @@ fn draw_and_hit_share_one_block_order()
     let p = ApplicationPreferences::default();
     let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
 
-    let blocks = scene_blocks(&scene, &p, "A", g, None, None, None, None);
+    let blocks = scene_blocks(&scene, &p, "A", g, None, None, None, None, None, &UiParams::load(&p));
     let block_ids: Vec<&str> = blocks.iter().map(|block| block.id.as_str()).collect();
     assert_eq!(block_ids, vec!["low", "high"]);
     let hits = scene_hits(&scene, &p, "A", g, None, None, &UiParams::load(&p));
@@ -286,7 +286,7 @@ fn draw_and_hit_share_one_block_order()
     assert_eq!(HitScene::new(hits, None).hit(100.0, 100.0).unwrap().id, "high");
 
     // 焦点 low：块整体移到末尾，命中也是 low 最先，重叠区不再点到 high。
-    let focused_blocks = scene_blocks(&scene, &p, "A", g, None, None, None, Some("low"));
+    let focused_blocks = scene_blocks(&scene, &p, "A", g, None, None, None, None, Some("low"), &UiParams::load(&p));
     assert_eq!(focused_blocks.last().map(|block| block.id.as_str()), Some("low"));
     let focused_hits = scene_hits(&scene, &p, "A", g, Some("low"), None, &UiParams::load(&p));
     assert_eq!(focused_hits.last().map(|entry| entry.id.as_str()), Some("low"));
@@ -510,7 +510,7 @@ fn plugin_frame_takes_precedence_over_builtin_content()
     let mut draw = DrawList::new();
     draw.push(DrawCommand::Text { rect: Rect::new(0., 0., 60., 20.), text: "插件内容".into(), size: 13., weight: 400, color: Color::TRANSPARENT, align: TextAlign::Start, max_lines: 1 });
     tiles.insert("c1", crate::native_ui::render_tree::tile::TileFrame { draw, actions: Vec::new(), stats: crate::native_ui::render_tree::node::TreeStats::default(), rejection: None, opacity_motion: None });
-    let blocks = scene_blocks(&scene, &p, "A", g, None, None, Some(&tiles), None);
+    let blocks = scene_blocks(&scene, &p, "A", g, None, None, None, Some(&tiles), None, &UiParams::load(&p));
     let block = blocks.iter().find(|block| block.id == "c1").expect("应有组件块");
     assert!(block.list.validate().is_ok(), "帧内裁剪栈必须配对");
     let text = block.list.commands().iter().find_map(|command| match command {

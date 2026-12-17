@@ -39,7 +39,7 @@ fn item_drag_offset_uses_full_source_row_even_when_clipped_at_both_dpis(){
     let scene:WorkspaceSnapshot=serde_json::from_value(json!({"schemaVersion":1,"revision":1,"components":[],"unclassifiedItems":[],"fences":[{"id":"fence","title":"样本","monitorId":"A","bounds":{"left":50,"top":30,"width":320,"height":260},"members":["row","other","filler2","filler3","filler4","filler5","filler6","filler7","filler8","filler9","filler10","filler11"],"layoutMode":"tile","scrollTop":24,"collapsed":false,"lastExpandedHeight":260,"zIndex":1}]})).unwrap();
     let prefs=crate::contracts::settings::ApplicationPreferences::default();
     for dpi in [96,144]{let scale=DpiScale::new(dpi);let work=PixelRect::from_xywh(1200,60,1200,850);let geometry=HostGeometry::for_work_area(work,scale);
-        let blocks=scene_blocks(&scene,&prefs,"A",geometry,None,None,None,None);let full=blocks.iter().flat_map(|b|&b.members).find(|(id,_)|id=="row").unwrap().1;
+        let blocks=scene_blocks(&scene,&prefs,"A",geometry,None,None,None,None,None,&crate::native_ui::render::ui_params::UiParams::load(&prefs));let full=blocks.iter().flat_map(|b|&b.members).find(|(id,_)|id=="row").unwrap().1;
         let hits=HitScene::new(scene_hits(&scene,&prefs,"A",geometry,None,None,&crate::native_ui::render::ui_params::UiParams::load(&prefs)),None);
         let visible=hits.entries().into_iter().flat_map(|e|&e.members).find(|(id,_)|id=="row").unwrap().1;
         assert!(visible.y>full.y,"必须是部分裁剪样本：{full:?} {visible:?}");

@@ -68,7 +68,7 @@ fn collect_button_thumb_drag_and_wheel_preserve_old_effects()
     let mut other_surface = SurfaceSession::default();
 
     // 以绘制中的折叠盒命中按钮；按下不清悬停、不额外捕获。
-    let blocks = scene_blocks(&fixture.scene, &fixture.prefs, MONITOR, fixture.desktop, Some(&old), None, None, None);
+    let blocks = scene_blocks(&fixture.scene, &fixture.prefs, MONITOR, fixture.desktop, Some(&old), None, None, None, None, &crate::native_ui::render::ui_params::UiParams::load(&fixture.prefs));
     let button = blocks.iter().find(|block| block.id == INSTANCE).unwrap().list.boxes().iter().find(|(key, _, _)| *key == keys::FRAME_HEADER_COLLAPSE).map(|(_, rect, _)| center(*rect)).unwrap();
     let pressed = fixture.old_control(&old, button).expect("旧折叠命中");
     assert_eq!(pressed, "collect-collapse");

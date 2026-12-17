@@ -60,7 +60,7 @@ pub fn workbench_frame(component: &str, state: &str, width: u32, height: u32, th
             snapshot.tile_appearances.entry(format!("component:{}", instance_id(component))).or_default().title = Some(title.into());
         }
     }
-    let block = workspace_scene::scene_blocks_with_titles(&snapshot, &prefs, MONITOR, geometry, content.as_ref(), titles.as_ref(), None, None, None).pop().ok_or("正式夹具没有产生绘制块")?;
+    let block = workspace_scene::scene_blocks(&snapshot, &prefs, MONITOR, geometry, content.as_ref(), titles.as_ref(), None, None, None, &crate::native_ui::render::ui_params::UiParams::load(&prefs)).pop().ok_or("正式夹具没有产生绘制块")?;
     let mut list = if (component, state) == ("fence", "选中")
     {
         draw_selected_fixture(&snapshot, &prefs, geometry)

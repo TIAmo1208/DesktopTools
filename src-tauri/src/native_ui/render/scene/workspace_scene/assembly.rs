@@ -228,21 +228,9 @@ impl FenceRows {
 /// 唯一排序点：`(z, priority)` 稳定升序。绘制按这个 Vec 顺序拼指令，命中按它的**逆序**查找，
 /// 所以「谁画在上面」与「谁先被点到」永远一致（同层门户在组件之后画 ⇒ 门户先命中）。
 /// 焦点块整体移到末尾：内容与边框一起上移，命中也随之最先命中焦点块。
-#[cfg_attr(not(any(test, feature = "ui-workbench")), allow(dead_code))]
-pub(in crate::native_ui::render) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>) -> Vec<Block>
-{
-    scene_blocks_with_titles(s, p, id, g, content, None, thumbs, plugins, focus)
-}
-
-/// 带外壳标题悬停句柄的场景组装；宿主绘制与需要标题态的夹具走这一入口，命中与普通静态入口不带标题句柄。
-pub(in crate::native_ui::render) fn scene_blocks_with_titles(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, titles: Option<&crate::native_ui::render::headers::HeaderCommands>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>) -> Vec<Block>
-{
-    let params = UiParams::load(p);
-    scene_blocks_with_params(s, p, id, g, content, titles, thumbs, plugins, focus, &params)
-}
-
-/// 以指定参数快照装配场景：宿主命中与绘制共用同一份每屏快照，不再在命中路径另造基线。
-pub(in crate::native_ui::render) fn scene_blocks_with_params(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, titles: Option<&crate::native_ui::render::headers::HeaderCommands>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, params: &UiParams) -> Vec<Block>
+/// 静态场景装配唯一入口：可选标题态、动态内容、缩略图、插件帧、参数快照都由调用方按需传入；
+/// 宿主绘制与命中使用同一份每屏参数快照，静态夹具与命中重建显式传入 `UiParams::load`。
+pub(in crate::native_ui::render) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, titles: Option<&crate::native_ui::render::headers::HeaderCommands>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, params: &UiParams) -> Vec<Block>
 {
     scene_blocks_with_music(s, p, id, g, content, titles, thumbs, plugins, focus, None, params)
 }
@@ -934,7 +922,7 @@ mod block_cache_tests
         })).unwrap();
         let prefs = ApplicationPreferences::default();
         let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 400, 300), DpiScale::new(96));
-        let block = scene_blocks(&scene, &prefs, "A", g, None, None, None, None).remove(0);
+        let block = scene_blocks(&scene, &prefs, "A", g, None, None, None, None, None, &UiParams::load(&prefs)).remove(0);
         let bar = fence_scrollbar(&prefs, &scene.fences[0], block.content_clip.unwrap()).unwrap();
         assert_eq!(block.actions, [(FENCE_SCROLLBAR_ACTION.to_string(), bar.track)]);
         assert!(block.list.commands().iter().any(|cmd| matches!(cmd, DrawCommand::FillRoundRect { rect, .. } if *rect == bar.thumb)));
@@ -946,7 +934,7 @@ mod block_cache_tests
         assert_eq!(bar.offset(bar.thumb.y + grab, grab), 0., "按住滑块不跳位");
         assert_eq!(bar.offset(bar.track.bottom() + 40., grab), bar.max, "捕获后出轨仍钳制");
         scene.fences[0].members.truncate(1);
-        assert!(scene_blocks(&scene, &prefs, "A", g, None, None, None, None)[0].actions.is_empty(), "没有溢出不生成轨道命中");
+        assert!(scene_blocks(&scene, &prefs, "A", g, None, None, None, None, None, &UiParams::load(&prefs))[0].actions.is_empty(), "没有溢出不生成轨道命中");
     }
 
     /// 只改时钟指纹：只有时钟块重建，天气/收集/门户块直接复用上一帧的绘制列表；块顺序不变。

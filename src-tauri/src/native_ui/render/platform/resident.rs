@@ -6713,7 +6713,7 @@ mod tests
         let component = scene.components.iter().find(|component| component.instance_id == "c1").expect("组件实例");
         let ready = crate::native_ui::render::content::Content::read(&dir, &scene, &p);
         let block = |content: &crate::native_ui::render::content::Content| {
-            let blocks = scene_blocks(&scene, &p, "A", g, Some(content), None, None, None);
+            let blocks = scene_blocks(&scene, &p, "A", g, Some(content), None, None, None, None, &crate::native_ui::render::ui_params::UiParams::load(&p));
             let block = blocks.into_iter().find(|block| block.id == "c1").expect("应装配出收集箱块");
             block.list.boxes().iter().map(|(key, rect, _)| (key.to_string(), *rect)).collect::<Vec<_>>()
         };
@@ -6765,7 +6765,7 @@ mod tests
             let content = crate::native_ui::render::content::Content::default();
             let titles = crate::native_ui::render::headers::HeaderCommands::default();
             titles.pin_hover(0, &instance);
-            let blocks = crate::native_ui::render::workspace_scene::scene_blocks_with_titles(&scene, &p, "A", g, Some(&content), Some(&titles), None, None, None);
+            let blocks = crate::native_ui::render::workspace_scene::scene_blocks(&scene, &p, "A", g, Some(&content), Some(&titles), None, None, None, &crate::native_ui::render::ui_params::UiParams::load(&p));
             let block = blocks.iter().find(|block| block.id == instance).expect("应装配出组件块");
             let collapse = block.list.boxes().iter().find(|(key, _, _)| *key == keys::FRAME_HEADER_COLLAPSE).map(|(_, rect, _)| *rect).expect("标题应画折叠按钮");
             let point = (collapse.x + collapse.width / 2., collapse.y + collapse.height / 2.);
@@ -7152,7 +7152,7 @@ mod hover_expand_tests
         assert!(advance_hover_expand(&mut snapshot, &mut expanded, &mut suppressed, Some("c1")));
         let focus = Some("c1");
         let open_hits = hit_scene(&snapshot, focus);
-        let draw = scene_blocks(&snapshot, &prefs, "A", desktop, None, None, None, focus);
+        let draw = scene_blocks(&snapshot, &prefs, "A", desktop, None, None, None, None, focus, &crate::native_ui::render::ui_params::UiParams::load(&prefs));
         let painted = draw.iter().find(|block| block.id == "c1").unwrap().rect;
         assert!(painted.height > closed.height && painted.contains(point.0, point.1));
         assert_eq!(open_hits.rect_of("c1"), Some(painted), "展开绘制盒与命中盒同源");
@@ -7198,7 +7198,7 @@ mod hover_expand_tests
             let parent = HWND(2usize as *mut _);
             assert!(foreground_matches_desktop_root(root, parent), "Explorer 根窗不触发全局失活");
             assert!(!foreground_matches_desktop_root(HWND(3usize as *mut _), parent), "真正切到其它程序仍失活");
-            let painted = scene_blocks(&snapshot, &prefs, "A", desktop, None, None, None, surface.focus.focused_id());
+            let painted = scene_blocks(&snapshot, &prefs, "A", desktop, None, None, None, None, surface.focus.focused_id(), &crate::native_ui::render::ui_params::UiParams::load(&prefs));
             assert_eq!(painted.last().map(|block| block.id.as_str()), Some("c1"), "按下滚动条不应让自动展开格子掉层");
             surface.scroll_drag = None;
         }
@@ -7209,7 +7209,7 @@ mod hover_expand_tests
     {
         let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 1920, 1080), DpiScale::new(96));
         let p = ApplicationPreferences::default();
-        scene_blocks(s, &p, "A", g, None, None, None, None).iter().find(|block| block.id == id).map(|block| block.rect.height).unwrap_or_else(|| panic!("应有块 {id}"))
+        scene_blocks(s, &p, "A", g, None, None, None, None, None, &crate::native_ui::render::ui_params::UiParams::load(&p)).iter().find(|block| block.id == id).map(|block| block.rect.height).unwrap_or_else(|| panic!("应有块 {id}"))
     }
 
     /// 根因与修复：绘制/命中读外观，只改 `FenceSnapshot::collapsed` 不会让折叠格子展开；
@@ -7568,7 +7568,7 @@ mod hover_expand_tests
         let g = HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, 900, 560), DpiScale::new(96));
         let p = ApplicationPreferences::default();
         let painted = |scene: &WorkspaceSnapshot| {
-            let blocks = scene_blocks(scene, &p, "A", g, None, None, None, None);
+            let blocks = scene_blocks(scene, &p, "A", g, None, None, None, None, None, &crate::native_ui::render::ui_params::UiParams::load(&p));
             let block = blocks.iter().find(|block| block.id == "p1").expect("应装配出门户块");
             block.list.boxes().iter().find(|(key, _, _)| *key == keys::FRAME_HEADER_COLLAPSE).map(|(_, rect, _)| *rect)
         };
@@ -7590,7 +7590,7 @@ mod hover_expand_tests
         collapsed.folder_portals[0].appearance.collapsed = true;
         let collapsed_drawn = painted(&collapsed).expect("折叠态仍画折叠按钮用来展开");
         assert_eq!(at(&collapsed, collapsed_drawn, 0.5), Some(HeaderCommand::Collapse));
-        let blocks = scene_blocks(&scene, &p, "A", g, None, None, None, None);
+        let blocks = scene_blocks(&scene, &p, "A", g, None, None, None, None, None, &crate::native_ui::render::ui_params::UiParams::load(&p));
         let layout = blocks.iter().find(|block| block.id == "p1").unwrap().list.boxes().iter().find(|(key, _, _)| *key == "portal.layout-toggle").unwrap().1;
         assert_eq!(at(&scene, layout, 0.), None);
         assert_eq!(at(&scene, layout, 0.5), Some(HeaderCommand::SwitchView));
