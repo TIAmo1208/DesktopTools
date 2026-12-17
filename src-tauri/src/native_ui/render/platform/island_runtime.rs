@@ -632,6 +632,46 @@ fn drop_session_folds(projection: &mut IslandProjection, session: &mut std::coll
     refresh_card_folds(projection, &previous, session);
 }
 
+/// 截图隐藏状态机：隐藏信号开始计时，见到前台后再消失或超过 1200ms 后恢复显示。
+#[derive(Default)]
+struct ScreenshotHide
+{
+    hidden: bool,
+    since: Option<Instant>,
+    foreground_seen: bool,
+}
+
+impl ScreenshotHide
+{
+    /// 接收宿主截图隐藏信号；重新隐藏时重置计时与前台观察。
+    fn set(&mut self, hidden: bool) { self.set_at(hidden, Instant::now()); }
+
+    /// 按给定时刻接收隐藏信号，计时入口与测试共用同一份状态变化的定义。
+    fn set_at(&mut self, hidden: bool, now: Instant)
+    {
+        self.hidden = hidden;
+        self.since = hidden.then_some(now);
+        self.foreground_seen = false;
+    }
+
+    fn is_hidden(&self) -> bool { self.hidden }
+
+    /// 按当前前台事实与时刻推进；隐藏已见过前台且前台消失，或达到 1200ms 上限时恢复显示。
+    fn update(&mut self, foreground: bool, now: Instant)
+    {
+        if !self.hidden
+        {
+            return;
+        }
+        self.foreground_seen |= foreground;
+        if (!foreground && self.foreground_seen) || self.since.is_some_and(|at| now.duration_since(at) >= Duration::from_millis(1_200))
+        {
+            self.hidden = false;
+            self.since = None;
+        }
+    }
+}
+
 fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc::Sender<Signal>) -> Result<(), String>
 {
     let (mut devices, mut painter) = graphics()?;
@@ -648,9 +688,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
     let mut last_rebuild: Option<Instant> = None;
     let mut retry_open_at = Instant::now(); // 显示器暂不可用等非设备错误不应永久停用。
     let mut policy = crate::backend::platform::windows::refresh_policy::foreground_snapshot();
-    let mut screenshot = false;
-    let mut screenshot_at = None;
-    let mut screenshot_seen = false;
+    let mut screenshot = ScreenshotHide::default();
     let mut lifecycle = Lifecycle::default();
     let mut surface: Option<Surface> = None;
     let mut system_motion = system_animations_enabled();
@@ -667,7 +705,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
 
     loop
     {
-        let visibility = Visibility { enabled: projection.preferences.island_enabled && !invalid_state, hide_on_fullscreen: projection.preferences.island_hide_on_fullscreen, locked: policy.locked, fullscreen: policy.fullscreen, screenshot: screenshot && screenshot_hide_enabled(cfg!(debug_assertions), projection.preferences.island_hide_on_screenshot) };
+        let visibility = Visibility { enabled: projection.preferences.island_enabled && !invalid_state, hide_on_fullscreen: projection.preferences.island_hide_on_fullscreen, locked: policy.locked, fullscreen: policy.fullscreen, screenshot: screenshot.is_hidden() && screenshot_hide_enabled(cfg!(debug_assertions), projection.preferences.island_hide_on_screenshot) };
         if let Some(error) = recovery.take()
         {
             if let Some(old) = surface.take()
@@ -901,12 +939,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
             },
             Ok(Signal::Screenshot(hidden)) =>
             {
-                screenshot = hidden;
-                if hidden
-                {
-                    screenshot_at = Some(Instant::now());
-                    screenshot_seen = false;
-                }
+                screenshot.set(hidden);
             }
             Err(mpsc::RecvTimeoutError::Timeout) =>
             {}
@@ -921,17 +954,12 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
                 let _=sender.send(Signal::CardLoaded(id,(p.island_weather_source,p.island_weather_city_id),started,read));
             });
         }
-        if screenshot
+        if screenshot.is_hidden()
         {
             let foreground = crate::backend::platform::windows::refresh_policy::screenshot_foreground();
-            screenshot_seen |= foreground;
-            if (!foreground && screenshot_seen) || screenshot_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(1_200))
-            {
-                screenshot = false;
-                screenshot_at = None;
-            }
+            screenshot.update(foreground, Instant::now());
         }
-        let visibility = Visibility { enabled: projection.preferences.island_enabled && !invalid_state, hide_on_fullscreen: projection.preferences.island_hide_on_fullscreen, locked: policy.locked, fullscreen: policy.fullscreen, screenshot: screenshot && screenshot_hide_enabled(cfg!(debug_assertions), projection.preferences.island_hide_on_screenshot) };
+        let visibility = Visibility { enabled: projection.preferences.island_enabled && !invalid_state, hide_on_fullscreen: projection.preferences.island_hide_on_fullscreen, locked: policy.locked, fullscreen: policy.fullscreen, screenshot: screenshot.is_hidden() && screenshot_hide_enabled(cfg!(debug_assertions), projection.preferences.island_hide_on_screenshot) };
         // 退回胶囊就丢弃「记忆收起状态」关闭的卡的本次选择：下次展开按默认收起重算。
         if surface.as_ref().is_some_and(|s| s.window.state() == IslandState::Collapsed) && !session_folds.is_empty()
         {
@@ -1007,6 +1035,25 @@ mod tests
     #[test]
     fn screenshot_hiding_requires_release_and_opt_in() {
         for debug in [true,false] { for pref in [true,false] { assert_eq!(screenshot_hide_enabled(debug,pref), !debug && pref); } }
+    }
+    #[test]
+    fn screenshot_hide_state_clears_after_foreground_or_timeout() {
+        let start = Instant::now();
+        let mut state = ScreenshotHide::default();
+        state.set_at(true, start);
+        state.update(false, start);
+        assert!(state.is_hidden(), "未见前台时等待恢复");
+        state.update(true, start + Duration::from_millis(100));
+        state.update(false, start + Duration::from_millis(200));
+        assert!(!state.is_hidden(), "见过前台且前台消失后恢复显示");
+        state.set_at(true, start);
+        state.update(false, start + Duration::from_millis(1_199));
+        assert!(state.is_hidden());
+        state.update(false, start + Duration::from_millis(1_200));
+        assert!(!state.is_hidden());
+        state.set(true);
+        state.set(false);
+        assert!(!state.is_hidden());
     }
     #[test]
     fn card_fold_survives_reprojection_without_writing_session_only_choices()
