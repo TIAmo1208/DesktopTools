@@ -407,6 +407,15 @@ impl IslandCard
         self.height = 2. * PAD + HEAD + GAP + self.body.height(self.folded);
         true
     }
+    /// 只改当前卡片的折叠呈现与实测高度，不产生偏好动作；拖排临时收起着色后由调用方恢复原值。
+    pub(super) fn set_folded(&mut self, folded: bool)
+    {
+        if self.folded != folded
+        {
+            self.folded = folded;
+            self.height = 2. * PAD + HEAD + GAP + self.body.height(self.folded);
+        }
+    }
     pub(super) fn paint(&self, list: &mut DrawList, r: Rect, text: Color, border: Color, dpi: DpiScale, draft: Option<u64>, ui_values: &std::collections::BTreeMap<String, f32>)
     {
         let b = self.body_box(r);

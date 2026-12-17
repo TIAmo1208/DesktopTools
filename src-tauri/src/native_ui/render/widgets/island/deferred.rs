@@ -190,7 +190,8 @@ pub(super) fn apply_interaction_stage(window: &IslandWindow, rt: &mut IslandRunt
         // 在途帧链会重定向；没有帧链时立即落位。
         window.refresh_geometry()?;
     }
-    rt.expanded.update_preview(&rt.config.cards, now);
+    rt.expanded.update_preview(&mut rt.config.cards, now);
+    rt.expanded.sort_autoscroll(&rt.config.cards, now);
     if rt.hover.current == IslandState::Expanded && rt.expanded.collapse
     {
         window.switch(IslandState::Collapsed, "展开透明区")?;

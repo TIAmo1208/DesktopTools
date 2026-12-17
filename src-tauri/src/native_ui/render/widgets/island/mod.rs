@@ -589,18 +589,20 @@ fn scroll_layers(rt: &IslandRuntime) -> Option<Vec<super::host::StableLayer>>
 }
 
 /// 滚动条拇指的矩形与圆角只定义一次：主绘制、保留图层与拖动预览三处共用。
+///
+/// 主绘制列表用窗口/卡片绝对坐标；保留图层的列表则在图层局部坐标绘制，由调用者传入局部矩形。
 fn push_scrollbar_thumb(list: &mut DrawList, (rect, color): (Rect, Color))
 {
-    list.push(DrawCommand::FillRoundRect { rect: Rect::new(0., 0., rect.width, rect.height), radius: 3., color });
+    list.push(DrawCommand::FillRoundRect { rect, radius: 3., color });
 }
 
 /// 滚动条拇指是独立保留图层：正常滚动绘制与拖动预览共用这一份构造，别再各写一遍。
 fn scrollbar_layer(thumb: (Rect, Color)) -> super::host::StableLayer
 {
     use super::host::StableLayer;
-    let (rect, _) = thumb; // 图层矩形取拇指本身，颜色只参与绘制。
+    let (rect, color) = thumb; // 图层矩形取拇指本身；图层内从本地原点绘制，由合成偏移定位。
     let mut list = DrawList::new();
-    push_scrollbar_thumb(&mut list, thumb);
+    push_scrollbar_thumb(&mut list, (Rect::new(0., 0., rect.width, rect.height), color));
     StableLayer { id: "scrollbar".into(), list, rect, opacity: 1. }
 }
 /// 浮岛只消费围栏令牌（主题变量契约）：表面、正文、次要文字的默认值只在这里定义一次。
@@ -1550,6 +1552,7 @@ impl IslandWindow
                 card.keep_weather_scroll(old);
             }
         }
+        runtime.expanded.reapply_sort_fold(&mut config.cards);
         runtime.config = config;
         live_input::reconcile(runtime);
         runtime.theme = theme;
