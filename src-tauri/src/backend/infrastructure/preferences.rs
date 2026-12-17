@@ -576,7 +576,10 @@ pub(crate) fn inspect_plugin_folder(source: &Path, plugin_root: &Path) -> Result
     let package_dir = locate_plugin_folder(source)?; // 含 manifest.ini 的那一层。
     let values = read_plugin_ini(&package_dir.join("manifest.ini"))?;
     let prepared = validate_plugin_source(&values, plugin_root, source.file_name().and_then(|name| name.to_str()).unwrap_or("插件"))?;
-    confirm_entry_file(&package_dir, &values["entry"])?;
+    if let Some(entry) = values.get("entry").map(|value| value.trim()).filter(|value| !value.is_empty())
+    {
+        confirm_entry_file(&package_dir, entry)?;
+    }
     Ok(PreparedPlugin { package_dir, archive: None, ..prepared })
 }
 
@@ -590,10 +593,13 @@ pub(crate) fn inspect_plugin_archive(archive_path: &Path, plugin_root: &Path) ->
     let values = parse_plugin_ini(&manifest)?;
     let source_name = archive_path.file_name().and_then(|name| name.to_str()).unwrap_or("插件");
     let prepared = validate_plugin_source(&values, plugin_root, source_name)?;
-    let entry = prefix.clone() + &values["entry"].replace('\\', "/");
-    if !entries.iter().any(|item| item.name == entry && !item.directory)
+    if let Some(entry) = values.get("entry").map(|value| value.trim()).filter(|value| !value.is_empty())
     {
-        crate::log_warn!("插件安装：压缩包里没有入口脚本，仍继续安装，入口={}", values["entry"]);
+        let entry = prefix.clone() + &entry.replace('\\', "/");
+        if !entries.iter().any(|item| item.name == entry && !item.directory)
+        {
+            crate::log_warn!("插件安装：压缩包里没有入口脚本，仍继续安装，入口={}", values["entry"]);
+        }
     }
     Ok(PreparedPlugin { package_dir: PathBuf::new(), archive: Some((archive_path.to_path_buf(), prefix)), ..prepared })
 }
@@ -716,10 +722,17 @@ fn validate_plugin_source(values: &std::collections::HashMap<String, String>, pl
     }
     let version = values.get("version").map(|value| value.trim()).filter(|value| !value.is_empty()).ok_or_else(|| "插件清单缺少 version".to_string())?;
     let incoming = parse_version(version).ok_or_else(|| "插件版本无效".to_string())?;
-    let entry = values.get("entry").map(|value| value.trim()).filter(|value| !value.is_empty()).ok_or_else(|| "插件清单缺少 entry；没有 entry 时必须在 [entries] 声明 settings".to_string())?;
-    if Path::new(entry).is_absolute() || entry.contains('\\') || Path::new(entry).components().any(|part| !matches!(part, std::path::Component::Normal(_))) || !entry.to_ascii_lowercase().ends_with(".js")
+    let is_theme = values.get("role").is_some_and(|role| role.trim() == "theme");
+    if let Some(entry) = values.get("entry").map(|value| value.trim()).filter(|value| !value.is_empty())
     {
-        return Err(format!("插件入口脚本超出插件目录：{entry}"));
+        if Path::new(entry).is_absolute() || entry.contains('\\') || Path::new(entry).components().any(|part| !matches!(part, std::path::Component::Normal(_))) || !entry.to_ascii_lowercase().ends_with(".js")
+        {
+            return Err(format!("插件入口脚本超出插件目录：{entry}"));
+        }
+    }
+    else if !is_theme
+    {
+        return Err("插件清单缺少 entry；没有 entry 时必须在 [entries] 声明 settings".to_string());
     }
     let app_version = parse_version(env!("CARGO_PKG_VERSION")).ok_or_else(|| "程序版本无效".to_string())?;
     if let Some(minimum) = values.get("minAppVersion").map(|value| value.trim()).filter(|value| !value.is_empty())

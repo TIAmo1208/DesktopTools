@@ -647,3 +647,35 @@ fn install_plan_resolves_page_entry_from_entries_settings()
     assert!(error.contains("settings"), "错误应指明缺什么：{error}");
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// 主题可以只有数据：安装检查允许没有 entry 的 theme 包，非主题仍要求 entry 或 [entries] settings。
+#[test]
+fn theme_package_may_omit_entry_when_installing()
+{
+    let root = std::env::temp_dir().join(format!("desktop-tools-plugin-theme-install-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let plugin_root = root.join("plugins");
+    std::fs::create_dir_all(&plugin_root).unwrap();
+    let source = root.join("source");
+    let blockade = source.join("Blockade");
+    std::fs::create_dir_all(&blockade).unwrap();
+    let theme_manifest = "[plugin]\nid = plugin.theme-blockade\nname = Blockade\nversion = 1.0.0\nrole = theme\nauthor = Desktop Tools Project\n";
+    std::fs::write(blockade.join("manifest.ini"), theme_manifest).unwrap();
+    let prepared = inspect_plugin_folder(&blockade, &plugin_root).expect("主题可无入口脚本");
+    assert_eq!(prepared.id, "plugin.theme-blockade");
+    let ordinary = source.join("Ordinary");
+    std::fs::create_dir_all(&ordinary).unwrap();
+    std::fs::write(ordinary.join("manifest.ini"), "[plugin]\nid = plugin.ordinary\nname = Ordinary\nversion = 1.0.0\n").unwrap();
+    let error = inspect_plugin_folder(&ordinary, &plugin_root).expect_err("非主题仍必须有入口");
+    assert!(error.contains("settings"), "错误应指明缺什么：{error}");
+    let archive = root.join("blockade.zip");
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file("Blockade/manifest.ini", options).unwrap();
+    zip.write_all(theme_manifest.as_bytes()).unwrap();
+    zip.finish().unwrap();
+    let from_zip = inspect_plugin_archive(&archive, &plugin_root).expect("主题压缩包也可无入口脚本");
+    assert_eq!(from_zip.id, "plugin.theme-blockade");
+    std::fs::remove_dir_all(root).unwrap();
+}
