@@ -8,7 +8,7 @@ use super::{
     content::{CollectSource, Content, weather_bar_fraction, weather_bar_grab},
     preview_hover::{HoverAction, HoverPreview},
     preview_window::{PreviewContent, PreviewState},
-    workspace_scene::{draw_with_focus_content_and_plugins, intersect, layout_fingerprint, read_scene, scene_hits, PluginStage},
+    workspace_scene::{draw_with_focus_content_thumbs_plugins_selected, intersect, layout_fingerprint, read_scene, scene_hits, PluginStage},
 };
 use crate::contracts::{WorkspaceSnapshot, settings::ApplicationPreferences};
 use serde_json::{Value, json};
@@ -107,7 +107,7 @@ impl Scene
         // 窗口有自己的底色，明确区别于透明桌面；工作区空白仍可命中。
         l.push(DrawCommand::FillRoundRect { rect: size, radius: 0., color: Color(0x283236ff) });
         let plugins = self.plugins.borrow();
-        let contents = draw_with_focus_content_and_plugins(&self.s, &self.p, &self.id, self.desktop, f, self.content.as_ref(), plugins.frames_for(&self.id)).translated(-self.crop.x, -self.crop.y);
+        let contents = draw_with_focus_content_thumbs_plugins_selected(&self.s, &self.p, &self.id, self.desktop, f, self.content.as_ref(), None, plugins.frames_for(&self.id), &[], None).translated(-self.crop.x, -self.crop.y);
         for c in contents.commands()
         {
             l.push(c.clone());

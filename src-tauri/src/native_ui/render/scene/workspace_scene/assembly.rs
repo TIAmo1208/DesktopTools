@@ -2,10 +2,6 @@ use super::*;
 use super::shell::{Companion, header_commands_opacity};
 use crate::native_ui::render::ui_params::UiParams;
 
-pub(in crate::native_ui::render) fn draw_snapshot(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry) -> DrawList { draw_with_content(s, p, id, g, None, None) }
-/// 带插件帧的绘制：帧集合由装配方准备，绘制只读。
-pub(in crate::native_ui::render) fn draw_snapshot_with_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>) -> DrawList { draw_with_content_with_plugins(s, p, id, g, None, thumbs, plugins) }
-
 /// 绘制与命中共用的块：`order` 只在 [`scene_blocks`] 里算一次，绘制顺序与命中优先级都来自它。
 #[derive(Clone)]
 pub(in crate::native_ui::render) struct Block
@@ -688,21 +684,6 @@ pub(in crate::native_ui::render) fn tile_frame(s: &WorkspaceSnapshot, p: &Applic
     Some(TileFrame { id: portal.id.clone(), component_id: None, rect })
 }
 
-/// 普通绘制（无焦点态）：把块按绘制顺序拼成一条指令列表。
-pub(in crate::native_ui::render) fn draw_with_content(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>) -> DrawList { draw_with_content_with_plugins(s, p, id, g, content, thumbs, None) }
-
-/// 内容 + 图标 + 插件帧三者的公共出口。
-pub(in crate::native_ui::render) fn draw_with_content_with_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>) -> DrawList
-{
-    let params = UiParams::load(p);
-    let blocks = scene_blocks_with_music(s, p, id, g, content, None, thumbs, plugins, None, None, &params);
-    let mut list = join(blocks, p, &params);
-    #[cfg(debug_assertions)]
-    report_params(&params, s, p, id);
-    append_overlay(&mut list, p, g);
-    list
-}
-
 /// 全屏装饰叠层：画在全部内容之上、不铺底、不参与布局与命中。
 fn append_overlay(list: &mut DrawList, p: &ApplicationPreferences, g: HostGeometry)
 {
@@ -775,21 +756,8 @@ fn join(blocks: Vec<Block>, p: &ApplicationPreferences, params: &UiParams) -> Dr
     list
 }
 
-/// 带焦点、内置内容与插件帧的绘制：输入原型窗口用同一条绘制路径，内容与桌面一致。
-pub(in crate::native_ui::render) fn draw_with_focus_content_and_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, content: Option<&crate::native_ui::render::content::Content>, plugins: Option<&PluginTiles>) -> DrawList { draw_with_focus_inner(s, p, id, g, focus, content, None, plugins, &[]) }
-
-/// 带焦点态的场景：同一个块的列表，焦点块已经整体排到最后（内容 + 边框一起上移）。
-#[cfg(test)]
-pub(in crate::native_ui::render) fn draw_with_focus_and_plugins(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, plugins: Option<&PluginTiles>) -> DrawList { draw_with_focus_inner(s, p, id, g, focus, None, None, plugins, &[]) }
-
-/// 带焦点、内容、真实图标、插件帧与选择集合的绘制：常驻桌面用这条，选中项画强调描边。
-
-/// 带焦点的绘制：插件帧可选，焦点外框与无插件时同一套几何。
-pub(in crate::native_ui::render) fn draw_with_focus(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>) -> DrawList { draw_with_focus_inner(s, p, id, g, focus, None, None, None, &[]) }
-
-fn draw_with_focus_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, selected: &[String]) -> DrawList { draw_with_focus_content_thumbs_plugins_selected(s, p, id, g, focus, content, thumbs, plugins, selected, None) }
-
-/// 常驻与静态验证只在是否传入音乐动画采样器上不同，共用其余完整场景组装。
+/// 静态绘制唯一入口：焦点、内容、真实图标、插件帧、选择集合与可选音乐动画采样器都走这里；
+/// 常驻桌面只在此之外改用逐块复用入口 [`draw_with_focus_content_thumbs_plugins_selected_cached`]。
 pub(in crate::native_ui::render) fn draw_with_focus_content_thumbs_plugins_selected(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, selected: &[String], sample: Option<&mut MusicPainter<'_>>) -> DrawList
 {
     let params = UiParams::load(p);

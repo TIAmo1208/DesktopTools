@@ -1,7 +1,12 @@
 use super::super::geometry::{DpiScale, PixelRect};
-use super::assembly::draw_with_focus_and_plugins;
 use super::*;
 use crate::native_ui::render::ui_params::UiParams;
+
+/// 旧静态绘制入口的测试别名：统一走完整场景唯一静态入口，所有可选项为空。
+fn draw_snapshot(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry) -> DrawList
+{
+    draw_with_focus_content_thumbs_plugins_selected(s, p, id, g, None, None, None, None, &[], None)
+}
 
 /// 门户与天气共享双槽外框，只交换功能顺序；绘制不得另算按钮矩形。
 #[test]
@@ -288,7 +293,7 @@ fn draw_and_hit_share_one_block_order()
     assert_eq!(HitScene::new(focused_hits, Some("low")).hit(100.0, 100.0).unwrap().id, "low", "焦点格置顶后应吃掉重叠区命中");
 
     // 焦点边框画在焦点块自己的指令末尾：内容与边框同层，一起上移。
-    let list = draw_with_focus(&scene, &p, "A", g, Some("low"));
+    let list = draw_with_focus_content_thumbs_plugins_selected(&scene, &p, "A", g, Some("low"), None, None, None, &[], None);
     let last_is_accent = matches!(list.commands().last(), Some(DrawCommand::StrokeRoundRect { width, .. }) if (*width - 1.0).abs() < f32::EPSILON);
     assert!(last_is_accent, "最后一条应是焦点边框描边");
 }
@@ -392,7 +397,7 @@ fn focus_glow_uses_theme_light()
     })).unwrap();
     let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
     let themed = ApplicationPreferences { theme_plugin_id: Some("plugin.test-glow".into()), plugin_directory: root.to_string_lossy().to_string(), ..Default::default() };
-    let list = draw_with_focus_content_and_plugins(&scene, &themed, "A", g, Some("f"), None, None);
+    let list = draw_with_focus_content_thumbs_plugins_selected(&scene, &themed, "A", g, Some("f"), None, None, None, &[], None);
     let halos: Vec<_> = list.commands().iter().filter_map(|command| match command {
         DrawCommand::StrokeRoundRect { rect, color, .. } if rect.x < 40. && color.to_unit()[0] < 0.1 && color.to_unit()[1] > 0.8 => Some(*rect),
         _ => None,
@@ -455,9 +460,9 @@ fn focus_draw_includes_builtin_content_only_when_provided()
     let directory = std::env::temp_dir().join(format!("desktop-tools-live-content-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let content = super::super::content::Content::read(&directory, &scene, &p);
-    let with = draw_with_focus_content_and_plugins(&scene, &p, "A", g, None, Some(&content), None);
+    let with = draw_with_focus_content_thumbs_plugins_selected(&scene, &p, "A", g, None, Some(&content), None, None, &[], None);
     assert!(with.commands().iter().any(|command| matches!(command, DrawCommand::TabularCaption { .. })), "传入内容时应画时钟文字（等宽数字指令）");
-    let without = draw_with_focus_and_plugins(&scene, &p, "A", g, None, None);
+    let without = draw_with_focus_content_thumbs_plugins_selected(&scene, &p, "A", g, None, None, None, None, &[], None);
     assert!(!without.commands().iter().any(|command| matches!(command, DrawCommand::Caption { .. } | DrawCommand::TabularCaption { .. })), "不传内容时只画外壳");
     std::fs::remove_dir_all(&directory).unwrap();
 }
@@ -479,7 +484,7 @@ fn collapsed_collect_box_uses_latest_item_peek_and_hides_rows()
     let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
     let content = super::super::content::Content::read(&dir, &scene, &p);
     let (title, summary) = content.collect_peek().expect("应读到最新一条");
-    let list = draw_with_content(&scene, &p, "A", g, Some(&content), None);
+    let list = draw_with_focus_content_thumbs_plugins_selected(&scene, &p, "A", g, None, Some(&content), None, None, &[], None);
     let texts: Vec<String> = list.commands().iter().filter_map(|command| match command {
         DrawCommand::Text { text, .. } | DrawCommand::Caption { text, .. } => Some(text.clone()),
         _ => None,

@@ -2,7 +2,7 @@
 use super::{
     draw::{Color, DrawCommand, DrawList, Rect, TextAlign},
     host::{DemoReport, run_scene},
-    workspace_scene::{config_dir, draw_with_content, read_scene_from},
+    workspace_scene::{config_dir, draw_with_focus_content_thumbs_plugins_selected, read_scene_from},
 };
 use crate::{
     backend::features::collect,
@@ -424,7 +424,7 @@ pub fn run_content(example: bool) -> windows::core::Result<DemoReport>
     }
     run_scene(Duration::from_secs(8), |g, m, _, _| {
         let id = remap.as_ref().filter(|(_, new)| new == &m.id).map_or(m.id.as_str(), |(old, _)| old.as_str());
-        draw_with_content(&scene, &preferences, id, g, Some(&content), None)
+        draw_with_focus_content_thumbs_plugins_selected(&scene, &preferences, id, g, None, Some(&content), None, None, &[], None)
     }, None)
 }
 
