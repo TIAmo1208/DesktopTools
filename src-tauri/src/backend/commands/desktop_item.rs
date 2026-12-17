@@ -17,10 +17,18 @@ use super::workspace::{reconcile_workspace_environment, reconcile_workspace_item
 /// 异常路径仍发布当前工作区快照，让常驻场景保有一次重载兜底（正常路径由协调后的新快照触发）。
 fn publish_workspace_fallback(app: &AppHandle)
 {
-    if let Some(workspace) = app.try_state::<WorkspaceState>()
+    emit_workspace_fallback(app.try_state::<WorkspaceState>().as_deref(), |snapshot| {
+        let _ = app.emit(WORKSPACE_SNAPSHOT_CHANGED_EVENT, snapshot);
+    });
+}
+
+/// 兜底发布的决策本体：工作区已安装且当前快照可读时只交出这一份快照；缺状态或读取失败时不发布。
+fn emit_workspace_fallback(workspace: Option<&WorkspaceState>, emit: impl FnOnce(&WorkspaceSnapshot))
+{
+    if let Some(workspace) = workspace
         && let Ok(snapshot) = workspace.snapshot()
     {
-        let _ = app.emit(WORKSPACE_SNAPSHOT_CHANGED_EVENT, &snapshot);
+        emit(&snapshot);
     }
 }
 

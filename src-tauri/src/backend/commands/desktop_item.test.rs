@@ -1,6 +1,7 @@
 use std::time::Duration;
 
-use super::{ChangeWait, SHELL_CHANGE_MERGE_BUDGET, SHELL_CHANGE_MERGE_WINDOW, merge_change_window};
+use super::{ChangeWait, SHELL_CHANGE_MERGE_BUDGET, SHELL_CHANGE_MERGE_WINDOW, emit_workspace_fallback, merge_change_window};
+use crate::backend::features::workspace::WorkspaceState;
 use crate::backend::platform::windows::ShellChangeEvent;
 
 /// 合并窗口收齐静默期内的普通失效与精确重命名，再由静默超时结束这一次协调。
@@ -24,4 +25,23 @@ fn merge_window_reports_closed_source()
     assert!(merged.closed, "来源关闭必须报告给协调线程");
     assert!(merged.renames.is_empty(), "只有失效事件时不产生重命名事实");
     assert_eq!(SHELL_CHANGE_MERGE_WINDOW, Duration::from_millis(250), "协调线程的合并窗口是 250 ms");
+}
+
+/// 异常路径兜底只在工作区状态已安装且快照可读时发布一份当前快照；缺状态时一次 emit 都不调用。
+#[test]
+fn workspace_fallback_emits_current_snapshot_only_when_state_available()
+{
+    let root = std::env::temp_dir().join(format!("desktop-tools-fallback-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let workspace = WorkspaceState::load_with_components(root.join("workspace.json"), &[], &[]).unwrap();
+    let current = workspace.snapshot().unwrap();
+    let mut emitted = Vec::new();
+    emit_workspace_fallback(Some(&workspace), |snapshot| emitted.push(snapshot.revision));
+    assert_eq!(emitted, [current.revision], "缺口协调失败时应通知常驻按现有工作区修订重载");
+    let mut missing_calls = 0;
+    emit_workspace_fallback(None, |_| missing_calls += 1);
+    assert_eq!(missing_calls, 0, "工作区状态未安装时没有可发布的快照");
+    drop(workspace);
+    let _ = std::fs::remove_dir_all(&root);
 }
