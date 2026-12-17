@@ -6,7 +6,7 @@ use crate::{
     native_ui::render::draw::ImageRef,
 };
 use card_music::Music;
-use crate::native_ui::render::content::weather_glyph;
+use crate::native_ui::render::content::{collect_summary, collect_title, weather_glyph};
 use crate::native_ui::render::text_metrics::wrapped_height;
 use chrono::{Datelike, TimeZone, Timelike};
 const PAD: f32 = 16.;
@@ -262,7 +262,7 @@ impl Body
         }
     }
 }
-/// 四列 3:2 缩略图，文本与文件独占整行。源图片只接受调用方已缓存像素。
+/// 四列 3:2 缩略图，文本、媒体与其他文件独占整行。源图片只接受调用方已缓存像素。
 pub(super) fn collect_rects(items: &[(CollectItem, Option<ImageRef>)], limit: usize) -> Vec<Rect>
 {
     let mut y = 0.;
@@ -506,15 +506,19 @@ impl IslandCard
                 for ((item, img), cell) in items.iter().zip(collect_rects(items, if self.folded { *limit } else { 50 }))
                 {
                     let rect = Rect::new(b.x + cell.x, b.y + cell.y, cell.width, cell.height);
-                    // 行裁剪随本帧提交；拖出时按稳定身份取这一版几何，不再用新列表按行号猜。
-                    list.push_tagged(&format!("collect-row:{}",item.name),DrawCommand::PushClip{rect});
+                    // 行裁剪随本帧提交；拖出预览读取条目身份对应的当前内容，不从这一帧裁像素。
+                    list.push(DrawCommand::PushClip{rect});
                     if !item.available
                     {
                         list.push(DrawCommand::PushOpacity { opacity: 0.48 });
                     }
                     if matches!(item.kind, CollectKind::Image)
                     {
-                        if let Some(img) = img.as_ref().filter(|i| i.width() > 0 && i.height() > 0)
+                        if !item.available
+                        {
+                            label(list, rect, "文件不可用", 11., muted);
+                        }
+                        else if let Some(img) = img.as_ref().filter(|i| i.width() > 0 && i.height() > 0)
                         {
                             let ratio = (rect.width / img.width() as f32).max(rect.height / img.height() as f32);
                             let (w, h) = (img.width() as f32 * ratio, img.height() as f32 * ratio);
@@ -529,22 +533,12 @@ impl IslandCard
                     }
                     else
                     {
-                        label(list, Rect::new(rect.x, rect.y, rect.width, 18.), &item.display_name, 12., text);
+                        let (title, summary) = (collect_title(item), collect_summary(item));
+                        label(list, Rect::new(rect.x, rect.y, rect.width, 18.), &title, 12., text);
                         label(
                             list,
                             Rect::new(rect.x, rect.y + 18., rect.width, 18.),
-                            if !item.available
-                            {
-                                "源路径无法访问"
-                            }
-                            else if matches!(item.kind, CollectKind::File)
-                            {
-                                item.path.as_deref().unwrap_or("")
-                            }
-                            else
-                            {
-                                &item.content
-                            },
+                            &summary,
                             11.,
                             muted,
                         );

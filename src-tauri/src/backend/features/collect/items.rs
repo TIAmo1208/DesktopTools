@@ -10,7 +10,21 @@ pub enum CollectKind
 {
     Text,
     Image,
+    Media,
     File,
+}
+
+/// 收集项的保存方式：只决定身份结构、删除恢复与拖出提供物，不决定内容预览。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CollectStorage
+{
+    /// collect 根目录的 Markdown 文档，正文由编辑窗直接维护。
+    Markdown,
+    /// collect 根目录内由复制或移动进入的文件（当前为独立图片）。
+    RootFile,
+    /// `items/item-<n>/info.json` 记录的外部源路径映射（链接、超限图片与媒体/其他文件）。
+    Mapping,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -43,7 +57,7 @@ pub(crate) fn get_item(config: &Path, name: &str) -> io::Result<CollectItem>
         {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "图片不是文件"));
         }
-        return Ok(CollectItem { name: name.into(), kind: CollectKind::Image, display_name: name.into(), path: Some(path.to_string_lossy().into()), content: String::new(), created_unix_ms: metadata.created().or_else(|_| metadata.modified())?.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64, pinned: super::read_pinned(&root)?.iter().any(|item| item == name), available: true });
+        return Ok(CollectItem { name: name.into(), kind: CollectKind::Image, storage: CollectStorage::RootFile, display_name: name.into(), path: Some(path.to_string_lossy().into()), content: String::new(), created_unix_ms: metadata.created().or_else(|_| metadata.modified())?.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64, pinned: super::read_pinned(&root)?.iter().any(|item| item == name), available: true });
     }
     if name.ends_with(".md")
     {
@@ -51,17 +65,17 @@ pub(crate) fn get_item(config: &Path, name: &str) -> io::Result<CollectItem>
         let content = fs::read_to_string(&path)?;
         let metadata = fs::metadata(&path)?;
         let pinned = super::read_pinned(&root)?.iter().any(|item| item == name);
-        return Ok(CollectItem { name: name.into(), kind: CollectKind::Text, display_name: name.trim_end_matches(".md").into(), path: Some(path.to_string_lossy().into()), content, created_unix_ms: metadata.created().or_else(|_| metadata.modified())?.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64, pinned, available: true });
+        return Ok(CollectItem { name: name.into(), kind: CollectKind::Text, storage: CollectStorage::Markdown, display_name: name.trim_end_matches(".md").into(), path: Some(path.to_string_lossy().into()), content, created_unix_ms: metadata.created().or_else(|_| metadata.modified())?.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64, pinned, available: true });
     }
     let path = item_directory(config, name)?;
     let info: ItemInfo = serde_json::from_slice(&fs::read(path.join("info.json"))?).map_err(io::Error::other)?;
-    if info.kind != CollectKind::File
+    if info.kind == CollectKind::Text
     {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "映射记录类型无效"));
     }
     let actual = info.source_path.as_deref().map(PathBuf::from); // 映射只记录源路径。
     let available = actual.as_ref().is_some_and(|path| path.is_file());
-    Ok(CollectItem { name: name.into(), kind: info.kind, display_name: info.display_name, path: actual.as_ref().map(|p| p.to_string_lossy().into()), content: String::new(), created_unix_ms: info.created_unix_ms, pinned: super::read_pinned(&root)?.iter().any(|item| item == name), available })
+    Ok(CollectItem { name: name.into(), kind: info.kind, storage: CollectStorage::Mapping, display_name: info.display_name, path: actual.as_ref().map(|p| p.to_string_lossy().into()), content: String::new(), created_unix_ms: info.created_unix_ms, pinned: super::read_pinned(&root)?.iter().any(|item| item == name), available })
 }
 
 pub(crate) fn create_image(config: &Path, display_name: &str, bytes: &[u8]) -> io::Result<CollectItem>
@@ -134,9 +148,40 @@ pub(crate) fn import_image(config: &Path, display_name: &str, source: &Path, mod
 
 pub(crate) fn create_mapping(config: &Path, display_name: &str, source_path: &str) -> io::Result<CollectItem>
 {
+    create_mapping_with_kind(config, display_name, source_path, content_kind(display_name, source_path))
+}
+
+/// 复制内部映射记录时保留原内容类型；映射记录永远不是 Markdown 文本。
+pub(crate) fn create_mapping_with_kind(config: &Path, display_name: &str, source_path: &str, kind: CollectKind) -> io::Result<CollectItem>
+{
+    if kind == CollectKind::Text
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "映射记录类型无效"));
+    }
     let name = new_item_name(config);
-    let info = ItemInfo { kind: CollectKind::File, display_name: display_name.to_string(), source_path: Some(source_path.to_string()), created_unix_ms: super::now_ms() };
+    let info = ItemInfo { kind, display_name: display_name.to_string(), source_path: Some(source_path.to_string()), created_unix_ms: super::now_ms() };
     write_item(config, &name, &info)
+}
+
+/// 映射记录的内容类型只由文件名/源路径决定，保存方式固定是映射。
+pub(crate) fn content_kind(display_name: &str, source_path: &str) -> CollectKind
+{
+    [display_name, source_path].into_iter().find_map(|name|
+    {
+        let path = Path::new(name);
+        if is_image_path(path)
+        {
+            Some(CollectKind::Image)
+        }
+        else if is_media_path(path)
+        {
+            Some(CollectKind::Media)
+        }
+        else
+        {
+            None
+        }
+    }).unwrap_or(CollectKind::File)
 }
 
 fn new_item_name(config: &Path) -> String
@@ -178,6 +223,19 @@ pub(super) fn image_file(config: &Path, name: &str) -> io::Result<PathBuf>
 
 /// 扫描和收入共用当前图片文件白名单。
 pub(super) fn is_image_path(path: &Path) -> bool { matches!(path.extension().and_then(|value| value.to_str()).unwrap_or("").to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico") }
+
+/// 可识别的音视频扩展名；与门户预览共用同一套格式。返回给界面显示的媒体标签。
+pub(crate) fn media_label(path: &Path) -> Option<&'static str>
+{
+    match path.extension().and_then(|value| value.to_str()).unwrap_or("").to_ascii_lowercase().as_str()
+    {
+        "mp3" | "flac" | "wav" | "m4a" | "aac" | "ogg" | "opus" | "wma" | "mid" | "midi" => Some("音频"),
+        "mp4" | "mkv" | "mov" | "avi" | "wmv" | "webm" | "m4v" | "flv" => Some("视频"),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_media_path(path: &Path) -> bool { media_label(path).is_some() }
 
 #[cfg(test)]
 mod tests
@@ -256,9 +314,67 @@ mod tests
         fs::remove_file(directory(&root).join(&image.name)).unwrap();
         let restored = super::super::restore_latest(&root).unwrap().unwrap();
         assert_eq!(restored.name, image.name);
+        assert_eq!((restored.kind, restored.storage), (CollectKind::Image, CollectStorage::RootFile));
         assert!(restored.pinned);
         assert_eq!(fs::read(restored.path.unwrap()).unwrap(), bytes);
         assert!(directory(&root).join(note.name.trim_end_matches(".md")).join("reference.png").is_file());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mapped_image_keeps_image_preview_and_mapping_storage()
+    {
+        let base = std::env::temp_dir().join(format!("collect-mapped-image-{}", crate::backend::infrastructure::tools::time::next_timeline_timestamp())); // 本测试独占根。
+        fs::create_dir_all(&base).unwrap();
+        let config = base.join("config");
+        let source = base.join("linked.png");
+        fs::write(&source, b"\x89PNG\r\n\x1a\nmapped").unwrap();
+        let result = super::super::receive(&config, None, super::super::IncomingContent::Files(vec![source.to_string_lossy().into_owned()]), "link", false).unwrap();
+        assert_eq!((result.processed, result.had_move), (1, false));
+        let mapped = super::super::list(&config).unwrap().pop().unwrap();
+        assert_eq!((mapped.kind, mapped.storage, mapped.available), (CollectKind::Image, CollectStorage::Mapping, true));
+        assert_eq!(mapped.path.as_deref(), Some(source.to_string_lossy().as_ref()));
+        // 映射图片按内容预览与读取，不因保存方式是映射而降级成普通文件。
+        assert!(super::super::read_image(&config, &mapped.name, "ignored.png").unwrap().starts_with("data:image/png;base64,"));
+        let export = super::super::prepare_export(&config, std::slice::from_ref(&mapped.name)).unwrap();
+        assert_eq!(export.paths, vec![source.to_string_lossy().into_owned()]);
+        assert!(export.text.is_empty());
+        // 内部复制保留映射记录与图片类型，不复制源文件字节。
+        let copied = super::super::receive_items(&config, None, std::slice::from_ref(&mapped.name), false).unwrap();
+        assert_eq!((copied.processed, copied.failures.len()), (1, 0));
+        let items = super::super::list(&config).unwrap();
+        assert_eq!(items.len(), 2);
+        for item in &items
+        {
+            assert_eq!((item.kind, item.storage, item.available), (CollectKind::Image, CollectStorage::Mapping, true));
+            assert_eq!(item.path.as_deref(), Some(source.to_string_lossy().as_ref()));
+        }
+        // 映射图片仍可附加到文本条目正文；只有目标文件缺失才降级不可用。
+        let note = super::super::create(&config, "").unwrap();
+        let appended = super::super::receive_items(&config, Some(&note.name), std::slice::from_ref(&mapped.name), false).unwrap();
+        assert_eq!((appended.processed, appended.failures.len()), (1, 0));
+        assert!(get_item(&config, &note.name).unwrap().content.contains("linked.png"));
+        fs::remove_file(&source).unwrap();
+        for item in super::super::list(&config).unwrap().iter().filter(|item| item.storage == CollectStorage::Mapping)
+        {
+            assert_eq!(item.kind, CollectKind::Image);
+            assert!(!item.available);
+        }
+        assert_eq!(super::super::clean_unavailable_mappings(&config).unwrap(), 2);
+        assert_eq!(super::super::list(&config).unwrap().len(), 1);
+        assert!(get_item(&config, &note.name).unwrap().available);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn mapping_kind_follows_media_extension()
+    {
+        assert_eq!(content_kind("song.mp3", "/missing"), CollectKind::Media);
+        assert_eq!(content_kind("clip.MP4", "/missing"), CollectKind::Media);
+        assert_eq!(content_kind("扫描件", "/x/photo.webp"), CollectKind::Image);
+        assert_eq!(content_kind("报告.pdf", "/x/报告.pdf"), CollectKind::File);
+        assert_eq!(media_label(Path::new("voice.opus")), Some("音频"));
+        assert_eq!(media_label(Path::new("movie.mkv")), Some("视频"));
+        assert_eq!(media_label(Path::new("report.pdf")), None);
     }
 }

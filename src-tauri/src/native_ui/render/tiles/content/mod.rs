@@ -22,9 +22,9 @@ mod fixtures;
 mod tests;
 
 pub(super) use collect_box::{CollectMeta, CollectRow, CollectSort, CollectSource, CollectView, collect_bands, collect_scroll_from_pointer};
+pub(super) use collect_box::{collect_cell_preview_list, collect_preview_list, collect_row_with_thumb, collect_summary, collect_thumbnail, collect_title, rasterize_collect_preview};
 pub(super) use weather::{Weather, weather_bar_fraction, weather_bar_grab};
 pub(super) use fixtures::geometry_content;
-use collect_box::collect_row;
 use std::{collections::HashMap, path::Path, time::Duration};
 
 /// 适配现有墙钟事件 Utc::now() 的本地文本展示；zh-CN 数字、AM/PM 和秒显示与 LocalClock 相同。
@@ -171,14 +171,22 @@ impl Content
     }
 
     /// 内容读取的类别位：通知只重读它自己那一类，别的功能块保留上一次结果。
-    pub(super) fn read(dir: &Path, s: &WorkspaceSnapshot, p: &ApplicationPreferences) -> Self { Self::read_kinds(dir, s, p, RELOAD_ALL) }
+    pub(super) fn read(dir: &Path, s: &WorkspaceSnapshot, p: &ApplicationPreferences) -> Self { Self::read_with_images(dir, s, p, None) }
+
+    /// 生产读取入口：传入 Shell 图像服务时图片缩略图走 STA 与有界缓存，不再逐行纯解码。
+    pub(crate) fn read_with_images(dir: &Path, s: &WorkspaceSnapshot, p: &ApplicationPreferences, images: Option<&crate::backend::platform::shell::ImageRuntime>) -> Self { Self::read_kinds_with_images(dir, s, p, RELOAD_ALL, &[], images) }
 
     /// 按类别重读内容：未请求的类别留空，由 [`Self::merge_kinds`] 合并回原内容。
-    pub(super) fn read_kinds(dir: &Path, s: &WorkspaceSnapshot, p: &ApplicationPreferences, kinds: u8) -> Self { Self::read_kinds_with_portals(dir, s, p, kinds, &[]) }
+    pub(super) fn read_kinds(dir: &Path, s: &WorkspaceSnapshot, p: &ApplicationPreferences, kinds: u8) -> Self { Self::read_kinds_with_images(dir, s, p, kinds, &[], None) }
 
     /// 同 [`Self::read_kinds`]，但门户按给定导航目标读取（实例、根、当前目录），
     /// 目录内容事件后仍读用户所在深目录，而不是回到根列表。
     pub(super) fn read_kinds_with_portals(dir: &Path, s: &WorkspaceSnapshot, p: &ApplicationPreferences, kinds: u8, portal_targets: &[(String, String, String)]) -> Self
+    {
+        Self::read_kinds_with_images(dir, s, p, kinds, portal_targets, None)
+    }
+
+    pub(crate) fn read_kinds_with_images(dir: &Path, s: &WorkspaceSnapshot, p: &ApplicationPreferences, kinds: u8, portal_targets: &[(String, String, String)], images: Option<&crate::backend::platform::shell::ImageRuntime>) -> Self
     {
         let mut content = Self::default();
         if kinds & RELOAD_SCENE != 0
@@ -201,9 +209,10 @@ impl Content
             {
                 Ok(items) =>
                 {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2); // 一次读取共用总等待预算，超时保留槽位。
                     content.collect_peek_name = items.iter().max_by_key(|item|item.created_unix_ms).map(|item|item.name.clone());
                     let meta = items.iter().map(|item| CollectMeta { name: item.name.clone(), available: item.available, pinned: item.pinned, kind: item.kind }).collect();
-                    (items.iter().map(collect_row).collect(), meta, None, collect_box::latest_peek(&items), true)
+                    (items.iter().map(|item| collect_box::collect_row_with_images(item, images.map(|images| (images, deadline)))).collect(), meta, None, collect_box::latest_peek(&items), true)
                 }
                 Err(_) => (Vec::new(), Vec::new(), Some("收集项暂不可用".to_string()), None, false),
             };

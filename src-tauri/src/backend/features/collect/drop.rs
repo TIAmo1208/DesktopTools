@@ -300,6 +300,7 @@ mod tests
         assert!(copy_source.exists());
         let copied = list(&copy_root).unwrap().pop().unwrap();
         assert_eq!(copied.kind, CollectKind::Image);
+        assert_eq!(copied.storage, CollectStorage::RootFile);
         assert_eq!(fs::read(copied.path.unwrap()).unwrap(), small);
 
         let move_root = base.join("move");
@@ -311,6 +312,7 @@ mod tests
         assert!(!move_source.exists(), "移动模式必须移走未超限的独立图片源文件");
         let moved = list(&move_root).unwrap().pop().unwrap();
         assert_eq!(moved.kind, CollectKind::Image);
+        assert_eq!(moved.storage, CollectStorage::RootFile);
         assert_eq!(Path::new(moved.path.as_ref().unwrap()).parent(), Some(directory(&move_root).as_path()));
         assert_eq!(fs::read(moved.path.unwrap()).unwrap(), small);
 
@@ -324,7 +326,9 @@ mod tests
             assert_eq!((result.processed, result.failures.len(), result.had_move), (1, 0, false), "{mode} {name}");
             assert!(source.exists(), "{mode} {name} 源文件必须保留");
             let mapped = list(&root).unwrap().pop().unwrap();
-            assert_eq!(mapped.kind, CollectKind::File, "{mode} {name} 应生成映射条目");
+            assert_eq!(mapped.kind, CollectKind::Image, "{mode} {name} 图片映射仍是图片内容");
+            assert_eq!(mapped.storage, CollectStorage::Mapping, "{mode} {name} 应生成映射条目");
+            assert!(mapped.available);
             assert_eq!(mapped.path.as_deref(), Some(source.to_string_lossy().as_ref()));
             assert_eq!(list(&root).unwrap().len(), 1, "{mode} {name} 不得产生额外图片副本");
         }

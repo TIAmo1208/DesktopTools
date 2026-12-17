@@ -5,7 +5,7 @@ use super::{
     *,
 };
 use crate::{
-    backend::features::collect::{CollectItem, CollectKind},
+    backend::features::collect::{CollectItem, CollectKind, CollectStorage},
     backend::features::notifications::IslandMessage,
     native_ui::render::music_tile::MusicView,
 };
@@ -39,7 +39,7 @@ pub(super) fn injected(h: &Hover, p: &mut Painter) -> Result<Vec<IslandCard>>
             {"forecastStartTime":"2026-10-07T00:00+08:00","temperatureMin":{"value":16},"temperatureMax":{"value":22},"daytime":{"condition":{"text":"晴"}}}
         ]}
     });
-    let items = [(CollectKind::Text, "诊断便笺", "这是只读示意文本"), (CollectKind::Image, "诊断图片", ""), (CollectKind::File, "诊断文件", "")].into_iter().enumerate().map(|(i, (kind, name, content))| (CollectItem { name: format!("sample-{i}"), kind, display_name: name.into(), path: None, content: content.into(), created_unix_ms: 0, pinned: false, available: i != 2 }, None)).collect();
+    let items = [(CollectKind::Text, "诊断便笺", "这是只读示意文本"), (CollectKind::Image, "诊断图片", ""), (CollectKind::File, "诊断文件", "")].into_iter().enumerate().map(|(i, (kind, name, content))| (CollectItem { name: format!("sample-{i}"), kind, storage: if kind == CollectKind::Text { CollectStorage::Markdown } else { CollectStorage::Mapping }, display_name: name.into(), path: None, content: content.into(), created_unix_ms: 0, pinned: false, available: i != 2 }, None)).collect();
     let notices = h.notices.iter().enumerate().map(|(i, (source, body, _))| IslandMessage { id: (h.notices.len() - i) as u64, r#type: if i == 0 { "success" } else { "info" }.into(), content: body.into(), source: source.into(), loading: false, received_at_ms: (now.timestamp_millis() - 1000 * i as i64) as u64, progress: None, icon_url: None, app_user_model_id: None, external: false }).collect();
     let messages = MessageRow::recent(notices, now.with_timezone(&chrono::Local), p, 12.)?;
     Ok(vec![IslandCard::prepared("official.music-control", "音乐", Body::Music(music), false), IslandCard::prepared("official.weather", "天气", Body::weather(&weather, now), false), IslandCard::prepared("official.collect-box", "收集箱", Body::Collect { items, limit: 3 }, false), IslandCard::prepared("official.island-messages", "消息通知", Body::Messages(messages), true), IslandCard::prepared("fixture.plugin", "示例插件", Body::Plugin("只读插件摘要".into()), false)])

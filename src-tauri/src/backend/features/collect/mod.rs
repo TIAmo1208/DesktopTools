@@ -10,16 +10,17 @@ mod items;
 mod references;
 mod transfer;
 pub(crate) use drop::{IncomingContent, receive, receive_with_progress};
-pub(crate) use items::{CollectKind, get_item};
+pub(crate) use items::{CollectKind, CollectStorage, get_item, media_label};
 pub(crate) use transfer::{CollectFailure, PreparedExport, ReceiveResult, prepare_export, receive_items};
 
-/// 三类收集项共享的显示快照；name 是操作身份，不是外部源路径。
+/// 收集项共享的显示快照；name 是操作身份，不是外部源路径。`kind` 是内容类型，`storage` 是保存方式。
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CollectItem
 {
     pub name: String,         // 文本文件名或新类型稳定 ID。
-    pub kind: CollectKind,    // 业务类型。
+    pub kind: CollectKind,    // 内容类型（文本/图片/媒体/其他文件），决定预览、打开与分组。
+    pub storage: CollectStorage, // 保存方式（Markdown/根目录文件/源路径映射），决定复制、导出与清理。
     pub display_name: String, // 用户可读名称，与操作身份分离。
     pub path: Option<String>, // 当前实际文件路径，失效映射仍保留源路径。
     pub content: String,
@@ -135,7 +136,7 @@ pub(crate) fn list_existing(config: &Path) -> io::Result<Vec<CollectItem>>
                 continue;
             };
             let name = entry.file_name().to_string_lossy().into_owned();
-            items.push(CollectItem { kind: CollectKind::Text, display_name: name.trim_end_matches(".md").to_string(), path: Some(path.to_string_lossy().into_owned()), pinned: pinned.iter().any(|item| item == &name), name, content, created_unix_ms, available: true });
+            items.push(CollectItem { kind: CollectKind::Text, storage: CollectStorage::Markdown, display_name: name.trim_end_matches(".md").to_string(), path: Some(path.to_string_lossy().into_owned()), pinned: pinned.iter().any(|item| item == &name), name, content, created_unix_ms, available: true });
         }
         else if items::is_image_path(&path)
             && let Some(name) = entry.file_name().to_str()
@@ -176,7 +177,7 @@ pub fn create(config: &Path, content: &str) -> io::Result<CollectItem>
     };
     fs::write(&path, content)?;
     let name = path.file_name().unwrap().to_string_lossy().into_owned();
-    Ok(CollectItem { name, kind: CollectKind::Text, display_name: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(), path: Some(path.to_string_lossy().into_owned()), content: content.to_string(), created_unix_ms: now_ms(), pinned: false, available: true })
+    Ok(CollectItem { name, kind: CollectKind::Text, storage: CollectStorage::Markdown, display_name: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(), path: Some(path.to_string_lossy().into_owned()), content: content.to_string(), created_unix_ms: now_ms(), pinned: false, available: true })
 }
 
 /// 覆盖保存指定 Markdown 文件。
@@ -413,7 +414,7 @@ pub fn set_pinned(config: &Path, name: &str, pinned: bool) -> io::Result<()>
 pub(crate) fn clean_unavailable_mappings(config: &Path) -> io::Result<usize>
 {
     let mut removed = 0;
-    for item in list_existing(config)?.into_iter().filter(|item| item.kind == CollectKind::File && !item.available) {
+    for item in list_existing(config)?.into_iter().filter(|item| item.storage == CollectStorage::Mapping && !item.available) {
         if !get_item(config, &item.name)?.available {
             delete(config, &item.name)?;
             removed += 1;
@@ -525,7 +526,7 @@ pub fn restore_latest(config: &Path) -> io::Result<Option<CollectItem>>
         }
         let content = fs::read_to_string(&target)?;
         let metadata = fs::metadata(&target)?;
-        return Ok(Some(CollectItem { name: info.original_name.clone(), kind: CollectKind::Text, display_name: info.original_name.trim_end_matches(".md").into(), path: Some(target.to_string_lossy().into()), content, created_unix_ms: metadata.created().or_else(|_| metadata.modified())?.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64, pinned: info.pinned, available: true }));
+        return Ok(Some(CollectItem { name: info.original_name.clone(), kind: CollectKind::Text, storage: CollectStorage::Markdown, display_name: info.original_name.trim_end_matches(".md").into(), path: Some(target.to_string_lossy().into()), content, created_unix_ms: metadata.created().or_else(|_| metadata.modified())?.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64, pinned: info.pinned, available: true }));
     }
     let target = items::item_directory(config, &info.original_name)?;
     if target.exists()

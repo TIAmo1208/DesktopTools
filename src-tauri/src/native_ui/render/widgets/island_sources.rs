@@ -530,14 +530,9 @@ pub(super) fn project_collect(app: &AppHandle, collapsed_count: usize) -> Result
     let projected = items
         .into_iter()
         .map(|item| {
-            let thumbnail = if item.kind == CollectKind::Image
+            let thumbnail = if item.kind == CollectKind::Image && item.available
             {
-                item.path.as_deref().and_then(|path| {
-                    images.images.cached(path).or_else(|| {
-                        let receiver = images.images.request(path.to_string(), 96).ok()?;
-                        receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok().flatten()
-                    })
-                }).map(ImageRef::new)
+                item.path.as_deref().and_then(|path| super::content::collect_thumbnail(&images.images, path, deadline))
             }
             else
             {

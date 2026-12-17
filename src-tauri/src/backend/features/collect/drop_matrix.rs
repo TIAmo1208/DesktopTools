@@ -18,11 +18,13 @@ fn temp_files_and_real_shortcuts_have_observable_drop_outcomes() {
     let paths=|p:&Path|vec![p.to_string_lossy().into_owned()];
     let as_files=|p:&Path|IncomingContent::Files(paths(p));
     // 收集映射必须保留普通文件与快捷方式本身的身份；图片独立收入，不移动来源。
-    for p in [&file,&link,&image]{let result=receive(&config,None,as_files(p),"copy",false).unwrap();assert_eq!(result.processed,1);assert!(p.exists() && !result.had_move);}
-    let listed=list_existing(&config).unwrap();assert_eq!(listed.len(),3);
-    for p in [&file,&link] {assert!(listed.iter().any(|it|it.kind==CollectKind::File && it.available && it.path.as_deref()==p.to_str()));}
-    let received_image=listed.iter().find(|it|it.kind==CollectKind::Image).unwrap();assert_eq!(fs::read(received_image.path.as_ref().unwrap()).unwrap(),fs::read(&image).unwrap());
-    let missing=source.join("missing.txt");let bad=receive(&config,None,as_files(&missing),"copy",false).unwrap();assert_eq!((bad.processed,bad.failures.len()),(0,1));assert_eq!(list_existing(&config).unwrap().len(),3);
+    for p in [&file,&link,&image,&wav]{let result=receive(&config,None,as_files(p),"copy",false).unwrap();assert_eq!(result.processed,1);assert!(p.exists() && !result.had_move);}
+    let listed=list_existing(&config).unwrap();assert_eq!(listed.len(),4);
+    for p in [&file,&link] {assert!(listed.iter().any(|it|it.kind==CollectKind::File && it.storage==CollectStorage::Mapping && it.available && it.path.as_deref()==p.to_str()));}
+    let received_image=listed.iter().find(|it|it.kind==CollectKind::Image).unwrap();assert_eq!(received_image.storage,CollectStorage::RootFile);assert_eq!(fs::read(received_image.path.as_ref().unwrap()).unwrap(),fs::read(&image).unwrap());
+    // 媒体只是内容类型，收入仍沿用普通文件的源路径映射。
+    let received_audio=listed.iter().find(|it|it.kind==CollectKind::Media).unwrap();assert_eq!(received_audio.storage,CollectStorage::Mapping);assert_eq!(received_audio.path.as_deref(),wav.to_str());
+    let missing=source.join("missing.txt");let bad=receive(&config,None,as_files(&missing),"copy",false).unwrap();assert_eq!((bad.processed,bad.failures.len()),(0,1));assert_eq!(list_existing(&config).unwrap().len(),4);
     // 批次中首项失败也要推进下一项；完成数以最终结果区分收入和跳过。
     let mut counts = Vec::new();
     let mixed = receive_with_progress(&config, None, IncomingContent::Files(vec![missing.to_string_lossy().into(), source.to_string_lossy().into(), file.to_string_lossy().into()]), "copy", 0, false, |done| counts.push(done)).unwrap();

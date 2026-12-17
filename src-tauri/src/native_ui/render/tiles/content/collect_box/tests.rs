@@ -1,26 +1,27 @@
 use super::*;
-use crate::backend::features::collect::CollectKind;
+use crate::backend::features::collect::{CollectKind, CollectStorage};
 
 /// 收起态标题与摘要取创建时间最新的一条（与置顶无关）：最新条目没有正文时摘要为空，不拿列表行的
 /// 占位文案（「源路径无法访问」）冒充第二行；文本给正文首行，图片与文件给类型名。
 #[test]
 fn latest_peek_follows_newest_item_content()
 {
-    let item = |name: &str, created_unix_ms: i64, content: &str, kind: CollectKind, available: bool| crate::backend::features::collect::CollectItem { name: name.into(), kind, display_name: name.trim_end_matches(".md").into(), path: None, content: content.into(), created_unix_ms, pinned: false, available };
+    let item = |name: &str, created_unix_ms: i64, content: &str, kind: CollectKind, available: bool| crate::backend::features::collect::CollectItem { name: name.into(), kind, storage: if kind == CollectKind::Text { CollectStorage::Markdown } else { CollectStorage::Mapping }, display_name: name.trim_end_matches(".md").into(), path: None, content: content.into(), created_unix_ms, pinned: false, available };
     let items = vec![
         item("旧条目.md", 10, "# 旧标题\n\n旧摘要首行", CollectKind::Text, true),
         item("不可用条目.md", 20, "", CollectKind::Text, false),
     ];
     for candidate in [&items[1], &item("映射", 0, "", CollectKind::File, true)] {
         let content = Content { collect: vec![collect_row(candidate)], ..Default::default() };
-        assert!(content.collect_preview(0).is_none(), "不可用或文件映射行不创建预览");
+        assert!(content.collect_preview(0).is_none(), "不可用或非文本/图片行不创建悬停预览");
     }
     assert_eq!(latest_peek(&items), Some(("不可用条目".to_string(), String::new())), "最新一条没有正文就没有摘要");
     assert_eq!(latest_peek(&[]), None, "没有条目给 None");
     // 页面 collectExcerpt 把标题也算正文，摘要首行因此可能和标题相同；这里保持同一口径。
     assert_eq!(latest_peek(&items[..1]), Some(("旧标题".to_string(), "旧标题".to_string())), "文本取 Markdown 标题与正文首行");
     assert_eq!(latest_peek(&[item("桌面截图.png", 1, "", CollectKind::Image, true)]), Some(("桌面截图.png".to_string(), "图片".to_string())));
-    assert_eq!(latest_peek(&[item("资料映射.lnk", 1, "", CollectKind::File, true)]), Some(("资料映射.lnk".to_string(), "文件映射".to_string())));
+    assert_eq!(latest_peek(&[item("资料映射.lnk", 1, "", CollectKind::File, true)]), Some(("资料映射.lnk".to_string(), "文件".to_string())));
+    assert_eq!(latest_peek(&[item("语音备忘.mp3", 1, "", CollectKind::Media, true)]), Some(("语音备忘.mp3".to_string(), "音频".to_string())));
 }
 
 /// 收集箱：标题与压缩后的摘要按顺序绘制，超出内容盒的行被高度截断；列表失败与空列表分开显示。
@@ -171,7 +172,7 @@ fn collect_name_sort_stays_consistent_across_locales()
     assert_eq!(order(&content), vec![0, 1, 2, 3], "置顶优先，其余仍按系统排序");
 }
 
-/// 视图按实例：筛选只影响该实例；名称排序置顶优先；分离布局按 文本 → 图片 → 文件映射 分组
+/// 视图按实例：筛选只影响该实例；名称排序置顶优先；分离布局按 文本 → 图片（媒体/文件见另一测试）分组
 /// （旧界面 `orderCollectViewItems` 同口径，排列/筛选来自组件 state，排序只在会话内）。
 #[test]
 fn collect_view_filters_and_orders_per_instance()
@@ -198,7 +199,7 @@ fn collect_view_filters_and_orders_per_instance()
     // 默认：混排、全部显示、沿用后端顺序（时间倒序）。
     assert_eq!(order(&content, "c1"), vec![0, 1, 2]);
     // 隐藏图片类型只作用于该实例。
-    content.set_collect_view("c1", CollectView { filters: [true, false, true], ..CollectView::default() });
+    content.set_collect_view("c1", CollectView { filters: [true, false, true, true], ..CollectView::default() });
     assert_eq!(order(&content, "c1"), vec![1, 2], "图片被该实例筛掉");
     assert_eq!(order(&content, "c2"), vec![0, 1, 2], "其他实例不受影响");
     assert_eq!(content.collect_visible("c1"), 2);
@@ -210,7 +211,7 @@ fn collect_view_filters_and_orders_per_instance()
     // 名称排序：置顶优先，再按不区分大小写的文件名。
     content.set_collect_view("c1", CollectView { sort: CollectSort::Name, ..CollectView::default() });
     assert_eq!(order(&content, "c1"), vec![2, 1, 0], "置顶 c.md 在前，其后 a.md、b.png");
-    // 分离布局：按 文本 → 图片 → 文件映射 分组，组内沿用当前顺序。
+    // 分离布局：按 文本 → 图片（媒体/文件见另一测试）分组，组内沿用当前顺序。
     content.set_collect_view("c1", CollectView { separated: true, ..CollectView::default() });
     assert_eq!(order(&content, "c1"), vec![1, 2, 0], "文本组在前、图片组在后");
 }
@@ -280,7 +281,7 @@ fn image_collect_row_draws_thumbnail_in_slot()
 #[test]
 fn collect_rows_follow_page_titles_and_summaries()
 {
-    let item = |name: &str, kind: crate::backend::features::collect::CollectKind, display: &str, path: Option<&str>, content: &str, available: bool| crate::backend::features::collect::CollectItem { name: name.into(), kind, display_name: display.into(), path: path.map(str::to_string), content: content.into(), created_unix_ms: 0, pinned: false, available };
+    let item = |name: &str, kind: crate::backend::features::collect::CollectKind, display: &str, path: Option<&str>, content: &str, available: bool| crate::backend::features::collect::CollectItem { name: name.into(), kind, storage: if kind == CollectKind::Text { CollectStorage::Markdown } else { CollectStorage::Mapping }, display_name: display.into(), path: path.map(str::to_string), content: content.into(), created_unix_ms: 0, pinned: false, available };
     let text_row = collect_row(&item("note.md", crate::backend::features::collect::CollectKind::Text, "note", None, "# 标题\n正文第一行\n正文第二行", true));
     assert_eq!(text_row.title, "标题", "文本标题取首个 Markdown 标题");
     assert_eq!(text_row.summary, "标题\n正文第一行\n正文第二行", "摘要摊平 Markdown、压缩空行后保留三行");
@@ -288,6 +289,9 @@ fn collect_rows_follow_page_titles_and_summaries()
     assert_eq!((image_row.title.as_str(), image_row.summary.as_str()), ("风景.png", "图片"), "图片条目标题用显示名、摘要「图片」");
     let file_row = collect_row(&item("file1", crate::backend::features::collect::CollectKind::File, "报告.pdf", Some("C:/x/报告.pdf"), "", true));
     assert_eq!(file_row.summary, "C:/x/报告.pdf", "文件摘要显示路径");
+    let media_row = collect_row(&item("media1", CollectKind::Media, "语音备忘.mp3", Some("C:/x/语音备忘.mp3"), "", true));
+    assert_eq!((media_row.title.as_str(), media_row.summary.as_str()), ("语音备忘.mp3", "音频"), "媒体条目标题用显示名、摘要识别出音频");
+    assert!(media_row.source.is_none() && media_row.image.is_none());
     let missing = collect_row(&item("img2", crate::backend::features::collect::CollectKind::Image, "旧图.png", Some("C:/missing.png"), "", false));
     assert_eq!(missing.title, "旧图.png（不可用）");
     assert_eq!(missing.summary, "源路径无法访问");
@@ -446,4 +450,115 @@ fn collect_key_tracks_hover_and_scroll()
     content.merge_kinds(&mut partial, RELOAD_COLLECT);
     assert_ne!(before_merge, content.collect_key("c1"), "收集事件重读后必须换块指纹");
     std::fs::remove_dir_all(root).ok();
+}
+
+/// 映射图片与复制/移动图片走同一套内容预览：可用时向图像服务取缩略图并保留图片预览源，
+/// 只有映射目标缺失才降级；媒体与普通文件不请求图像服务。
+#[test]
+fn mapped_image_rows_share_image_preview_and_missing_source_degrades()
+{
+    let fake = crate::native_ui::render::draw::ImageRef::new(std::sync::Arc::new(crate::backend::platform::windows::shell_image::ShellImage { width: 2, height: 1, bgra: vec![66, 58, 24, 255, 120, 144, 88, 255], data_url: String::new() }));
+    let item = |kind: CollectKind, storage: CollectStorage, display_name: &str, path: Option<&str>, available: bool| crate::backend::features::collect::CollectItem { name: if kind == CollectKind::Text { "note.md".into() } else { "item-1".into() }, kind, storage, display_name: display_name.into(), path: path.map(str::to_string), content: String::new(), created_unix_ms: 0, pinned: false, available };
+    let mapped = item(CollectKind::Image, CollectStorage::Mapping, "链接图.png", Some("C:/src/链接图.png"), true);
+    let mut asked = Vec::new();
+    let row = collect_row_with_provider(&mapped, |path| {
+        asked.push(path.to_string());
+        Some(fake.clone())
+    });
+    assert_eq!(asked, ["C:/src/链接图.png"], "映射图片按源路径走图像服务");
+    assert_eq!((row.title.as_str(), row.summary.as_str()), ("链接图.png", "图片"));
+    assert!(row.image.is_some(), "映射图片保留缩略图");
+    assert!(matches!(row.source, Some(CollectSource::Image(ref path)) if path.ends_with("链接图.png")), "映射图片保留悬停图片预览");
+    let missing = item(CollectKind::Image, CollectStorage::Mapping, "旧链接图.png", Some("C:/src/旧链接图.png"), false);
+    let row = collect_row_with_provider(&missing, |_| panic!("失效映射不应请求图像服务"));
+    assert_eq!((row.title.as_str(), row.summary.as_str()), ("旧链接图.png（不可用）", "源路径无法访问"));
+    assert!(row.image.is_none() && row.source.is_none(), "只有映射目标缺失才降级不可用");
+    for kind in [CollectKind::Media, CollectKind::File]
+    {
+        let other = item(kind, CollectStorage::Mapping, "素材.mp3", Some("C:/src/素材.mp3"), true);
+        let row = collect_row_with_provider(&other, |_| panic!("非图片内容不请求缩略图"));
+        assert!(row.image.is_none() && row.source.is_none());
+    }
+}
+
+/// 桌面读取真实映射图片时从内容类型出图与出预览源；源删除后仍保留行但降级不可用。
+#[test]
+fn mapped_image_content_read_uses_source_as_preview()
+{
+    let root = std::env::temp_dir().join(format!("desktop-collect-mapped-image-{}", crate::backend::infrastructure::tools::time::next_timeline_timestamp()));
+    let source = root.join("linked-source.png");
+    std::fs::create_dir_all(&root).unwrap();
+    let file = std::fs::File::create(&source).unwrap();
+    let mut encoder = png::Encoder::new(file, 96, 40);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header().unwrap().write_image_data(&[10, 20, 30, 255].repeat(96 * 40)).unwrap();
+    let received = crate::backend::features::collect::receive(&root, None, crate::backend::features::collect::IncomingContent::Files(vec![source.to_string_lossy().into_owned()]), "link", false).unwrap();
+    assert_eq!((received.processed, received.had_move), (1, false));
+    let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({ "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [], "components": [] })).unwrap();
+    let p = ApplicationPreferences::default();
+    let content = Content::read(&root, &scene, &p);
+    assert_eq!(content.collect.len(), 1);
+    assert_eq!(content.collect_meta[0].kind, CollectKind::Image, "映射图片读取为图片内容");
+    let mapped = &content.collect[0];
+    assert_eq!((mapped.title.as_str(), mapped.summary.as_str()), ("linked-source.png", "图片"));
+    assert!(mapped.image.is_some(), "映射图片应出现缩略图而非文件路径行");
+    assert!(matches!(mapped.source, Some(CollectSource::Image(ref path)) if path == &source), "图片预览源指向映射源文件");
+    std::fs::remove_file(&source).unwrap();
+    let gone = Content::read(&root, &scene, &p);
+    let row = &gone.collect[0];
+    assert_eq!((row.title.as_str(), row.summary.as_str()), ("linked-source.png（不可用）", "源路径无法访问"));
+    assert!(row.image.is_none() && row.source.is_none(), "只有源缺失时显示不可用");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// 桌面生产读取走 Shell 图像服务：纯解码回退因 4096 宽度上限拒绝的宽图仍能出缩略图（浮岛同源）。
+#[test]
+fn collect_read_with_shell_images_handles_wide_image_rejected_by_fallback()
+{
+    let dir = std::env::temp_dir().join(format!("desktop-collect-shell-thumb-{}", crate::backend::infrastructure::tools::time::next_timeline_timestamp()));
+    let collect = dir.join("collect");
+    std::fs::create_dir_all(&collect).unwrap();
+    image::RgbImage::from_pixel(5000, 8, image::Rgb([10, 20, 30])).save(collect.join("wide.jpg")).unwrap();
+    let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({ "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [], "components": [] })).unwrap();
+    let p = ApplicationPreferences::default();
+    let fallback = Content::read(&dir, &scene, &p);
+    assert_eq!(fallback.collect.len(), 1);
+    assert_eq!(fallback.collect[0].summary, "图片");
+    assert!(fallback.collect[0].source.is_some(), "可用图片保留图像槽");
+    assert!(fallback.collect[0].image.is_none(), "无服务的纯解码回退受 4096 宽度上限拒绝，仅用于诊断/测试");
+    let runtime = crate::backend::platform::shell::ImageRuntime::start().expect("Shell 图像 STA 应可启动");
+    let content = Content::read_with_images(&dir, &scene, &p, Some(&runtime));
+    assert_eq!(content.collect.len(), 1);
+    assert!(content.collect[0].image.is_some(), "桌面生产读取必须与浮岛共用 Shell 图像服务出缩略图");
+    runtime.shutdown();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 四类筛选与分离：媒体是独立内容类型，文件不再叫文件映射；旧 state 缺少 media 时按默认显示。
+#[test]
+fn collect_view_filters_cover_media_and_file()
+{
+    let read = CollectView::read(&serde_json::json!({ "layout": "separated", "filters": { "text": true, "image": true, "media": false, "file": true } }));
+    assert_eq!((read.separated, read.filters), (true, [true, true, false, true]));
+    let old_state = CollectView::read(&serde_json::json!({ "layout": "mixed", "filters": { "text": true, "image": false, "file": false } }));
+    assert_eq!((old_state.separated, old_state.filters), (false, [true, false, true, false]), "缺少 media 时按默认显示");
+    let row = |title: &str| CollectRow { title: title.into(), summary: String::new(), source: None, image: None };
+    let meta = |name: &str, kind: CollectKind| CollectMeta { available: true, name: name.into(), pinned: false, kind };
+    let mut content = Content {
+        clock: String::new().into(),
+        weather: HashMap::new(),
+        collect: vec![row("文件"), row("音频"), row("图片"), row("文本")],
+        collect_meta: vec![meta("d.pdf", CollectKind::File), meta("c.mp3", CollectKind::Media), meta("b.png", CollectKind::Image), meta("a.md", CollectKind::Text)],
+        collect_note: None,
+        collect_image_width: 78.,
+        ..Default::default()
+    };
+    let area = Rect::new(0., 0., 300., 400.);
+    let order = |content: &Content| content.collect_layout_for(area, "c1").iter().map(|(index, _)| *index).collect::<Vec<_>>();
+    assert_eq!(order(&content), vec![0, 1, 2, 3], "默认混排沿用后端顺序");
+    content.set_collect_view("c1", CollectView { separated: true, ..CollectView::default() });
+    assert_eq!(order(&content), vec![3, 2, 1, 0], "分离按文本 → 图片 → 媒体 → 文件分组");
+    content.set_collect_view("c1", CollectView { filters: [true, true, false, true], ..CollectView::default() });
+    assert_eq!(order(&content), vec![0, 2, 3], "隐藏媒体只筛掉媒体内容，不按映射存储方式误伤图片");
 }

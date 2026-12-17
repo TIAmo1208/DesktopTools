@@ -34,7 +34,7 @@ src-tauri/
 │  │  ├─ drop_bridge.rs    # 拖放用例端口与投放输入（平台与布局事务的接缝）
 │  │  ├─ features/        # 产品功能
 │  │  │  ├─ workspace/    # 布局、围栏、门户、组件和事务规则
-│  │  │  ├─ collect/      # 文本、图片、文件映射、资源、收入取出与删除恢复
+│  │  │  ├─ collect/      # 文本、图片、媒体、其他文件、源路径映射、资源、收入取出与删除恢复
 │  │  │  ├─ weather/      # 天气凭据、按来源分派的请求与临时验证会话
 │  │  │  ├─ component_runtime/ # 组件清单、能力、类型级尺寸与运行时状态
 │  │  │  └─ notifications/ # 系统消息队列、系统通知合并与浮岛投影（原生消息表面在 native_ui/render/widgets/toast/）
@@ -95,7 +95,8 @@ src-tauri/
 - `backend/platform/windows/popup_layer.rs` 维护唯一的置顶弹层窗口（透明、无边框、不进任务栏、`always_on_top`）：宿主提交命令表与锚点，页面先量后显并上报尺寸，Rust 换算屏幕物理像素、整体推回工作区后显示；失活按取消收束并还原前台，关闭后空闲 90 秒销毁以释放 WebView2。命令入口 `open_popup_layer` / `dismiss_popup_layer` / `update_popup_layer_payload`，页面入口 `get_popup_layer_request` / `set_popup_layer_frame` / `finish_popup_layer`，结果事件 `popup-layer-result`。决策见 ADR-0040。
 - `backend/platform/windows/drop_content.rs` 探测有界源格式、声明业务白名单、协商效果并提取自有数据；`desktop_host.rs` 在既有 OLE 入口按最高命中目标分流。`backend/app/desktop_drop.rs` 复核实例、功能开关与运行时注册，再交给 `backend/features/collect/drop.rs` 或 Shell STA；浮岛投放复用同一收集收入入口，但只校验岛卡顺序，不依赖工作区命中区域；后台不持有原生拖放数据对象。
 - `backend/features/collect/drop.rs` 负责一次拖入的格式去重、Markdown 追加及资源收入，正文保存使用既有 Windows 原子替换能力，失败保留已保存正文与可追踪的资源路径。
-- `backend/features/collect/items.rs` 管理根目录独立图片文件与文件映射记录；`backend/features/collect/transfer.rs` 管理复制导出及内部逐项复制、追加，复用 `references.rs` 改写复制资源的 Markdown 引用。独立图片复制到 `collect` 根目录并使用文件名身份，扫描不递归文档资源目录，映射不复制源文件。编辑窗状态由 `backend/commands/collect.rs` 在两种命令 transport 和 OLE 业务入口通过同一窗口注册锁查询并保护写入，正文追加逐项拒绝编辑中的目标。
+- `backend/features/collect/items.rs` 管理根目录独立图片文件与源路径映射记录，`CollectKind` 只表示内容类型（文本、图片、媒体、其他文件；音视频按扩展名识别），`CollectStorage` 表示保存方式（Markdown、根目录文件、映射）；映射的 `info.json` 记录源路径与真实内容类型。`backend/features/collect/transfer.rs` 管理复制导出及内部逐项复制、追加，复用 `references.rs` 改写复制资源的 Markdown 引用。独立图片复制到 `collect` 根目录并使用文件名身份，扫描不递归文档资源目录，映射不复制源文件；只有映射目标不存在或不可访问时标为不可用，删除恢复与清理按保存方式处理。编辑窗状态由 `backend/commands/collect.rs` 在两种命令 transport 和 OLE 业务入口通过同一窗口注册锁查询并保护写入，正文追加逐项拒绝编辑中的目标。
+- `native_ui/render/tiles/content/collect_box/mod.rs` 的 `collect_row_with_images` / `collect_thumbnail` 以内容类型生成行与预览，并通过 Shell 图像 STA 的 `96` 物理像素有界缓存统一提供桌面与浮岛缩略图；无应用上下文的测试/诊断才回退纯解码。`collect_preview_list` 只构造当前条目的独立圆角底板与内容，`rasterize_collect_preview` 以桌面完整行或浮岛单元格边界离屏光栅化拖出鼠标预览，保留 DPI 与抓取偏移，不读取已发布帧或卡片图层。
 - `backend/features/collect/mod.rs` 有界读取收集项引用的本地图片；`backend/commands/collect.rs` 提供图片读取命令，并校验网页、邮件链接后复用 Windows 默认打开能力。
 - `backend/features/collect/cleanup.rs` 管理附件归属证据与关闭清理，`backend/features/collect/references.rs` 负责 Markdown 引用解析和改名转换。
 - 运行时不再保留 DSH 专属领域：DSH 接入由 `plugin/` 里的插件承载，连接、配对、轮询与提醒都在插件内，见 ADR-0051。插件可声明多个已知能力（`required_capabilities` 去重后非空）；浮岛合成实例 `island.<pluginId>` 与工作区实例共用同一能力校验，也允许注册 loopback 通道。`backend/commands/plugin.rs` 提供 `plugin_credential_set` / `plugin_credential_clear`（只写不读，命名空间 `DesktopTools/plugin/<pluginId>/<slot>`）、`plugin_credential_exchange`（宿主向 `http://127.0.0.1:<port>/<path>` 取回秘密并直接落槽，只回 `{ stored: true }`，禁代理/禁重定向、5 秒超时、响应上限 64 KiB）、`publish_island_message`（真事件 `island-plugin-message`，载荷 `{ source, key, kind, text, unixMillis }`，正文去控制字符、空与超长拒绝）与 `open_uri`（仅 `dsh:` 与 `https:`），五条命令经 `route_plugin` 进入逐屏注入桥。凭据目标按 Windows 不区分大小写的单点分类：只允许本插件命名空间或兼容的 `DesktopTools/astrbot-status`；`credentialPrefix` 只允许 `Bearer `。岛实例的可见与保留集合按「岛开关 + 卡片顺序 + 插件未停用」计算，偏好保存后立即裁剪通道。旧的原生 DSH 命令、事件、`official.dsh` 清单与 `DesktopTools/dsh-bridge` 保留凭据判断均已删除。

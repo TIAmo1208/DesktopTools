@@ -1279,7 +1279,8 @@ fn collect_sort_menu_entries(view: CollectView) -> Vec<MenuEntry>
         MenuEntry::heading("显示类型"),
         MenuEntry::checked("collect-filter-text", "文本", view.filters[0]),
         MenuEntry::checked("collect-filter-image", "图片", view.filters[1]),
-        MenuEntry::checked("collect-filter-file", "文件映射", view.filters[2]),
+        MenuEntry::checked("collect-filter-media", "媒体", view.filters[2]),
+        MenuEntry::checked("collect-filter-file", "文件", view.filters[3]),
         MenuEntry::Separator,
         MenuEntry::item("collect-filter-reset", "重置筛选"),
     ]
@@ -1303,7 +1304,8 @@ fn collect_menu_choice(choice: &str) -> Option<CollectMenuChoice>
         "collect-sort-time" => Some(CollectMenuChoice::Sort(CollectSort::Time)),
         "collect-filter-text" => Some(CollectMenuChoice::Filter(0)),
         "collect-filter-image" => Some(CollectMenuChoice::Filter(1)),
-        "collect-filter-file" => Some(CollectMenuChoice::Filter(2)),
+        "collect-filter-media" => Some(CollectMenuChoice::Filter(2)),
+        "collect-filter-file" => Some(CollectMenuChoice::Filter(3)),
         "collect-filter-reset" => Some(CollectMenuChoice::Reset),
         _ => None,
     }
@@ -1321,7 +1323,7 @@ fn next_collect_view(view: CollectView, choice: CollectMenuChoice) -> (CollectVi
             filters[index] = !filters[index];
             (CollectView { filters, ..view }, true)
         }
-        CollectMenuChoice::Reset => (CollectView { filters: [true; 3], ..view }, true),
+        CollectMenuChoice::Reset => (CollectView { filters: [true; 4], ..view }, true),
     }
 }
 
@@ -2953,10 +2955,17 @@ fn spawn_reload(tx: std::sync::mpsc::Sender<(u8, Option<ReloadPayload>)>, app: O
         // 单一路径：正常失败与 panic 都回一条回执（带类别位），主线程据此解锁并保留脏位；
         // 不用定时器重开线程，慢盘不会多开线程也不会丢代次。
         let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let (directory, scene) = if let Some(app) = app {
-                (app.state::<crate::preferences::SettingsState>().directory().ok()?, app.state::<crate::backend::features::workspace::WorkspaceState>().snapshot().ok()?)
-            } else { (config_dir().ok()?, scene) };
-            let content = Content::read_kinds_with_portals(&directory, &scene, &preferences, kinds, &portal_targets);
+            let (scene, content) = if let Some(app) = app {
+                let directory = app.state::<crate::preferences::SettingsState>().directory().ok()?;
+                let scene = app.state::<crate::backend::features::workspace::WorkspaceState>().snapshot().ok()?;
+                let images = app.try_state::<crate::backend::platform::shell::DesktopItemState>();
+                let content = Content::read_kinds_with_images(&directory, &scene, &preferences, kinds, &portal_targets, images.as_ref().map(|state| &state.images));
+                (scene, content)
+            } else {
+                let directory = config_dir().ok()?;
+                let content = Content::read_kinds_with_portals(&directory, &scene, &preferences, kinds, &portal_targets);
+                (scene, content)
+            };
             Some(ReloadPayload { scene, content, kinds })
         }))
         .unwrap_or_else(|_| {
@@ -3506,7 +3515,7 @@ impl Shared
             return;
         };
         let state_version = component.state_version;
-        let filters = serde_json::json!({ "text": view.filters[0], "image": view.filters[1], "file": view.filters[2] });
+        let filters = serde_json::json!({ "text": view.filters[0], "image": view.filters[1], "media": view.filters[2], "file": view.filters[3] });
         let layout = if view.separated { "separated" } else { "mixed" };
         let mut state = component.state.clone();
         match state.as_object_mut()
@@ -4217,7 +4226,12 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         return Err(Error::new(windows::Win32::Foundation::E_FAIL, "没有可用显示器"));
     }
     let plugins = std::cell::RefCell::new(PluginStage::load(&s, &p, None));
-    let content = config_dir().ok().map(|directory| Content::read(&directory, &s, &p));
+    let content = config_dir().ok().map(|directory|
+    {
+        use tauri::Manager;
+        let images = app.as_ref().and_then(|handle| handle.try_state::<crate::backend::platform::shell::DesktopItemState>());
+        Content::read_with_images(&directory, &s, &p, images.as_ref().map(|state| &state.images))
+    });
     // 真实图标/缩略图：OLE 公寓由外层一次性初始化（拓扑重建不会重复增加引用计数）。
     let mut thumbs = match Thumbs::load_facts()
     {
@@ -4940,15 +4954,31 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                                 let mut collect_image = None;
                                 let (items, positions, grab) = if let Some(CollectPress { name, instance, origin, names, .. }) = collect_name {
                                     if !shared.session.content.as_ref().is_some_and(|c| c.collect_drag_matches(&instance, &names)) { continue; }
-                                    // 只取上一帧发布的同一行；准备期间排序变化不能错拿别的内容。
-                                    let visible = screen.drop_scene.lock().ok().and_then(|scene| {
-                                        let hit = crate::backend::platform::windows::native_drop::region_at(&scene.regions, origin.0.into(), origin.1.into())?;
-                                        if hit.id != instance { return None; }
-                                        let rows = scene.collect_rows.get(&instance)?;
-                                        let row = crate::backend::platform::windows::native_drop::region_at(rows, origin.0.into(), origin.1.into())?;
-                                        (row.id == name).then(|| super::draw::Rect::new(row.left as f32, row.top as f32, row.width as f32, row.height as f32))
-                                    });
-                                    let Some(image) = visible.and_then(|r| painter.drag_row_pixels(&devices, screen.frames.last()?, r, origin, screen.dpi)) else { continue; };
+                                    // 独立内容预览：按条目自身当前数据构造 DrawList 再离屏光栅化，不从已发布帧/卡片裁像素。
+                                    let preview = (|| -> Option<_> {
+                                        let pressed_row = screen.drop_scene.lock().ok().and_then(|scene| {
+                                            let hit = crate::backend::platform::windows::native_drop::region_at(&scene.regions, origin.0.into(), origin.1.into())?;
+                                            if hit.id != instance { return None; }
+                                            let rows = scene.collect_rows.get(&instance)?;
+                                            let row = crate::backend::platform::windows::native_drop::region_at(rows, origin.0.into(), origin.1.into())?;
+                                            (row.id == name).then_some(())
+                                        });
+                                        pressed_row?;
+                                        let content = shared.session.content.as_ref()?;
+                                        let (_, area, _) = screen.collect_drop_keys.iter().find(|(id, ..)| id == &instance)?;
+                                        let bounds = content.collect_full_row_for(*area, &instance, &name)?;
+                                        let row = content.collect_row_for(&name)?;
+                                        let theme = super::theme::resolve(&shared.p);
+                                        let color = theme.palette.resolve_name("--fence-text").unwrap_or(super::draw::Color::rgba(0xe8, 0xef, 0xf0, 0xff));
+                                        let params = screen.scene_cache.params();
+                                        let title_size = params.len("official.collect-box.row.title.fontSize", 12., 6., 32.);
+                                        let detail_size = params.len("official.collect-box.row.detail.fontSize", 11., 6., 32.);
+                                        let image_width = content.collect_image_width();
+                                        super::content::rasterize_collect_preview(&mut painter, &devices, bounds, origin, screen.dpi, |local| {
+                                            super::content::collect_preview_list(row, local, image_width, &theme, color, title_size, detail_size)
+                                        })
+                                    })();
+                                    let Some(image) = preview else { continue; };
                                     collect_image = Some(image);
                                     (names, None, crate::contracts::WorkspacePoint { left: 0., top: 0. })
                                 } else {
@@ -6740,6 +6770,8 @@ mod tests
         assert!(matches!(entries[1], MenuEntry::Item { ref label, radio: true, checked: Some(true), .. } if label == "按时间排序"), "默认按时间：{entries:?}");
         assert!(matches!(entries[3], MenuEntry::Heading(ref label) if label == "显示类型"), "显示类型是分组标题：{entries:?}");
         assert!(matches!(entries[4], MenuEntry::Item { ref label, checked: Some(true), radio: false, .. } if label == "文本"), "类型筛选是复选 ✓：{entries:?}");
+        assert!(matches!(entries[6], MenuEntry::Item { ref label, checked: Some(true), radio: false, .. } if label == "媒体"), "媒体是独立内容类型：{entries:?}");
+        assert!(matches!(entries[7], MenuEntry::Item { ref label, checked: Some(true), radio: false, .. } if label == "文件"), "文件筛选不再叫文件映射：{entries:?}");
         // 分组标题不可点、不进键盘候选：键盘从第一项开始。
         let work = super::super::draw::Rect::new(0., 0., 800., 600.);
         let mut menu = crate::native_ui::render::menu::MenuState::open(entries, (10., 10.), &MenuStyle::default(), work).expect("菜单应可布局");
@@ -6749,8 +6781,9 @@ mod tests
         // 选择推进：排序会话内，不写回；筛选/重置要写回。
         let view = CollectView::default();
         assert_eq!(next_collect_view(view, collect_menu_choice("collect-sort-name").expect("排序编号")), (CollectView { sort: CollectSort::Name, ..view }, false));
-        assert_eq!(next_collect_view(view, collect_menu_choice("collect-filter-image").expect("筛选编号")), (CollectView { filters: [true, false, true], ..view }, true));
-        assert_eq!(next_collect_view(view, collect_menu_choice("collect-filter-reset").expect("重置编号")), (CollectView { filters: [true, true, true], ..view }, true));
+        assert_eq!(next_collect_view(view, collect_menu_choice("collect-filter-image").expect("筛选编号")), (CollectView { filters: [true, false, true, true], ..view }, true));
+        assert_eq!(next_collect_view(view, collect_menu_choice("collect-filter-media").expect("媒体筛选编号")), (CollectView { filters: [true, true, false, true], ..view }, true));
+        assert_eq!(next_collect_view(view, collect_menu_choice("collect-filter-reset").expect("重置编号")), (CollectView { filters: [true, true, true, true], ..view }, true));
         assert!(collect_menu_choice("tile-toggle").is_none(), "非收集箱编号不当作命令");
     }
 

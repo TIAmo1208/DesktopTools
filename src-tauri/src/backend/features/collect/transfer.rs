@@ -1,4 +1,4 @@
-use super::{CollectItem, CollectKind, directory, get_item};
+use super::{CollectItem, CollectKind, CollectStorage, directory, get_item};
 use serde::Serialize;
 use std::fs;
 use std::path::Path;
@@ -52,9 +52,9 @@ pub(crate) fn prepare_export(config: &Path, names: &[String]) -> Result<Prepared
         };
         export.names.push(item.name.clone());
         export.result.processed += 1;
-        match item.kind
+        match item.storage
         {
-            CollectKind::Text =>
+            CollectStorage::Markdown =>
             {
                 let root = directory(config);
                 let path = root.join(&item.name);
@@ -70,7 +70,7 @@ pub(crate) fn prepare_export(config: &Path, names: &[String]) -> Result<Prepared
                 }
                 export.text.push_str(&plain_text(&item.content));
             }
-            CollectKind::Image | CollectKind::File =>
+            CollectStorage::RootFile | CollectStorage::Mapping =>
             {
                 if let Some(path) = item.path
                 {
@@ -109,7 +109,7 @@ pub(crate) fn receive_items(config: &Path, target_name: Option<&str>, names: &[S
                 continue;
             }
         };
-        if target_kind.is_some_and(|kind| kind != CollectKind::Text || item.kind == CollectKind::File)
+        if target_kind.is_some_and(|kind| kind != CollectKind::Text || matches!(item.kind, CollectKind::Media | CollectKind::File))
         {
             result.skipped += 1;
             continue;
@@ -132,25 +132,25 @@ pub(crate) fn receive_items(config: &Path, target_name: Option<&str>, names: &[S
 
 fn copy_item(config: &Path, item: &CollectItem) -> Result<(), String>
 {
-    match item.kind
+    match item.storage
     {
-        CollectKind::Text =>
+        CollectStorage::Markdown =>
         {
             let created = super::create(config, "").map_err(|error| error.to_string())?;
             let content = copy_text(config, item, &created.name)?;
             super::save(config, &created.name, &content).map_err(|error| error.to_string())?;
         }
-        CollectKind::Image | CollectKind::File =>
+        CollectStorage::RootFile | CollectStorage::Mapping =>
         {
-            let path = item.path.as_deref().ok_or("收集项路径不可用")?; // 图片复制字节，映射只复制记录。
-            if item.kind == CollectKind::Image
+            let path = item.path.as_deref().ok_or("收集项路径不可用")?; // 根目录文件复制字节，映射只复制记录。
+            if item.storage == CollectStorage::RootFile
             {
                 let bytes = fs::read(path).map_err(|error| error.to_string())?;
                 super::items::create_image(config, &item.display_name, &bytes).map_err(|error| error.to_string())?;
             }
             else
             {
-                super::items::create_mapping(config, &item.display_name, path).map_err(|error| error.to_string())?;
+                super::items::create_mapping_with_kind(config, &item.display_name, path, item.kind).map_err(|error| error.to_string())?;
             }
         }
     }
