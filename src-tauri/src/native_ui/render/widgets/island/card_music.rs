@@ -1,6 +1,8 @@
 //! 从现有 MusicView 绘制岛音乐卡；不订阅 SMTC，不为诊断读取封面或启动频谱。
 use super::*;
 use crate::native_ui::render::music_tile::{MusicView, draw_music, music_layout};
+/// 浮岛正文列固定宽（与 `cards::W` 一致）；音乐几何只按角色字号派生纵向盒高，不改列宽。
+const MUSIC_COLUMN: f32 = 368.;
 #[derive(Clone, Debug)]
 pub(crate) struct Music
 {
@@ -44,32 +46,46 @@ fn slots(v: &MusicView) -> [String; 3]
 }
 impl Music
 {
-    pub fn height(&self, folded: bool) -> f32
+    /// 卡头信息列按共享音乐布局实测行高：13 基线仍是 88，字号增大时标题/艺人/来源/按钮轨道一起下移。
+    pub(super) fn header_height(&self, fonts: &IslandFonts) -> f32
     {
+        let header = Rect::new(0., 0., MUSIC_COLUMN, 88.);
+        let geom = music_layout(header, &self.view, fonts.music_title, false, true, None);
+        (geom.metadata.height + 6. + 30.).max(88.).max(geom.artwork.height)
+    }
+    /// 三个歌词行盒步进与当前歌词角色字号同源（13 基线 18，放大后自然增长）。
+    fn lyric_step(fonts: &IslandFonts) -> f32 { fonts.lyric_current + 5. }
+    pub fn height(&self, folded: bool, fonts: &IslandFonts) -> f32
+    {
+        let header = self.header_height(fonts);
         if folded
         {
-            88.
+            header
         }
         else
         {
-            88. + 8. + 24. + 8. + if self.view.bins.is_empty() { 0. } else { 24. } + 3. * 18.
+            // 13 基线：卡头 88 + 行盒 16 + 固定间距 24（含 8 进度/5 行间/3 下沿/8 歌词上沿）= 128 歌词区起点，再叠三条歌词行盒与可选频谱带。
+            header + Self::time_box_height(fonts) + 24. + if self.view.bins.is_empty() { 0. } else { 24. } + 3. * Self::lyric_step(fonts)
         }
     }
-    pub fn buttons(body: Rect) -> [Rect; 3] { std::array::from_fn(|i| Rect::new(body.x + 100. + i as f32 * 32., body.y + 60., 28., 28.)) }
-    pub fn draw(&self, list: &mut DrawList, r: Rect, folded: bool, text: Color, border: Color, dpi: DpiScale, draft: Option<u64>)
+    fn time_box_height(fonts: &IslandFonts) -> f32 { fonts.music_time + 5. }
+    pub(super) fn buttons(body: Rect, header_h: f32) -> [Rect; 3] { std::array::from_fn(|i| Rect::new(body.x + 100. + i as f32 * 32., body.y + header_h - 28., 28., 28.)) }
+    pub(super) fn seek_box(body: Rect, header_h: f32) -> Rect { Rect::new(body.x, body.y + header_h + 2., body.width, 16.) }
+    pub fn draw(&self, list: &mut DrawList, r: Rect, folded: bool, text: Color, border: Color, dpi: DpiScale, draft: Option<u64>, fonts: &IslandFonts)
     {
         let v = &self.view;
-        let header = Rect::new(r.x, r.y, r.width, 88.);
-        let mut geom = music_layout(header, v, 13., false, true, None);
+        let header_h = self.header_height(fonts);
+        let header = Rect::new(r.x, r.y, r.width, header_h);
+        let mut geom = music_layout(header, v, fonts.music_title, false, true, None);
         geom.pixel_scale = dpi.scale();
-        geom.buttons = Self::buttons(r);
+        geom.buttons = Self::buttons(r, header_h);
         geom.actions = Rect::new(geom.buttons[0].x, geom.buttons[0].y, 92., 28.);
         geom.artwork = Rect::new(r.x, r.y, 88., 88.);
         geom.lyrics = None;
         if !folded && !v.bins.is_empty()
         {
-            geom.content.height = self.height(false);
-            geom.spectrum = Some(Rect::new(r.x, r.y + 120., r.width, 18.));
+            geom.content.height = self.height(false, fonts);
+            geom.spectrum = Some(Rect::new(r.x, r.y + header_h + Self::time_box_height(fonts) + 16., r.width, 18.));
         }
         if v.artwork.is_none()
         {
@@ -79,13 +95,13 @@ impl Music
         list.append(&draw_music(v, &geom, text, border));
         if !v.has_session || v.title.is_empty()
         {
-            capsule::caption(list, geom.title, status(v).into(), 13., text, TextAlign::Start);
+            capsule::caption(list, geom.title, status(v).into(), fonts.music_title, text, TextAlign::Start);
         }
         if folded
         {
             return;
         }
-        let track = Rect::new(r.x, r.y + 96., r.width, 4.);
+        let track = Rect::new(r.x, r.y + header_h + 8., r.width, 4.);
         list.push(DrawCommand::FillRoundRect { rect: track, radius: 2., color: text.with_alpha(0.18) });
         let position = draft.or(self.position_ms);
         if let (Some(ms), Some((min, max))) = (position, self.range.or_else(|| self.duration_ms.filter(|n| *n > 0).map(|n| (0, n))))
@@ -99,19 +115,21 @@ impl Music
             }
         }
         let stamp = |v: Option<u64>| v.map(|ms| format!("{}:{:02}", ms / 60000, ms / 1000 % 60)).unwrap_or_else(|| "--:--".into());
+        let time_h = Self::time_box_height(fonts);
         for (v, align) in [(position, TextAlign::Start), (self.duration_ms, TextAlign::End)]
         {
-            capsule::caption(list, Rect::new(r.x, r.y + 101., r.width, 16.), stamp(v), 11., text.with_alpha(0.78), align);
+            capsule::caption(list, Rect::new(r.x, track.y + 5., r.width, time_h), stamp(v), fonts.music_time, text.with_alpha(0.78), align);
         }
-        let y = r.y + self.height(false) - 54.;
+        let step = Self::lyric_step(fonts);
+        let y = r.y + self.height(false, fonts) - 3. * step;
         for (i, line) in slots(v).into_iter().enumerate()
         {
-            let row = Rect::new(r.x, y + i as f32 * 18., r.width, 18.);
+            let row = Rect::new(r.x, y + i as f32 * step, r.width, step);
             if i == 1 && self.lyric_width > row.width {
                 list.push(DrawCommand::PushClip { rect: row });
-                capsule::caption(list, Rect::new(row.x-self.lyric_offset,row.y,self.lyric_width,row.height),line,13.,text,TextAlign::Start);
+                capsule::caption(list, Rect::new(row.x-self.lyric_offset,row.y,self.lyric_width,row.height),line,fonts.lyric_current,text,TextAlign::Start);
                 list.push(DrawCommand::PopClip);
-            } else { capsule::caption(list, row, line, if i == 1 { 13. } else { 12. }, if i == 1 { text } else { text.with_alpha(0.62) }, TextAlign::Start); }
+            } else { capsule::caption(list, row, line, if i == 1 { fonts.lyric_current } else { fonts.lyric_other }, if i == 1 { text } else { text.with_alpha(0.62) }, TextAlign::Start); }
         }
     }
 }

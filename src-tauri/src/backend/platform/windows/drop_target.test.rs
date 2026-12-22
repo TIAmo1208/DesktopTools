@@ -69,7 +69,9 @@ fn failed_drop_cleans_active_session_once()
         let collect = SourceDragGuard::register(&data, &["source".to_string()], pointer_offset, false, Some(vec!["note.md".into()]), None).unwrap(); // 同一 COM 登记携带收集业务身份。
         assert_eq!(source_drag_session(&data).unwrap().collect_names.as_deref(), Some(["note.md".to_string()].as_slice()));
         assert!(!source_drag_session(&data).unwrap().portal_source);
+        assert!(collect_drag_origin(&data), "收集来源判据只认真实登记身份");
         drop(collect);
+        assert!(!collect_drag_origin(&data), "源会话结束后收集来源判据必须清除");
         let phases = Rc::new(RefCell::new(Vec::new())); // 验证每阶段只通知一次。
         let recorded = Rc::clone(&phases); // 回调共享的检查记录。
         let target = create_drop_target(

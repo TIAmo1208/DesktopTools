@@ -75,6 +75,17 @@ impl DesktopHostRuntime
         true
     }
 
+    /// Explorer 桌面层拓扑变更后更新重新发现的宿主句柄；不改变接管提交状态或首次事件标记。
+    pub(crate) fn note_native_shell(&self, shell: ShellDesktopState)
+    {
+        let mut data = match self.data.lock()
+        {
+            Ok(data) => data,
+            Err(error) => error.into_inner(),
+        };
+        data.shell = shell;
+    }
+
     /// 返回当前接管状态与逐屏显示器的不可变快照。
     pub fn snapshot(&self) -> Result<DesktopHostSnapshot, DesktopHostError>
     {

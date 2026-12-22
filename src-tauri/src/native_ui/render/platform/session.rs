@@ -1,8 +1,10 @@
 //! 常驻桌面逐屏输入会话：只判定界面态和命令，不执行窗口副作用。
 
 use crate::contracts::{ComponentInstanceSnapshot, WorkspaceSnapshot, settings::ApplicationPreferences};
+#[cfg(test)]
+use crate::native_ui::render::content::collect_bands;
 use crate::native_ui::render::{
-    content::{Content, collect_bands, collect_scroll_from_pointer, weather_bar_fraction, weather_bar_grab},
+    content::{Content, collect_scroll_from_pointer, weather_bar_fraction, weather_bar_grab},
     draw::Rect,
     geometry::HostGeometry,
     input::{FocusAction, FocusState, Hit, HitRegion, HitScene, ItemPress, Selection, TargetKind, select_all_scope, select_and_press},
@@ -317,7 +319,7 @@ impl SurfaceSession
         let scrollbar = match control.as_str()
         {
             "scrollbar" => view.content_box(&instance).is_some_and(|area| {
-                let list = collect_bands(area).0;
+                let list = content.collect_bands(area).0;
                 let Some((track, thumb)) = content.collect_scrollbar(list, &instance)
                 else
                 {
@@ -384,7 +386,7 @@ impl SurfaceSession
         }
         else
         {
-            let list = collect_bands(area).0;
+            let list = content.collect_bands(area).0;
             let max = content.collect_scroll_max(list, instance);
             content.set_collect_scroll(instance, collect_scroll_from_pointer(list, max, view.point_dip.1, *grab));
         }
@@ -414,7 +416,7 @@ impl SurfaceSession
         {
             "official.collect-box" =>
             {
-                let list = collect_bands(area).0;
+                let list = content.collect_bands(area).0;
                 let max = content.collect_scroll_max(list, instance);
                 let next = (content.collect_scroll(instance) + step).clamp(0., max);
                 content.set_collect_scroll(instance, next);

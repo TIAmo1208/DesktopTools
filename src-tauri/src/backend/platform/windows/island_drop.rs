@@ -26,7 +26,6 @@ impl IslandDropTargets
 /// 当前 OLE 会话在进入时冻结的源内容摘要。
 struct IslandDropSession
 {
-    collect_names: Option<Vec<String>>, // 本程序收集项身份；外部对象不能伪造。
     offer: drop_content::ContentOffer,  // 进入时固定的可接收类型。
 }
 
@@ -43,6 +42,7 @@ pub(crate) fn register_with_hit_test(hwnd: HWND, port: Arc<dyn crate::backend::d
     let handler_engaged = Cell::new(None::<IslandDropKind>); // 本次拖入是否进过接收路径及类型；右键保持 None。
     let handler_collectable = Cell::new(false); // 本次拖入的格式能否收入，与当前光标是否在显示区域无关。
     let handler_right_drag = Cell::new(false); // 右键拖入整段会话都不进入接收路径。
+    let handler_collect_origin = Cell::new(false); // 收集项拖出整段会话都拒绝，连事实也不发。
     let target = drop_target::create_drop_target(
         Some(hwnd),
         Rc::new(move |phase| match phase
@@ -52,10 +52,16 @@ pub(crate) fn register_with_hit_test(hwnd: HWND, port: Arc<dyn crate::backend::d
                 *handler_session.borrow_mut() = None;
                 handler_engaged.set(None);
                 handler_collectable.set(false);
-                let paths = drop_content::collect_file_paths(data).unwrap_or_default(); // 保留失效路径，由收入规则逐项处理。
-                let offer = drop_content::offer(data, &paths); // 只探测格式，不读取正文。
                 let right_button = keys.0 & windows::Win32::System::SystemServices::MK_RBUTTON.0 != 0;
                 handler_right_drag.set(right_button);
+                let collect_origin = drop_target::collect_drag_origin(data);
+                handler_collect_origin.set(collect_origin);
+                if collect_origin
+                {
+                    return Ok(DROPEFFECT_NONE); // 收集项拖出只面向外部目标，浮岛自身也不得收入或显示接收态。
+                }
+                let paths = drop_content::collect_file_paths(data).unwrap_or_default(); // 保留失效路径，由收入规则逐项处理。
+                let offer = drop_content::offer(data, &paths); // 只探测格式，不读取正文。
                 let inside_display = hit(point.x, point.y); // 透明列不算显示区域。
                 let decision = island_enter_decision(right_button, port.collect_accepting(), offer.targets.contains(&drop_content::COLLECT), inside_display, allowed);
                 // 收入能力与光标位置分开记录：从透明列移进卡片时 Over 仍要能激活接收态。
@@ -68,17 +74,16 @@ pub(crate) fn register_with_hit_test(hwnd: HWND, port: Arc<dyn crate::backend::d
                 }
                 if collectable_offer
                 {
-                    let collect_names = drop_target::source_drag_session(data).and_then(|source| source.collect_names.clone());
-                    *handler_session.borrow_mut() = Some(IslandDropSession { collect_names, offer }); // 数据对象只在原生回调生命周期内有效。
+                    *handler_session.borrow_mut() = Some(IslandDropSession { offer }); // 数据对象只在原生回调生命周期内有效。
                 }
                 if !right_button { description.enter(data); description.show(if decision.fact.is_some_and(|f| f.kind==IslandDropKind::Collect) { (DROPIMAGE_COPY,"收入到收集箱",String::new()) } else { (DROPIMAGE_NONE,"无法接收",String::new()) }); }
                 Ok(decision.effect)
             }
             DropPhase::Over(_keys, point, allowed) =>
             {
-                if handler_right_drag.get()
+                if handler_right_drag.get() || handler_collect_origin.get()
                 {
-                    return Ok(DROPEFFECT_NONE); // 右键会话不显示接收态。
+                    return Ok(DROPEFFECT_NONE); // 右键会话不显示接收态；收集来源整段会话拒绝。
                 }
                 // 同一窗口内从卡片移到透明列（或反向）必须同步接收态，不能只看进入时的位置。
                 let next = if hit(point.x, point.y)
@@ -112,9 +117,14 @@ pub(crate) fn register_with_hit_test(hwnd: HWND, port: Arc<dyn crate::backend::d
                 let session = handler_session.borrow_mut().take();
                 handler_collectable.set(false);
                 let right_drag = handler_right_drag.replace(false);
+                let collect_origin = handler_collect_origin.replace(false);
                 if let Some(fact) = island_leave_decision(engaged)
                 {
                     port.island_drop_fact(fact);
+                }
+                if collect_origin
+                {
+                    return Ok(DROPEFFECT_NONE); // 收集项拖出永不进入收入路径。
                 }
                 // 释放点必须仍在显示区域内；快速移动可能没有最后一次 Over，因此按当前坐标与会话资格判定。
                 let inside_display = hit(point.x, point.y);
@@ -125,28 +135,20 @@ pub(crate) fn register_with_hit_test(hwnd: HWND, port: Arc<dyn crate::backend::d
                 {
                     return Ok(DROPEFFECT_NONE); // reject：不收入、不执行、回退原内容。
                 };
-                let content = if session.collect_names.is_some()
+                let paths = drop_content::collect_file_paths(data).unwrap_or_default();
+                let content = match drop_content::extract(data, paths, &session.offer)
                 {
-                    crate::backend::features::collect::IncomingContent::Files(Vec::new()) // 内部收集项只按登记身份复制，不把数据对象再当成外部文件。
-                }
-                else
-                {
-                    let paths = drop_content::collect_file_paths(data).unwrap_or_default();
-                    match drop_content::extract(data, paths, &session.offer)
+                    Ok(content) => content,
+                    Err(error) =>
                     {
-                        Ok(content) => content,
-                        Err(error) =>
-                        {
-                            port.report_error(error);
-                            return Ok(DROPEFFECT_NONE);
-                        }
+                        port.report_error(error);
+                        return Ok(DROPEFFECT_NONE);
                     }
                 }; // 数据对象只在原生回调生命周期内有效。
                 let (sender, receiver) = std::sync::mpsc::channel(); // 后台收入完成后回到 OLE 消息泵。
                 let worker_port = port.clone();
-                let collect_names = session.collect_names.clone();
                 tauri::async_runtime::spawn_blocking(move || {
-                    let _ = sender.send(worker_port.receive_collect(content, "copy".into(), collect_names));
+                    let _ = sender.send(worker_port.receive_collect(content, "copy".into(), None));
                 });
                 match drop_target::wait_transfer(receiver)
                 {
@@ -164,6 +166,8 @@ pub(crate) fn register_with_hit_test(hwnd: HWND, port: Arc<dyn crate::backend::d
                 description.leave();
                 handler_session.borrow_mut().take();
                 handler_right_drag.set(false); // 会话结束即复位，下一次拖入重新判定。
+                handler_collect_origin.set(false);
+                handler_collectable.set(false);
                 if let Some(fact) = island_leave_decision(handler_engaged.replace(None))
                 {
                     port.island_drop_fact(fact);

@@ -79,3 +79,17 @@ fn ui_overrides_projection_maps_known_tokens_only()
     assert_eq!(super::ui_css_from(&std::collections::BTreeMap::new()), None);
     assert_eq!(super::ui_css_from(&std::collections::BTreeMap::from([("unknown.key".to_string(), 1.)])), None);
 }
+
+/// 系统层级宏分流：旧层级基线优先顶层 WorkerW，但在 Win+D 后只剩 Progman 直属可见视图时必须能原地采纳；
+/// 24H2+ 新层级仍只接受 Progman 直属 DefView。
+#[test]
+fn desktop_view_host_follows_modern_progman_macro()
+{
+    let progman = (0x1015Eisize, 0x1015Cisize);
+    let workerw = (0x10160isize, 0x901DAisize);
+    assert_eq!(super::select_desktop_view_host(false, Some(progman), Some(workerw)), Ok(workerw), "旧层级基线仍优先可见顶层 WorkerW");
+    assert_eq!(super::select_desktop_view_host(false, Some(progman), None), Ok(progman), "Win10 Win+D 后只剩可见的 Progman 直属视图，应原地采纳而不是一直等待已隐藏的旧 WorkerW");
+    assert_eq!(super::select_desktop_view_host(false, None, None), Err("旧桌面层未就绪：未发现可见且承载 SHELLDLL_DefView 的顶层 WorkerW 或 Progman 直属视图"), "两个实际候选都不可见时才等待下一次拓扑事件");
+    assert_eq!(super::select_desktop_view_host(true, Some(progman), Some(workerw)), Ok(progman), "24H2+ 新层级以 Progman 直属 DefView 为准");
+    assert_eq!(super::select_desktop_view_host(true, None, Some(workerw)), Err("24H2+ 桌面层未就绪：Progman 尚未直属承载 SHELLDLL_DefView"), "新层级不得退回旧 WorkerW 规则");
+}

@@ -5,9 +5,9 @@
 //!   1 DIP 边框画在盒子内侧），所以「盒子矩形本身」就是命中范围；
 //! - 矩形包含判定左闭右开，与 DOM 命中一致：正好落在右边/下边的点属于相邻格子，不属于自己；
 //! - 标题轨道高度与绘制同源：折叠或非 hover 标题取 `min(28, 高度)`，hover/none 标题且未折叠取 0；
-//! - 层级按持久 `z_index` 升序（后画的在上），同一 z 保持快照顺序；
+//! - 未归类桌面项始终在所有格子下方；其余层级按持久 `z_index` 升序（后画的在上），同一 z 保持快照顺序；
 //! - **焦点格子临时置顶**：`DesktopTileBase.css` 的 `[data-keyboard-focus="true"] { z-index: 17000 }`
-//!   是临时层级、不写布局，命中与绘制都按 17000 参与排序。
+//!   是临时层级、不写布局，命中与绘制都把它移到末尾；未归类桌面项获焦不参与置顶。
 //!
 //! 焦点只存在于内存：点击空白失焦、Tab/Shift+Tab 顺序移动、方向键按几何就近移动；
 //! 本模块不写任何偏好或布局文件。
@@ -54,7 +54,7 @@ impl VerticalScrollbar {
 
 /// 前端焦点态用的临时层级（`DesktopTileBase.css` 的 `z-index: 17000`）。
 ///
-/// 原生不比较这个数值：`scene_blocks` 直接把焦点块移到块列表末尾，绘制与命中同时生效，
+/// 原生不比较这个数值：`scene_blocks` 直接把焦点格子移到块列表末尾，绘制与命中同时生效，
 /// 效果等价于临时置顶，且不改持久 `z_index`。
 pub const FOCUS_Z: i32 = 17_000;
 
@@ -241,7 +241,7 @@ impl HitScene
     /// 按**调用方给的顺序**建立场景：这个顺序必须就是绘制顺序（低 → 高）。
     ///
     /// 本类型不再排序，避免出现「绘制按 z、命中按 (z, priority)」两套规则；
-    /// 生产路径的顺序来自 `workspace_scene::scene_blocks`，焦点块在那里已经移到末尾。
+    /// 生产路径的顺序来自 `workspace_scene::scene_blocks`，焦点格子在那里已经移到末尾。
     pub fn new(entries: Vec<HitEntry>, focused: Option<&str>) -> Self
     {
         let mut scene = Self { entries, order: Vec::new(), focused: None };
@@ -797,7 +797,8 @@ pub fn tile_gesture_zone(rect: Rect, header: f32, collapsed: bool, point: (f32, 
 }
 
 /// 围栏标题工具列（三枚按钮所在的条带）不属于移动/缩放手势区。
-pub fn fence_commands_contain(kind: TargetKind, rect: Rect, point: (f32, f32)) -> bool { kind == TargetKind::Fence && super::workspace_scene::fence_commands_rect(rect).contains(point.0, point.1) }
+/// `track` 取命中条目携带的当前标题轨道（与绘制同源）；按钮仍为 24 DIP，纵向位置随轨道居中。
+pub fn fence_commands_contain(kind: TargetKind, rect: Rect, track: f32, point: (f32, f32)) -> bool { kind == TargetKind::Fence && super::workspace_scene::fence_commands_rect(rect, track).contains(point.0, point.1) }
 
 /// 候选条目被更高层的显示区盖住时，移动和缩放都不参与命中。
 pub fn blocked_by_higher_display(owner: Option<usize>, index: usize) -> bool { owner.is_some_and(|owner| owner > index) }
@@ -818,13 +819,14 @@ pub fn gesture_at(entries: &[&HitEntry], point: (f32, f32), collapsed: impl Fn(&
         let Some(rect) = entry.visible() else { continue };
         // 围栏标题右侧工具列是按钮区：悬停还原箭头，按下不登记移动/缩放命中。
         // 条带几何与绘制、按钮命中共用 `fence_commands_rect`，不另算一套近似。
-        if fence_commands_contain(entry.kind, rect, point)
+        if fence_commands_contain(entry.kind, rect, entry.header, point)
         {
             return None;
         }
         // 折叠态取自模型与外壳事实，不用高度猜：收集箱折叠 56 DIP 会被高度阈值漏判。
         let folded = collapsed(&entry.id).unwrap_or(false);
-        let header = if folded { rect.height } else { 28.0 };
+        // 标题带随当前标题轨道（围栏角色字号可使其高于 28）；折叠态整块可移动。
+        let header = if folded { rect.height } else { entry.header.max(28.0) };
         let Some(kind) = tile_gesture_zone(rect, header, folded, point) else { continue };
         return Some((index, kind));
     }
@@ -932,9 +934,57 @@ pub fn cursor_for(zone: Option<TileGestureKind>) -> DesktopCursor
 /// 吸附距离，与旧 `snapTileEdges` 的 `threshold = 8` 一致。
 const TILE_SNAP_DISTANCE: f64 = 8.0;
 
+/// 单轴缩放钳制：`start_low`/`start_high` 是起点区间，`low_moves`/`high_moves` 指示拖动哪条边。
+/// 结果始终留在 `[0, extent]`、长度不低于 `min(minimum, extent)`；只在否则会越界时平移对侧边。
+fn resize_axis_bounds(start_low: f64, start_high: f64, delta: f64, low_moves: bool, high_moves: bool, extent: f64, minimum: f64) -> (f64, f64)
+{
+    let extent = if extent.is_finite() && extent > 0.0 { extent } else { return (0.0, 0.0); };
+    let minimum = if minimum.is_finite() { minimum.clamp(0.0, extent) } else { 0.0 }; // 下限不能大于工作区，否则无法同时满足。
+    let raw_low = if start_low.is_finite() { start_low } else { 0.0 };
+    let raw_high = if start_high.is_finite() { start_high } else { raw_low };
+    let delta = if delta.is_finite() { delta } else { 0.0 };
+    let width = (raw_high - raw_low).clamp(0.0, extent);
+    // 起点越界（旧布局/折叠）时先收进工作区，后续钳制才有合法基准。
+    let start_low = raw_low.clamp(0.0, (extent - width).max(0.0));
+    let start_high = start_low + width;
+    match (low_moves, high_moves)
+    {
+        (true, false) =>
+        {
+            // 西/北边拖动：对侧边尽量固定，起点不足最小值时允许对侧边向工作区内侧补足。
+            let wanted_low = (start_low + delta).clamp(0.0, start_high);
+            let width = (start_high - wanted_low).max(minimum);
+            let low = (start_high - width).max(0.0);
+            (low, low + width)
+        }
+        (false, true) =>
+        {
+            // 东/南边拖动：对侧边尽量固定，固定边靠近工作区末端时整体向内侧让出最小宽度。
+            let wanted_high = (start_high + delta).clamp(start_low, extent);
+            let width = (wanted_high - start_low).max(minimum);
+            let low = start_low.min(extent - width).max(0.0);
+            (low, low + width)
+        }
+        _ =>
+        {
+            // 无动边（以及未出现的双动边）：保持原跨度，宽度不足时同样补到下限且不越出工作区。
+            let width = width.max(minimum).min(extent);
+            let wanted_low = if low_moves { (start_low + delta).clamp(0.0, extent) } else { start_low };
+            let low = wanted_low.clamp(0.0, (extent - width).max(0.0));
+            (low, low + width)
+        }
+    }
+}
+
+/// 缩放吸附后沿用的有效下限：与缩放钳制同口径，最小尺寸不能超过工作区本身。
+fn resize_axis_min(minimum: f64, extent: f64) -> f64
+{
+    if minimum.is_finite() && extent.is_finite() && extent > 0.0 { minimum.clamp(0.0, extent) } else { 0.0 }
+}
+
 
 /// 把手势位移换成实际边界：移动钳进工作区并按 8 DIP 吸附工作区与其他格子边缘；
-/// 缩放保持对侧边固定、不小于 `minimum`、边缘不越出工作区。
+/// 缩放对侧边尽量固定、不小于 `min(minimum, 工作区尺寸)`、边缘不越出工作区。
 ///
 /// `minimum` 由调用方按种类给（围栏取视口下限，组件取公共底线/清单类型级/呈现级三者的最大），
 /// 这里不再自己拼公共常量，避免两套下限又被合成一个。
@@ -982,22 +1032,8 @@ pub fn tile_gesture_bounds(start: crate::contracts::WorkspaceRect, origin: (f32,
         }
         TileGestureKind::Resize { north, east, south, west } =>
         {
-            let mut left = if west { start.left + dx } else { start.left };
-            let mut top = if north { start.top + dy } else { start.top };
-            let mut right = if east { start.left + start.width + dx } else { start.left + start.width };
-            let mut bottom = if south { start.top + start.height + dy } else { start.top + start.height };
-            left = left.max(0.0);
-            top = top.max(0.0);
-            right = right.min(work_width);
-            bottom = bottom.min(work_height);
-            if right - left < minimum.0
-            {
-                if west { left = right - minimum.0; } else { right = left + minimum.0; }
-            }
-            if bottom - top < minimum.1
-            {
-                if north { top = bottom - minimum.1; } else { bottom = top + minimum.1; }
-            }
+            let (mut left, mut right) = resize_axis_bounds(start.left, start.left + start.width, dx, west, east, work_width, minimum.0);
+            let (mut top, mut bottom) = resize_axis_bounds(start.top, start.top + start.height, dy, north, south, work_height, minimum.1);
             // 缩放吸附（旧页面 `snapTileEdges` 的 `edges` 分支）：只吸正在动的那条边，对侧边永不移动。
             if snap
             {
@@ -1013,19 +1049,19 @@ pub fn tile_gesture_bounds(start: crate::contracts::WorkspaceRect, origin: (f32,
                 let nearest = |value: f64, candidates: &[f64]| candidates.iter().copied().filter(|candidate| (candidate - value).abs() <= TILE_SNAP_DISTANCE).min_by(|a, b| (a - value).abs().total_cmp(&(b - value).abs()));
                 if west && let Some(snapped) = nearest(left, &xs)
                 {
-                    left = snapped.min(right - minimum.0);
+                    left = snapped.clamp(0.0, (right - resize_axis_min(minimum.0, work_width)).max(0.0));
                 }
                 if east && let Some(snapped) = nearest(right, &xs)
                 {
-                    right = snapped.max(left + minimum.0);
+                    right = snapped.clamp((left + resize_axis_min(minimum.0, work_width)).min(work_width), work_width);
                 }
                 if north && let Some(snapped) = nearest(top, &ys)
                 {
-                    top = snapped.min(bottom - minimum.1);
+                    top = snapped.clamp(0.0, (bottom - resize_axis_min(minimum.1, work_height)).max(0.0));
                 }
                 if south && let Some(snapped) = nearest(bottom, &ys)
                 {
-                    bottom = snapped.max(top + minimum.1);
+                    bottom = snapped.clamp((top + resize_axis_min(minimum.1, work_height)).min(work_height), work_height);
                 }
             }
             crate::contracts::WorkspaceRect { left, top, width: (right - left).max(0.0), height: (bottom - top).max(0.0) }

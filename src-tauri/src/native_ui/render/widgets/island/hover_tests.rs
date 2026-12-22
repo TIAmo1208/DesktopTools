@@ -174,3 +174,53 @@ fn every_move_does_not_extend_hover_entry_or_leave_deadline()
     state.pointer_leave(850);
     assert!(state.tick(880).is_some());
 }
+
+/// 悬停大字号：音乐三行盒按 18/17/16 + 3 增长，消息正文行盒 24 居中于固定 28 按钮轨，副行与时间同角色。
+#[test]
+fn larger_hover_uses_additive_role_line_boxes_and_capsule_roles()
+{
+    let music = CapsuleInput { music: MusicInput { session: true, playing: true, title: Some("歌名".into()), ..Default::default() }, ..Default::default() };
+    let mut hover = Hover::new(music, vec![], Vec::new(), "艺人".into(), "播放器".into());
+    hover.font_size = 18.;
+    let capsule = hover.refresh(false, measure).unwrap();
+    assert_eq!(capsule.role_sizes(), (16., 17.), "音乐胶囊正文为标准 −2、计数为标准 −1");
+    let detail_y = hover.detail_y();
+    assert!((hover.height() - (detail_y + 60. + PAD)).abs() < 0.01, "音乐三行 21+20+19 超过原 48 封面最小高");
+    let card = Rect::new(0., 0., hover.width, hover.height());
+    let mut list = DrawList::new();
+    hover.paint(&mut list, card, Color(0xffffffff), Color(0x000000ff), 1.);
+    let rows: Vec<_> = list.commands().iter().filter_map(|cmd| match cmd {
+        DrawCommand::Caption { rect, text, size, .. } if text == "歌名" || text == "艺人" || text == "播放器" => Some((text.as_str(), *rect, *size)),
+        _ => None,
+    }).collect();
+    assert_eq!(rows.len(), 3, "曲名/艺人/来源三行：{rows:?}");
+    let mut ordered = rows.clone();
+    ordered.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+    assert_eq!(ordered.iter().map(|row| (row.0, row.2, row.1.height)).collect::<Vec<_>>(), [("歌名", 18., 21.), ("艺人", 17., 20.), ("播放器", 16., 19.)]);
+    for pair in ordered.windows(2) {
+        assert!(pair[0].1.bottom() <= pair[1].1.y + 0.01, "三行盒不相交：{pair:?}");
+    }
+    // 消息选中：正文与时间分别用 18 / 16 角色，正文行盒 24 在 28 按钮轨内垂直居中。
+    let messages = CapsuleInput { messages: MessageInput { count: 1, text: Some("消息".into()) }, ..Default::default() };
+    let mut hover = Hover::new(messages, vec![("来源".into(), "正文".into(), "10:52".into())], vec![NoticeGlyph::Bell], String::new(), String::new());
+    hover.font_size = 18.;
+    let capsule = hover.refresh(false, measure).unwrap();
+    assert_eq!(capsule.role_sizes(), (18., 17.));
+    let card = Rect::new(0., 0., hover.width, hover.height());
+    let rail = hover.control(card, 0, false);
+    let body = hover.notice_body(card, 0);
+    assert_eq!(body.height, 24.);
+    assert!((body.y + body.height / 2. - (rail.y + rail.height / 2.)).abs() < 0.01);
+    let mut list = DrawList::new();
+    hover.paint(&mut list, card, Color(0xffffffff), Color(0x000000ff), 1.);
+    let text = list.commands().iter().find_map(|cmd| match cmd { DrawCommand::Caption { text, size, rect, .. } if text.contains("正文") => Some((*size, *rect)), _ => None }).unwrap();
+    let time = list.commands().iter().find_map(|cmd| match cmd { DrawCommand::Caption { text, size, rect, .. } if text == "10:52" => Some((*size, *rect)), _ => None }).unwrap();
+    assert_eq!((text.0, text.1.height), (18., 24.));
+    assert_eq!((time.0, time.1.height), (16., 24.));
+    // 音乐胶囊正文走标准 −2 角色（18 → 16），不按倍率。
+    let music_only = CapsuleInput { music: MusicInput { session: true, playing: true, title: Some("歌名".into()), ..Default::default() }, ..Default::default() };
+    let mut hover = Hover::new(music_only, vec![], Vec::new(), String::new(), String::new());
+    hover.font_size = 18.;
+    let capsule = hover.refresh(false, measure).unwrap();
+    assert_eq!(capsule.role_sizes(), (16., 17.));
+}

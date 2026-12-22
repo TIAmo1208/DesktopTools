@@ -120,7 +120,8 @@ pub(crate) fn with_collect_editor_state<T>(app: &AppHandle, root: &Path, name: O
 {
     let mut editors = EDITORS.lock().map_err(|_| "编辑窗状态不可用")?; // 与窗口创建、重命名串行。
     editors.labels.retain(|_, label| app.get_webview_window(label).is_some());
-    let editing = name.filter(|name| name.ends_with(".md")).map(|name| editor_path(root, name).map(|path| editors.labels.contains_key(&path))).transpose()?.unwrap_or(false); // 非文本目标不查询文本窗口。
+    let is_text = name.is_some_and(|name| collect::get_item(root.parent().unwrap_or(root), name).is_ok_and(|item| item.kind == collect::CollectKind::Text)); // 目标类型以清单为准，非文本文件名恰好以 .md 结尾也不查编辑窗。
+    let editing = name.filter(|_| is_text).map(|name| editor_path(root, name).map(|path| editors.labels.contains_key(&path))).transpose()?.unwrap_or(false); // 非文本目标不查询文本窗口。
     let result = receive(editing); // 写入完成前保持注册锁。
     drop(editors);
     result

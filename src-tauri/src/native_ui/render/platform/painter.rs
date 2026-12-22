@@ -26,6 +26,7 @@ use windows::{
 
 use super::draw::{Color, DrawCommand, DrawList, Rect, TextAlign};
 use super::geometry::DpiScale;
+use crate::native_ui::render::typography::{FontGeneration, TEXT_LANGUAGE, TextStyle};
 
 /// 字体退回只记一次，避免每个窗口各刷一条。
 static FONT_FALLBACK_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -56,13 +57,14 @@ pub struct Painter
     pub(super) layout_requests: u64,
     write: IDWriteFactory,                               // 文本工厂，跨帧复用。
     family: String,                                      // 解析后的界面字体族。
-    formats: HashMap<(u16, u32, u8), IDWriteTextFormat>, // (字重, 字号×10, 对齐) → 文本格式。
+    formats: HashMap<(FontGeneration, &'static str, u16, u32, u8), IDWriteTextFormat>, // (字体代次, 语言, 字重, 字号×10, 对齐与模式) → 文本格式。
     tabular: Option<IDWriteTypography>,                 // 表格数字排版特性（时钟用），懒创建。
     brushes: HashMap<u32, ID2D1SolidColorBrush>,         // 颜色 → 画刷（每帧清空）。
     bitmap_use: u64, // 最近命中顺序，超限只淘汰最久未使用的位图。
     bitmaps: HashMap<usize, (std::sync::Weak<crate::backend::platform::windows::shell_image::ShellImage>, ID2D1Bitmap, usize, u64)>,                // 图像身份 → 位图（跨帧复用，有上界）。
     layers: Vec<Option<ID2D1Layer>>,                     // 本帧实际压入的栈（None 是裁剪）。
-    layouts: HashMap<u64, (IDWriteTextLayout, f32)>,     // (文本, 字号, 字重, 对齐, 宽高, 行数) → 排版与实测可见高（跨帧复用，有上界）。
+    layouts: HashMap<u64, (IDWriteTextLayout, f32)>,     // (字体代次, 语言, 文本, 字号, 字重, 对齐, 宽高, 行数) → 排版与实测可见高（跨帧复用，有上界）。
+    font_generation: FontGeneration,                    // 实际字族与私有字体源的身份代次。
     private_font: Option<std::rc::Rc<PrivateFont>>, // 先释放格式与布局，再释放加载器。
     source_bytes: Option<std::sync::Arc<[u8]>>,
     requested: String,
@@ -86,10 +88,35 @@ impl Painter
     /// 只画围栏提示几何的辅助画笔不采纳字体，不改所属线程的文字测量状态。
     pub(super) fn without_text() -> Result<Self> {
         let write: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
-        Ok(Self { #[cfg(test)] layout_requests: 0, write, family: String::new(), formats: HashMap::new(), brushes: HashMap::new(), bitmap_use: 0, bitmaps: HashMap::new(), layers: Vec::new(), layouts: HashMap::new(), tabular: None, private_font: None, source_bytes: None, requested: String::new() })
+        Ok(Self { #[cfg(test)] layout_requests: 0, write, family: String::new(), formats: HashMap::new(), brushes: HashMap::new(), bitmap_use: 0, bitmaps: HashMap::new(), layers: Vec::new(), layouts: HashMap::new(), font_generation: FontGeneration::ZERO, tabular: None, private_font: None, source_bytes: None, requested: String::new() })
     }
 
     pub fn set_family(&mut self, family: &str) -> Result<bool> { self.set_font_source(family,None) }
+
+    /// 当前实际字族与私有字体源的代次；字体代次变化时旧格式/布局缓存不可复用。
+    pub(in crate::native_ui::render) fn font_generation(&self) -> FontGeneration { self.font_generation }
+
+    /// 重新向线程内文本引擎采纳这份绘制器的真实字体源；若线程已换到别的绘制器，代次随之更新并清掉旧缓存。
+    fn adopt_text_font(&mut self) -> FontGeneration
+    {
+        // 只画围栏提示几何的辅助画笔没有字体源，不得污染所属线程的文字测量状态。
+        if self.family.is_empty()
+        {
+            return self.font_generation;
+        }
+        let generation = super::text_metrics::adopt_font_from(&self.requested, &self.family, self.private_font.clone(), self.source_bytes.clone());
+        if generation != self.font_generation
+        {
+            self.formats.clear();
+            self.layouts.clear();
+            self.tabular = None;
+            self.font_generation = generation;
+        }
+        generation
+    }
+
+    /// 供稳定层树比较与失效使用：返回已采纳字体源的当前代次。
+    pub(in crate::native_ui::render) fn refresh_font_generation(&mut self) -> FontGeneration { self.adopt_text_font() }
 
     /// 运行期只读取当前已注册主题的声明；清单重扫或撤下后同名族也会换代。
     pub(super) fn apply_theme_font(&mut self, app: Option<&tauri::AppHandle>, p: &crate::contracts::settings::ApplicationPreferences) -> Result<bool> {
@@ -102,7 +129,7 @@ impl Painter
         let requested=requested.trim();
         let same_bytes=match (&self.source_bytes,&bytes) { (Some(a),Some(b))=>std::sync::Arc::ptr_eq(a,b),(None,None)=>true,_=>false };
         if !self.family.is_empty() && self.requested==requested && same_bytes {
-            super::text_metrics::adopt_font(&self.family,self.private_font.clone()); return Ok(false);
+            self.adopt_text_font(); return Ok(false);
         }
         let private=bytes.as_deref().and_then(|b|match PrivateFont::load(&self.write,b) {
             Ok(font)=>Some(std::rc::Rc::new(font)), Err(e)=>{crate::log_warn!("原生绘制：主题字族 {requested} 加载失败：{e}");None}
@@ -114,45 +141,66 @@ impl Painter
         let changed=family!=self.family || !same_bytes;
         if changed {self.formats.clear();self.layouts.clear();self.tabular=None;}
         self.requested=requested.into();self.source_bytes=bytes;self.family=family;self.private_font=private;
-        super::text_metrics::adopt_font(&self.family,self.private_font.clone());
+        let previous_generation=self.font_generation;
+        self.font_generation=super::text_metrics::adopt_font_from(&self.requested,&self.family,self.private_font.clone(),self.source_bytes.clone());
+        if self.font_generation!=previous_generation
+        {
+            // 请求族变化但实际解析族/字节不变时代次也会变化（身份包含请求族），旧缓存必须一起作废。
+            self.formats.clear();self.layouts.clear();self.tabular=None;
+        }
         Ok(changed)
     }
 
-    /// 测量一段文本在给定宽度下按当前字体排版的自然高度（预览排版用；不改变绘制状态）。
+    /// 测量一段文本在给定宽度下按当前字体排版的自然高度（旧绝对字号调用兼容入口；真实入口见 `measure_wrapped_height`）。
     pub fn measure(&mut self, text: &str, size: f32, weight: u16, width: f32) -> Result<f32>
     {
         if text.is_empty() || width <= 0.0
         {
             return Ok(0.0);
         }
-        let format = self.format(size, weight, TextAlign::Start)?;
-        let utf16: Vec<u16> = text.encode_utf16().collect();
-        let layout = unsafe { self.write.CreateTextLayout(&utf16, &format, width, 100_000.0)? };
-        let mut metrics = DWRITE_TEXT_METRICS::default();
-        unsafe { layout.GetMetrics(&mut metrics) }?;
-        Ok(metrics.height)
+        self.adopt_text_font();
+        let style = TextStyle::wrapped(round_tenth(size), weight, 0);
+        super::text_metrics::measure_style_height(text, &style, width, self.font_generation)
     }
 
-    /// 以绘制 Caption 的真实字族、字号和字符整形测量单行固有宽度，不按字数估算。
+    /// 以真实字族、字号和字符整形测量单行固有宽度（旧绝对字号调用兼容入口）。
     pub fn measure_caption_width(&mut self, text: &str, size: f32, weight: u16) -> Result<f32>
     {
         if text.is_empty()
         {
             return Ok(0.0);
         }
-        let format = self.format_mode(size, weight, TextAlign::Start, true)?;
-        let utf16: Vec<u16> = text.encode_utf16().collect();
-        let layout = unsafe { self.write.CreateTextLayout(&utf16, &format, f32::MAX, 10000.0)? };
-        let mut metrics = DWRITE_TEXT_METRICS::default();
-        unsafe {
-            layout.GetMetrics(&mut metrics)?;
+        self.adopt_text_font();
+        let style = TextStyle::caption(round_tenth(size), weight);
+        super::text_metrics::measure_style_width(text, &style, self.font_generation)
+    }
+
+    /// 与绘制器绑定的统一真实量测：单行固有宽度（Caption / Wrap / Tabular 由 TextStyle 决定），失败闭合为错误。
+    pub(in crate::native_ui::render) fn measure_width(&mut self, text: &str, style: &TextStyle) -> Result<f32>
+    {
+        if text.is_empty()
+        {
+            return Ok(0.0);
         }
-        Ok(metrics.widthIncludingTrailingWhitespace)
+        self.adopt_text_font();
+        super::text_metrics::measure_style_width(text, style, self.font_generation)
+    }
+
+    /// 与绘制器绑定的统一真实量测：给定宽度下折行高度；Wrap 指定 max_lines 时只累计前 N 条真实行高。
+    pub(in crate::native_ui::render) fn measure_wrapped_height(&mut self, text: &str, style: &TextStyle, width: f32) -> Result<f32>
+    {
+        if text.is_empty() || width <= 0.0
+        {
+            return Ok(0.0);
+        }
+        self.adopt_text_font();
+        super::text_metrics::measure_style_height(text, style, width, self.font_generation)
     }
 
     /// 夹具读取与正式指令同格式的布局；不创建绘图设备，也不改动绘制路径。
     pub(in crate::native_ui::render) fn fixture_text_layout(&mut self, text: &str, size: f32, weight: u16, align: TextAlign, rect: Rect, caption: bool, tabular: bool) -> Result<IDWriteTextLayout>
     {
+        self.adopt_text_font();
         if tabular
         {
             return self.cached_layout(text, size, weight, align, rect.width, rect.height, u16::MAX, true).map(|(layout, _)| layout);
@@ -172,6 +220,7 @@ impl Painter
     /// 使用实际等宽数字特性测量消息时刻，避免启用 tnum 后数字被裁掉。
     pub(in crate::native_ui::render) fn measure_tabular_width(&mut self, text: &str, size: f32, weight: u16) -> Result<f32> {
         if text.is_empty() { return Ok(0.); }
+        self.adopt_text_font();
         let (layout,_) = self.cached_layout(text,size,weight,TextAlign::Start,304.,32.,u16::MAX,true)?;
         let mut metrics = DWRITE_TEXT_METRICS::default();
         unsafe { layout.GetMetrics(&mut metrics)?; }
@@ -196,6 +245,7 @@ impl Painter
     /// 栈校验在**任何 GPU 调用之前**完成；绘制中出错时本帧的图层与裁剪都会弹出。
     pub fn paint(&mut self, target: &ID2D1RenderTarget, list: &DrawList, dpi: DpiScale, clip: Option<Rect>) -> Result<()>
     {
+        self.adopt_text_font();
         // 1) 提前校验：列表本身不成立就不碰设备。
         list.validate().map_err(|error| Error::new(E_FAIL, format!("绘制列表栈未配对：{error:?}")))?;
         let scale = dpi.scale();
@@ -470,7 +520,10 @@ impl Painter
     fn cached_layout(&mut self, text: &str, size: f32, weight: u16, align: TextAlign, width: f32, height: f32, max_lines: u16, tabular: bool) -> Result<(IDWriteTextLayout, f32)>
     {
         use std::hash::{Hash, Hasher};
+        self.adopt_text_font();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.font_generation.raw().hash(&mut hasher);
+        TEXT_LANGUAGE.hash(&mut hasher);
         text.hash(&mut hasher);
         size.to_bits().hash(&mut hasher);
         weight.hash(&mut hasher);
@@ -510,6 +563,7 @@ impl Painter
     fn format(&mut self, size: f32, weight: u16, align: TextAlign) -> Result<IDWriteTextFormat> { self.format_mode(size, weight, align, false) }
     fn format_mode(&mut self, size: f32, weight: u16, align: TextAlign, caption: bool) -> Result<IDWriteTextFormat>
     {
+        self.adopt_text_font();
         let size = round_tenth(size);
         let alignment = match align
         {
@@ -517,7 +571,7 @@ impl Painter
             TextAlign::Center => 1,
             TextAlign::End => 2,
         };
-        let key = (weight, (size * 10.0).round() as u32, alignment | (u8::from(caption) << 2));
+        let key = (self.font_generation, TEXT_LANGUAGE, weight, (size * 10.0).round() as u32, alignment | (u8::from(caption) << 2));
         if let Some(format) = self.formats.get(&key)
         {
             return Ok(format.clone());

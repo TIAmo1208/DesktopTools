@@ -428,3 +428,13 @@ test("文件复制/移动大小限制按 1024 进制解析、归一显示并校�
     assert.equal(parsePreferences({ ...defaults, collectFileCopyMoveLimitBytes: 5 * 1024 * 1024 }).collectFileCopyMoveLimitBytes, 5 * 1024 * 1024);
     for (const bad of [-1, 1.5, "32 MB", null]) assert.throws(() => parsePreferences({ ...defaults, collectFileCopyMoveLimitBytes: bad }));
 });
+
+test("文件收入方式替换图片专用字段并按当前偏好校验", () => {
+    const defaults = parsePreferences({ theme: "system", doubleClickToOpen: true });
+    assert.equal(defaults.collectFileImportMode, "copy");
+    for (const mode of ["copy", "move", "link"] as const) assert.equal(parsePreferences({ ...defaults, collectFileImportMode: mode }).collectFileImportMode, mode);
+    for (const bad of ["delete", "", null, 1]) assert.throws(() => parsePreferences({ ...defaults, collectFileImportMode: bad }));
+    // 旧字段不再读取，缺失新字段时回退当前默认值。
+    assert.equal(parsePreferences({ ...defaults, collectImageImportMode: "link" }).collectFileImportMode, "copy");
+    assert.equal("collectImageImportMode" in defaults, false);
+});

@@ -6,6 +6,7 @@ use windows::{Win32::{System::{Com::{CoCreateInstance,IPersistFile,CLSCTX_INPROC
 #[test]
 fn temp_files_and_real_shortcuts_have_observable_drop_outcomes() {
     let root=std::env::temp_dir().join(format!("dt-drop-matrix-{}",crate::backend::infrastructure::tools::time::next_timeline_timestamp()));
+    let _=fs::remove_dir_all(&root);
     let source=root.join("source");let target=root.join("portal").join("sub");let config=root.join("config");
     fs::create_dir_all(&source).unwrap();fs::create_dir_all(&target).unwrap();
     shell::initialize_shell_apartment().unwrap();
@@ -17,18 +18,32 @@ fn temp_files_and_real_shortcuts_have_observable_drop_outcomes() {
     {let object:IShellLinkW=unsafe{CoCreateInstance(&ShellLink,None,CLSCTX_INPROC_SERVER)}.unwrap();unsafe{object.SetPath(&HSTRING::from(file.as_os_str()))}.unwrap();let persist:IPersistFile=object.cast().unwrap();unsafe{persist.Save(&HSTRING::from(link.as_os_str()),true)}.unwrap();}
     let paths=|p:&Path|vec![p.to_string_lossy().into_owned()];
     let as_files=|p:&Path|IncomingContent::Files(paths(p));
-    // 收集映射必须保留普通文件与快捷方式本身的身份；图片独立收入，不移动来源。
+    // 统一复制偏好：普通文件、快捷方式、图片与媒体都复制到 collect 根目录，不修改外部来源。
     for p in [&file,&link,&image,&wav]{let result=receive(&config,None,as_files(p),"copy",false).unwrap();assert_eq!(result.processed,1);assert!(p.exists() && !result.had_move);}
     let listed=list_existing(&config).unwrap();assert_eq!(listed.len(),4);
-    for p in [&file,&link] {assert!(listed.iter().any(|it|it.kind==CollectKind::File && it.storage==CollectStorage::Mapping && it.available && it.path.as_deref()==p.to_str()));}
-    let received_image=listed.iter().find(|it|it.kind==CollectKind::Image).unwrap();assert_eq!(received_image.storage,CollectStorage::RootFile);assert_eq!(fs::read(received_image.path.as_ref().unwrap()).unwrap(),fs::read(&image).unwrap());
-    // 媒体只是内容类型，收入仍沿用普通文件的源路径映射。
-    let received_audio=listed.iter().find(|it|it.kind==CollectKind::Media).unwrap();assert_eq!(received_audio.storage,CollectStorage::Mapping);assert_eq!(received_audio.path.as_deref(),wav.to_str());
+    let manifest = manifest::load(&config).unwrap();
+    for (p,kind) in [(&file,CollectKind::File),(&link,CollectKind::File),(&image,CollectKind::Image),(&wav,CollectKind::Media)] {
+        let name=p.file_name().unwrap().to_string_lossy().into_owned();
+        let item=listed.iter().find(|item|item.name==name).unwrap();
+        assert_eq!((item.kind,item.storage,item.available),(kind,CollectStorage::RootFile,true));
+        assert_eq!(Path::new(item.path.as_ref().unwrap()).parent(),Some(directory(&config).as_path()));
+        assert_ne!(item.path.as_ref().unwrap(),p.to_string_lossy().as_ref());
+        let entry=manifest.find(&name).unwrap();
+        assert_eq!(entry.source.kind,manifest::CollectSourceKind::Copy);
+        assert_eq!(entry.source.origin.as_deref(),Some(p.to_string_lossy().as_ref()));
+        assert_eq!(fs::read(item.path.as_ref().unwrap()).unwrap(),fs::read(p).unwrap());
+    }
+    // 媒体只是内容类型，扩展名不决定复制/移动/链接；来源文件仍保持原样。
+    let received_image=listed.iter().find(|it|it.kind==CollectKind::Image).unwrap();assert_eq!(fs::read(received_image.path.as_ref().unwrap()).unwrap(),fs::read(&image).unwrap());
+    let received_audio=listed.iter().find(|it|it.kind==CollectKind::Media).unwrap();assert_eq!(received_audio.name,"tone.wav");
+    let received_shortcut=listed.iter().find(|it|it.kind==CollectKind::File && it.name=="note.lnk").unwrap();assert_eq!(received_shortcut.storage,CollectStorage::RootFile);
     let missing=source.join("missing.txt");let bad=receive(&config,None,as_files(&missing),"copy",false).unwrap();assert_eq!((bad.processed,bad.failures.len()),(0,1));assert_eq!(list_existing(&config).unwrap().len(),4);
     // 批次中首项失败也要推进下一项；完成数以最终结果区分收入和跳过。
     let mut counts = Vec::new();
     let mixed = receive_with_progress(&config, None, IncomingContent::Files(vec![missing.to_string_lossy().into(), source.to_string_lossy().into(), file.to_string_lossy().into()]), "copy", 0, false, |done| counts.push(done)).unwrap();
     assert_eq!((counts, mixed.processed, mixed.skipped, mixed.failures.len()), (vec![1, 2], 1, 1, 1));
+    assert_eq!(list_existing(&config).unwrap().len(),5, "目录跳过、缺失失败，其余文件仍成功收入");
+    assert!(listed.iter().all(|item| get_item(&config,&item.name).unwrap().available));
     // 音乐验到正式格式白名单，不能声称默认播放器已经播放。
     assert!(shell::drop_content::file_targets(&paths(&wav)).contains(&shell::drop_content::MEDIA));
     for p in [&file,&link,&source,&missing] {assert!(!shell::drop_content::file_targets(&paths(p)).contains(&shell::drop_content::MEDIA));}

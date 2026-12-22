@@ -12,11 +12,12 @@ use tauri::{AppHandle, Manager};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, ScreenToClient};
 use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, IServiceProvider};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{IFolderView, IShellBrowser, IShellFolder, IShellItem, IShellWindows, SHCreateItemWithParent, SHELLFLAGSTATE, SHGetSettings, SID_STopLevelBrowser, SIGDN_DESKTOPABSOLUTEPARSING, SSF_HIDEICONS, SVGIO_ALLVIEW, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows};
-use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, FindWindowExW, FindWindowW, GWL_STYLE, GetParent, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, MONITORINFOF_PRIMARY, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_CHILD, WS_POPUP};
-use windows::core::{BOOL, Interface, PCWSTR, w};
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, FindWindowExW, FindWindowW, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, GW_HWNDNEXT, GetAncestor, GetClassNameW, GetParent, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_TOP, IsWindow, IsWindowVisible, MONITORINFOF_PRIMARY, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_CHILD, WS_EX_TOPMOST, WS_POPUP};
+use windows::core::{BOOL, Interface, PCSTR, PCWSTR, w};
 use wry::http::{Request, Response, StatusCode};
 
 use crate::contracts::{DesktopHostMonitor, DesktopItem};
@@ -25,7 +26,7 @@ use crate::contracts::{DesktopHostMonitor, DesktopItem};
 pub(crate) use crate::backend::command_bridge::NativeCommandHandler; // 页面命令处理器由中立模块定义，平台只接收注入。
 
 /// 接管前发现的 Explorer 桌面层状态。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShellDesktopState
 {
     /// 当前 SHELLDLL_DefView 句柄。
@@ -38,7 +39,7 @@ pub struct ShellDesktopState
     pub original_items_visible: bool,
 }
 
-/// 枚举 Explorer DefView 时使用的搜索状态。
+/// 枚举旧层级 Explorer DefView 时使用的搜索状态。
 struct DefViewSearch
 {
     /// Progman 句柄。
@@ -74,15 +75,55 @@ unsafe extern "system" fn find_def_view(window: HWND, parameter: LPARAM) -> BOOL
 {
     // 调用方传入的搜索状态。
     let search = unsafe { &mut *(parameter.0 as *mut DefViewSearch) };
-    // 当前顶层窗口中的 DefView。
+    // 旧层级（Windows 11 24H2 之前）的桌面项目视图由可见的顶层 WorkerW 承载；
+    // Progman 直属 DefView 只是迁移瞬间或新层级形态，不能在这里当成 WorkerW。
+    let mut class = [0u16; 32];
+    let class_length = unsafe { GetClassNameW(window, &mut class) }.max(0) as usize;
+    let is_workerw = String::from_utf16_lossy(&class[..class_length]) == "WorkerW";
+    if !is_workerw || !unsafe { IsWindowVisible(window) }.as_bool()
+    {
+        return BOOL(1);
+    }
+    // 当前顶层窗口中的 DefView；只有承载窗口与视图都可见才是实际正在呈现的桌面层。
     let def_view = unsafe { FindWindowExW(Some(window), None, w!("SHELLDLL_DefView"), PCWSTR::null()).unwrap_or_default() };
-    if !def_view.is_invalid() && unsafe { same_process(search.progman, window) }
+    if !def_view.is_invalid() && unsafe { IsWindowVisible(def_view) }.as_bool() && unsafe { same_process(search.progman, window) }
     {
         search.def_view = def_view;
         search.explorer_host = window;
         return BOOL(0);
     }
     BOOL(1)
+}
+
+/// 系统特性宏：当前 Explorer 桌面是否采用 Windows 11 24H2 起的新层级。
+///
+/// 与 Rainmeter `ShouldUseShellWindowAsDesktopIconsHost()` 一致：不硬编码系统版本号，
+/// 而是检测 user32 是否导出仅随 26100.2454 起提供的 `GetCurrentMonitorTopologyId`。
+/// 新层级由 Progman 直属承载 DefView；旧层级优先可见顶层 WorkerW。实测 Windows 10 Win+D 后 Explorer 也会迁到
+/// Progman 直属可见 DefView 并隐藏旧 WorkerW；旧分支在没有任何可见 WorkerW 视图时回退到该真实可见宿主，避免一直等待旧壳。
+fn uses_modern_progman_desktop_layer() -> bool
+{
+    static MODERN: LazyLock<bool> = LazyLock::new(|| unsafe {
+        GetModuleHandleW(w!("user32.dll"))
+            .ok()
+            .and_then(|module| GetProcAddress(module, PCSTR(b"GetCurrentMonitorTopologyId\0".as_ptr())))
+            .is_some()
+    });
+    *MODERN
+}
+
+/// 按系统层级宏选择桌面视图与承载宿主；纯决策供定向测试覆盖旧/新层级。
+fn select_desktop_view_host(modern_progman_layer: bool, progman_direct: Option<(isize, isize)>, workerw_top_level: Option<(isize, isize)>) -> Result<(isize, isize), &'static str>
+{
+    if modern_progman_layer
+    {
+        progman_direct.ok_or("24H2+ 桌面层未就绪：Progman 尚未直属承载 SHELLDLL_DefView")
+    }
+    else
+    {
+        // 旧系统基线优先 WorkerW；但 Win+D 后可能只剩 Progman 直属可见视图，此时它就是真实桌面层，必须可原地采纳。
+        workerw_top_level.or(progman_direct).ok_or("旧桌面层未就绪：未发现可见且承载 SHELLDLL_DefView 的顶层 WorkerW 或 Progman 直属视图")
+    }
 }
 
 /// 发现当前 Explorer 桌面项目视图与宿主。
@@ -95,24 +136,23 @@ pub fn discover_shell_desktop() -> Result<ShellDesktopState, String>
         return Err("未发现 Explorer Progman".to_string());
     }
 
-    // Progman 直属的 DefView。
-    let mut def_view = unsafe { FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), PCWSTR::null()).unwrap_or_default() };
-    // 当前 DefView 所属 Explorer 窗口。
-    let mut explorer_host = if def_view.is_invalid() { HWND::default() } else { progman };
-    if def_view.is_invalid()
+    // 系统特性宏：24H2+ 的 Progman 直属视图与旧层级的顶层 WorkerW 不能混用。
+    let modern_progman_layer = uses_modern_progman_desktop_layer();
+    // Progman 与直属的 DefView 都可见时才是稳定候选；迁移隐藏瞬间不采信旧句柄。
+    let progman_def = unsafe { FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), PCWSTR::null()).unwrap_or_default() };
+    let progman_direct = (!progman_def.is_invalid() && unsafe { IsWindowVisible(progman) }.as_bool() && unsafe { IsWindowVisible(progman_def) }.as_bool()).then_some((progman_def.0 as isize, progman.0 as isize));
+    // 旧层级顶层 WorkerW 搜索状态；新层级不采用这里的结果。
+    let mut search = DefViewSearch { progman, def_view: HWND::default(), explorer_host: HWND::default() };
+    if !modern_progman_layer
     {
-        // 顶层 WorkerW 搜索状态。
-        let mut search = DefViewSearch { progman, def_view: HWND::default(), explorer_host: HWND::default() };
         unsafe {
             let _ = EnumWindows(Some(find_def_view), LPARAM((&mut search as *mut DefViewSearch) as isize));
         }
-        def_view = search.def_view;
-        explorer_host = search.explorer_host;
     }
-    if def_view.is_invalid() || explorer_host.is_invalid()
-    {
-        return Err("未发现完整 Explorer 桌面层级".to_string());
-    }
+    let workerw_top_level = (!search.def_view.is_invalid() && !search.explorer_host.is_invalid()).then_some((search.def_view.0 as isize, search.explorer_host.0 as isize));
+    let (def_view_raw, explorer_host_raw) = select_desktop_view_host(modern_progman_layer, progman_direct, workerw_top_level).map_err(str::to_string)?;
+    let def_view = raw_hwnd(def_view_raw);
+    let explorer_host = raw_hwnd(explorer_host_raw);
 
     let list_view = unsafe { FindWindowExW(Some(def_view), None, w!("SysListView32"), PCWSTR::null()).unwrap_or_default() }; // Explorer 桌面项目原始坐标所属的列表视图。
     if list_view.is_invalid()
@@ -138,9 +178,11 @@ fn shell_flag_state_icons_visible(bitfield: i32) -> bool { bitfield & SHELL_HIDE
 
 /// 设置 Explorer 桌面项目可见性并等待状态稳定。
 ///
-/// 只隐藏 `SysListView32` 时，列表窗口状态确实是隐藏的，但部分 Windows 11 组合上桌面图标仍由
-/// `SHELLDLL_DefView` 自身呈现（真机实测：列表窗口 `IsWindowVisible=false` 且无任何状态翻转，
-/// 图标依然可见）。因此这里连 DefView 一起收起；两者都到达目标状态才算成功。
+/// 控制器只显隐桌面项目列表 `SysListView32`，`SHELLDLL_DefView` 始终保持可见。真机对照表明：
+/// 连 DefView 一起隐藏会让 Explorer 停止把系统幻灯片的后续自动换图呈现到桌面（内部壁纸路径仍在变）；
+/// DefView 可见、只收起列表时图标消失，并且系统背景可继续自行更新。隐藏列表前先不改变 DefView 可见性；
+/// 若遇到历史遗留的隐藏 DefView，则先把列表收起，再只显示 DefView，避免图标闪出。
+/// 隐藏目标是列表不可见且 DefView 可见；恢复目标则是两者都可见。
 pub fn set_desktop_items_visible(def_view_raw: isize, visible: bool) -> bool
 {
     // Explorer 桌面项目列表窗口。
@@ -151,28 +193,43 @@ pub fn set_desktop_items_visible(def_view_raw: isize, visible: bool) -> bool
     }
     let def_view = raw_hwnd(def_view_raw);
 
-    // 同步 ShowWindow：跨进程 ShowWindowAsync 只是投递请求，Explorer 会把它重新显示回来
-    // （真机复现：读数是隐藏、屏幕上图标仍在）；同步调用才会真正改掉桌面层的可见性。
-    // 图标由 `SHELLDLL_DefView` 这一层绘制，隐藏列表窗口看不到任何变化。
+    // 同步 ShowWindow：跨进程 ShowWindowAsync 只是投递请求，Explorer 会把它改回来。
+    // 只翻转列表窗口；DefView 是系统壁纸/幻灯片继续刷新的可见层，不把它收回。
     for _ in 0..3
     {
         unsafe {
-            let _ = ShowWindow(list_view, if visible { SW_SHOW } else { SW_HIDE });
-            let _ = ShowWindow(def_view, if visible { SW_SHOW } else { SW_HIDE });
+            if visible
+            {
+                let _ = ShowWindow(list_view, SW_SHOW);
+                let _ = ShowWindow(def_view, SW_SHOW);
+            }
+            else
+            {
+                let _ = ShowWindow(list_view, SW_HIDE);
+                if !IsWindowVisible(def_view).as_bool()
+                {
+                    let _ = ShowWindow(def_view, SW_SHOW);
+                }
+            }
         }
         thread::sleep(Duration::from_millis(80));
     }
     for _ in 0..20
     {
-        let layer_ok = unsafe { IsWindowVisible(def_view) }.as_bool() == visible;
+        // DefView 保持可见；恢复时列表也必须可见，隐藏时列表必须不可见。
+        let layer_ok = unsafe { IsWindowVisible(def_view) }.as_bool();
         let list_ok = unsafe { IsWindowVisible(list_view) }.as_bool() == visible;
         if layer_ok && list_ok
         {
             return true;
         }
-        // 被 Explorer 改回来时再压一次，最多坚持 1 秒。
+        // 被 Explorer 改回来时再压一次，最多坚持 1 秒；DefView 只显示不隐藏。
         unsafe {
-            let _ = ShowWindow(def_view, if visible { SW_SHOW } else { SW_HIDE });
+            let _ = ShowWindow(list_view, if visible { SW_SHOW } else { SW_HIDE });
+            if !layer_ok
+            {
+                let _ = ShowWindow(def_view, SW_SHOW);
+            }
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -455,6 +512,36 @@ fn attach_host(hwnd: isize, shell: ShellDesktopState, monitor: &DesktopHostMonit
     Ok(())
 }
 
+/// 将已显示宿主原地重新附着到新的 Explorer 桌面层：保持原 HWND、DComp 表面、命中与输入不变。
+///
+/// 工作区几何仍按物理屏幕坐标在新宿主客户区换算；不隐藏再显示，直接设新父级并提到新父级最上层，
+/// 让透明覆盖层高于新的 DefView/桌面底图。旧父窗是否销毁由调用方先校验，失败回退整组重建。
+fn reattach_host(hwnd: isize, shell: ShellDesktopState, work: (i32, i32, i32, i32)) -> Result<(), String>
+{
+    let (work_x, work_y, work_width, work_height) = work;
+    if work_width <= 0 || work_height <= 0
+    {
+        return Err("重新附着的工作区几何无效".to_string());
+    }
+    // 工作区左上角在新 Explorer 宿主中的客户区坐标。
+    let mut top_left = POINT { x: work_x, y: work_y };
+    unsafe {
+        let _ = ScreenToClient(raw_hwnd(shell.explorer_host), &mut top_left);
+        let style = GetWindowLongPtrW(raw_hwnd(hwnd), GWL_STYLE) as u32;
+        let child_style = (style & !WS_POPUP.0) | WS_CHILD.0;
+        SetWindowLongPtrW(raw_hwnd(hwnd), GWL_STYLE, child_style as isize);
+        let _ = SetParent(raw_hwnd(hwnd), Some(raw_hwnd(shell.explorer_host)));
+        SetWindowPos(raw_hwnd(hwnd), Some(raw_hwnd(shell.def_view)), top_left.x, top_left.y, work_width, work_height, SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED).map_err(|error| format!("重新附着正式宿主失败: {error}"))?;
+        // 重新附着不再隐藏/显示：直接把保留的合成宿主提到新父级同级最上层，避免落入新 DefView 之下。
+        SetWindowPos(raw_hwnd(hwnd), Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).map_err(|error| format!("重新附着提升宿主层级失败: {error}"))?;
+    }
+    if unsafe { GetParent(raw_hwnd(hwnd)).ok() } != Some(raw_hwnd(shell.explorer_host))
+    {
+        return Err("重新附着宿主父级校验失败".to_string());
+    }
+    Ok(())
+}
+
 impl ShellDesktopState
 {
     /// 未就绪的原生子窗只能在隐藏状态下使用与正式宿主相同的附着定位路径。
@@ -470,7 +557,155 @@ impl ShellDesktopState
         }
         attach_host(hwnd.0 as isize, self, monitor)
     }
+
+    /// 拓扑变化后把已有可见宿主原地重新附着到本 shell；宿主 HWND 必须仍存活，绝不重建或隐藏。
+    pub(crate) fn reattach_visible(self, hwnd: HWND, work: (i32, i32, i32, i32)) -> Result<(), String>
+    {
+        if self.explorer_host == 0 || self.def_view == 0 || unsafe { GetParent(raw_hwnd(self.def_view)) }.ok() != Some(raw_hwnd(self.explorer_host))
+        {
+            return Err("Explorer 桌面层已失效，拒绝重新附着".into());
+        }
+        if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)) }.as_bool()
+        {
+            return Err("原宿主窗口已失效，不能原地重新附着".into());
+        }
+        reattach_host(hwnd.0 as isize, self, work)
+    }
 }
+
+/// 判断窗口类名是否属于 Explorer 桌面壳。
+unsafe fn is_desktop_shell_class(hwnd: HWND) -> bool
+{
+    // 类名缓冲区。
+    let mut class = [0u16; 32];
+    let length = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
+    matches!(String::from_utf16_lossy(&class[..length]).as_str(), "Progman" | "WorkerW")
+}
+
+/// 是否为本程序显示桌面层级维护使用的隐藏哨兵/辅助标记窗口。
+///
+/// 这些标记不承载应用内容，不能作为独立应用层的普通窗口边界，否则退出显示桌面时锚定会插到辅助窗下面。
+unsafe fn is_zorder_marker_window(hwnd: HWND) -> bool
+{
+    if hwnd.0.is_null()
+    {
+        return false;
+    }
+    let mut class = [0u16; 64];
+    let length = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
+    String::from_utf16_lossy(&class[..length]) == "DesktopToolsDesktopZOrderMarker"
+}
+
+/// 是否为本程序按显示器创建的独立桌面应用层宿主。
+///
+/// 同一进程的多块宿主是一组同等层，不是彼此的外层普通窗口边界；回滚/重锚时若把另一块宿主当成边界，
+/// 会把自己的第一块放到第二块下方并误判“下一窗不是 Explorer”。层级移动与邻居核对都必须跨过同组宿主。
+unsafe fn is_native_layer_window(hwnd: HWND) -> bool
+{
+    if hwnd.0.is_null()
+    {
+        return false;
+    }
+    let mut class = [0u16; 64];
+    let length = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
+    String::from_utf16_lossy(&class[..length]) == "DesktopToolsNativeResident"
+}
+
+/// 把独立顶层应用层插到全部可见 Explorer 桌面壳正上方、普通窗口下方。
+///
+/// 应用层不再挂进 Shell 窗口树，也不参与壁纸绘制。`GetWindow(..., GW_HWNDPREV)` 会先返回 Progman 的直属 WorkerW
+/// 子窗，且发现结果可能是较低层的 Progman 而上方仍有承载壁纸/DefView 的顶层 WorkerW；不能拿第一个候选直接当
+/// 兄弟窗口插入。这里沿普通 Z 序向上越过同一桌面的子窗口以及全部可见、同属 Explorer 的 Progman/WorkerW 根层，
+/// 只停在第一个普通窗口下方，从而高于静态壁纸、幻灯片、动态壁纸、图标层而低于普通工作窗口。
+/// 同组其它显示器宿主与隐藏的 IME/标记不构成可见边界；所有不可见窗口都不阻挡本应用层高于可见桌面壳。
+/// 若候选是置顶窗口则跳过置顶带，避免把普通应用层意外抬成置顶。
+pub(crate) fn anchor_layer_above_shell(hwnd: HWND, shell: ShellDesktopState) -> Result<(), String>
+{
+    if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)) }.as_bool()
+    {
+        return Err("独立应用层窗口失效，不能调整层级".to_string());
+    }
+    if shell.explorer_host == 0 || !unsafe { IsWindow(Some(raw_hwnd(shell.explorer_host))) }.as_bool()
+    {
+        return Err("Explorer 桌面壳已失效，不能锚定独立应用层".to_string());
+    }
+    let shell_hwnd = raw_hwnd(shell.explorer_host);
+    // 桌面壳所在的顶层根窗口及其 Explorer 进程身份。
+    let shell_root = unsafe { GetAncestor(shell_hwnd, GA_ROOT) };
+    let mut shell_process = 0u32;
+    if !shell_root.0.is_null()
+    {
+        unsafe { GetWindowThreadProcessId(shell_root, Some(&mut shell_process)); }
+    }
+    if shell_process == 0
+    {
+        return Err("Explorer 桌面壳进程身份无效，不能锚定独立应用层".to_string());
+    }
+    // 目标插入点：桌面壳层上方最近的一个普通窗口；没有则放到普通 Z 序带顶部。
+    let mut insert_after = HWND_TOP;
+    let mut candidate = unsafe { GetWindow(shell_hwnd, GW_HWNDPREV) }.unwrap_or_default();
+    while !candidate.0.is_null()
+    {
+        let ex_style = unsafe { GetWindowLongPtrW(candidate, GWL_EXSTYLE) } as u32;
+        if ex_style & WS_EX_TOPMOST.0 != 0
+        {
+            candidate = unsafe { GetWindow(candidate, GW_HWNDPREV) }.unwrap_or_default();
+            continue;
+        }
+        // 候选所在的顶层窗口；Shell 的子窗口、根窗口共享这个身份。
+        let candidate_root = unsafe { GetAncestor(candidate, GA_ROOT) };
+        let mut candidate_process = 0u32;
+        if !candidate_root.0.is_null()
+        {
+            unsafe { GetWindowThreadProcessId(candidate_root, Some(&mut candidate_process)); }
+        }
+        // 同一桌面树的子窗口、Explorer 进程的任一顶层 Progman/WorkerW（包括 Win+D 迁移中暂时隐藏的旧根）
+        // 与本程序同组的其它显示器宿主、隐藏 Z 序标记都是需要越过的层；隐藏的普通窗口也不能作为可见邻居边界。
+        // 只有实际的可见普通顶层窗口（含其它应用的置顶层）才是可贴着放置的 Z 序边界。
+        let is_shell_layer = candidate_root == shell_root
+            || unsafe { is_zorder_marker_window(candidate_root) || is_native_layer_window(candidate_root) }
+            || (candidate_process == shell_process && unsafe { is_desktop_shell_class(candidate_root) });
+        if !is_shell_layer
+        {
+            if !unsafe { IsWindowVisible(candidate_root) }.as_bool()
+            {
+                candidate = unsafe { GetWindow(candidate, GW_HWNDPREV) }.unwrap_or_default();
+                continue;
+            }
+            insert_after = candidate_root;
+            break;
+        }
+        candidate = unsafe { GetWindow(candidate, GW_HWNDPREV) }.unwrap_or_default();
+    }
+    unsafe {
+        SetWindowPos(hwnd, Some(insert_after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING).map_err(|error| format!("锚定独立应用层失败：{error}"))?;
+    }
+    let mut next = unsafe { GetWindow(hwnd, GW_HWNDNEXT) }.unwrap_or_default();
+    // 层级目标约束的是“可见”窗口：系统在各可见普通窗口与桌面壳之间夹有大量不可见 IME/辅助/标记窗口，
+    // 它们不占画面也不接收点击；沿下方链跨过所有不可见窗口（含本程序哨兵/辅助标记）与同组其它显示器宿主，
+    // 再核对第一个可见的外部邻居（或桌面壳）。
+    while !next.0.is_null() && (!unsafe { IsWindowVisible(next) }.as_bool() || unsafe { is_native_layer_window(next) })
+    {
+        next = unsafe { GetWindow(next, GW_HWNDNEXT) }.unwrap_or_default();
+    }
+    // 越过不可见窗口后的紧邻可见顶层根窗必须仍是 Explorer 桌面壳（可能是发现结果上方的同级 WorkerW）。
+    let next_root = unsafe { GetAncestor(next, GA_ROOT) };
+    let mut next_process = 0u32;
+    if !next_root.0.is_null()
+    {
+        unsafe { GetWindowThreadProcessId(next_root, Some(&mut next_process)); }
+    }
+    let next_is_shell = !next.0.is_null()
+        && next_process == shell_process
+        && unsafe { IsWindowVisible(next_root) }.as_bool()
+        && unsafe { is_desktop_shell_class(next_root) };
+    if !next_is_shell
+    {
+        return Err(format!("独立应用层层级校验失败：期望高于全部可见 Explorer 桌面壳，实际下一可见窗=0x{:X}，插入边界=0x{:X}，当前壳根=0x{:X}", next.0 as usize, insert_after.0 as usize, shell_root.0 as usize));
+    }
+    Ok(())
+}
+
 /// 生成本地页面资产或命令响应。
 fn protocol_response(status: StatusCode, content_type: &str, csp: Option<&str>, body: Cow<'static, [u8]>) -> Response<Cow<'static, [u8]>>
 {

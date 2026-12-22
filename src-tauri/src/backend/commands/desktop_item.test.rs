@@ -1,8 +1,8 @@
 use std::time::Duration;
 
-use super::{ChangeWait, SHELL_CHANGE_MERGE_BUDGET, SHELL_CHANGE_MERGE_WINDOW, emit_workspace_fallback, merge_change_window};
+use super::{ChangeWait, SHELL_CHANGE_MERGE_BUDGET, SHELL_CHANGE_MERGE_WINDOW, desktop_menu_product_command, desktop_shell_rename_target, emit_workspace_fallback, merge_change_window};
 use crate::backend::features::workspace::WorkspaceState;
-use crate::backend::platform::windows::ShellChangeEvent;
+use crate::backend::platform::windows::{NativeMenuOutcome, ShellChangeEvent};
 
 /// 合并窗口收齐静默期内的普通失效与精确重命名，再由静默超时结束这一次协调。
 #[test]
@@ -44,4 +44,19 @@ fn workspace_fallback_emits_current_snapshot_only_when_state_available()
     assert_eq!(missing_calls, 0, "工作区状态未安装时没有可发布的快照");
     drop(workspace);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 系统 Shell 菜单的 rename 动词只把单选桌面项目转交编辑窗；产品命令编号与取消不误触发编辑。
+#[test]
+fn shell_menu_rename_targets_single_desktop_item_for_editor()
+{
+    let single = vec!["desktop-file".to_string()];
+    let multiple = vec!["one".to_string(), "two".to_string()];
+    assert_eq!(desktop_shell_rename_target(Some(NativeMenuOutcome::Rename), &single), Some("desktop-file".to_string()));
+    assert_eq!(desktop_shell_rename_target(Some(NativeMenuOutcome::Rename), &multiple), None, "多选没有单一编辑目标");
+    assert_eq!(desktop_shell_rename_target(Some(NativeMenuOutcome::Product(0x7000)), &single), None, "产品命令不能冒充 rename");
+    assert_eq!(desktop_shell_rename_target(None, &single), None, "取消不打开编辑");
+    assert_eq!(desktop_menu_product_command(Some(NativeMenuOutcome::Product(0x7000))), Some(0x7000));
+    assert_eq!(desktop_menu_product_command(Some(NativeMenuOutcome::Rename)), None, "rename 动词不按产品编号解释");
+    assert_eq!(desktop_menu_product_command(None), None);
 }

@@ -284,3 +284,24 @@ fn large_cover_downsamples_before_masking()
     assert_eq!(alphas[0], 0, "四角仍然全透明");
     assert!(alphas.iter().any(|alpha| *alpha > 0 && *alpha < 255), "边缘需要中间透明度，否则是硬边");
 }
+
+/// 18 字号：三行信息盒按固定 DIP 差值增长（21/21），来源角色为 17；宽窄门槛与最小高仍按加性规则。
+#[test]
+fn additive_roles_grow_music_line_boxes_and_source_size()
+{
+    let v = MusicView { lyrics: ["一", "二", "三"].map(|s| (s.into(), None)).to_vec(), ..track() };
+    let layout = music_layout(Rect::new(12.0, 40.0, 420.0, 260.0), &v, 18.0, true, true, None);
+    assert_eq!((layout.font_size, layout.title_size, layout.artist_size, layout.source_size), (18., 18., 18., 17.));
+    assert_eq!(layout.metadata.height, 67.0, "21 + 2 + 21 + 2 + 21");
+    assert_eq!((layout.title.height, layout.artist.height, layout.source.height), (21.0, 21.0, 21.0));
+    assert_eq!(music_minimum_content_height(18.0, true, false), 127.0, "67 + 30 + 30");
+    assert!(music_minimum_content_height(18.0, false, true) > 94.0);
+    assert_eq!(music_kind(315.0, 18.0, None), MusicLayoutKind::Compact);
+    assert_eq!(music_kind(316.0, 18.0, None), MusicLayoutKind::Wide);
+    assert_eq!(music_kind(219.0, 12.0, None), MusicLayoutKind::Compact);
+    assert_eq!(music_kind(220.0, 12.0, None), MusicLayoutKind::Wide);
+    // 13 基线尺寸与内容角色完全不变。
+    let baseline = scene(420.0, 260.0, &v);
+    assert_eq!((baseline.title_size, baseline.artist_size, baseline.source_size), (13.0, 13.0, 12.0));
+    assert_eq!((baseline.title.height, baseline.artist.height, baseline.source.height), (16.0, 16.0, 16.0));
+}

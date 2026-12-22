@@ -5,6 +5,115 @@ use crate::native_ui::render::input::VerticalScrollbar;
 #[cfg(test)]
 mod tests;
 
+/// 收集箱角色字号快照：标准字号与 UiParams 差值一次解析，绘制、命中、滚动共用这一份。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::native_ui::render) struct CollectFace
+{
+    /// 标准文本字号来源。
+    pub(in crate::native_ui::render) typography: crate::native_ui::render::typography::Typography,
+    /// 卡片标题最终字号（`official.collect-box.title.fontOffset`，全局回退 `official.title.fontOffset`）。
+    pub(in crate::native_ui::render) header_title: f32,
+    /// 折叠摘要最终字号。
+    pub(in crate::native_ui::render) subtitle: f32,
+    /// 列表行标题最终字号。
+    pub(in crate::native_ui::render) row_title: f32,
+    /// 列表行摘要最终字号。
+    pub(in crate::native_ui::render) row_detail: f32,
+    /// 空态/状态文字最终字号。
+    pub(in crate::native_ui::render) status: f32,
+    /// 参与布局的解析差值，纳入块指纹。
+    pub(in crate::native_ui::render) title_offset: f32,
+    pub(in crate::native_ui::render) row_title_offset: f32,
+    pub(in crate::native_ui::render) row_detail_offset: f32,
+}
+
+impl Default for CollectFace
+{
+    /// 13px 基线的角色默认（不读主题/设置）：测试夹具与未刷新内容用它保持原输出。
+    fn default() -> Self
+    {
+        use crate::native_ui::render::typography::Role;
+        Self::from_offsets(
+            crate::native_ui::render::typography::Typography::new(crate::native_ui::render::typography::BASELINE_STANDARD),
+            Role::ReducedCardTitle.default_delta(),
+            Role::CollectRowTitle.default_delta(),
+            Role::CollectRowDetail.default_delta(),
+        )
+    }
+}
+
+impl CollectFace
+{
+    fn from_offsets(typography: crate::native_ui::render::typography::Typography, title_offset: f32, row_title_offset: f32, row_detail_offset: f32) -> Self
+    {
+        use crate::native_ui::render::typography::Role;
+        Self {
+            typography,
+            header_title: typography.size_at_offset(Role::ReducedCardTitle, title_offset),
+            subtitle: typography.size(Role::CollectSubtitle),
+            row_title: typography.size_at_offset(Role::CollectRowTitle, row_title_offset),
+            row_detail: typography.size_at_offset(Role::CollectRowDetail, row_detail_offset),
+            status: typography.size(Role::CollectStatus),
+            title_offset,
+            row_title_offset,
+            row_detail_offset,
+        }
+    }
+
+    /// 从当前偏好与场景参数快照解析收集箱全部角色字号；显式 fontOffset 只取代默认 Δ。
+    pub(in crate::native_ui::render) fn resolve(p: &ApplicationPreferences, params: &crate::native_ui::render::ui_params::UiParams) -> Self
+    {
+        use crate::native_ui::render::typography::Role;
+        let typography = crate::native_ui::render::typography::Typography::from_preferences(p);
+        let title_offset = params.font_offset_scoped("official.collect-box", "title.fontOffset", Role::ReducedCardTitle);
+        let row_title_offset = params.font_offset("official.collect-box.row.title.fontOffset", Role::CollectRowTitle);
+        let row_detail_offset = params.font_offset("official.collect-box.row.detail.fontOffset", Role::CollectRowDetail);
+        Self::from_offsets(typography, title_offset, row_title_offset, row_detail_offset)
+    }
+
+    /// 卡片标题单行高（保留 1.4615 基线比例常量）。
+    pub(in crate::native_ui::render) fn header_line(&self) -> f32 { (self.header_title * 1.4615).round() }
+
+    /// 折叠摘要单行高（保留 12px 基线 14.4 = 1.2 倍行高）。
+    pub(in crate::native_ui::render) fn subtitle_line(&self) -> f32 { calibrated_line_height(self.subtitle, 12., 14.4) }
+
+    /// 列表行标题行高（13px 基线 20）。
+    pub(in crate::native_ui::render) fn row_title_line(&self) -> f32 { calibrated_line_height(self.row_title, 12., 20.) }
+
+    /// 列表行摘要每行行高（13px 基线 19.5）。
+    pub(in crate::native_ui::render) fn row_detail_line(&self) -> f32 { calibrated_line_height(self.row_detail, 11., 19.5) }
+
+    /// 空态/状态文字单行高（13px 基线 19.5）。
+    pub(in crate::native_ui::render) fn status_line(&self) -> f32 { calibrated_line_height(self.status, 13., 19.5) }
+
+    /// 状态栏与投放带共用高度：13px 基线 24，随状态文字实测只增长不缩小。
+    pub(in crate::native_ui::render) fn status_band(&self) -> f32 { (self.status_line() + 4.5).max(24.) }
+
+    /// 折叠态卡片高度：13px 基线 56，标题 + 折叠摘要块变高时增长且不裁切。
+    pub(in crate::native_ui::render) fn closed_height(&self) -> f32 { (self.header_line() + 6. + self.subtitle_line() + 8.).max(56.) }
+
+    /// 展开态标题轨道高：13px 基线 28，标题行盒变高时增长。
+    pub(in crate::native_ui::render) fn expanded_track(&self) -> f32 { (self.header_line() + 4.).max(28.) }
+}
+
+/// 单行真实行盒：用 TextMeasure 量角色字号下的行高，并按 13px 基线常量校准，保证基线输出不变。
+/// 测量失败时按同一条线性比例回退（不按字符估算宽度）。
+fn calibrated_line_height(size: f32, baseline_size: f32, baseline_height: f32) -> f32
+{
+    const SAMPLE: &str = "字";
+    let generation = crate::native_ui::render::text_metrics::current_generation();
+    let measure = |at: f32| {
+        crate::native_ui::render::text_metrics::measure_style_height(SAMPLE, &crate::native_ui::render::typography::TextStyle::caption(at, 400), 100., generation)
+            .ok()
+            .filter(|height| *height > 0.)
+    };
+    match (measure(size), measure(baseline_size))
+    {
+        (Some(current), Some(baseline)) => current * (baseline_height / baseline),
+        _ => baseline_height * size.max(0.) / baseline_size,
+    }
+}
+
 /// 拖动/点击滚动条时的偏移换算：指针相对滑块顶部的抓取偏移 `grab`，结果钳在 `0..max`。
 pub(in crate::native_ui::render) fn collect_scroll_from_pointer(area: Rect, scroll_max: f32, pointer_y: f32, grab: f32) -> f32
 {
@@ -117,21 +226,324 @@ pub(in crate::native_ui::render) enum CollectSource
 /// 收集箱列表缩略图统一请求 96 物理像素，与浮岛收集卡同尺寸，共享 Shell 图像 STA 与有界缓存。
 pub(in crate::native_ui::render) const COLLECT_THUMB_PIXELS: u32 = 96;
 
-/// 生产列表与浮岛共用的缩略图入口：命中缓存直接复用，否则向已有 STA 请求并等待到本次读取的总截止时间。
-pub(in crate::native_ui::render) fn collect_thumbnail(images: &crate::backend::platform::shell::ImageRuntime, path: &str, deadline: std::time::Instant) -> Option<crate::native_ui::render::draw::ImageRef>
+/// 收集箱缩略图任务的身份：运行时/代次/路径/像素/文件时间戳/大小，任一变化都重新出图。
+type CollectThumbKey = (u64, u64, String, u32, u64, u64);
+
+/// 一次收集缩略图任务：只交给固定工作池，不随图片数创建线程。
+struct CollectThumbJob
 {
-    let image = images.cached(path).or_else(||
-    {
-        let receiver = images.request(path.to_string(), COLLECT_THUMB_PIXELS).ok()?;
-        receiver.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).ok().flatten()
-    })?;
-    Some(crate::native_ui::render::draw::ImageRef::new(image))
+    key: CollectThumbKey,
+    path: String,
+    pixels: u32,
+    images: crate::backend::platform::shell::ImageRuntime,
 }
 
-/// 没有 Shell 图像 STA 的测试/诊断回退：沿用预览首帧解码（格式与尺寸受限），生产路径不经过这里。
-fn decode_thumbnail_fallback(path: &Path) -> Option<crate::native_ui::render::draw::ImageRef>
+/// 桌面与浮岛共用的异步缩略图完成表：就绪 LRU 有界，loading 去重，完成后唤醒等待者。
+#[derive(Default)]
+struct CollectThumbs
 {
-    let frame = crate::native_ui::render::preview::decode_first_frame(path).ok()?;
+    state: std::sync::Mutex<CollectThumbState>,
+    changed: std::sync::Condvar,
+    work: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct CollectThumbState
+{
+    loading: std::collections::HashSet<CollectThumbKey>,
+    queue: std::collections::VecDeque<CollectThumbJob>,
+    ready: std::collections::VecDeque<(CollectThumbKey, crate::native_ui::render::draw::ImageRef)>,
+    failed: std::collections::VecDeque<(CollectThumbKey, std::time::Instant)>,
+}
+
+static COLLECT_THUMBS: std::sync::LazyLock<CollectThumbs> = std::sync::LazyLock::new(CollectThumbs::default);
+static COLLECT_THUMB_WORKERS: std::sync::Once = std::sync::Once::new();
+#[cfg(test)]
+static COLLECT_THUMB_WORKER_SPAWNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const COLLECT_THUMB_CACHE_LIMIT: usize = 256;
+const COLLECT_THUMB_MAX_ATTEMPTS: u32 = 3;
+const COLLECT_THUMB_WORKER_COUNT: usize = 4; // 固定并发，慢 Shell 最多占住自己的槽位。
+const COLLECT_THUMB_QUEUE_LIMIT: usize = 128; // 排队+运行中的任务总量上限，恶意缺失路径不会无限积压。
+const COLLECT_THUMB_FAILED_LIMIT: usize = 256; // 失败/背压冷却表上限，过期自动驱逐。
+const COLLECT_THUMB_FAILED_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+const COLLECT_THUMB_BACKPRESSURE_TTL: std::time::Duration = std::time::Duration::from_secs(3);
+const COLLECT_THUMB_RECEIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const COLLECT_THUMB_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
+
+impl CollectThumbs
+{
+    fn key(images: &crate::backend::platform::shell::ImageRuntime, path: &str, pixels: u32) -> CollectThumbKey
+    {
+        let (modified, length) = images_file_stamp(path);
+        (images.identity(), images.generation(), path.to_string(), pixels, modified, length)
+    }
+
+    fn ready(&self, key: &CollectThumbKey) -> Option<crate::native_ui::render::draw::ImageRef>
+    {
+        let mut state = self.state.lock().ok()?;
+        let index = state.ready.iter().rposition(|(cached, _)| cached == key)?;
+        let entry = state.ready.remove(index)?;
+        let image = entry.1.clone();
+        state.ready.push_back(entry);
+        Some(image)
+    }
+
+    /// 仅接收去重、未冷却且队列未满的新任务；被拒请求不阻塞调用方，只留短冷却防止反复刷新重排。
+    fn begin(&self, job: CollectThumbJob) -> bool
+    {
+        let Ok(mut state) = self.state.lock()
+        else
+        {
+            return false;
+        };
+        let now = std::time::Instant::now();
+        state.failed.retain(|(_, until)| *until > now);
+        let key = &job.key;
+        if state.ready.iter().any(|(cached, _)| cached == key) || state.loading.contains(key) || state.failed.iter().any(|(cached, _)| cached == key)
+        {
+            return false;
+        }
+        if state.loading.len() >= COLLECT_THUMB_QUEUE_LIMIT || state.queue.len() >= COLLECT_THUMB_QUEUE_LIMIT
+        {
+            Self::push_failed(&mut state, key.clone(), now + COLLECT_THUMB_BACKPRESSURE_TTL);
+            return false;
+        }
+        state.loading.insert(key.clone());
+        state.queue.push_back(job);
+        self.work.notify_one();
+        true
+    }
+
+    fn push_failed(state: &mut CollectThumbState, key: CollectThumbKey, until: std::time::Instant)
+    {
+        state.failed.retain(|(cached, _)| cached != &key);
+        while state.failed.len() >= COLLECT_THUMB_FAILED_LIMIT
+        {
+            state.failed.pop_front();
+        }
+        state.failed.push_back((key, until));
+    }
+
+    /// 完成时校验新鲜度：旧戳/旧代次结果只释放 loading，不写 ready、失败表或触发通知。
+    fn finish(&self, key: &CollectThumbKey, image: Option<crate::native_ui::render::draw::ImageRef>, current: bool) -> bool
+    {
+        let mut success = false;
+        if let Ok(mut state) = self.state.lock()
+        {
+            state.loading.remove(key);
+            if current
+            {
+                if let Some(image) = image
+                {
+                    state.ready.retain(|(cached, _)| cached != key && !(cached.0 == key.0 && cached.2 == key.2 && cached.3 == key.3));
+                    state.ready.push_back((key.clone(), image));
+                    while state.ready.len() > COLLECT_THUMB_CACHE_LIMIT
+                    {
+                        state.ready.pop_front();
+                    }
+                    state.failed.retain(|(cached, _)| cached != key);
+                    // 在释放完成表锁前发出刷新：等锁的读取线程（桌面/浮岛）一旦看见就绪图，刷新通知已排队。
+                    crate::native_ui::render::resident::collect_thumbnail_changed();
+                    success = true;
+                }
+                else
+                {
+                    Self::push_failed(&mut state, key.clone(), std::time::Instant::now() + COLLECT_THUMB_FAILED_TTL);
+                }
+            }
+        }
+        self.changed.notify_all();
+        success
+    }
+}
+
+/// 与图像队列同口径的文件身份（mtime 纳秒 + 长度）；缺失文件为空戳。
+fn images_file_stamp(path: &str) -> (u64, u64)
+{
+    crate::backend::platform::shell::ImageRuntime::file_stamp(path)
+}
+
+/// 一次缩略图提取：先做本地 96px 回退，成功即结束且完全不排 Shell；回退失败才走共享 Shell，
+/// 单次等待有上限并有限重试，慢 Shell 只占固定工作池里的一个槽位，不无限挂住任务。
+fn settle_collect_thumbnail(
+    path: &str,
+    pixels: u32,
+    mut request: impl FnMut() -> Option<std::sync::mpsc::Receiver<Option<std::sync::Arc<crate::backend::platform::windows::shell_image::ShellImage>>>>,
+    mut fallback: impl FnMut(&str, u32) -> Option<crate::native_ui::render::draw::ImageRef>,
+    mut still_current: impl FnMut() -> bool,
+    receive_timeout: std::time::Duration,
+    retry_delay: std::time::Duration,
+    max_attempts: u32,
+) -> Option<crate::native_ui::render::draw::ImageRef>
+{
+    for attempt in 1..=max_attempts.max(1)
+    {
+        if !still_current()
+        {
+            return None;
+        }
+        if attempt == 1 && let Some(image) = fallback(path, pixels)
+        {
+            return Some(image); // 回退成功不排 Shell，不存在迟到结果覆盖或重复任务。
+        }
+        if let Some(receiver) = request() // 仅回退失败才排入共享 Shell STA。
+        {
+            match receiver.recv_timeout(receive_timeout)
+            {
+                Ok(Some(image)) => return Some(crate::native_ui::render::draw::ImageRef::new(image)),
+                Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) =>
+                {}
+            }
+        }
+        if !still_current()
+        {
+            return None;
+        }
+        if attempt < max_attempts && !retry_delay.is_zero()
+        {
+            std::thread::sleep(retry_delay.saturating_mul(attempt));
+        }
+    }
+    None
+}
+
+/// 单个后台任务的完整生命周期：提取、校验新鲜度、提交完成表，再通知桌面与浮岛。
+fn run_collect_thumbnail_job(job: CollectThumbJob)
+{
+    let path = job.path;
+    let pixels = job.pixels;
+    let key = job.key;
+    let images = job.images;
+    let request_runtime = images.clone();
+    let request_path = path.clone();
+    let current_runtime = images.clone();
+    let current_path = path.clone();
+    let current_key = key.clone();
+    let image = settle_collect_thumbnail(
+        &path,
+        pixels,
+        || request_runtime.request_retry(request_path.clone(), pixels).ok(),
+        |fallback_path, side| decode_thumbnail_fallback(Path::new(fallback_path), side),
+        move || {
+            let (modified, length) = images_file_stamp(&current_path);
+            current_runtime.identity() == current_key.0 && current_runtime.generation() == current_key.1 && (modified, length) == (current_key.4, current_key.5)
+        },
+        COLLECT_THUMB_RECEIVE_TIMEOUT,
+        COLLECT_THUMB_RETRY_DELAY,
+        COLLECT_THUMB_MAX_ATTEMPTS,
+    );
+    let fresh = CollectThumbs::key(&images, &path, pixels) == key; // 文件在提取期间改写/运行时换代都算旧结果。
+    let success = COLLECT_THUMBS.finish(&key, image, fresh);
+    if !fresh
+    {
+        return;
+    }
+    if !success
+    {
+        crate::log_warn!("收集箱：缩略图提取与回退均失败，保持条目可用，项目：{path}");
+    }
+}
+
+/// 固定工作池消费共享队列；线程是常驻后台的 detached 工作者，不随图片数增长，也不 join UI。
+fn collect_thumbnail_worker()
+{
+    loop
+    {
+        let job = {
+            let mut state = COLLECT_THUMBS.state.lock().unwrap_or_else(|error| error.into_inner());
+            loop
+            {
+                if let Some(job) = state.queue.pop_front()
+                {
+                    break job;
+                }
+                state = COLLECT_THUMBS.work.wait(state).unwrap_or_else(|error| error.into_inner());
+            }
+        };
+        run_collect_thumbnail_job(job);
+    }
+}
+
+fn ensure_collect_thumbnail_workers()
+{
+    COLLECT_THUMB_WORKERS.call_once(|| {
+        for index in 0..COLLECT_THUMB_WORKER_COUNT
+        {
+            let spawned = std::thread::Builder::new().name(format!("desktop-tools-collect-thumb-{index}")).spawn(collect_thumbnail_worker);
+            match spawned
+            {
+                Ok(_) =>
+                {
+                    #[cfg(test)]
+                    COLLECT_THUMB_WORKER_SPAWNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                Err(error) => crate::log_warn!("收集箱：无法启动缩略图工作线程 {index}：{error}"),
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+fn collect_thumbnail_worker_spawns() -> usize { COLLECT_THUMB_WORKER_SPAWNS.load(std::sync::atomic::Ordering::SeqCst) }
+
+/// 测试用：收集箱共享工作池与完成表是进程级资源，占满队列的恶意夹具不能与其它运行时用例并行互相影响。
+#[cfg(test)]
+static COLLECT_THUMBS_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 收集箱列表与浮岛共用的非阻塞缩略图入口：命中就绪缓存直接返回，否则只排队并返回 None。
+pub(in crate::native_ui::render) fn collect_thumbnail_lookup(images: &crate::backend::platform::shell::ImageRuntime, path: &str, pixels: u32) -> Option<crate::native_ui::render::draw::ImageRef>
+{
+    let key = CollectThumbs::key(images, path, pixels);
+    if let Some(image) = COLLECT_THUMBS.ready(&key)
+    {
+        return Some(image);
+    }
+    if let Some(image) = images.cached(path) // 图像队列按当前文件戳命中，改写后的旧图不会从这里返回。
+    {
+        return Some(crate::native_ui::render::draw::ImageRef::new(image));
+    }
+    ensure_collect_thumbnail_workers();
+    COLLECT_THUMBS.begin(CollectThumbJob { key, path: path.to_string(), pixels, images: images.clone() });
+    None
+}
+
+/// 给浮岛读取线程等后台调用：非阻塞排队后等待至本次截止时间，不占常驻泵线程。
+pub(in crate::native_ui::render) fn collect_thumbnail(images: &crate::backend::platform::shell::ImageRuntime, path: &str, deadline: std::time::Instant) -> Option<crate::native_ui::render::draw::ImageRef>
+{
+    if let Some(image) = collect_thumbnail_lookup(images, path, COLLECT_THUMB_PIXELS)
+    {
+        return Some(image);
+    }
+    let key = CollectThumbs::key(images, path, COLLECT_THUMB_PIXELS); // 以排队后的当前文件戳等待，改写后的新任务不会等错旧键。
+    let mut state = COLLECT_THUMBS.state.lock().ok()?;
+    loop
+    {
+        if let Some(index) = state.ready.iter().rposition(|(cached, _)| cached == &key)
+        {
+            let entry = state.ready.remove(index)?;
+            let image = entry.1.clone();
+            state.ready.push_back(entry);
+            return Some(image);
+        }
+        if !state.loading.contains(&key)
+        {
+            return None;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline
+        {
+            return None;
+        }
+        let (next, _) = COLLECT_THUMBS.changed.wait_timeout(state, deadline.saturating_duration_since(now)).ok()?;
+        state = next;
+    }
+}
+
+/// 没有 Shell 图像 STA 的测试/诊断回退：按 96px 目标解码首帧，不展开整幅预览尺寸。
+fn decode_thumbnail_fallback(path: &Path, pixels: u32) -> Option<crate::native_ui::render::draw::ImageRef>
+{
+    let side = pixels.max(1);
+    let frame = crate::native_ui::render::preview::decode_compact_thumbnail_sized(path, (side, side)).ok()?;
     let image = crate::backend::platform::windows::shell_image::ShellImage { width: frame.width as i32, height: frame.height as i32, bgra: frame.bgra, data_url: String::new() };
     Some(crate::native_ui::render::draw::ImageRef::new(std::sync::Arc::new(image)))
 }
@@ -146,7 +558,14 @@ pub(in crate::native_ui::render) fn collect_title(item: &crate::backend::feature
     }
 }
 
-/// 收集项摘要：只有映射目标缺失/不可访问时降级；可用项按内容类型给预览文字（图片「图片」、媒体「音频/视频」、其他文件给路径）。
+/// 图片的实际格式标签：优先取真实源路径的扩展名，其次显示名；统一大写，不写笼统的「图片」。
+fn collect_image_format(item: &crate::backend::features::collect::CollectItem) -> String
+{
+    let extension = |value: &str| Path::new(value).extension().and_then(|extension| extension.to_str()).filter(|extension| !extension.is_empty()).map(str::to_ascii_uppercase);
+    item.path.as_deref().and_then(extension).or_else(|| extension(&item.display_name)).unwrap_or_else(|| "未知格式".to_string())
+}
+
+/// 收集项摘要：只有映射目标缺失/不可访问时降级；可用项按内容类型给真实格式或预览文字。
 pub(in crate::native_ui::render) fn collect_summary(item: &crate::backend::features::collect::CollectItem) -> String
 {
     if !item.available
@@ -158,7 +577,7 @@ pub(in crate::native_ui::render) fn collect_summary(item: &crate::backend::featu
         match item.kind
         {
             crate::backend::features::collect::CollectKind::Text => compact_summary(&collect_excerpt(&item.content)),
-            crate::backend::features::collect::CollectKind::Image => "图片".to_string(),
+            crate::backend::features::collect::CollectKind::Image => collect_image_format(item),
             crate::backend::features::collect::CollectKind::Media =>
             {
                 crate::backend::features::collect::media_label(Path::new(&item.display_name))
@@ -176,7 +595,18 @@ pub(in crate::native_ui::render) fn collect_row_with_thumb(item: &crate::backend
 {
     let base_title = collect_title(item);
     let title = if item.available { base_title } else { format!("{base_title}（不可用）") };
-    let summary = collect_summary(item);
+    let summary = if !item.available
+    {
+        match item.path.as_deref().filter(|path| !path.is_empty())
+        {
+            Some(path) => format!("{path}\n源路径无法访问"),
+            None => "源路径无法访问".to_string(),
+        }
+    }
+    else
+    {
+        collect_summary(item)
+    };
     CollectRow
     {
         title,
@@ -205,104 +635,21 @@ fn collect_row_with_provider(item: &crate::backend::features::collect::CollectIt
     collect_row_with_thumb(item, image)
 }
 
-/// 列表行读取入口：有图像服务时所有图片（含映射）都走 Shell 缓存；没有服务时仅供测试/诊断回退纯解码。
-pub(super) fn collect_row_with_images(item: &crate::backend::features::collect::CollectItem, images: Option<(&crate::backend::platform::shell::ImageRuntime, std::time::Instant)>) -> CollectRow
+/// 列表行读取入口：有图像服务时所有图片（含映射）只取就绪缓存/排队，绝不在读取线程等待提取；
+/// 没有服务的诊断/旧测试仍走纯解码回退。
+pub(super) fn collect_row_with_images(item: &crate::backend::features::collect::CollectItem, images: Option<&crate::backend::platform::shell::ImageRuntime>) -> CollectRow
 {
     match images
     {
-        Some((images, deadline)) => collect_row_with_provider(item, |path| collect_thumbnail(images, path, deadline)),
-        None => collect_row_with_provider(item, |path| decode_thumbnail_fallback(std::path::Path::new(path))),
+        Some(images) => collect_row_with_provider(item, |path| collect_thumbnail_lookup(images, path, COLLECT_THUMB_PIXELS)),
+        None => collect_row_with_provider(item, |path| decode_thumbnail_fallback(std::path::Path::new(path), COLLECT_THUMB_PIXELS)),
     }
 }
 
 pub(super) fn collect_row(item: &crate::backend::features::collect::CollectItem) -> CollectRow { collect_row_with_images(item, None) }
 
-/// 独立预览自有底板：圆角表面、边框和当前条目的主题文字色，不读取已发布场景、卡片或下层像素。
-fn draw_collect_preview_backdrop(list: &mut DrawList, bounds: Rect, theme: &crate::native_ui::render::theme::NativeTheme, color: Color)
-{
-    let surface = theme.palette.resolve_name("--fence-surface").unwrap_or(Color::rgba(0x20, 0x26, 0x28, 0xf2)).with_alpha(0.96);
-    let border = theme.palette.resolve_name("--fence-border").unwrap_or(color.with_alpha(0.35));
-    list.push(DrawCommand::FillRoundRect { rect: bounds, radius: 6., color: surface });
-    list.push(DrawCommand::StrokeRoundRect { rect: Rect::new(bounds.x + 0.5, bounds.y + 0.5, (bounds.width - 1.).max(0.), (bounds.height - 1.).max(0.)), radius: 5.5, width: 1., color: border });
-}
-
-/// 桌面收集箱的独立行预览：自有圆角底板 + 共享行布局，吃完整行边界而不是已发布帧的可见裁剪。
-pub(in crate::native_ui::render) fn collect_preview_list(row: &CollectRow, bounds: Rect, image_width: f32, theme: &crate::native_ui::render::theme::NativeTheme, color: Color, title_size: f32, detail_size: f32) -> DrawList
-{
-    let mut list = DrawList::new();
-    draw_collect_preview_backdrop(&mut list, bounds, theme, color);
-    draw_collect_row(&mut list, row, bounds, bounds, image_width, color, title_size, detail_size);
-    list
-}
-
-/// 浮岛收集卡的单元格独立预览：按卡片自身布局绘制，图片格在圆角底板内等比铺满（不让 3:2 图槽越界被裁），
-/// 文本等整行格在底板内保留标题与摘要，不套用桌面行的左槽和横向内距。
-pub(in crate::native_ui::render) fn collect_cell_preview_list(row: &CollectRow, bounds: Rect, theme: &crate::native_ui::render::theme::NativeTheme, color: Color, title_size: f32, detail_size: f32) -> DrawList
-{
-    let mut list = DrawList::new();
-    draw_collect_preview_backdrop(&mut list, bounds, theme, color);
-    // 圆角半径 6px 的内接方形扣掉 2px，图片方角完全落在圆角底板轮廓内，不越出预览位图。
-    let inner = Rect::new(bounds.x + 2., bounds.y + 2., (bounds.width - 4.).max(0.), (bounds.height - 4.).max(0.));
-    if matches!(row.source, Some(CollectSource::Image(_)))
-    {
-        if let Some(image) = row.image.as_ref().filter(|image| image.width() > 0 && image.height() > 0)
-            && inner.width > 0. && inner.height > 0.
-        {
-            let (iw, ih) = (image.width() as f32, image.height() as f32);
-            let ratio = (inner.width / iw).max(inner.height / ih);
-            let target = Rect::new(inner.x + (inner.width - iw * ratio) / 2., inner.y + (inner.height - ih * ratio) / 2., iw * ratio, ih * ratio);
-            list.push(DrawCommand::PushClip { rect: inner });
-            list.push(DrawCommand::Image { rect: target, image: image.clone() });
-            list.push(DrawCommand::PopClip);
-        }
-        else if inner.width > 0. && inner.height > 0.
-        {
-            list.push(DrawCommand::Caption { rect: inner, text: "暂无缩略图".into(), size: detail_size, weight: 400, color: color.with_alpha(0.78), align: TextAlign::Center });
-        }
-        return list;
-    }
-    if inner.width > 0.
-    {
-        list.push(DrawCommand::Caption { rect: Rect::new(inner.x, inner.y, inner.width, 18.), text: row.title.clone(), size: title_size, weight: 400, color, align: TextAlign::Start });
-        if inner.height > 18.
-        {
-            list.push(DrawCommand::Caption { rect: Rect::new(inner.x, inner.y + 18., inner.width, 18.), text: row.summary.clone(), size: detail_size, weight: 400, color: color.with_alpha(0.78), align: TextAlign::Start });
-        }
-    }
-    list
-}
-
-/// 把独立预览绘制到离屏位图：保持旧裁剪的物理像素边界、DPI 与抓取偏移换算，源只有预览自己的指令。
-pub(in crate::native_ui::render) fn rasterize_collect_preview(
-    painter: &mut crate::native_ui::render::painter::Painter,
-    devices: &crate::native_ui::render::host::Devices,
-    bounds: Rect,
-    press: (f32, f32),
-    dpi: crate::native_ui::render::DpiScale,
-    preview: impl FnOnce(Rect) -> DrawList,
-) -> Option<(crate::native_ui::render::draw::ImageRef, (i32, i32))>
-{
-    if !bounds.contains(press.0, press.1)
-    {
-        return None;
-    }
-    let scale = dpi.scale();
-    let (x, y) = ((bounds.x * scale).floor(), (bounds.y * scale).floor());
-    let (w, h) = (((bounds.right() * scale).ceil() - x) as u32, ((bounds.bottom() * scale).ceil() - y) as u32);
-    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 1024 * 1024
-    {
-        return None;
-    }
-    let local = Rect::new(bounds.x - x / scale, bounds.y - y / scale, bounds.width, bounds.height);
-    let list = preview(local);
-    let bgra = painter.read_bgra(devices, &list, dpi, w, h).ok()?;
-    let grab = (((press.0 * scale).round() - x).clamp(0., (w - 1) as f32) as i32, ((press.1 * scale).round() - y).clamp(0., (h - 1) as f32) as i32);
-    let image = crate::backend::platform::windows::shell_image::ShellImage { width: w as i32, height: h as i32, bgra, data_url: String::new() };
-    Some((crate::native_ui::render::draw::ImageRef::new(std::sync::Arc::new(image)), grab))
-}
-
 /// 收起态的标题与摘要（页面 `CollectBox` 同口径）：取创建时间最新的一条，与置顶无关；
-/// 文本给首个 Markdown 标题（没有就用文件名）与正文摘要首行，图片给「图片」，媒体给「音频/视频」，其他文件给「文件」。
+/// 文本给首个 Markdown 标题（没有就用文件名）与正文摘要首行，图片给实际格式，媒体给「音频/视频」，其他文件给「文件」。
 /// 摘要为空就是没有第二行，不拿列表行的占位文案（如「源路径无法访问」）冒充摘要。
 pub(in crate::native_ui::render) fn latest_peek(items: &[crate::backend::features::collect::CollectItem]) -> Option<(String, String)>
 {
@@ -315,7 +662,7 @@ pub(in crate::native_ui::render) fn latest_peek(items: &[crate::backend::feature
     let summary = match latest.kind
     {
         crate::backend::features::collect::CollectKind::Text => collect_excerpt(&latest.content).lines().next().unwrap_or("").trim().to_string(),
-        crate::backend::features::collect::CollectKind::Image => "图片".to_string(),
+        crate::backend::features::collect::CollectKind::Image => if latest.available { collect_image_format(latest) } else { "源路径无法访问".to_string() },
         crate::backend::features::collect::CollectKind::Media => crate::backend::features::collect::media_label(Path::new(&latest.display_name)).or_else(|| latest.path.as_deref().and_then(|path| crate::backend::features::collect::media_label(Path::new(path)))).unwrap_or("媒体").to_string(),
         crate::backend::features::collect::CollectKind::File => "文件".to_string(),
     };
@@ -333,33 +680,36 @@ fn markdown_title(content: &str) -> Option<String>
     })
 }
 
-/// 收集箱一行的实际高度：旧界面 `.official-component__collect li` 的盒模型——
-/// 边框 1 + 内距 6、标题最小高 20、摘要 13px×1.5 最多三行；有图片时至少容纳图像槽（宽 × 2/3）。
+/// 收集箱一行的实际高度：旧界面 `.official-component__collect li` 的盒模型，文字行盒按角色字号派生——
+/// 边框 1 + 内距 6、标题行高 13px 基线 20、摘要每行 13px 基线 19.5 最多三行；有图片时至少容纳图像槽（宽 × 2/3）。
 fn collect_summary_lines(item: &CollectRow) -> impl Iterator<Item = &str> { item.summary.lines().take(3) }
-const COLLECT_SUMMARY_LINE_HEIGHT: f32 = 13. * 1.5;
 
 /// 按条目来源保留图像槽，不依赖解码能否成功。
 fn has_image_slot(item: &CollectRow) -> bool { matches!(item.source, Some(CollectSource::Image(_))) }
 
-fn collect_row_height(item: &CollectRow, image_width: f32) -> f32
+/// 一行收集项的布局盒：标题/摘要行高按角色快照派生，与图片槽取最大后加固定内距与边框。
+#[derive(Clone, Copy)]
+struct CollectRowBox
 {
-    let text = 20. + collect_summary_lines(item).count() as f32 * COLLECT_SUMMARY_LINE_HEIGHT;
+    title_h: f32,
+    summary_h: f32,
+    height: f32,
+}
+
+fn collect_row_box(item: &CollectRow, image_width: f32, face: &CollectFace) -> CollectRowBox
+{
+    let title_h = face.row_title_line();
+    let summary_h = face.row_detail_line();
+    let text = title_h + collect_summary_lines(item).count() as f32 * summary_h;
     let image = if has_image_slot(item) { image_width * 2. / 3. } else { 0. };
-    text.max(image) + 12. + 2.
+    CollectRowBox { title_h, summary_h, height: text.max(image) + 12. + 2. }
 }
 
-/// 收集箱行内容盒：整行扣掉边框 1 与内距 6；返回（标题/摘要左界、内容宽度、标题高度）。
-fn collect_row_content(rect: Rect, _image_width: f32) -> (f32, f32, f32)
+/// 一条收集行的内容绘制：图像槽、标题与摘要规则。
+fn draw_collect_row(list: &mut DrawList, item: &CollectRow, rect: Rect, visible_rect: Rect, image_width: f32, color: Color, face: &CollectFace)
 {
-    let left = rect.x + 1. + 6.;
-    let width = (rect.width - 2. - 12.).max(0.);
-    (left, width, 20.)
-}
-
-/// 一条收集行的内容绘制：列表与独立拖出预览共用同一份图像槽、标题与摘要规则。
-fn draw_collect_row(list: &mut DrawList, item: &CollectRow, rect: Rect, visible_rect: Rect, image_width: f32, color: Color, title_size: f32, detail_size: f32)
-{
-    let (content_x, _, title_h) = collect_row_content(rect, image_width);
+    let metrics = collect_row_box(item, image_width, face);
+    let content_x = rect.x + 1. + 6.;
     // 图片条目：左侧图像槽（宽取偏好，高 = 宽 × 2/3，纵向居中），文字右移槽宽 + 间距 10（旧 `gap: 10px`）。
     let text_x = if has_image_slot(item)
     {
@@ -376,7 +726,9 @@ fn draw_collect_row(list: &mut DrawList, item: &CollectRow, rect: Rect, visible_
         }
         else if slot.width > 0. && slot.height > 0.
         {
-            list.push(DrawCommand::Caption { rect: slot, text: "图片不可用".into(), size: detail_size, weight: 400, color: color.with_alpha(0.78), align: TextAlign::Center });
+            // 可用图片只是尚未就绪：中性占位，绝不冒充「不可用」；后台结果到达后由常驻刷新替换。
+            list.push(DrawCommand::FillRoundRect { rect: slot, radius: 4., color: color.with_alpha(0.08) });
+            list.push(DrawCommand::Caption { rect: slot, text: "加载中".into(), size: face.row_detail, weight: 400, color: color.with_alpha(0.55), align: TextAlign::Center });
         }
         content_x + slot_w + 10.
     }
@@ -386,20 +738,20 @@ fn draw_collect_row(list: &mut DrawList, item: &CollectRow, rect: Rect, visible_
     };
     let text_w = (rect.right() - 7. - text_x).max(0.);
     let title_y = rect.y + 1. + 6.;
-    if text_w > 0. && title_y < visible_rect.bottom() && title_y + title_h > visible_rect.y
+    if text_w > 0. && title_y < visible_rect.bottom() && title_y + metrics.title_h > visible_rect.y
     {
-        list.push_tagged(crate::native_ui::render::geometry_dump::keys::COLLECT_ITEM_TITLE, DrawCommand::Caption { rect: Rect::new(text_x, title_y, text_w, title_h), text: item.title.clone(), size: title_size, weight: 400, color, align: TextAlign::Start });
+        list.push_tagged(crate::native_ui::render::geometry_dump::keys::COLLECT_ITEM_TITLE, DrawCommand::Caption { rect: Rect::new(text_x, title_y, text_w, metrics.title_h), text: item.title.clone(), size: face.row_title, weight: 400, color, align: TextAlign::Start });
     }
-    let summary_top = title_y + title_h;
+    let summary_top = title_y + metrics.title_h;
     if text_w > 0.
     {
         // 预留与绘制消费同一组摘要行；每行按当下列宽省略，不在已分配的行内再次换行。
         for (index, line) in collect_summary_lines(item).enumerate()
         {
-            let line_box = Rect::new(text_x, summary_top + index as f32 * COLLECT_SUMMARY_LINE_HEIGHT, text_w, COLLECT_SUMMARY_LINE_HEIGHT);
+            let line_box = Rect::new(text_x, summary_top + index as f32 * metrics.summary_h, text_w, metrics.summary_h);
             if line_box.y < visible_rect.bottom() && line_box.bottom() > visible_rect.y
             {
-                list.push_tagged(crate::native_ui::render::geometry_dump::keys::COLLECT_ITEM_SUMMARY, DrawCommand::Caption { rect: line_box, text: line.into(), size: detail_size, weight: 400, color: color.with_alpha(0.78), align: TextAlign::Start });
+                list.push_tagged(crate::native_ui::render::geometry_dump::keys::COLLECT_ITEM_SUMMARY, DrawCommand::Caption { rect: line_box, text: line.into(), size: face.row_detail, weight: 400, color: color.with_alpha(0.78), align: TextAlign::Start });
             }
         }
     }
@@ -456,23 +808,43 @@ fn compact_summary(content: &str) -> String
         .join("\n")
 }
 
-/// 收集箱底部固定两条带（视觉规范：投放带与状态栏各 24 DIP）；返回（列表区、投放带、状态栏）。
-pub(in crate::native_ui::render) fn collect_bands(area: Rect) -> (Rect, Rect, Rect)
+/// 按角色快照切收集箱底部两条带：13px 基线各 24 DIP，状态文字变高时同步增长并互挤；返回（列表区、投放带、状态栏）。
+fn collect_bands_for(area: Rect, face: &CollectFace) -> (Rect, Rect, Rect)
 {
-    // 矮于 72 的内容盒不切两条带：页面最小内容视口 164×110 才有这个空间，过矮时先保证列表可见。
-    if area.height < 72.
+    let band = face.status_band();
+    // 矮于三倍带高的内容盒不切两条带：页面最小内容视口 164×110 才有这个空间，过矮时先保证列表可见。
+    if area.height < band * 3.
     {
         let empty = Rect::new(area.x, area.bottom(), area.width, 0.);
         return (area, empty, empty);
     }
-    let list_h = (area.height - 48.).max(0.);
-    let status = Rect::new(area.x, area.bottom() - 24., area.width, 24.);
-    let drop = Rect::new(area.x, status.y - 24., area.width, 24.);
+    let list_h = (area.height - 2. * band).max(0.);
+    let status = Rect::new(area.x, area.bottom() - band, area.width, band);
+    let drop = Rect::new(area.x, status.y - band, area.width, band);
     (Rect::new(area.x, area.y, area.width, list_h), drop, status)
+}
+
+/// 13px 基线测试与未接入内容的诊断调用保留的默认带高入口。
+#[cfg(test)]
+pub(in crate::native_ui::render) fn collect_bands(area: Rect) -> (Rect, Rect, Rect)
+{
+    collect_bands_for(area, &CollectFace::default())
 }
 
 impl Content
 {
+    /// 收集箱底部两条带（列表区、投放带、状态栏）：绘制、命中、投放与滚动共用同一份角色快照。
+    pub(in crate::native_ui::render) fn collect_bands(&self, area: Rect) -> (Rect, Rect, Rect)
+    {
+        collect_bands_for(area, &self.collect_face)
+    }
+
+    /// 收集箱字号/行高角色快照：标题布局、命中与诊断读取这一份。
+    pub(in crate::native_ui::render) fn collect_face(&self) -> CollectFace
+    {
+        self.collect_face
+    }
+
     /// 收集箱滚动条几何：轨道（右侧 4 DIP 整列）与滑块；不可滚动时返回 None。
     pub(in crate::native_ui::render) fn collect_scrollbar(&self, area: Rect, instance: &str) -> Option<(Rect, Rect)>
     {
@@ -596,7 +968,7 @@ impl Content
         let mut height = 0f32;
         for index in self.collect_order(instance)
         {
-            height += collect_row_height(&self.collect[index], self.collect_image_width) + 6.;
+            height += collect_row_box(&self.collect[index], self.collect_image_width, &self.collect_face).height + 6.;
         }
         height
     }
@@ -624,7 +996,7 @@ impl Content
         let mut y = 1f32;
         for index in self.collect_order(instance)
         {
-            let height = collect_row_height(&self.collect[index], self.collect_image_width);
+            let height = collect_row_box(&self.collect[index], self.collect_image_width, &self.collect_face).height;
             let top = area.y + y - scroll;
             let bottom = top + height;
             if bottom > area.y && top < area.bottom()
@@ -645,15 +1017,6 @@ impl Content
         self.collect_layout_for(area, instance).into_iter().find(|(_, rect)| rect.contains(point.0, point.1)).map(|(index, _)| index)
     }
 
-    /// 拖出预览取该条完整行框（含滚动到视口外的部分）；必须仍有可见片段才可拖出。
-    pub(in crate::native_ui::render) fn collect_full_row_for(&self, area: Rect, instance: &str, name: &str) -> Option<Rect>
-    {
-        self.collect_rows_in(area, instance).into_iter().find_map(|(index, full, visible)|
-        {
-            (visible.width > 0. && visible.height > 0. && self.collect_name(index) == Some(name)).then_some(full)
-        })
-    }
-
     /// 最新一条收集项的（标题、摘要首行）：收起态标题轨道用（页面 collapsedTitle / subtitle）。
     /// 摘要为空表示页面不画第二行（`{subtitle && <p>}`），折叠标题仍按两行块居中。
     pub(in crate::native_ui::render) fn collect_peek(&self) -> Option<(&str, &str)> { self.collect_peek.as_ref().map(|(title, summary)| (title.as_str(), summary.as_str())) }
@@ -664,51 +1027,40 @@ impl Content
     /// 第 index 条的预览内容。
     pub(in crate::native_ui::render) fn collect_preview(&self, index: usize) -> Option<&CollectSource> { self.collect.get(index)?.source.as_ref() }
 
-    /// 按操作身份取当前列表行（拖出独立预览用）。
-    pub(in crate::native_ui::render) fn collect_row_for(&self, name: &str) -> Option<&CollectRow>
-    {
-        let index = self.collect_meta.iter().position(|meta| meta.name == name)?;
-        self.collect.get(index)
-    }
-
-    /// 列表图片槽宽度（偏好 collectImagePreviewWidth，DIP）。
-    pub(in crate::native_ui::render) fn collect_image_width(&self) -> f32 { self.collect_image_width }
-
     /// 第 `index` 行的收集项文件名（与绘制行同序，双击打开编辑窗用）。
     pub(in crate::native_ui::render) fn collect_name(&self, index: usize) -> Option<&str> { self.collect_meta.get(index).map(|meta| meta.name.as_str()) }
 
     pub(in crate::native_ui::render) fn available_collect_name(&self, index: usize) -> Option<&str> { self.collect_meta.get(index).filter(|meta| meta.available).map(|meta| meta.name.as_str()) }
 
-    pub(super) fn draw_collect(&self, list: &mut DrawList, area: Rect, id: &str, color: Color, params: &crate::native_ui::render::ui_params::UiParams)
+    pub(super) fn draw_collect(&self, list: &mut DrawList, area: Rect, id: &str, color: Color, _params: &crate::native_ui::render::ui_params::UiParams)
     {
-        // 行文字尺寸可按元素覆盖；默认值取自调参定稿（12 / 11），行框与命中几何仍按基础档。
-        let title_size = params.len("official.collect-box.row.title.fontSize", 12., 6., 32.);
-        let detail_size = params.len("official.collect-box.row.detail.fontSize", 11., 6., 32.);
-        let mut row = |label: &str, y: f32, size: f32, weight: u16, align: TextAlign, key: &str| {
-            let h = (area.height - y).min(size * 1.5);
+        // 行/状态文字与行盒/带高都取同一份角色快照，布局与命中不再各算一套。
+        let face = &self.collect_face;
+        let mut row = |label: &str, y: f32, align: TextAlign, key: &str| {
+            let h = (area.height - y).min(face.status_line());
             if h > 0.
             {
-                list.push_tagged(key, DrawCommand::Caption { rect: Rect::new(area.x, area.y + y, area.width, h), text: label.into(), size, weight, color, align });
+                list.push_tagged(key, DrawCommand::Caption { rect: Rect::new(area.x, area.y + y, area.width, h), text: label.into(), size: face.status, weight: 400, color, align });
             }
         };
         let visible = self.collect_visible(id);
         if let Some(note) = &self.collect_note
         {
-            row(note, 0., 13., 400, TextAlign::Start, crate::native_ui::render::geometry_dump::keys::COLLECT_EMPTY);
+            row(note, 0., TextAlign::Start, crate::native_ui::render::geometry_dump::keys::COLLECT_EMPTY);
         }
         else if self.collect.is_empty()
         {
-            row("暂无收集项", 0., 13., 400, TextAlign::Start, crate::native_ui::render::geometry_dump::keys::COLLECT_EMPTY);
+            row("暂无收集项", 0., TextAlign::Start, crate::native_ui::render::geometry_dump::keys::COLLECT_EMPTY);
         }
         else if visible == 0
         {
             // 旧界面：有条目但被筛选全部隐藏时给「无匹配收集项」，不伪装成空收集箱。
-            row("无匹配收集项", 0., 13., 400, TextAlign::Start, crate::native_ui::render::geometry_dump::keys::COLLECT_EMPTY);
+            row("无匹配收集项", 0., TextAlign::Start, crate::native_ui::render::geometry_dump::keys::COLLECT_EMPTY);
         }
         else
         {
             // 展开态：行几何与命中共用 collect_layout，超出列表区的行不画。
-            let (area, drop_band, status) = collect_bands(area);
+            let (area, drop_band, status) = self.collect_bands(area);
             list.note_box(crate::native_ui::render::geometry_dump::keys::COLLECT_LIST, area);
             if drop_band.height > 0.
             {
@@ -739,7 +1091,7 @@ impl Content
                 {
                     list.push(DrawCommand::FillRoundRect { rect: Rect::new(rect.x + 0.5, rect.y + 0.5, (rect.width - 1.).max(0.), (rect.height - 1.).max(0.)), radius: 2., color: color.with_alpha(if selected { 0.22 } else { 0.10 }) });
                 }
-                draw_collect_row(list, item, rect, visible_rect, self.collect_image_width, color, title_size, detail_size);
+                draw_collect_row(list, item, rect, visible_rect, self.collect_image_width, color, face);
             }
             list.push(DrawCommand::PopClip);
             // 滚动条：只画 4 DIP 覆盖式滑块（页面是系统滚动条，原生先给可滚动提示，不占行宽）。
@@ -764,7 +1116,7 @@ impl Content
                 {
                     format!("{} 项", self.collect.len())
                 };
-                list.push_tagged(crate::native_ui::render::geometry_dump::keys::COLLECT_STATUS, DrawCommand::Caption { rect: status, text: status_text, size: 13., weight: 400, color: color.with_alpha(0.7), align: TextAlign::Start });
+                list.push_tagged(crate::native_ui::render::geometry_dump::keys::COLLECT_STATUS, DrawCommand::Caption { rect: status, text: status_text, size: face.status, weight: 400, color: color.with_alpha(0.7), align: TextAlign::Start });
             }
         }
     }

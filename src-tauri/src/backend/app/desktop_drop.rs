@@ -289,8 +289,8 @@ fn receive_collect(app: &AppHandle, target: Option<&str>, content: crate::backen
     use crate::backend::features::{collect, notifications::{ToastManager, ToastRequest}};
     let preferences = app.state::<crate::preferences::SettingsState>().preferences()?;
     let config = crate::preferences::resolve_config_directory(&preferences.config_directory)?;
-    let external = names.is_none(); // 收集项内部复制不受偏好与大小限制影响；外部拖入按当前图片收入方式与大小限制执行。
-    let effective_mode = if external { preferences.collect_image_import_mode.clone() } else { mode.to_string() };
+    let external = names.is_none(); // 收集项内部复制不受偏好与大小限制影响；外部拖入按当前文件收入方式与大小限制执行。
+    let effective_mode = if external { preferences.collect_file_import_mode.clone() } else { mode.to_string() };
     let limit_bytes = if external { preferences.collect_file_copy_move_limit_bytes } else { 0 };
     // 外部文件用真实路径数，内部收集项复制和纯文本保留原反馈策略。
     let total = match &content { collect::IncomingContent::Files(paths) if external && (1..=512).contains(&paths.len()) => paths.len(), _ => 0 };

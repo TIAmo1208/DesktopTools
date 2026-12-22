@@ -315,3 +315,22 @@ fn tile_view_lays_items_in_autofill_grid()
     assert!((narrow.rows[0].rect.width - (narrow_width - GAP_X * (narrow_columns - 1.0)) / narrow_columns).abs() < 0.01, "窄门户按剩余宽度均分");
     assert_eq!(hit(&narrow, &wide, (narrow.rows[1].rect.x + 1.0, narrow.rows[1].rect.y + 1.0)), Some(PortalHit::Row(1)), "平铺格内命中同一行下标");
 }
+
+/// 重命名编辑窗只贴合完整位于滚动视口内的名称盒：滚出或只露半行的名称不返回，避免编辑框飘到列表外。
+#[test]
+fn visible_name_rect_requires_full_name_inside_scroll_viewport()
+{
+    let view = view(PortalState::Ready, 18);
+    let content = content_box(Rect::new(0.0, 0.0, 480.0, 360.0), 28.0);
+    let top = layout_with(&view, content, 0.0, 13.0, measure);
+    let first = top.rows.iter().find(|row| row.index == 0).expect("顶部首行可见");
+    assert_eq!(visible_name_rect(&top, 0), Some(first.name), "完整可见的首行返回名称盒");
+    assert!(visible_name_rect(&top, 17).is_none(), "尚未进入滚动区的行没有名称盒");
+    assert!(visible_name_rect(&top, 999).is_none(), "越界行索引没有名称盒");
+    let scrolled = layout_with(&view, content, 15.0, 13.0, measure);
+    let clipped = scrolled.rows.iter().find(|row| row.index == 0).expect("首行仍与滚动区相交");
+    assert!(clipped.name.y < scrolled.scroll_area.y, "滚动 15 后首行只露出部分内容：名称顶边在视口上方");
+    assert_eq!(visible_name_rect(&scrolled, 0), None, "名称被视口截断时不提供编辑盒");
+    let visible_after = scrolled.rows.iter().find(|row| row.index == 2).expect("第三行在视口内");
+    assert_eq!(visible_name_rect(&scrolled, 2), Some(visible_after.name));
+}

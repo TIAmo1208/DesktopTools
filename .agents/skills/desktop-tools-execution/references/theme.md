@@ -2,6 +2,8 @@
 
 改主题、插件样式或排查「改了没生效」时读本页。规则原文见 `docs/agents/构建运行.md` 与 `docs/design/主题变量契约.md`。
 
+改完主题后的三组分域与 Windows 强调色验收见 `docs/validation/主题外观验收.md`。
+
 ## 同步
 
 ```bash

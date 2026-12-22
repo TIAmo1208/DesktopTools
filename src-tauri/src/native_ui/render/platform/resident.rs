@@ -3,7 +3,8 @@
 //! 每台显示器一块透明宿主窗口，共享同一份场景、插件装配与收集箱/天气内容；输入按窗口句柄路由到对应屏，
 //! 焦点、悬停、滚动拖动、右键菜单与悬停预览各自只作用于一屏。验证时用 `DESKTOP_NATIVE_RESIDENT_MS` 到期退出。
 //!
-//! 呈现路径只有一条：隐藏创建、附着 Explorer 桌面层、全部屏首帧成功后才隐藏系统图标；退出或失败先恢复
+//! 呈现路径只有一条：隐藏创建独立顶层透明宿主并锚定在 Explorer 桌面壳正上方、普通窗口下方；全部屏首帧成功后才隐藏
+//! 系统图标。应用层不挂进 Shell 窗口树、不参与壁纸绘制或刷新，系统壁纸/动态壁纸独立更新；退出或失败先恢复
 //! Explorer，强杀由 guardian 恢复。`--native-surface-resident` 与正式启动走同一个入口。
 //! Tauri 托管入口已接入应用句柄（编辑窗与命令层可用），并订阅工作区/插件/设置/应用事件重绘。
 //! 显示器拓扑/DPI 变化由外层整组重建（上限 8 次）。
@@ -17,6 +18,11 @@ mod session;
 mod modal_scroll;
 #[path = "menu_session.rs"]
 mod menu_session;
+#[path = "topology_watch.rs"]
+mod topology_watch;
+#[path = "show_desktop.rs"]
+mod show_desktop;
+use show_desktop::ShowDesktopLayer;
 use menu_session::{Cascade, MenuScreen, MenuSession};
 use resident_music::MusicRuntime;
 use session::{Command, ControlInput, ControlView, DesktopSession, PortalCommand, PortalPointer, SelectEvent, StepOutcome, SurfaceEvent, SurfaceSession, WindowCommand, reference_label, selection_summary};
@@ -28,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use crate::contracts::settings::ApplicationPreferences;
 use crate::contracts::WorkspaceSnapshot;
-use crate::backend::platform::windows::{ShellDesktopState, desktop_items_setting_visible, desktop_items_visible, redraw_shell_desktop, set_desktop_items_visible};
+use crate::backend::platform::windows::{ShellDesktopState, anchor_layer_above_shell, desktop_items_setting_visible, desktop_items_visible, discover_shell_desktop, redraw_shell_desktop, set_desktop_items_visible};
 use crate::backend::app::recovery::GuardianProcess;
 use windows::{
     Win32::{
@@ -46,19 +52,21 @@ use windows::{
 };
 
 use super::{
-    content::{CollectSort, CollectSource, CollectView, Content, collect_bands},
+    content::{CollectSort, CollectSource, CollectView, Content},
     geometry::{DpiScale, HostGeometry, PixelRect},
     host::{Devices, SurfaceHost},
     input::{DesktopCursor, FocusAction, Hit, HitRegion, HitScene, ItemPress, TargetKind, TileGestureKind, cursor_for, gesture_at, hover_identity, open_reference, preview_suppresses, tile_gesture_bounds},
     menu::{MenuEntry, MenuEvent, MenuStyle},
     menu_popup::MenuPopup,
-    rename_edit::{RENAME_BLUR, RENAME_CANCEL, RENAME_COMMIT, RenameColors, RenameEdit, RenameTarget, color_ref, rename_pixels},
+    rename_edit::{PortalItemTarget, RENAME_BLUR, RENAME_CANCEL, RENAME_COMMIT, RenameColors, RenameEdit, RenameTarget, color_ref, rename_pixels},
     painter::Painter,
     preview_hover::{HoverAction, HoverPreview},
     preview_window::{PreviewContent, PreviewState},
     thumbs::Thumbs,
     workspace_scene::{component_content_box, config_dir, draw_with_focus_content_thumbs_plugins_selected_cached, item_name_rect, portal_content_box, read_scene, scene_hits, BlockKeys, PluginStage, SceneCache},
 };
+#[cfg(test)]
+use crate::native_ui::render::content::collect_bands;
 use crate::native_ui::render::draw::Rect;
 
 /// 一轮循环最长等待时间：既保证时钟按秒刷新，也让指针移动及时响应。
@@ -72,6 +80,8 @@ static REPAINT: AtomicBool = AtomicBool::new(false);
 static ACCENT_CHANGED: AtomicBool = AtomicBool::new(false);
 /// 外部推送请求重建场景（工作区/插件/设置变化）。
 static RELOAD: AtomicBool = AtomicBool::new(false);
+/// 收集缩略图后台完成：独立标脏，由常驻泵合并成一次只重读收集类别的刷新，不等磁盘轮询。
+static COLLECT_THUMBS_DIRTY: AtomicBool = AtomicBool::new(false);
 
 /// 外部数据已到时唤醒现有 Win32 消息泵，不等空闲轮询，也不强制绘制其它屏。
 static PUMP_THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -90,6 +100,14 @@ pub fn request_reload()
 {
     mark_notice();
     if !RELOAD.swap(true, Ordering::SeqCst) { wake_pump(); }
+}
+
+/// 收集缩略图后台任务完成或回退到图：唤醒泵重读桌面收集类别，并叫醒浮岛只重读收集卡（跨线程安全）。
+pub(super) fn collect_thumbnail_changed()
+{
+    COLLECT_THUMBS_DIRTY.store(true, Ordering::Release);
+    super::island_runtime::refresh_collect_card();
+    wake_pump();
 }
 
 /// 取出并清空两类推送请求，返回 (需要重建, 需要重绘)。
@@ -195,18 +213,19 @@ struct HitInputs
     focus: Option<String>,
     preferences: ApplicationPreferences,
     plugins: Option<crate::native_ui::render_tree::PluginTiles>,
+    font_generation: crate::native_ui::render::typography::FontGeneration,
 }
 
 impl HitInputs
 {
-    fn capture(scene: &WorkspaceSnapshot, geometry: HostGeometry, focus: Option<&str>, preferences: &ApplicationPreferences, plugins: Option<&crate::native_ui::render_tree::PluginTiles>) -> Self
+    fn capture(scene: &WorkspaceSnapshot, geometry: HostGeometry, focus: Option<&str>, preferences: &ApplicationPreferences, plugins: Option<&crate::native_ui::render_tree::PluginTiles>, font_generation: crate::native_ui::render::typography::FontGeneration) -> Self
     {
-        Self { scene: scene.clone(), geometry, focus: focus.map(str::to_string), preferences: preferences.clone(), plugins: plugins.cloned() }
+        Self { scene: scene.clone(), geometry, focus: focus.map(str::to_string), preferences: preferences.clone(), plugins: plugins.cloned(), font_generation }
     }
 
-    fn same_as(&self, scene: &WorkspaceSnapshot, geometry: HostGeometry, focus: Option<&str>, preferences: &ApplicationPreferences, plugins: Option<&crate::native_ui::render_tree::PluginTiles>) -> bool
+    fn same_as(&self, scene: &WorkspaceSnapshot, geometry: HostGeometry, focus: Option<&str>, preferences: &ApplicationPreferences, plugins: Option<&crate::native_ui::render_tree::PluginTiles>, font_generation: crate::native_ui::render::typography::FontGeneration) -> bool
     {
-        self.scene == *scene && self.geometry == geometry && self.focus.as_deref() == focus && self.preferences == *preferences && self.plugins.as_ref() == plugins
+        self.scene == *scene && self.geometry == geometry && self.focus.as_deref() == focus && self.preferences == *preferences && self.plugins.as_ref() == plugins && self.font_generation == font_generation
     }
 }
 
@@ -346,20 +365,24 @@ impl MenuTarget
 
 /// 全部屏共享的状态：场景、内容、插件帧、预览与菜单。
 /// 桌面上某个文件/快捷方式的名称文本盒：未归类项取自身格子，围栏成员取所属围栏的成员格子与布局方式。
-fn desktop_item_name_rect(s: &WorkspaceSnapshot, hits: &HitScene, item_id: &str) -> Option<Rect>
+/// 名称盒与绘制同源按角色最终字号与实测行盒解析（未归类项 DesktopItemName、成员 FenceMemberName，默认标准−1）。
+fn desktop_item_name_rect(s: &WorkspaceSnapshot, hits: &HitScene, item_id: &str, p: &ApplicationPreferences) -> Option<Rect>
 {
+    use crate::native_ui::render::typography::Role;
+    let item_face = super::workspace_scene::ItemNameFace::resolve(p, Role::DesktopItemName);
+    let member_face = super::workspace_scene::ItemNameFace::resolve(p, Role::FenceMemberName);
     for entry in hits.entries()
     {
         if entry.kind == TargetKind::Item && entry.id == item_id
         {
-            return Some(item_name_rect(entry.rect, false));
+            return Some(item_name_rect(entry.rect, false, &item_face));
         }
         // 部分可见成员在命中图里被裁到了内容框/视口；定位编辑窗必须取绘制用的原始格子。
         let cell = entry.clipped_member_frames.iter().find(|(member, _)| member == item_id).map(|(_, rect)| *rect).or_else(|| entry.members.iter().find(|(member, _)| member == item_id).map(|(_, rect)| *rect));
         if let Some(cell) = cell
         {
             let list_mode = s.fences.iter().find(|fence| fence.id == entry.id && fence.members.iter().any(|member| member == item_id)).is_some_and(|fence| fence.layout_mode == crate::contracts::FenceLayoutMode::List);
-            return Some(item_name_rect(cell, list_mode));
+            return Some(item_name_rect(cell, list_mode, &member_face));
         }
     }
     None
@@ -377,35 +400,126 @@ fn desktop_rename_name<'a>(original_name: &str, text: &'a str) -> Option<&'a str
     if text.trim().is_empty() || text == original_name { None } else { Some(text) }
 }
 
-/// F2 的重命名目标：桌面项目按选择集合与焦点归属裁决，围栏标题只在没有选中其成员时落入。
-#[derive(Debug, PartialEq, Eq)]
-enum F2RenameAction
+/// 编辑窗字号（DIP，保留小数）：围栏标题与桌面项目复用 FenceTitle 角色最终字号（`fence.title.fontOffset`
+/// 回退全局 `official.title.fontOffset`，不再读独立 edit 键）；门户行仍按门户布局字号，仅夹到旧有效范围。
+fn rename_editor_font_size(p: &ApplicationPreferences, override_size: Option<f32>) -> f32
 {
-    Fence(String),
-    Item(String),
+    match override_size
+    {
+        Some(size) => size.clamp(8., 32.),
+        None =>
+        {
+            let params = crate::native_ui::render::ui_params::UiParams::load(p);
+            super::workspace_scene::title_size_typography("fence", crate::native_ui::render::typography::Role::FenceTitle, p, &params)
+        }
+    }
 }
 
-/// 桌面项目/围栏标题的 F2 分派：围栏成员点击后焦点仍是容器 ID，必须由单选成员优先接管；
-/// 多选成员只跳过桌面重命名，不能误退化成重命名围栏标题；焦点在无关格子或已有编辑窗时不动作。
-fn f2_rename_action(s: &WorkspaceSnapshot, focused: Option<&str>, selected: &[String]) -> Option<F2RenameAction>
+/// 门户项目提交前过滤空名、纯空白与原值（去首尾空白后仍是原名）：不调用 Shell，原名保持。
+fn portal_rename_name<'a>(original_name: &str, text: &'a str) -> Option<&'a str>
+{
+    let name = text.trim();
+    (!name.is_empty() && name != original_name).then_some(name)
+}
+
+/// 按当前门户会话、滚动与屏幕几何定位目标行名称盒：门户、绑定根、当前目录与条目都必须仍匹配，滚出视口或折叠即放弃。
+fn portal_item_name_box(s: &WorkspaceSnapshot, p: &ApplicationPreferences, content: &Content, monitor: &str, desktop: HostGeometry, ticket: &crate::backend::commands::folder_portal::PortalRenameTicket) -> Option<(Rect, f32)>
+{
+    if !p.folder_portal_enabled || ticket.portal_id.is_empty()
+    {
+        return None;
+    }
+    // 纯内存定位：票据的根/目录已由后台菜单线程规范化，泵线程不 canonicalize（慢盘/SMB 不冻结桌面消息）。
+    s.folder_portals.iter().find(|portal| portal.id == ticket.portal_id && portal.monitor_id == monitor)?;
+    let view = content.portal_view(&ticket.portal_id)?;
+    if view.root != ticket.root_path || view.current != ticket.current_path || view.state != super::portal_tile::PortalState::Ready
+    {
+        return None;
+    }
+    let index = view.items.iter().position(|item| item.name == ticket.name)?;
+    let area = super::workspace_scene::portal_content_box(s, p, monitor, desktop, &ticket.portal_id)?;
+    let layout = super::portal_tile::layout(&view, area, content.portal_scroll(&ticket.portal_id), p.font_size as f32);
+    let rect = super::portal_tile::visible_name_rect(&layout, index)?;
+    Some((rect, layout.font_size))
+}
+
+/// 后台线程验证菜单前基线身份是否仍是磁盘当前对象；不能重新采集并覆盖 ticket.identity。
+fn portal_ticket_still_current(ticket: &crate::backend::commands::folder_portal::PortalRenameTicket) -> bool
+{
+    ticket.identity.matches(&std::path::Path::new(&ticket.current_path).join(&ticket.name))
+}
+
+/// 提交时在泵线程捕获的纯内存门户事实；此函数不调用任何文件系统 API。
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PortalRenameGuard
+{
+    /// 工作区场景中该门户的原始绑定根字符串；规范化与身份比对交给提交后台线程。
+    portal_root_path: String,
+}
+
+/// 提交入口的纯内存过滤：同一门户仍在工作区、会话根与当前目录未变且条目仍在；不查盘。
+fn portal_rename_guard(s: &WorkspaceSnapshot, content: Option<&Content>, target: &PortalItemTarget) -> std::result::Result<PortalRenameGuard, String>
+{
+    let portal = s.folder_portals.iter().find(|portal| portal.id == target.portal_id).ok_or_else(|| "门户已不存在".to_string())?;
+    let content = content.ok_or_else(|| "门户会话不可用".to_string())?;
+    let view = content.portal_view(&target.portal_id).ok_or_else(|| "门户会话已不存在".to_string())?;
+    if view.root != target.root_path || view.current != target.current_path
+    {
+        return Err("门户已离开原目录".to_string());
+    }
+    if !view.items.iter().any(|item| item.name == target.original_name)
+    {
+        return Err("条目已不在当前目录".to_string());
+    }
+    Ok(PortalRenameGuard { portal_root_path: portal.root_path.clone() })
+}
+
+/// 提交后台线程的复核：绑定根仍规范化到同一路径且文件身份未变。必须在后台目录/提交线程调用，泵线程不调用。
+fn portal_rename_guard_precheck(guard: &PortalRenameGuard, target: &PortalItemTarget) -> std::result::Result<(), String>
+{
+    let root = std::path::Path::new(&guard.portal_root_path).canonicalize().map_err(|_| "绑定目录已不可访问".to_string())?;
+    if root != std::path::Path::new(&target.root_path)
+    {
+        return Err("门户绑定目录已变化".to_string());
+    }
+    let path = std::path::Path::new(&target.current_path).join(&target.original_name);
+    if !target.identity.matches(&path)
+    {
+        return Err("文件已变化或不存在".to_string());
+    }
+    Ok(())
+}
+
+/// 把 Shell 已确认的门户重命名落进当前会话：只改仍停留在原目录的同一门户行，随后由目录重读核对磁盘事实。
+fn apply_portal_rename_confirmed(shared: &mut Shared, done: &PortalRenameDone) -> bool
+{
+    if !done.confirmed
+    {
+        return false;
+    }
+    let Some(content) = shared.session.content.as_mut()
+    else
+    {
+        return false;
+    };
+    let portals = content.portals_mut();
+    if portals.root(&done.portal_id).as_deref() != Some(done.root_path.as_str()) || portals.current(&done.portal_id).as_deref() != Some(done.current_path.as_str())
+    {
+        return false; // 已换绑或离开原目录：不改当前目录里的同名条目，交给目录重读显示真实状态。
+    }
+    if !portals.rename_item(&done.portal_id, &done.old_name, &done.new_name)
+    {
+        return false;
+    }
+    shared.hits_request = true; // 重排后的行顺序与目录投放区域必须重建。
+    true
+}
+
+/// F2 只重命名焦点所在的围栏标题；桌面项目不再有桌面级 F2 入口，改名只由系统 Shell 菜单的 rename 动词进入。
+fn f2_fence_rename_target(s: &WorkspaceSnapshot, focused: Option<&str>) -> Option<String>
 {
     let focused = focused?;
-    if let Some(fence) = s.fences.iter().find(|fence| fence.id == focused)
-    {
-        return if selected.iter().any(|id| fence.members.contains(id))
-        {
-            (selected.len() == 1).then(|| F2RenameAction::Item(selected[0].clone()))
-        }
-        else
-        {
-            Some(F2RenameAction::Fence(focused.to_string()))
-        };
-    }
-    if s.unclassified_items.iter().any(|item| item.stable_reference == focused)
-    {
-        return (selected.len() == 1 && selected[0] == focused).then(|| F2RenameAction::Item(focused.to_string()));
-    }
-    None
+    s.fences.iter().any(|fence| fence.id == focused).then(|| focused.to_string())
 }
 
 struct Shared
@@ -475,8 +589,33 @@ thread_local! {
 
 // 只保留最新一次完整设置广播，不在窗口回调中等待磁盘或 Shell。
 static PENDING_PREFERENCES: std::sync::Mutex<Option<ApplicationPreferences>> = std::sync::Mutex::new(None);
-/// 右键菜单「重命名」请求：后台菜单线程写入单个项目引用，由常驻循环打开编辑窗。
+/// 系统 Shell 菜单 rename 动词请求：菜单线程写入单个项目引用，由常驻循环打开编辑窗。
 static PENDING_RENAME_ITEM: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// 系统 Shell 菜单选中 rename 动词后，请求常驻循环按项目名称盒打开编辑窗（后台菜单线程调用，跨线程安全）。
+pub(crate) fn request_desktop_item_rename(item_id: String)
+{
+    *PENDING_RENAME_ITEM.lock().unwrap_or_else(|error| error.into_inner()) = Some(item_id);
+    wake_pump();
+}
+
+/// 后台 Shell 提交完成的门户重命名回执：只交回常驻泵线程处理，后台线程不直接碰 UI。
+struct PortalRenameDone
+{
+    portal_id: String,
+    root_path: String,
+    current_path: String,
+    old_name: String,
+    new_name: String,
+    /// Shell 是否确认至少一项成功；未确认时只触发目录重读核对，不改本地行。
+    confirmed: bool,
+}
+
+/// 待常驻泵线程处理的门户重命名回执队列（正常情况下每次只有一条）。
+static PENDING_PORTAL_RENAMES: std::sync::Mutex<Vec<PortalRenameDone>> = std::sync::Mutex::new(Vec::new());
+/// 后台线程验证 `ticket.identity.matches` 后交回泵线程打开编辑窗的票据；泵线程不触碰磁盘身份采集。
+static VERIFIED_PORTAL_RENAMES: std::sync::Mutex<Vec<crate::backend::commands::folder_portal::PortalRenameTicket>> = std::sync::Mutex::new(Vec::new());
+
 /// 桌面项目快照里的最新已枚举事实：后台事件线程写入，常驻循环换进 `Thumbs`（绘制帧内不枚举）。
 static FACTS_QUEUE: std::sync::Mutex<Option<(u64, Vec<crate::contracts::DesktopItem>)>> = std::sync::Mutex::new(None);
 /// 唤醒图标事实准备线程。
@@ -621,17 +760,12 @@ fn resident_limit() -> Option<Duration>
         .map(Duration::from_millis)
 }
 
-/// 请求桌面层重新合成：逐屏隐藏宿主窗口、保持一小会儿、再恢复并提回同级最上层。
+/// 隐藏桌面项目后的接管可见性重建：逐屏隐藏独立应用层、保持一小会儿、再恢复并重新锚定到桌面壳正上方。
 ///
-/// 桌面图层的合成不跟随跨进程修改的桌面项目可见性。真机实测（2026-11-30）：隐藏
-/// `SHELLDLL_DefView` 后 `IsWindowVisible` 已是 `false`，屏幕上却继续显示隐藏前那一帧图标，
-/// 只有按 Win+D 由 shell 整层重排才更新；而让宿主窗口的可见性真正变化一次会让 Explorer 立即重建
-/// 这一层（隐藏宿主同帧变壁纸、恢复同帧回到围栏）。因此每次改完桌面项目可见性后都抖动一次。
-///
-/// 隐藏必须保持住：立即「隐藏→恢复」会被合并成一次无净变化，桌面层不重建（实测保持 40 ms 无效，
-/// 80 ms 起生效）。这里取 150 ms 留余量，代价是接管首帧后约 0.15 秒的空白桌面，只在接管提交与
-/// 事件驱动的再隐藏时发生，不是轮询。
-fn recompose_desktop_layer(screens: &[Screen])
+/// 只在首次接管和 Explorer 重新显示桌面图标的再压一次时使用，**不再用于壁纸内容变化**。
+/// 应用层已是独立顶层窗口，不挂进 Shell；系统壁纸、幻灯片与动态壁纸在其下方独立绘制、更新和动画。
+/// 隐藏保持沿用真机有效下限并取 150 ms 余量，确保接管提交后画面按隐藏图标后的状态显示。
+fn recompose_desktop_layer(screens: &[Screen], shell: ShellDesktopState)
 {
     // 抖动期间的隐藏时长：低于实测阈值会被合并掉。
     const HOLD: Duration = Duration::from_millis(150);
@@ -644,11 +778,40 @@ fn recompose_desktop_layer(screens: &[Screen])
     thread::sleep(HOLD);
     for screen in screens
     {
-        unsafe {
-            let _ = ShowWindow(screen.hwnd, SW_SHOWNOACTIVATE);
-            // 重新显示会改变同级次序：按层级约束把宿主提回同级最上层，避免桌面层又盖住合成表面。
-            let _ = SetWindowPos(screen.hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        unsafe { let _ = ShowWindow(screen.hwnd, SW_SHOWNOACTIVATE); }
+        if let Err(error) = anchor_layer_above_shell(screen.hwnd, shell)
+        {
+            crate::log_warn!("原生常驻：可见性重建后锚定显示器={} 失败：{error}", screen.monitor);
         }
+    }
+}
+
+/// 拓扑事件后的分派结果：确认同层、原地重新附着、等下一次拓扑事件再试、或整组重建。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopologyDecision
+{
+    Confirm(ShellDesktopState),
+    Reattach(ShellDesktopState),
+    Retry,
+    Rebuild,
+}
+
+/// 拓扑事件的纯分派（发现函数由调用方注入，便于无 Explorer 真机的定向单测）。
+///
+/// - 原宿主窗口已失效：立即整组重建，不再向失效句柄或旧 shell 恢复/附着；
+/// - 仍有效但暂不可发现（Explorer 重建瞬间）：等待下一次桌面窗口事件的新代际，不无限 sleep/轮询；
+/// - 发现完整层级：比较 explorer_host/def_view/list_view；相同仅确认，不同原地重新附着。
+fn decide_topology(current: ShellDesktopState, screens_live: bool, discover: impl FnOnce() -> std::result::Result<ShellDesktopState, String>) -> TopologyDecision
+{
+    if !screens_live
+    {
+        return TopologyDecision::Rebuild;
+    }
+    match discover()
+    {
+        Err(_) => TopologyDecision::Retry,
+        Ok(next) if next.explorer_host == current.explorer_host && next.def_view == current.def_view && next.list_view == current.list_view => TopologyDecision::Confirm(next),
+        Ok(next) => TopologyDecision::Reattach(next),
     }
 }
 
@@ -706,6 +869,64 @@ impl NativeTakeover
         }
     }
 
+    /// 拓扑已变且原窗口仍存活：先隐藏新 DefView（可能默认显示），切到新 shell；旧 DefView 若仍存活按用户设置恢复。
+    /// 新视图隐藏失败时保留旧 shell 并返回错误，由调用方转整组重建，绝不把旧 shell 的恢复覆盖到新层。
+    fn adopt_changed_shell(&mut self, next: ShellDesktopState) -> std::result::Result<(), String>
+    {
+        if !self.hidden
+        {
+            self.shell = next;
+            return Ok(());
+        }
+        // Win+D 只把同一个 DefView 在 Progman/WorkerW 之间迁移；列表已处于隐藏目标时只需更新承载宿主。
+        // 不再为同视图重复调用带固定稳定等待的跨进程隐藏，避免把自有层的置顶/降层拖后约 240ms。
+        if self.shell.def_view == next.def_view && self.shell.list_view == next.list_view && !desktop_items_visible(next.def_view)
+        {
+            self.shell = next;
+            self.note_shell();
+            crate::log_info!("原生接管：桌面视图未换且列表保持隐藏，只更新承载宿主={:#x}，视图={:#x}", next.explorer_host, next.def_view);
+            return Ok(());
+        }
+        let previous = self.shell;
+        let called = set_desktop_items_visible(next.def_view, false);
+        let hidden = called && !desktop_items_visible(next.def_view);
+        if !hidden
+        {
+            return Err("隐藏新的 Explorer 桌面视图失败".to_string());
+        }
+        self.shell = next;
+        self.hidden = true;
+        self.note_shell();
+        // 旧 DefView 不再由本接管持有：若仍存活，恢复为用户当前期望的图标可见性，避免留下旧隐藏层。
+        if previous.def_view != next.def_view && unsafe { IsWindow(Some(HWND(previous.def_view as *mut _))) }.as_bool()
+        {
+            let target = desktop_items_setting_visible();
+            let restored = set_desktop_items_visible(previous.def_view, target);
+            let verified = desktop_items_visible(previous.def_view) == target;
+            if restored && verified
+            {
+                crate::log_info!("原生接管：旧 Explorer 桌面视图已按用户设置恢复，可见={}", u8::from(target));
+            }
+            else
+            {
+                crate::log_warn!("原生接管：旧 Explorer 桌面视图恢复失败（调用成功={}，复核={}），旧层可能随后销毁", u8::from(restored), u8::from(verified));
+            }
+        }
+        crate::log_info!("原生接管：已接管新的 Explorer 桌面视图，宿主={:#x}，视图={:#x}", next.explorer_host, next.def_view);
+        Ok(())
+    }
+
+    /// 把重新发现后的 Explorer 句柄写回运行时，避免工作区位置命令继续使用已失效的旧宿主。
+    fn note_shell(&self)
+    {
+        use tauri::Manager;
+        if let Some(app) = self.app.as_ref()
+            && let Some(runtime) = app.try_state::<std::sync::Arc<crate::backend::app::host::DesktopHostRuntime>>()
+        {
+            runtime.note_native_shell(self.shell);
+        }
+    }
+
     /// 全部屏首帧成功后才隐藏 Explorer 项目；隐藏失败先回滚再返回错误，不暴露半接管状态。
     fn commit(&mut self) -> Result<()>
     {
@@ -733,11 +954,28 @@ impl NativeTakeover
             return;
         }
         let target = desktop_items_setting_visible();
-        let restored = set_desktop_items_visible(self.shell.def_view, target);
-        redraw_shell_desktop(self.shell);
-        let verified = desktop_items_visible(self.shell.def_view) == target;
+        // 先按接管时记录的 shell 恢复；若该层已随 Explorer 重建/拓扑变化失效，改按当前可发现的 shell 恢复，
+        // 既不留旧隐藏态，也让旧 guardian 正常停止后由后续实例重新接管，绝不把失效句柄交给新层。
+        let mut shell = self.shell;
+        let mut restored = set_desktop_items_visible(shell.def_view, target);
+        let mut verified = restored && desktop_items_visible(shell.def_view) == target;
+        if !restored || !verified
+        {
+            let old_live = unsafe { IsWindow(Some(HWND(shell.def_view as *mut _))) }.as_bool();
+            if let Ok(current) = discover_shell_desktop()
+                && (current.def_view != shell.def_view || !old_live)
+            {
+                let current_restored = set_desktop_items_visible(current.def_view, target);
+                let current_verified = current_restored && desktop_items_visible(current.def_view) == target;
+                shell = current;
+                restored = current_restored;
+                verified = current_verified;
+            }
+        }
+        redraw_shell_desktop(shell);
         if restored && verified
         {
+            self.shell = shell;
             self.hidden = false;
             self.note(false);
             crate::log_info!("原生接管：恢复 Explorer，可见={}", u8::from(target));
@@ -750,6 +988,49 @@ impl NativeTakeover
         }
         crate::log_error!("原生接管：恢复 Explorer 失败（调用成功={}，复核={}），交由 guardian 在主进程退出时恢复", u8::from(restored), u8::from(verified));
     }
+
+    /// 同进程重建前的退场：尽力恢复当前仍存在的桌面视图，并正常停止旧 guardian，避免新实例与旧守护并存。
+    fn retire_for_rebuild(&mut self)
+    {
+        if self.hidden
+        {
+            let target = desktop_items_setting_visible();
+            let mut shell = self.shell;
+            let mut restored = set_desktop_items_visible(shell.def_view, target);
+            let mut verified = restored && desktop_items_visible(shell.def_view) == target;
+            if !restored || !verified
+            {
+                let old_live = unsafe { IsWindow(Some(HWND(shell.def_view as *mut _))) }.as_bool();
+                if let Ok(current) = discover_shell_desktop()
+                    && (current.def_view != shell.def_view || !old_live)
+                {
+                    let current_restored = set_desktop_items_visible(current.def_view, target);
+                    let current_verified = current_restored && desktop_items_visible(current.def_view) == target;
+                    shell = current;
+                    restored = current_restored;
+                    verified = current_verified;
+                }
+            }
+            redraw_shell_desktop(shell);
+            if restored && verified
+            {
+                self.shell = shell;
+                self.hidden = false;
+                crate::log_info!("原生常驻：重建前已恢复 Explorer，可见={}", u8::from(target));
+            }
+            else
+            {
+                // 旧桌面层已随 Explorer 销毁或暂时不可发现：不把失效句柄交给新层，由重建后的实例重新接管。
+                crate::log_warn!("原生常驻：重建前旧 Explorer 桌面视图不可恢复（调用成功={}，复核={}），交由重建后的接管处理", u8::from(restored), u8::from(verified));
+            }
+        }
+        self.hidden = false;
+        self.note(false);
+        if let Some(mut guardian) = self.guardian.take()
+        {
+            guardian.shutdown();
+        }
+    }
 }
 
 impl Drop for NativeTakeover
@@ -758,7 +1039,7 @@ impl Drop for NativeTakeover
     fn drop(&mut self) { self.restore(); }
 }
 
-/// 建窗到入表之间的守卫：`attach_hidden`、抬层或合成表面任一步失败都销毁窗口，入表后 `forget` 交所有权。
+/// 建窗到入表之间的守卫：DirectComposition 绑定、显示、锚层或投放注册任一步失败都销毁窗口，入表后 `forget` 交所有权。
 struct PendingWindow(HWND);
 
 impl Drop for PendingWindow
@@ -818,11 +1099,11 @@ fn cursor_target(screens: &[Screen]) -> Option<String>
 fn menu_entries() -> Vec<MenuEntry> { vec![MenuEntry::item("open", "打开")] }
 
 /// 只把命中的当前目录子项交给 Shell；标题、面包屑与空白仍用门户菜单。
-fn portal_row_menu(view: &super::portal_tile::PortalView, hit: super::portal_tile::PortalHit, monitor: &str, point: (f32, f32)) -> Option<(usize, crate::backend::commands::folder_portal::PortalMenuRequest)>
+fn portal_row_menu(portal_id: &str, view: &super::portal_tile::PortalView, hit: super::portal_tile::PortalHit, monitor: &str, point: (f32, f32)) -> Option<(usize, crate::backend::commands::folder_portal::PortalMenuRequest)>
 {
     let super::portal_tile::PortalHit::Row(row) = hit else { return None };
     let item = view.items.get(row)?;
-    Some((row, crate::backend::commands::folder_portal::PortalMenuRequest { root_path: view.root.clone(), current_path: view.current.clone(), names: vec![item.name.clone()], monitor_id: monitor.into(), client_x: point.0.into(), client_y: point.1.into() }))
+    Some((row, crate::backend::commands::folder_portal::PortalMenuRequest { portal_id: portal_id.into(), root_path: view.root.clone(), current_path: view.current.clone(), names: vec![item.name.clone()], monitor_id: monitor.into(), client_x: point.0.into(), client_y: point.1.into() }))
 }
 
 /// 指针是否停在某个格子的标题带：音乐/天气/收集箱组件与围栏共用同一条 HeaderCommands 轨道。
@@ -868,7 +1149,7 @@ fn is_fence_header_click<'a>(scene: &HitScene, hit: Option<&'a Hit>, y: f32) -> 
         HitRegion::Content =>
         {
             let entry = scene.entries().into_iter().nth(hit.entry)?;
-            (y <= entry.rect.y + FENCE_HEADER_BAND).then_some(hit.id.as_str())
+            (y <= entry.rect.y + entry.header.max(FENCE_HEADER_BAND)).then_some(hit.id.as_str())
         }
         _ => None,
     }
@@ -1179,9 +1460,9 @@ enum FenceHeaderClick
 /// 返回 `Some` 表示这次点击已被按钮消费（调用方必须跳过选择、按压与框选准备），
 /// `None` 表示点不在按钮上，按原有空白区路径继续。
 /// 折叠与平铺直接下命令；排序交由调用方打开下拉菜单（需要屏幕、绘制器与弹层窗口）。
-fn dispatch_fence_header_click(sink: &mut impl FenceHeaderSink, fence_id: &str, fence_rect: super::draw::Rect, point: (f32, f32)) -> Option<FenceHeaderClick>
+fn dispatch_fence_header_click(sink: &mut impl FenceHeaderSink, fence_id: &str, fence_rect: super::draw::Rect, track: f32, point: (f32, f32)) -> Option<FenceHeaderClick>
 {
-    match crate::native_ui::render::workspace_scene::fence_header_button_at(fence_rect, point)
+    match crate::native_ui::render::workspace_scene::fence_header_button_at(fence_rect, track, point)
     {
         Some(0) =>
         {
@@ -1199,9 +1480,9 @@ fn dispatch_fence_header_click(sink: &mut impl FenceHeaderSink, fence_id: &str, 
 }
 
 /// 排序下拉菜单的锚点：排序按钮左下角（旧界面从按钮下沿展开），菜单因此不遮住按钮本身。
-fn fence_sort_menu_anchor(fence_rect: super::draw::Rect) -> (f32, f32)
+fn fence_sort_menu_anchor(fence_rect: super::draw::Rect, track: f32) -> (f32, f32)
 {
-    let button = crate::native_ui::render::workspace_scene::fence_header_buttons(fence_rect)[1];
+    let button = crate::native_ui::render::workspace_scene::fence_header_buttons(fence_rect, track)[1];
     (button.x, button.y + button.height)
 }
 
@@ -1590,6 +1871,95 @@ fn committed_bounds(kind: TileGestureKind, current: crate::contracts::WorkspaceR
 /// 是否提交：真的离开起点，或已经跨到别的显示器。纯点击不写盘，Esc 取消根本不走这里。
 fn gesture_commits(current: crate::contracts::WorkspaceRect, start: crate::contracts::WorkspaceRect, target_monitor: Option<&str>) -> bool { current != start || target_monitor.is_some() }
 
+/// 手势几何使用的单屏事实：工作区物理原点、工作区 DIP 尺寸与 DIP→物理缩放。
+/// 原点可为负（左/上方的次屏），边界始终是该屏工作区局部 DIP。
+#[derive(Clone, Debug, PartialEq)]
+struct GestureScreen
+{
+    id: String,
+    origin: (f64, f64),
+    work: (f64, f64),
+    scale: f64,
+}
+
+impl GestureScreen
+{
+    /// 从枚举事实构造目标屏（跨屏移动按目标屏 DPI/工作区钳制）。
+    fn from_monitor(monitor: &crate::contracts::DesktopHostMonitor) -> Self
+    {
+        let scale = if monitor.scale_factor.is_finite() && monitor.scale_factor > 0.0 { monitor.scale_factor } else { 1.0 };
+        Self { id: monitor.id.clone(), origin: (f64::from(monitor.work_x), f64::from(monitor.work_y)), work: (f64::from(monitor.work_width) / scale, f64::from(monitor.work_height) / scale), scale }
+    }
+
+    /// 从源屏宿主状态构造（按下时缓存枚举失败也仍能钳制在源屏工作区）。
+    fn from_screen(screen: &Screen) -> Self
+    {
+        let scale = f64::from(screen.dpi.scale()).max(1e-6);
+        Self { id: screen.monitor.clone(), origin: (f64::from(screen.work_offset.0), f64::from(screen.work_offset.1)), work: (f64::from(screen.work_dip.width), f64::from(screen.work_dip.height)), scale }
+    }
+}
+
+/// 一次指针更新后的手势预览：所在屏、是否跨屏移动、该屏局部 DIP 下的合法边界。
+#[derive(Clone, Debug, PartialEq)]
+struct GestureStep
+{
+    screen: GestureScreen,
+    crossing: bool,
+    bounds: crate::contracts::WorkspaceRect,
+}
+
+/// 手势指针的纯几何决策（不读窗口/快照，便于单测）：
+/// - 缩放永远留在源屏；指针在任务栏、屏缝或所有屏外时不取消，仍按源屏工作区与最小尺寸钳制；
+/// - 移动优先取指针所在显示器工作区；无工作区时退回最后有效目标屏（未跨屏则源屏）继续钳位；
+/// - 跨屏移动把源屏 DIP 的握持偏移换算成目标屏 DIP（物理偏移不变），避免异 DPI 时抓取点漂移。
+fn gesture_pointer_step(gesture: &TileGesture, source: &GestureScreen, physical: (f64, f64), targets: impl Fn(&str) -> Vec<crate::contracts::WorkspaceRect>, snap: bool) -> GestureStep
+{
+    let hovering = monitor_at_point(&gesture.monitors, physical).map(GestureScreen::from_monitor);
+    let screen = match gesture.kind
+    {
+        TileGestureKind::Resize { .. } => source.clone(),
+        TileGestureKind::Move => hovering.or_else(|| gesture.target_monitor.as_deref().and_then(|id| gesture.monitors.iter().find(|monitor| monitor.id == id)).map(GestureScreen::from_monitor)).unwrap_or_else(|| source.clone()),
+    };
+    let crossing = matches!(gesture.kind, TileGestureKind::Move) && screen.id != source.id;
+    let pointer = ((physical.0 - screen.origin.0) / screen.scale, (physical.1 - screen.origin.1) / screen.scale);
+    let target_bounds = targets(&screen.id);
+    let work = (screen.work.0 as f32, screen.work.1 as f32);
+    let bounds = if crossing
+    {
+        // 握持偏移按下时以源屏 DIP 记录；换算成目标屏 DIP 后，同一物理抓取点才不随 DPI 漂移。
+        let ratio = (source.scale / screen.scale) as f32;
+        let grab = (gesture.grab.0 * ratio, gesture.grab.1 * ratio);
+        cross_monitor_bounds(gesture.start, grab, (pointer.0 as f32, pointer.1 as f32), &target_bounds, work, snap, gesture.minimum)
+    }
+    else
+    {
+        tile_gesture_bounds(gesture.start, gesture.origin, (pointer.0 as f32, pointer.1 as f32), gesture.kind, &target_bounds, work, snap, gesture.minimum)
+    };
+    GestureStep { screen, crossing, bounds }
+}
+
+/// 松手提交决定（纯函数）：`None` 表示纯点击/回到起点不提交；`Some((显示器, 边界))` 的显示器总是显式屏——
+/// 同屏与缩放用源屏，跨屏移动用最后有效目标屏，不再把 `None` 交给领域层回退成主屏。
+fn gesture_release_plan(gesture: &TileGesture, source: &GestureScreen, physical: (f64, f64), targets: impl Fn(&str) -> Vec<crate::contracts::WorkspaceRect>, snap: bool) -> Option<(String, crate::contracts::WorkspaceRect)>
+{
+    let step = gesture_pointer_step(gesture, source, physical, targets, snap);
+    let target = step.crossing.then(|| step.screen.id.clone());
+    if !gesture_commits(step.bounds, gesture.start, target.as_deref())
+    {
+        return None;
+    }
+    let bounds = committed_bounds(gesture.kind, step.bounds, gesture.persist);
+    Some((if step.crossing { step.screen.id } else { source.id.clone() }, bounds))
+}
+
+/// Esc 取消进行中的格子手势：按下/拖动状态都清掉且不产生提交；返回是否确有手势被取消。
+fn cancel_tile_gesture(press: &mut Option<TileGesture>, drag: &mut Option<TileGesture>) -> bool
+{
+    let pressed = press.take().is_some();
+    let dragging = drag.take().is_some();
+    pressed || dragging
+}
+
 /// 指针下最终归属的格子手势目标。
 struct TileTarget
 {
@@ -1660,13 +2030,13 @@ fn tile_snap_targets(s: &WorkspaceSnapshot, monitor: &str, id: &str) -> Vec<crat
 
 /// 手势期的最小外框：围栏按内容视口下限（含标题策略），组件取「公共底线 / 清单类型级 / 呈现级」三者最大，
 /// 门户没有内容下限，沿用公共底线。围栏下限不参与组件的 `max`，两条路径互不借用。
-fn gesture_minimum(shared: &Shared, id: &str, kind: TargetKind) -> (f64, f64)
+fn gesture_minimum(shared: &Shared, params: &crate::native_ui::render::ui_params::UiParams, id: &str, kind: TargetKind) -> (f64, f64)
 {
     let global = (crate::contracts::TILE_MIN_WIDTH, crate::contracts::TILE_MIN_HEIGHT);
     let appearance = |key: String| shared.s.tile_appearances.get(&key).cloned();
     match kind
     {
-        TargetKind::Fence => super::workspace_scene::fence_minimum(appearance(format!("fence:{id}")).as_ref(), &shared.p),
+        TargetKind::Fence => super::workspace_scene::fence_minimum(appearance(format!("fence:{id}")).as_ref(), &shared.p, params),
         TargetKind::Component =>
         {
             let Some(component) = shared.s.components.iter().find(|component| component.instance_id == id)
@@ -2126,7 +2496,8 @@ impl Shared
         let focus = screen.session.focus.focused_id();
         let plugins = self.plugins.borrow();
         let tiles = plugins.frames_for(&screen.monitor);
-        let changed = !screen.hit_inputs.as_ref().is_some_and(|inputs| inputs.same_as(&self.s, screen.desktop, focus, &self.p, tiles));
+        let font_generation = super::text_metrics::current_generation();
+        let changed = !screen.hit_inputs.as_ref().is_some_and(|inputs| inputs.same_as(&self.s, screen.desktop, focus, &self.p, tiles, font_generation));
         if changed || params_changed
         {
             let params = screen.scene_cache.params();
@@ -2134,7 +2505,7 @@ impl Shared
         }
         if changed
         {
-            screen.hit_inputs = Some(HitInputs::capture(&self.s, screen.desktop, focus, &self.p, tiles));
+            screen.hit_inputs = Some(HitInputs::capture(&self.s, screen.desktop, focus, &self.p, tiles, font_generation));
         }
         // 投放几何与命中同源：命中图更新后整体替换，OLE 线程只读这份快照。
         if let Ok(mut scene) = screen.drop_scene.lock()
@@ -2163,8 +2534,9 @@ impl Shared
         let hit = screen.hits.hit(point.0, point.1)?;
         let component = self.s.components.iter().find(|component| component.instance_id == hit.id && component.component_id == "official.collect-box")?;
         let area = component_content_box(&self.s, &self.p, &screen.monitor, screen.desktop, &component.instance_id)?;
-        let (list, _, _) = collect_bands(area);
-        let row = self.session.content.as_ref()?.collect_row_at(list, &component.instance_id, point)?;
+        let content = self.session.content.as_ref()?;
+        let (list, _, _) = content.collect_bands(area);
+        let row = content.collect_row_at(list, &component.instance_id, point)?;
         Some((component.instance_id.clone(), row))
     }
 
@@ -2467,7 +2839,7 @@ impl Shared
     /// 打开一次重命名编辑窗：只有显式动作（菜单、标题双击、F2）调用，普通悬停与菜单不触碰焦点。
     ///
     /// 编辑窗会激活并把焦点交给系统 EDIT，中文组合交给输入法；同一时刻只保留一扇编辑窗。
-    fn open_rename_editor(&mut self, target: RenameTarget, title: &str, rect: Rect, monitor: &str, dpi: DpiScale, offset_px: (i32, i32)) -> bool
+    fn open_rename_editor(&mut self, target: RenameTarget, title: &str, rect: Rect, monitor: &str, dpi: DpiScale, offset_px: (i32, i32), font_size: Option<f32>) -> bool
     {
         if let Some(edit) = self.rename_edit.take()
         {
@@ -2484,12 +2856,12 @@ impl Shared
         self.rename_generation = self.rename_generation.wrapping_add(1);
         self.rename_monitor = Some(monitor.to_string());
         let generation = self.rename_generation;
-        let params = crate::native_ui::render::ui_params::UiParams::load(&self.p);
-        let edit_font = params.len("edit.fence-title.fontSize", self.p.font_size as f32, 8., 32.).round() as u8;
+        let edit_font = rename_editor_font_size(&self.p, font_size);
         let log_target = match &target
         {
             RenameTarget::Fence(fence_id) => format!("围栏={fence_id}"),
             RenameTarget::DesktopItem { id, .. } => format!("项目={id}"),
+            RenameTarget::PortalItem(target) => format!("门户={}，项目={}", target.portal_id, target.original_name),
         };
         match RenameEdit::open(target, generation, title, rename_pixels(rect, dpi.scale(), offset_px), dpi.scale(), &self.p.font_family, edit_font, colors)
         {
@@ -2510,7 +2882,8 @@ impl Shared
     /// 打开围栏标题重命名编辑窗。
     fn start_fence_rename(&mut self, fence_id: &str, monitor: &str, desktop: HostGeometry, dpi: DpiScale, offset_px: (i32, i32)) -> bool
     {
-        let Some(rect) = super::workspace_scene::fence_title_rect(&self.s, &self.p, desktop, fence_id)
+        let params = crate::native_ui::render::ui_params::UiParams::load(&self.p);
+        let Some(rect) = super::workspace_scene::fence_title_rect(&self.s, &self.p, desktop, fence_id, &params)
         else
         {
             crate::log_warn!("原生常驻：找不到围栏标题位置，围栏={fence_id}");
@@ -2522,13 +2895,21 @@ impl Shared
             return false;
         };
         let title = fence.title.clone();
-        self.open_rename_editor(RenameTarget::Fence(fence_id.to_string()), &title, rect, monitor, dpi, offset_px)
+        self.open_rename_editor(RenameTarget::Fence(fence_id.to_string()), &title, rect, monitor, dpi, offset_px, None)
     }
 
     /// 打开桌面文件或快捷方式的内联重命名编辑窗，预填当前显示名。
     fn start_desktop_item_rename(&mut self, item_id: &str, title: &str, rect: Rect, monitor: &str, dpi: DpiScale, offset_px: (i32, i32)) -> bool
     {
-        self.open_rename_editor(RenameTarget::DesktopItem { id: item_id.to_string(), original_name: title.to_string() }, title, rect, monitor, dpi, offset_px)
+        self.open_rename_editor(RenameTarget::DesktopItem { id: item_id.to_string(), original_name: title.to_string() }, title, rect, monitor, dpi, offset_px, None)
+    }
+
+    /// 打开门户文件或文件夹的内联重命名编辑窗，预填当前名称并使用门户行布局字号。
+    fn start_portal_item_rename(&mut self, ticket: crate::backend::commands::folder_portal::PortalRenameTicket, rect: Rect, font_size: f32, monitor: &str, dpi: DpiScale, offset_px: (i32, i32)) -> bool
+    {
+        let title = ticket.name.clone();
+        let target = PortalItemTarget { portal_id: ticket.portal_id, root_path: ticket.root_path, current_path: ticket.current_path, original_name: ticket.name, identity: ticket.identity };
+        self.open_rename_editor(RenameTarget::PortalItem(target), &title, rect, monitor, dpi, offset_px, Some(font_size))
     }
 
     /// 结束一次重命名：围栏提交走既有 `RenameFence`，桌面项目提交走既有 Shell 重命名；取消只销毁窗口。
@@ -2548,6 +2929,7 @@ impl Shared
         {
             RenameTarget::Fence(fence_id) => format!("围栏={fence_id}"),
             RenameTarget::DesktopItem { id, .. } => format!("项目={id}"),
+            RenameTarget::PortalItem(target) => format!("门户={}，项目={}", target.portal_id, target.original_name),
         };
         let Some(text) = text
         else
@@ -2601,6 +2983,86 @@ impl Shared
                             request_repaint();
                         }
                         Err(error) => crate::log_warn!("原生常驻：重命名桌面项目失败，项目={id}，原因={}", error.message),
+                    }
+                });
+            }
+            RenameTarget::PortalItem(target) =>
+            {
+                let trimmed = text.trim();
+                if trimmed.is_empty()
+                {
+                    crate::log_info!("原生常驻：门户项目名称未变化或为空，保持原名，门户={}，项目={}", target.portal_id, target.original_name);
+                    return;
+                }
+                if let Err(reason) = crate::backend::commands::folder_portal::checked_portal_new_name(trimmed)
+                {
+                    crate::log_warn!("原生常驻：门户项目新名称无效，保持原名，门户={}，项目={}，原因={reason}", target.portal_id, target.original_name);
+                    return;
+                }
+                let Some(new_name) = portal_rename_name(&target.original_name, trimmed)
+                else
+                {
+                    crate::log_info!("原生常驻：门户项目名称未变化或为空，保持原名，门户={}，项目={}", target.portal_id, target.original_name);
+                    return;
+                };
+                // 泵线程只做纯内存过滤；canonicalize 与文件身份比对全部在提交后台线程（见 portal_rename_guard_precheck）。
+                let guard = match portal_rename_guard(&self.s, self.session.content.as_ref(), &target)
+                {
+                    Ok(guard) => guard,
+                    Err(reason) =>
+                    {
+                        crate::log_warn!("原生常驻：门户项目已变化，保持原名，门户={}，项目={}，原因={reason}", target.portal_id, target.original_name);
+                        return;
+                    }
+                };
+                let new_name = new_name.to_string();
+                let old_name = target.original_name.clone();
+                let request = crate::backend::commands::folder_portal::PortalRenameRequest { root_path: target.root_path.clone(), current_path: target.current_path.clone(), name: old_name.clone(), new_name: new_name.clone(), expected: Some(target.identity.clone()) };
+                // 与删除一样放后台线程：Shell 若弹确认框或慢盘操作，不阻塞常驻桌面输入。
+                std::thread::spawn(move || {
+                    use tauri::Manager;
+                    if let Err(reason) = portal_rename_guard_precheck(&guard, &target)
+                    {
+                        crate::log_warn!("原生常驻：门户项目已变化，保持原名，门户={}，项目={}，原因={reason}", target.portal_id, target.original_name);
+                        return;
+                    }
+                    let state = app.state::<crate::backend::platform::shell::DesktopItemState>();
+                    let verification_request = request.clone();
+                    let portal_id = target.portal_id.clone();
+                    let root_path = target.root_path.clone();
+                    let current_path = target.current_path.clone();
+                    match crate::backend::commands::folder_portal::execute_rename_folder_portal_item(&state, request)
+                    {
+                        Ok(result) if result.items.iter().any(|item| item.succeeded) =>
+                        {
+                            // Shell 成功后仍要在后台按结果实际路径/实际名称复核文件身份，不能只信 items.succeeded 或把用户输入当实际名（.lnk/.url 会由 Shell 补后缀）。
+                            match crate::backend::commands::folder_portal::confirmed_portal_rename_name(&verification_request, &result)
+                            {
+                                Ok(actual_name) =>
+                                {
+                                    crate::log_info!("原生常驻：门户项目重命名已确认，门户={}，{} → {}，{}", portal_id, old_name, actual_name, result.message);
+                                    PENDING_PORTAL_RENAMES.lock().unwrap_or_else(|error| error.into_inner()).push(PortalRenameDone { portal_id, root_path, current_path, old_name, new_name: actual_name, confirmed: true });
+                                }
+                                Err(reason) =>
+                                {
+                                    // 成功回执缺少可信实际名/路径或身份不符：不乐观改名，保持原名并请求目录重读核对真实状态。
+                                    crate::log_warn!("原生常驻：门户项目重命名结果未能核对，保持原名并重读目录，门户={}，项目={}，原因={reason}", portal_id, old_name);
+                                    PENDING_PORTAL_RENAMES.lock().unwrap_or_else(|error| error.into_inner()).push(PortalRenameDone { portal_id, root_path, current_path, old_name: old_name.clone(), new_name: old_name, confirmed: false });
+                                }
+                            }
+                            wake_pump();
+                        }
+                        Ok(result) =>
+                        {
+                            crate::log_warn!("原生常驻：门户项目重命名未确认，保持原名，门户={}，项目={}，结果={}", portal_id, old_name, result.message);
+                            if result.items.is_empty() && !result.aborted
+                            {
+                                // Shell 没有逐项回执：不改本地行，但请常驻线程按目录事实复核，避免界面沿用旧名。
+                                PENDING_PORTAL_RENAMES.lock().unwrap_or_else(|error| error.into_inner()).push(PortalRenameDone { portal_id, root_path, current_path, old_name: old_name.clone(), new_name: old_name, confirmed: false });
+                                wake_pump();
+                            }
+                        }
+                        Err(error) => crate::log_warn!("原生常驻：重命名门户项目失败，保持原名，门户={}，项目={}，原因={error}", portal_id, old_name),
                     }
                 });
             }
@@ -2767,11 +3229,6 @@ impl Shared
                     Ok(_) => crate::log_info!("原生常驻：桌面项目已刷新并协调，显示器={}", monitor.id),
                     Err(error) => crate::log_warn!("原生常驻：刷新桌面项目失败：{}", error.message),
                 }
-            }
-            Ok(crate::backend::commands::workspace_menu::WorkspaceMenuAction::RenameItem { item_id }) =>
-            {
-                // 桌面项目通常经系统菜单发事件；自绘菜单若产生同一动作，也统一挂到常驻循环的编辑请求。
-                *PENDING_RENAME_ITEM.lock().unwrap_or_else(|error| error.into_inner()) = Some(item_id);
             }
             Ok(crate::backend::commands::workspace_menu::WorkspaceMenuAction::None) => {}
             Err(error) => crate::log_warn!("原生常驻：菜单动作无效：{}", error.message),
@@ -2947,8 +3404,76 @@ impl Shared
 }
 
 /// 重建只读取运行中工作区与设置的权威内存快照；内容 I/O 留在后台。
-struct ReloadPayload { scene: WorkspaceSnapshot, content: Content, kinds: u8 }
-fn spawn_reload(tx: std::sync::mpsc::Sender<(u8, Option<ReloadPayload>)>, app: Option<tauri::AppHandle>, scene: WorkspaceSnapshot, preferences: ApplicationPreferences, kinds: u8, portal_targets: Vec<(String, String, String)>)
+struct ReloadPayload { scene: WorkspaceSnapshot, content: Content, kinds: u8, portal_rename_resolutions: Vec<(String, String, u64)> }
+
+/// 后台目录刷新线程的待核对改名裁决（绝不在常驻泵线程调用）：快照已看到最后确认名、目录错误态，或看不到且磁盘真实已无该可呈现对象时，才允许清理对应历史。
+/// 普通对象仍在磁盘或链接目标可跟随有效，说明这份快照可能读于确认前（旧 a/b 名），保留待核对链与本地投影；lstat 其它错误保守不裁决。
+fn resolve_portal_rename_watches(content: &Content, watches: &[(String, String, String, u64)]) -> Vec<(String, String, u64)>
+{
+    use std::collections::BTreeSet;
+    use super::portal_tile::PortalState;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let mut resolved = BTreeSet::new();
+    for (portal_id, directory, final_name, sequence) in watches
+    {
+        let Some(view) = content.portal_view(portal_id)
+        else
+        {
+            continue;
+        };
+        match view.state
+        {
+            PortalState::Error =>
+            {
+                // 目录不可访问是权威事实：错误快照不能被 pending 保护吞掉。按当前目录或读失败回落原始绑定根匹配本次待核对链。
+                let same_directory = super::portal_session::same_portal_path_text(&view.current, directory);
+                let root_fallback = super::portal_session::same_portal_path_text(&view.current, &view.root) && super::portal_session::portal_path_within_text(&view.root, directory);
+                if same_directory || root_fallback
+                {
+                    resolved.insert((portal_id.clone(), directory.clone(), *sequence));
+                }
+                continue;
+            }
+            PortalState::Loading =>
+            {
+                continue; // 读取尚未完成：不裁决，保留保护等下次后台结果。
+            }
+            PortalState::Ready | PortalState::Empty => {}
+        }
+        if !super::portal_session::same_portal_path_text(&view.current, directory)
+        {
+            continue; // 后台读的是别的目录，不能替本次目录作裁决。
+        }
+        if view.items.iter().any(|item| item.name == *final_name)
+        {
+            resolved.insert((portal_id.clone(), directory.clone(), *sequence));
+            continue;
+        }
+        let final_path = std::path::Path::new(directory).join(final_name);
+        match std::fs::symlink_metadata(&final_path)
+        {
+            Ok(metadata) =>
+            {
+                use std::os::windows::fs::MetadataExt;
+                if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                {
+                    continue; // 普通文件/目录仍存在于磁盘而快照没看到：这是改名前的在途旧快照，继续由 pending 链保护。
+                }
+                // 重解析点（目录 junction/符号链接）：read_snapshot 用 entry.metadata() 跟随目标并用失败项过滤；这里按同一可呈现语义核对。
+                match std::fs::metadata(&final_path)
+                {
+                    Ok(_) => continue, // 目标可达、链接可呈现：是确认前读取的旧快照，保留保护以覆盖慢盘。
+                    Err(_) => { resolved.insert((portal_id.clone(), directory.clone(), *sequence)); } // 目标不可达/悬空/无法呈现：fresh 缺最终名是权威目录事实。
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => { resolved.insert((portal_id.clone(), directory.clone(), *sequence)); } // 最终名真实缺失/被回退：让界面采纳这份目录事实。
+            Err(_) => {} // stat 其它错误：保守不清，等下一轮后台刷新。
+        }
+    }
+    resolved.into_iter().collect()
+}
+
+fn spawn_reload(tx: std::sync::mpsc::Sender<(u8, Option<ReloadPayload>)>, app: Option<tauri::AppHandle>, scene: WorkspaceSnapshot, preferences: ApplicationPreferences, kinds: u8, portal_targets: Vec<(String, String, String)>, portal_rename_watches: Vec<(String, String, String, u64)>)
 {
     std::thread::spawn(move || {
         use tauri::Manager;
@@ -2966,7 +3491,8 @@ fn spawn_reload(tx: std::sync::mpsc::Sender<(u8, Option<ReloadPayload>)>, app: O
                 let content = Content::read_kinds_with_portals(&directory, &scene, &preferences, kinds, &portal_targets);
                 (scene, content)
             };
-            Some(ReloadPayload { scene, content, kinds })
+            let portal_rename_resolutions = resolve_portal_rename_watches(&content, &portal_rename_watches);
+            Some(ReloadPayload { scene, content, kinds, portal_rename_resolutions })
         }))
         .unwrap_or_else(|_| {
             crate::log_warn!("原生常驻：后台重读内容失败（线程内异常）");
@@ -3224,7 +3750,8 @@ impl Shared
     }
 
     /// 提交一次格子拖拽/缩放的最终边界：围栏、门户与组件各走自己的领域命令。
-    fn commit_tile_bounds(&mut self, id: &str, bounds: crate::contracts::WorkspaceRect, monitor: Option<&str>)
+    /// `monitor` 必须是显式的归属/目标屏（同屏用源屏、跨屏用目标屏），不能传 `None`：领域层会把 `None` 当主屏。
+    fn commit_tile_bounds(&mut self, id: &str, bounds: crate::contracts::WorkspaceRect, monitor: &str)
     {
         let command = if self.s.folder_portals.iter().any(|portal| portal.id == id)
         {
@@ -3246,7 +3773,7 @@ impl Shared
         use tauri::Manager;
         let state = app.state::<crate::backend::features::workspace::WorkspaceState>();
         // 跨屏移动把目标显示器交给同一条领域事务：三类格子都由 `command_monitor_id` 改持久归属。
-        match state.apply_on_monitor(monitor, command)
+        match state.apply_on_monitor(Some(monitor), command)
         {
             Ok(next) =>
             {
@@ -3287,6 +3814,17 @@ impl Shared
         }
     }
 
+    /// 天气选档提交的基准屏与本地边界：正常按持久归属；断屏临时投射时按可见投射屏与其边界，
+    /// 避免把归属屏与另一块屏的坐标拼在一起。
+    fn weather_layout_target(component: &crate::contracts::ComponentInstanceSnapshot) -> (String, crate::contracts::WorkspaceRect)
+    {
+        match (component.projection_monitor_id.as_deref(), component.projection_bounds)
+        {
+            (Some(monitor), Some(bounds)) => (monitor.to_string(), bounds),
+            _ => (component.monitor_id.clone(), component.bounds),
+        }
+    }
+
     /// 从菜单选档时先把格子长到该档最小尺寸，再固定档位：旧页面 `handleMode` 同样先提交边界。
     fn grow_weather_bounds(&mut self, instance: &str, mode: &str, resize: bool) -> bool
     {
@@ -3295,7 +3833,8 @@ impl Shared
         {
             return false;
         };
-        let bounds = component.bounds;
+        // 先取 owned 显示器与本地边界：选档提交必须带显式目标屏，不能交给领域层默认回退主屏。
+        let (monitor_id, bounds) = Self::weather_layout_target(component);
         let header = if self.s.tile_appearances.get(&format!("component:{instance}")).is_some_and(|appearance| appearance.title_mode == crate::contracts::TileTitleMode::Hover) { 0. } else { 28. };
         let scale = f64::from(self.p.font_size) / 13.;
         let (width, height) = super::workspace_scene::weather_mode_size(Some(mode));
@@ -3314,7 +3853,7 @@ impl Shared
         {
             crate::contracts::WorkspaceRect { left: bounds.left, top: bounds.top, width: bounds.width.max(minimum.width), height: bounds.height.max(minimum.height) }
         };
-        match self.with_workspace(|workspace| workspace.apply_on_monitor(None, crate::contracts::WorkspaceCommand::UpdateComponentBounds { instance_id: instance.to_string(), bounds: next }))
+        match self.with_workspace(|workspace| workspace.apply_on_monitor(Some(&monitor_id), crate::contracts::WorkspaceCommand::UpdateComponentBounds { instance_id: instance.to_string(), bounds: next }))
         {
             Some(Ok(next)) =>
             {
@@ -3738,6 +4277,25 @@ static MUSIC_BLOCK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 fn block_keys(shared: &Shared, content: Option<&crate::native_ui::render::content::Content>) -> BlockKeys
 {
     let mut keys = BlockKeys::default();
+    // 字号角色/字体指纹实际接入块键：设置层的标准字号与 fontOffset、字体代次都混入组件与门户块。
+    // 主题层/调参层的差值变化由 SceneCache 的参数指纹整屏清空 blocks/fence_rows，命中同步重算。
+    {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        shared.p.font_size.hash(&mut hasher);
+        shared.p.font_family.hash(&mut hasher);
+        for (key, value) in &shared.p.ui_params
+        {
+            if crate::native_ui::render::ui_params::is_font_offset_key(key)
+            {
+                key.hash(&mut hasher);
+                value.to_bits().hash(&mut hasher);
+            }
+        }
+        keys.font_generation = super::text_metrics::current_generation().raw();
+        keys.font_generation.hash(&mut hasher);
+        keys.typography = hasher.finish();
+    }
     if let Some(content) = content
     {
         keys.clock = content.clock_key();
@@ -3873,7 +4431,7 @@ fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, dev
     let keys: Vec<_> = shared.s.components.iter().filter(|c| c.component_id == "official.collect-box").filter_map(|c| {
         let id = &c.instance_id;
         let area = component_content_box(&shared.s, &shared.p, &screen.monitor, screen.desktop, id)?;
-        Some((id.clone(), collect_bands(area).0, content?.collect_key(id)))
+        Some((id.clone(), content?.collect_bands(area).0, content?.collect_key(id)))
     }).collect();
     if keys != screen.collect_drop_keys {
         let rows = keys.iter().map(|(id, area, _)| {
@@ -4081,13 +4639,6 @@ pub fn spawn_native_desktop(app: tauri::AppHandle)
                 let mut pending = PENDING_PREFERENCES.lock().unwrap_or_else(|e| e.into_inner());
                 if let Ok(p) = settings_app.state::<crate::preferences::SettingsState>().preferences() { *pending = Some(p); wake_pump(); }
             });
-            let _ = app.listen(crate::contracts::DESKTOP_RENAME_ITEM_EVENT, |event| {
-                if let Ok(item_id) = serde_json::from_str::<String>(event.payload())
-                {
-                    *PENDING_RENAME_ITEM.lock().unwrap_or_else(|error| error.into_inner()) = Some(item_id);
-                    wake_pump();
-                }
-            });
             let _ = app.listen(crate::contracts::APPLICATION_SNAPSHOT_CHANGED_EVENT, |_| request_repaint());
             let _ = app.listen("desktop-refresh-policy-changed", |_| request_repaint());
             let _ = app.listen("windows-accent-color-changed", |_| {
@@ -4290,13 +4841,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             )
         }?;
         // 建窗成功即纳入守卫：后续任一步失败都会销毁它，入表后交 Screen 再解除。
+        // 独立顶层应用层：不 SetParent 到 Explorer，不改 WS_CHILD；先在隐藏态完成 DirectComposition 绑定，显示后统一锚定 Z 序。
         let pending = PendingWindow(hwnd);
-        // 附着必须在窗口显示前：与保护态同一条 attach_hidden 路径，父级与几何都做校验。
-        takeover_guard.shell.attach_hidden(hwnd, m).map_err(|message| Error::new(E_FAIL, format!("接管：附着 Explorer 失败：{message}")))?;
-        // 附着后与正式宿主同一口径把窗口提到同级最上：否则会落在 DefView 之下，被桌面背景盖住。
-        unsafe {
-            SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).map_err(|error| Error::new(E_FAIL, format!("接管：提升宿主层级失败：{error}")))?;
-        }
         let host = SurfaceHost::attach(hwnd, desktop, &devices.composition)?;
         let empty_hits = HitScene::new(Vec::new(), None);
         screens.push(Screen {
@@ -4377,7 +4923,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         paint_screen(&shared, screen, &mut painter, &devices, thumbs.as_ref())?;
         shared.paints += 1;
     }
-    // 显示并复核可见性，成功后才隐藏 Explorer 图标：反序会让「窗口没显示出来」变成一段空白桌面。
+    // 独立应用层显示并复核可见性，随后锚定在 Explorer 桌面壳正上方、普通窗口下方。
     for screen in screens.iter()
     {
         unsafe {
@@ -4387,10 +4933,25 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         {
             return Err(Error::new(E_FAIL, format!("常驻桌面：窗口显示失败，显示器={}", screen.monitor)));
         }
+        anchor_layer_above_shell(screen.hwnd, takeover_guard.shell).map_err(|error| Error::new(E_FAIL, format!("常驻桌面：锚定独立应用层失败，显示器={}：{error}", screen.monitor)))?;
     }
     takeover_guard.commit()?;
-    // 隐藏桌面项目不会让桌面层自己重画：抖动一次宿主可见性，屏幕立刻按隐藏后的状态显示。
-    recompose_desktop_layer(&screens);
+    // 运行期 Explorer 桌面层拓扑监听：独立应用层不挂进 Shell，只监听桌面壳重建/迁移并重新锚定或整组重建。
+    // 系统壁纸、幻灯片和动态壁纸由 Explorer/系统自行更新，本进程不监听、不触发、不重合成壁纸层。
+    let _topology_watch = match topology_watch::TopologyWatch::start()
+    {
+        Ok(watch) => Some(watch),
+        Err(error) =>
+        {
+            crate::log_warn!("原生常驻：启动桌面拓扑监听失败：{error}");
+            None
+        }
+    };
+    // 显示桌面（Win+D）层级维护：隐藏哨兵与辅助窗口只服务本进程独立应用层，不注入 Explorer、不碰壁纸。
+    let mut show_desktop_layer = ShowDesktopLayer::new().map_err(|error| Error::new(E_FAIL, format!("常驻桌面：初始化显示桌面层级维护失败：{error}")))?;
+    let layer_hwnds: Vec<HWND> = screens.iter().map(|screen| screen.hwnd).collect();
+    // 首次隐藏桌面图标后重建一次接管可见性；此后只有 Explorer 又显示图标时才再做，壁纸切换完全不触发。
+    recompose_desktop_layer(&screens, takeover_guard.shell);
     let start = Instant::now();
     // 插件轨道只取常驻循环的单调时间，不向 QuickJS 注入墙钟或新增线程。
     let mut plugin_sample = start;
@@ -4419,6 +4980,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
     let mut stale_weather: Option<(u64, std::collections::HashMap<String, std::sync::Arc<serde_json::Value>>)> = None;
     // 重载冷却：两次场景重载之间至少隔 2 秒，避免「写盘→指纹变化→重载」自激。
     let mut topology_changed = false;
+    // 已处理的 Explorer 桌面层拓扑事件代际；初值 0 保证启动期间到达的拓扑事件也进入一次重新发现。
+    let mut handled_topology_generation = 0u64;
     // 已消费的取图代次：从 0 起算，首帧之后才落定的结果仍会触发一次重绘替换占位。
     let mut thumbs_drawn = 0u64;
     // [诊断-卡顿] 心跳读数：区分「消息没进来」「绘制被跳过」「被刷新策略挡住」三种卡住。
@@ -4515,6 +5078,63 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         {
             exit = "display-change";
             break;
+        }
+        // Explorer 桌面层拓扑事件（WinEvent）：按代际重新发现并确认/重新锚定独立应用层/整组重建；不改应用层父级。
+        // 实测真实 Win+D 可能在显示桌面迁移中隐藏旧 WorkerW 根且不销毁宿主；此时即使漏掉 WinEvent，也在泵的空闲节拍
+        // 以旧根不可见为条件重新发现一次，采纳当前可见真实宿主，绝不让 ShowDesktopLayer 继续用隐藏旧根定位/校验。
+        let current_topology_generation = topology_watch::topology_generation();
+        let recorded_shell_root = unsafe { GetAncestor(HWND(takeover_guard.shell.explorer_host as *mut _), GA_ROOT) };
+        let recorded_shell_visible = !recorded_shell_root.0.is_null()
+            && unsafe { IsWindow(Some(recorded_shell_root)) }.as_bool()
+            && unsafe { IsWindowVisible(recorded_shell_root) }.as_bool();
+        if current_topology_generation != handled_topology_generation || !recorded_shell_visible
+        {
+            handled_topology_generation = current_topology_generation;
+            let screens_live = screens.iter().all(|screen| unsafe { IsWindow(Some(screen.hwnd)) }.as_bool());
+            match decide_topology(takeover_guard.shell, screens_live, discover_shell_desktop)
+            {
+                TopologyDecision::Rebuild =>
+                {
+                    crate::log_warn!("原生常驻：Explorer 桌面层变化后宿主窗口已失效，重建整套常驻窗口");
+                    exit = "shell-change";
+                    break;
+                }
+                TopologyDecision::Retry =>
+                {
+                    // 旧屏仍有效时保持现状；Explorer 随后创建新的桌面窗口会再次推进代际，事件驱动重试，不 sleep/轮询。
+                    crate::log_debug!("原生常驻：Explorer 桌面层重建中，暂未发现完整窗口层级，等待下一次桌面窗口事件");
+                }
+                TopologyDecision::Confirm(next) =>
+                {
+                    takeover_guard.shell = next;
+                    // 先移动本进程自有层，再处理可能阻塞的跨进程列表隐藏；画面层级不再排在一次固定等待之后。
+                    if let Err(error) = show_desktop_layer.place_current(&layer_hwnds, next)
+                    {
+                        crate::log_warn!("原生常驻：Explorer 桌面层拓扑确认后重新锚定独立应用层失败：{error}");
+                    }
+                    // 同层只确认；若图标又可见只按接管语义压回隐藏。
+                    let _ = takeover_guard.reassert_hidden();
+                    crate::log_debug!("原生常驻：Explorer 桌面层拓扑已确认无变化，独立应用层已重新锚定");
+                }
+                TopologyDecision::Reattach(next) =>
+                {
+                    // 先完成本进程自有宿主的置顶/降层；同一 Explorer 视图迁移时的跨进程列表校验可能等待数百毫秒，
+                    // 不能把它放在层级切换之前，否则系统已抬高桌面壳或恢复普通窗口时自有层会短暂被遮挡或悬浮在前台之上。
+                    if let Err(error) = show_desktop_layer.place_current(&layer_hwnds, next)
+                    {
+                        crate::log_warn!("原生常驻：Explorer 桌面层拓扑变化后重新锚定独立应用层失败，转整组重建：{error}");
+                        exit = "shell-change";
+                        break;
+                    }
+                    if let Err(error) = takeover_guard.adopt_changed_shell(next)
+                    {
+                        crate::log_warn!("原生常驻：切换 Explorer 桌面视图失败，转整组重建：{error}");
+                        exit = "shell-change";
+                        break;
+                    }
+                    crate::log_info!("原生常驻：Explorer 桌面层拓扑变化，已重新锚定独立应用层（不改父级、不隐藏、不重建）");
+                }
+            }
         }
         // 输入先按批处理，避免鼠标移动把重绘 flooding 成一帧一步。
         let mut batch = Vec::new();
@@ -4895,48 +5515,28 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                             shared.frozen = Some(FrozenDrag { block, start: gesture.start });
                             screen.tile_drag = Some(gesture.clone());
                         }
-                        // 指针换算成屏幕物理像素：客户端 DIP 相对工作区原点。
-                        let scale = f64::from(screen.dpi.scale()).max(1e-6);
-                        let physical = (f64::from(screen.work_offset.0) + f64::from(x) * scale, f64::from(screen.work_offset.1) + f64::from(y) * scale);
-                        let hovering = screen.tile_drag.as_ref().and_then(|active| monitor_at_point(&active.monitors, physical)).cloned();
-                        let Some(hovering) = hovering
-                        else
+                        // 指针换算成屏幕物理像素：客户端 DIP 相对源屏工作区原点（原点可为负）。
+                        let source = GestureScreen::from_screen(screen);
+                        let physical = (source.origin.0 + f64::from(x) * source.scale, source.origin.1 + f64::from(y) * source.scale);
+                        let snap = shared.p.component_snap;
+                        // 指针落在任务栏/屏缝/屏外不清手势：缩放继续按源屏钳制，移动按最后有效屏钳制。
+                        let step = screen.tile_drag.as_ref().map(|active| gesture_pointer_step(active, &source, physical, |id| tile_snap_targets(&shared.s, id, &active.id), snap));
+                        if let Some(step) = step
                         {
-                            // 指针不在任何显示器工作区：保守取消，不提交也不留预览。
-                            let _ = unsafe { ReleaseCapture() };
-                            screen.tile_press = None;
-                            screen.tile_drag = None;
-                            shared.set_cross_preview(None);
-                            screen.dirty = true;
-                            continue;
-                        };
-                        let monitor = screen.monitor.clone();
-                        // 只有移动能迁屏；缩放在跨屏时保持源屏预览，不把 resize 误作迁屏。
-                        let crossing = hovering.id != monitor && screen.tile_drag.as_ref().is_some_and(|active| matches!(active.kind, TileGestureKind::Move));
-                        if crossing
-                        {
-                            let target_monitor = hovering.id.clone();
-                            let scale = hovering.scale_factor.max(1e-6); // 目标屏上的长度与抓取点必须用目标 DPI。
-                            let target = (f64::from(hovering.work_width) / scale, f64::from(hovering.work_height) / scale);
-                            let pointer = ((physical.0 - f64::from(hovering.work_x)) / scale, (physical.1 - f64::from(hovering.work_y)) / scale);
-                            let targets = screen.tile_drag.as_ref().map(|active| tile_snap_targets(&shared.s, &target_monitor, &active.id)).unwrap_or_default();
                             if let Some(active) = screen.tile_drag.as_mut()
                             {
-                                active.current = cross_monitor_bounds(active.start, active.grab, (pointer.0 as f32, pointer.1 as f32), &targets, (target.0 as f32, target.1 as f32), shared.p.component_snap, active.minimum);
-                                active.target_monitor = Some(target_monitor.clone());
+                                active.current = step.bounds;
+                                active.target_monitor = step.crossing.then(|| step.screen.id.clone());
                             }
-                            shared.set_cross_preview(screen.tile_drag.as_ref().map(|active| (target_monitor, active.current)));
-                        }
-                        else
-                        {
-                            let work = (screen.work_dip.width, screen.work_dip.height);
-                            let targets = screen.tile_drag.as_ref().map(|active| tile_snap_targets(&shared.s, &monitor, &active.id)).unwrap_or_default();
-                            if let Some(active) = screen.tile_drag.as_mut()
+                            // 只有移动跨到别的屏才由目标屏画冻结预览；缩放/同屏始终在源屏。
+                            if step.crossing
                             {
-                                active.current = tile_gesture_bounds(active.start, active.origin, (x, y), active.kind, &targets, work, shared.p.component_snap, active.minimum);
-                                active.target_monitor = None;
+                                shared.set_cross_preview(Some((step.screen.id.clone(), step.bounds)));
                             }
-                            shared.set_cross_preview(None);
+                            else
+                            {
+                                shared.set_cross_preview(None);
+                            }
                         }
                         screen.dirty = true;
                         continue;
@@ -4951,35 +5551,10 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         {
                             if screen.drag.is_none()
                             {
-                                let mut collect_image = None;
-                                let (items, positions, grab) = if let Some(CollectPress { name, instance, origin, names, .. }) = collect_name {
+                                // 收集拖出与普通文件共用系统图标路径，不再生成独立预览位图。
+                                let collect_origin = collect_name.is_some();
+                                let (items, positions, grab) = if let Some(CollectPress { instance, names, .. }) = collect_name {
                                     if !shared.session.content.as_ref().is_some_and(|c| c.collect_drag_matches(&instance, &names)) { continue; }
-                                    // 独立内容预览：按条目自身当前数据构造 DrawList 再离屏光栅化，不从已发布帧/卡片裁像素。
-                                    let preview = (|| -> Option<_> {
-                                        let pressed_row = screen.drop_scene.lock().ok().and_then(|scene| {
-                                            let hit = crate::backend::platform::windows::native_drop::region_at(&scene.regions, origin.0.into(), origin.1.into())?;
-                                            if hit.id != instance { return None; }
-                                            let rows = scene.collect_rows.get(&instance)?;
-                                            let row = crate::backend::platform::windows::native_drop::region_at(rows, origin.0.into(), origin.1.into())?;
-                                            (row.id == name).then_some(())
-                                        });
-                                        pressed_row?;
-                                        let content = shared.session.content.as_ref()?;
-                                        let (_, area, _) = screen.collect_drop_keys.iter().find(|(id, ..)| id == &instance)?;
-                                        let bounds = content.collect_full_row_for(*area, &instance, &name)?;
-                                        let row = content.collect_row_for(&name)?;
-                                        let theme = super::theme::resolve(&shared.p);
-                                        let color = theme.palette.resolve_name("--fence-text").unwrap_or(super::draw::Color::rgba(0xe8, 0xef, 0xf0, 0xff));
-                                        let params = screen.scene_cache.params();
-                                        let title_size = params.len("official.collect-box.row.title.fontSize", 12., 6., 32.);
-                                        let detail_size = params.len("official.collect-box.row.detail.fontSize", 11., 6., 32.);
-                                        let image_width = content.collect_image_width();
-                                        super::content::rasterize_collect_preview(&mut painter, &devices, bounds, origin, screen.dpi, |local| {
-                                            super::content::collect_preview_list(row, local, image_width, &theme, color, title_size, detail_size)
-                                        })
-                                    })();
-                                    let Some(image) = preview else { continue; };
-                                    collect_image = Some(image);
                                     (names, None, crate::contracts::WorkspacePoint { left: 0., top: 0. })
                                 } else {
                                     let ItemPress { items, positions, grab, .. } = screen.session.press.take().expect("已检查按下快照");
@@ -4994,7 +5569,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                                     use crate::backend::platform::shell::DesktopItemState;
                                     let source = app.clone();
                                     if let Err(error) = begin_system_drag(&mut shared.drag_pause, items, move |items| {
-                                        let result = if let Some((image, grab)) = collect_image { crate::backend::commands::desktop_item::execute_prepare_collect_drag_with_image(&source, items, image.arc(), grab).map(Some) } else { source.state::<DesktopItemState>().prepare_drag(&items) };
+                                        let result = if collect_origin { crate::backend::commands::desktop_item::execute_prepare_collect_drag(&source, items).map(Some) } else { source.state::<DesktopItemState>().prepare_drag(&items) };
                                         match result {
                                             Ok(prepared) => prepared,
                                             Err(error) => { crate::log_warn!("系统拖放准备失败：{}", error.message); None }
@@ -5134,13 +5709,13 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     // 标题带空白处与间隙不切换折叠（与旧基线一致：只有按钮切换）；双击文本走重命名入口。
                     if !additive && !range && hit.as_ref().is_some_and(|hit| hit.kind == TargetKind::Fence)
                     {
-                        let fence_target = hit.as_ref().map(|hit| hit.id.clone()).and_then(|fence_id| screen.hits.rect_of(&fence_id).map(|rect| (fence_id, rect)));
-                        if let Some((fence_id, fence_rect)) = fence_target
-                            && let Some(click) = dispatch_fence_header_click(&mut shared, &fence_id, fence_rect, (x, y))
+                        let fence_target = hit.as_ref().map(|hit| hit.id.clone()).and_then(|fence_id| screen.hits.entries().into_iter().find(|entry| entry.id == fence_id).map(|entry| (fence_id, entry.rect, entry.header)));
+                        if let Some((fence_id, fence_rect, track)) = fence_target
+                            && let Some(click) = dispatch_fence_header_click(&mut shared, &fence_id, fence_rect, track, (x, y))
                         {
                             if click == FenceHeaderClick::Sort
                                 && let Some(mode) = shared.s.fences.iter().find(|fence| fence.id == fence_id).map(|fence| fence.sort_mode)
-                                && shared.open_fence_sort_menu(&fence_id, mode, fence_sort_menu_anchor(fence_rect), screen.work_dip, screen.dpi, screen.work_offset, &mut painter, &devices)
+                                && shared.open_fence_sort_menu(&fence_id, mode, fence_sort_menu_anchor(fence_rect, track), screen.work_dip, screen.dpi, screen.work_offset, &mut painter, &devices)
                             {
                                 screen.dirty = true;
                             }
@@ -5183,7 +5758,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         // 折叠尺寸不写入展开边界，拖动只平移原点。
                         let rect = target.rect;
                         let start = crate::contracts::WorkspaceRect { left: f64::from(rect.x), top: f64::from(rect.y), width: f64::from(rect.width), height: f64::from(rect.height) };
-                        let minimum = gesture_minimum(&shared, &target.id, target.target);
+                        let params = screen.scene_cache.params();
+                        let minimum = gesture_minimum(&shared, &params, &target.id, target.target);
                         // 握持点 = 指针相对左上角；显示器事实按下时取一次，拖动期间不再枚举。
                         screen.tile_press = Some(TileGesture { id: target.id, kind: target.kind, start, persist: (target.bounds.width, target.bounds.height), minimum, origin: (x, y), current: start, grab: (x - rect.x, y - rect.y), monitors: crate::backend::platform::windows::enumerate_desktop_monitors().unwrap_or_default(), target_monitor: None });
                     }
@@ -5201,12 +5777,15 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     {
                         let _ = unsafe { ReleaseCapture() };
                         screen.tile_press = None;
-                        if gesture_commits(gesture.current, gesture.start, gesture.target_monitor.as_deref())
+                        let source = GestureScreen::from_screen(screen);
+                        // 松手按释放坐标重算：最后一条 WM_MOUSEMOVE 可能停在屏内，松手已落在任务栏或屏外。
+                        let physical = (source.origin.0 + f64::from(x) * source.scale, source.origin.1 + f64::from(y) * source.scale);
+                        let snap = shared.p.component_snap;
+                        let plan = gesture_release_plan(&gesture, &source, physical, |id| tile_snap_targets(&shared.s, id, &gesture.id), snap);
+                        if let Some((monitor, bounds)) = plan
                         {
-                            // 缩放提交手势结果；移动只提交原点与持久宽高（折叠尺寸不写回展开边界）。
-                            let bounds = committed_bounds(gesture.kind, gesture.current, gesture.persist);
-                            // 跨屏移动与同屏移动走同一条领域事务，只多给目标显示器。
-                            shared.commit_tile_bounds(&gesture.id, bounds, gesture.target_monitor.as_deref());
+                            // 缩放交手势结果、移动只平移原点并回持久宽高；显示器显式给源屏或最后有效目标屏。
+                            shared.commit_tile_bounds(&gesture.id, bounds, &monitor);
                         }
                         // 释放时旧目标屏也要重绘一次，把预览框抹掉。
                         shared.set_cross_preview(None);
@@ -5427,7 +6006,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     shared.dismiss_transients();
                     let hit = screen.hits.hit(x, y);
                     if let Some((portal, view, _, region)) = shared.portal_under(screen, (x, y))
-                        && let Some((row, request)) = portal_row_menu(&view, region, &screen.monitor, (x, y))
+                        && let Some((row, request)) = portal_row_menu(&portal, &view, region, &screen.monitor, (x, y))
                     {
                         if let Some(content) = shared.session.content.as_mut() { content.portals_mut().select(&portal, Some(row)); }
                         screen.dirty = true;
@@ -5573,7 +6152,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     if let Some(hit) = screen.hits.hit(x, y)
                         && hit.kind == TargetKind::Fence
                         && hit.region == HitRegion::Header
-                        && let Some(title_rect) = super::workspace_scene::fence_title_rect(&shared.s, &shared.p, screen.desktop, &hit.id)
+                        && let Some(title_rect) = super::workspace_scene::fence_title_rect(&shared.s, &shared.p, screen.desktop, &hit.id, &screen.scene_cache.params())
                         && title_rect.contains(x, y)
                         && (fence_title_mode(&shared.s, &hit.id) != crate::contracts::TileTitleMode::Hover
                             || shared.titles.presented(&hit.id))
@@ -5649,10 +6228,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     if wp as u16 == 0x1B
                     {
                         let screen = &mut screens[index];
-                        // 两个 take 都要执行：短路会让 `tile_drag` 留在原地，之后移动继续走拖动分支。
-                        let pressed = screen.tile_press.take().is_some();
-                        let dragging = screen.tile_drag.take().is_some();
-                        if pressed || dragging
+                        if cancel_tile_gesture(&mut screen.tile_press, &mut screen.tile_drag)
                         {
                             let _ = unsafe { ReleaseCapture() };
                             shared.set_cross_preview(None);
@@ -5761,30 +6337,13 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         }
                         continue;
                     }
-                    // F2：桌面项目按选择集合与焦点归属裁决，围栏成员点击后的容器焦点不会误改标题。
-                    // 焦点在无关格子、背景、多选、已有编辑窗或菜单/输入法处理时不抢 F2。
+                    // F2：只有焦点在围栏上才打开标题重命名编辑窗（旧界面标题 F2 入口）；桌面项目不再响应桌面级 F2。
                     if wp as u16 == 0x71
                         && shared.rename_edit.is_none()
-                        && let Some(action) = f2_rename_action(&shared.s, screen.session.focus.focused_id(), screen.session.selection.ids())
+                        && let Some(fence_id) = f2_fence_rename_target(&shared.s, screen.session.focus.focused_id())
                     {
-                        match action
-                        {
-                            F2RenameAction::Item(item_id) =>
-                            {
-                                if let Some(rect) = desktop_item_name_rect(&shared.s, &screen.hits, &item_id)
-                                {
-                                    let title = desktop_item_title(&item_id, thumbs.as_ref());
-                                    let (dpi, offset_px) = (screen.dpi, screen.work_offset);
-                                    let monitor = screen.monitor.clone();
-                                    shared.start_desktop_item_rename(&item_id, &title, rect, &monitor, dpi, offset_px);
-                                }
-                            }
-                            F2RenameAction::Fence(fence_id) =>
-                            {
-                                let (desktop, dpi, offset_px) = (screen.desktop, screen.dpi, screen.work_offset);
-                                shared.start_fence_rename(&fence_id, &screen.monitor, desktop, dpi, offset_px);
-                            }
-                        }
+                        let (desktop, dpi, offset_px) = (screen.desktop, screen.dpi, screen.work_offset);
+                        shared.start_fence_rename(&fence_id, &screen.monitor, desktop, dpi, offset_px);
                         continue;
                     }
                     let reverse = unsafe { GetKeyState(0x10) } < 0;
@@ -5881,9 +6440,9 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             {
                 crate::log_info!("原生常驻：已有重命名编辑窗，忽略新的重命名请求，项目={item_id}");
             }
-            else if let Some(index) = screens.iter().position(|screen| desktop_item_name_rect(&shared.s, &screen.hits, &item_id).is_some())
+            else if let Some(index) = screens.iter().position(|screen| desktop_item_name_rect(&shared.s, &screen.hits, &item_id, &shared.p).is_some())
             {
-                let Some(rect) = screens.get(index).and_then(|screen| desktop_item_name_rect(&shared.s, &screen.hits, &item_id)) else { continue; };
+                let Some(rect) = screens.get(index).and_then(|screen| desktop_item_name_rect(&shared.s, &screen.hits, &item_id, &shared.p)) else { continue; };
                 let Some(screen) = screens.get(index) else { continue; };
                 let title = desktop_item_title(&item_id, thumbs.as_ref());
                 let (monitor, dpi, offset_px) = (screen.monitor.clone(), screen.dpi, screen.work_offset);
@@ -5892,6 +6451,77 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             else
             {
                 crate::log_warn!("原生常驻：找不到可重命名的桌面项目，项目={item_id}");
+            }
+        }
+        // 系统右键菜单选中的门户项目「重命名」：票据身份按打开菜单前的基线核验，泵线程不查盘，只按内存会话/滚动/几何定位。
+        let verified_portals = std::mem::take(&mut *VERIFIED_PORTAL_RENAMES.lock().unwrap_or_else(|error| error.into_inner()));
+        for ticket in verified_portals
+        {
+            if shared.rename_edit.is_some()
+            {
+                crate::log_info!("原生常驻：已有重命名编辑窗，忽略新的重命名请求，门户={}，项目={}", ticket.portal_id, ticket.name);
+                continue;
+            }
+            let located = screens.iter().enumerate().find_map(|(index, screen)| {
+                let content = shared.session.content.as_ref()?;
+                portal_item_name_box(&shared.s, &shared.p, content, &screen.monitor, screen.desktop, &ticket).map(|(rect, font_size)| (index, rect, font_size))
+            });
+            if let Some((index, rect, font_size)) = located
+            {
+                if let Some(screen) = screens.get(index)
+                {
+                    let (monitor, dpi, offset_px) = (screen.monitor.clone(), screen.dpi, screen.work_offset);
+                    shared.start_portal_item_rename(ticket, rect, font_size, &monitor, dpi, offset_px);
+                }
+            }
+            else
+            {
+                crate::log_warn!("原生常驻：找不到可重命名的门户项目（已离开、滚出或门户已变化），门户={}，项目={}", ticket.portal_id, ticket.name);
+            }
+        }
+        if let Some(ticket) = crate::backend::commands::folder_portal::take_portal_rename_request()
+        {
+            if shared.rename_edit.is_some()
+            {
+                crate::log_info!("原生常驻：已有重命名编辑窗，忽略新的重命名请求，门户={}，项目={}", ticket.portal_id, ticket.name);
+            }
+            else
+            {
+                // 仅用票据携带的菜单前基线做身份比对，必须放在后台线程；不要重新采集并把新对象当基线。
+                std::thread::spawn(move || {
+                    if portal_ticket_still_current(&ticket)
+                    {
+                        VERIFIED_PORTAL_RENAMES.lock().unwrap_or_else(|error| error.into_inner()).push(ticket);
+                        wake_pump();
+                    }
+                    else
+                    {
+                        crate::log_warn!("原生常驻：门户项目已变化，不打开重命名编辑窗，门户={}，项目={}", ticket.portal_id, ticket.name);
+                    }
+                });
+            }
+        }
+        // 后台 Shell 返回的门户重命名回执：只有确认成功才立即改本地门户行，并请求目录重读核对磁盘事实。
+        let completed_portals = std::mem::take(&mut *PENDING_PORTAL_RENAMES.lock().unwrap_or_else(|error| error.into_inner()));
+        if !completed_portals.is_empty()
+        {
+            let mut refresh = false;
+            for done in &completed_portals
+            {
+                if done.confirmed && apply_portal_rename_confirmed(&mut shared, done)
+                {
+                    crate::log_info!("原生常驻：门户项目已重命名，门户={}，{} → {}", done.portal_id, done.old_name, done.new_name);
+                    for screen in screens.iter_mut()
+                    {
+                        screen.dirty = true;
+                    }
+                }
+                refresh |= shared.session.content.is_some();
+            }
+            if refresh
+            {
+                // 与目录事件相同的既有重读路径：不等 60 秒轮询，也不依赖桌面 Shell 通知。
+                request_reload_kinds(crate::native_ui::render::content::RELOAD_PORTAL);
             }
         }
         if let Some((revision, facts, folders)) = FACTS_READY.lock().unwrap_or_else(|error| error.into_inner()).take()
@@ -5910,12 +6540,19 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         if next_tuning != tuning_revision
         {
             tuning_revision = next_tuning;
+            // 调参覆盖会改角色差值：先刷新内容里的字号快照，再按新参数重装各屏。
+            if let Some(content) = &mut shared.session.content { content.apply_display_preferences(&shared.p); }
             for screen in screens.iter_mut()
             {
                 sync_screen_scene(&mut screen.scene_cache, &mut screen.dirty, &shared.p);
             }
         }
         let (push_reload, push_repaint) = take_pushes();
+        if COLLECT_THUMBS_DIRTY.swap(false, Ordering::SeqCst)
+        {
+            RELOAD_KINDS.fetch_or(crate::native_ui::render::content::RELOAD_COLLECT, Ordering::SeqCst);
+            reload_pending = true;
+        }
         reload_pending |= push_reload;
         let next_preferences = PENDING_PREFERENCES.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(next) = next_preferences {
@@ -5978,6 +6615,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             }
             let mut partial = payload.content;
             let kinds = payload.kinds;
+            let portal_rename_resolutions = payload.portal_rename_resolutions;
             if kinds & crate::native_ui::render::content::RELOAD_SCENE != 0 && painter.apply_theme_font(shared.app.as_ref(), &shared.p)? {
                 for screen in &mut screens {screen.frames.invalidate();screen.music_motion.clear();invalidate_screen_scene(&mut screen.scene_cache,&mut screen.dirty);}
             }
@@ -5994,6 +6632,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             {
                 Some(content) =>
                 {
+                    // 后台刷新线程已裁决哪些旧确认名已被这份快照核对（看到最终名，或磁盘最终名真实缺失/回退）；泵线程只按裁决清理纯内存历史。
+                    content.portals_mut().resolve_authoritative_renames(&portal_rename_resolutions);
                     content.merge_kinds(&mut partial, payload.kinds);
                     content.apply_display_preferences(&shared.p);
                     // 正式宿主：门户导航与重试只置 Loading 并唤醒后台重读。
@@ -6056,7 +6696,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             // Explorer 可能在 Shell 变化后把图标重新显示出来：按事件确认后再压一次。
             if takeover_guard.reassert_hidden()
             {
-                recompose_desktop_layer(&screens);
+                recompose_desktop_layer(&screens, takeover_guard.shell);
             }
                 }
             }
@@ -6084,7 +6724,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             in_flight_generation = Some(reload_generation);
             reload_spawned_at = Some(Instant::now());
             let portal_targets = shared.session.content.as_ref().map(|content| content.portal_navigation_targets()).unwrap_or_default();
-            spawn_reload(reload_tx.clone(), shared.app.clone(), shared.s.clone(), shared.p.clone(), take_reload_kinds(), portal_targets);
+            let portal_rename_watches = shared.session.content.as_mut().map(|content| content.portals_mut().pending_rename_watches()).unwrap_or_default();
+            spawn_reload(reload_tx.clone(), shared.app.clone(), shared.s.clone(), shared.p.clone(), take_reload_kinds(), portal_targets, portal_rename_watches);
         }
         // 收集正文即时投影：保存成功的那一份先落到画面，不等广播回来的全量重载。
         // `apply_collect_saved` 返回 false 表示条目不可识别或正文过大——退回一次后台读取，
@@ -6218,7 +6859,19 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         reap_drag(&mut shared.drag_pause);
         if pump_resident_messages()
         {
-            exit = "closed";
+            // 独立顶层宿主不再随 Explorer 父窗销毁；只有应用显式关闭会销毁宿主并产生 WM_QUIT。
+            // 若宿主确已失效且旧 Shell 也不可发现，则仍按桌面层丢失转整组重建；否则按正常关闭退出。
+            let screens_gone = screens.iter().any(|screen| !unsafe { IsWindow(Some(screen.hwnd)) }.as_bool());
+            let old_shell_gone = screens_gone && !discover_shell_desktop().is_ok_and(|current| current.explorer_host == takeover_guard.shell.explorer_host && current.def_view == takeover_guard.shell.def_view && current.list_view == takeover_guard.shell.list_view);
+            if old_shell_gone
+            {
+                crate::log_warn!("原生常驻：独立应用层窗口失效且旧 Explorer 桌面壳不可发现，重建整套常驻窗口");
+                exit = "shell-change";
+            }
+            else
+            {
+                exit = "closed";
+            }
             break;
         }
         for screen in &mut screens { tick_drop_scroll(&mut shared,screen,Instant::now()); }
@@ -6390,6 +7043,9 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         // 有取图来源时等「结果落定」事件或消息，结果到达只标脏重绘，不轮询。
         // 没有动画要跟时拉长等待：输入消息本身会唤醒 MsgWait，不需要靠 16ms 空转保持响应。
         let now = Instant::now();
+        // 显示桌面时桌面壳会被系统抬到普通窗口上方：前台事件可提前定向整组，哨兵位置确认实际模式，空闲时按节拍兜底。
+        let foreground_hint = topology_watch::take_foreground_hint();
+        show_desktop_layer.refresh(&layer_hwnds, takeover_guard.shell, foreground_hint);
         let mut wait_ms = if header_active { PUMP_MS } else { IDLE_PUMP_MS };
         if let Some(left) = shared.hover.remaining_ms(start.elapsed().as_millis() as u64) { wait_ms = wait_ms.min(left as u32); }
         for screen in &screens {
@@ -6442,8 +7098,18 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         let stats = thumbs.stats();
         serde_json::json!({ "hits": stats.hits, "requested": stats.requested, "misses": stats.misses, "settled": stats.settled })
     });
-    // 先恢复 Explorer 再销毁窗口；强杀时由 guardian 兜底恢复。
-    takeover_guard.restore();
+    // 先停监听再恢复 Explorer：退出过程不再接收新的拓扑事件，监听线程的窗口/hook 随 Drop 释放。
+    drop(show_desktop_layer);
+    drop(_topology_watch);
+    // 正常退出恢复 Explorer；Explorer 桌面层重建则先正常停止旧 guardian，再由重建后的实例接管。
+    if exit == "shell-change"
+    {
+        takeover_guard.retire_for_rebuild();
+    }
+    else
+    {
+        takeover_guard.restore();
+    }
     Ok(serde_json::json!({
         "mode": "resident",
         "monitors": monitor_report,
@@ -6512,11 +7178,12 @@ mod tests
         use super::super::portal_tile::{PortalHit, PortalItem, PortalView};
         let view = PortalView { root: "root".into(), current: "sub".into(), items: vec![PortalItem { name: "目录".into(), is_dir: true }, PortalItem { name: "文件".into(), is_dir: false }], selected: Some(0), ..Default::default() };
         for (row, item) in view.items.iter().enumerate() {
-            let (_, request) = portal_row_menu(&view, PortalHit::Row(row), "屏二", (8., 12.)).unwrap();
+            let (_, request) = portal_row_menu("门户一", &view, PortalHit::Row(row), "屏二", (8., 12.)).unwrap();
             assert_eq!(request.names, [item.name.clone()]);
+            assert_eq!(request.portal_id, "门户一", "菜单请求保留门户身份供 rename 回执定位编辑目标");
             assert_eq!((request.current_path.as_str(), request.monitor_id.as_str(), request.client_x, request.client_y), ("sub", "屏二", 8., 12.));
         }
-        assert!(portal_row_menu(&view, PortalHit::Row(2), "屏二", (0., 0.)).is_none());
+        assert!(portal_row_menu("门户一", &view, PortalHit::Row(2), "屏二", (0., 0.)).is_none());
         assert_eq!(menu_route(None), MenuRoute::Shell, "点到缝隙等同空白");
         assert_eq!(menu_route(Some((&TargetKind::Background, &super::super::input::HitRegion::Content))), MenuRoute::Shell);
         assert_eq!(menu_route(Some((&TargetKind::Item, &super::super::input::HitRegion::Content))), MenuRoute::Shell, "快捷方式走系统菜单");
@@ -6579,6 +7246,20 @@ mod tests
         assert_eq!(take_pushes(), (false, false), "取走后复位");
         request_repaint();
         assert_eq!(take_pushes(), (false, true));
+    }
+
+    /// 缩略图完成回调同时标脏桌面收集类别并请求浮岛收集卡重读；其它卡不被这次通知触发。
+    #[test]
+    fn collect_thumbnail_callback_marks_desktop_and_refreshes_island_collect_card_only()
+    {
+        let _wake_guard = super::super::island_runtime::lock_test_island_wake();
+        let _alive = super::super::island_runtime::install_test_island_wake();
+        let _ = super::super::island_runtime::take_test_collect_card_refreshes();
+        COLLECT_THUMBS_DIRTY.store(false, Ordering::SeqCst);
+        collect_thumbnail_changed();
+        assert!(COLLECT_THUMBS_DIRTY.swap(false, Ordering::SeqCst), "桌面泵应收到独立的收集缩略图脏位");
+        assert!(super::super::island_runtime::take_test_collect_card_refreshes() >= 1, "浮岛应收到收集卡重读请求");
+        super::super::island_runtime::clear_test_island_wake();
     }
 
     /// 拓扑事件只认显示器变化与 DPI 变化，鼠标/键盘不算。
@@ -6657,19 +7338,23 @@ mod tests
         let rect = crate::native_ui::render::draw::Rect::new(0., 0., 480., 360.);
         let mut spy = Spy::default();
         // 480 宽：工具列 398..474，三枚 24 DIP 按钮中心 462（折叠）、410（排序）、436（平铺）。
-        assert_eq!(dispatch_fence_header_click(&mut spy, "f1", rect, (462., 10.)), Some(FenceHeaderClick::Collapse));
-        assert_eq!(dispatch_fence_header_click(&mut spy, "f1", rect, (410., 10.)), Some(FenceHeaderClick::Sort), "排序按钮只报告命中，交给调用方开菜单");
-        assert_eq!(dispatch_fence_header_click(&mut spy, "f1", rect, (436., 10.)), Some(FenceHeaderClick::Layout));
+        assert_eq!(dispatch_fence_header_click(&mut spy, "f1", rect, 28., (462., 10.)), Some(FenceHeaderClick::Collapse));
+        assert_eq!(dispatch_fence_header_click(&mut spy, "f1", rect, 28., (410., 10.)), Some(FenceHeaderClick::Sort), "排序按钮只报告命中，交给调用方开菜单");
+        assert_eq!(dispatch_fence_header_click(&mut spy, "f1", rect, 28., (436., 10.)), Some(FenceHeaderClick::Layout));
         assert_eq!(spy.calls, vec![("f1".to_string(), "collapse"), ("f1".to_string(), "layout")], "排序不直接下命令；折叠与平铺各下一条");
         // 间隙（423）、标题空白（200）、按钮带下方（y=40）都不是按钮：不下命令。
         for point in [(423., 10.), (200., 10.), (410., 40.)]
         {
-            assert_eq!(dispatch_fence_header_click(&mut spy, "f1", rect, point), None, "非按钮点应返回 None：{point:?}");
+            assert_eq!(dispatch_fence_header_click(&mut spy, "f1", rect, 28., point), None, "非按钮点应返回 None：{point:?}");
         }
         assert_eq!(spy.calls.len(), 2, "非按钮点不得下命令");
         // 再次单击折叠：每次单击独立分派一次（折叠/展开由命令层按当前状态切换）。
-        assert_eq!(dispatch_fence_header_click(&mut spy, "f1", rect, (462., 10.)), Some(FenceHeaderClick::Collapse));
+        assert_eq!(dispatch_fence_header_click(&mut spy, "f1", rect, 28., (462., 10.)), Some(FenceHeaderClick::Collapse));
         assert_eq!(spy.calls.len(), 3, "重复单击各分派一次，不合并也不漏发");
+        // 36 DIP 轨道（如标准字号 18 的围栏）：按钮仍 24×24，纵向居中下移到 y=8..32；旧轨道按钮上沿的 y=6 不再命中。
+        assert_eq!(dispatch_fence_header_click(&mut spy, "f1", rect, 36., (462., 6.)), None, "轨道增高后按钮纵向居中");
+        assert_eq!(dispatch_fence_header_click(&mut spy, "f1", rect, 36., (462., 20.)), Some(FenceHeaderClick::Collapse));
+        assert_eq!(spy.calls.len(), 4, "高轨道按钮中心仍只下一条命令");
     }
 
     /// 排序下拉：只有「名称升序/名称降序/手动」三项，当前项打勾；菜单编号映射回三种状态，
@@ -6687,8 +7372,9 @@ mod tests
         assert_eq!(fence_sort_choice("sort-name-descending"), Some(FenceSortMode::NameDescending));
         assert_eq!(fence_sort_choice("sort-none"), Some(FenceSortMode::None));
         assert_eq!(fence_sort_choice("open"), None, "其它菜单编号不当作排序");
-        let anchor = fence_sort_menu_anchor(crate::native_ui::render::draw::Rect::new(0., 0., 480., 360.));
+        let anchor = fence_sort_menu_anchor(crate::native_ui::render::draw::Rect::new(0., 0., 480., 360.), 28.);
         assert_eq!((anchor.0, anchor.1), (398., 28.), "排序按钮 x=398、下沿 y=28");
+        assert_eq!(fence_sort_menu_anchor(crate::native_ui::render::draw::Rect::new(0., 0., 480., 360.), 36.), (398., 32.), "高轨道时菜单锚点跟随按钮下沿（8+24），不遮按钮");
     }
 
     /// 围栏外观菜单（标题显示方式 / 功能选项显示）：两组各两项、当前项打勾，编号只在本组里认。
@@ -6828,12 +7514,21 @@ mod tests
     {
         use super::super::draw::Rect;
         let rect = Rect::new(100., 100., 400., 300.);
-        let commands = super::super::workspace_scene::fence_commands_rect(rect);
+        let commands = super::super::workspace_scene::fence_commands_rect(rect, 28.);
         assert_eq!((commands.x, commands.y, commands.width, commands.height), (418., 104., 76., 24.), "工具列几何");
-        assert!(fence_commands_contain(TargetKind::Fence, rect, (450., 110.)), "按钮条带不触发移动");
-        assert!(!fence_commands_contain(TargetKind::Fence, rect, (300., 110.)), "标题文本区仍是标题带");
-        assert!(!fence_commands_contain(TargetKind::Fence, rect, (450., 140.)), "条带以下仍是内容区");
-        assert!(!fence_commands_contain(TargetKind::Component, rect, (450., 110.)), "组件不走围栏工具列");
+        assert!(fence_commands_contain(TargetKind::Fence, rect, 28., (450., 110.)), "按钮条带不触发移动");
+        assert!(!fence_commands_contain(TargetKind::Fence, rect, 28., (300., 110.)), "标题文本区仍是标题带");
+        assert!(!fence_commands_contain(TargetKind::Fence, rect, 28., (450., 140.)), "条带以下仍是内容区");
+        assert!(!fence_commands_contain(TargetKind::Component, rect, 28., (450., 110.)), "组件不走围栏工具列");
+        // 36 DIP 轨道：工具列下移到 (418,108,76,24)，按钮区跟随同一轨道；条带外的标题仍可移动。
+        let high = super::super::workspace_scene::fence_commands_rect(rect, 36.);
+        assert_eq!((high.x, high.y, high.width, high.height), (418., 108., 76., 24.), "高轨道工具列居中");
+        assert!(fence_commands_contain(TargetKind::Fence, rect, 36., (450., 120.)), "高轨道按钮区不触发移动");
+        assert!(!fence_commands_contain(TargetKind::Fence, rect, 36., (450., 106.)), "只按当前轨道而非 28 常量判定");
+        // 手势入口也读命中条目的当前轨道：36 DIP 轨道下顶部 0..36 仍是移动带，不落回旧 28 DIP。
+        let high_entry = crate::native_ui::render::input::HitEntry::new("fence", TargetKind::Fence, Rect::new(100., 100., 400., 300.), 36., Vec::new(), 50, 1000, None);
+        assert_eq!(gesture_at(&[&high_entry], (200., 120.), |_| Some(false)), Some((0, TileGestureKind::Move)), "高轨道的 y=120（顶部 20 DIP）仍是标题移动带");
+        assert_eq!(gesture_at(&[&high_entry], (200., 138.), |_| Some(false)), None, "超出当前轨道且在内容内部不登记移动");
     }
 
     /// 显示区遮挡：上层展开格子的显示矩形盖住下层标题拖拽带时，下层不能再接手势；
@@ -7099,6 +7794,59 @@ mod tests
         let header = hits.hit(entry.rect.x + entry.rect.width / 2., entry.rect.y + entry.header / 2.).expect("标题带应可命中");
         assert!(!fence_wheel_applies(header.kind, &header.region), "标题带落点必须被滚轮分支排除");
     }
+
+    /// 天气选档提交基准：在线副屏按持久归属与本地边界；断屏投射按可见屏与投射边界，不混用坐标。
+    #[test]
+    fn weather_layout_target_uses_visible_projection_when_owner_is_absent()
+    {
+        use crate::contracts::{ComponentInstanceSnapshot, WorkspaceRect};
+        let base = ComponentInstanceSnapshot { instance_id: "w".into(), component_id: "official.weather".into(), monitor_id: "DISPLAY2".into(), projection_monitor_id: None, projection_bounds: None, bounds: WorkspaceRect { left: 80.0, top: 80.0, width: 200.0, height: 120.0 }, state_version: 1, state: serde_json::json!({}) };
+        assert_eq!(Shared::weather_layout_target(&base), ("DISPLAY2".to_string(), base.bounds), "在线副屏按持久归属与本地边界提交");
+        let visible = WorkspaceRect { left: 24.0, top: 40.0, width: 200.0, height: 120.0 };
+        let projected = ComponentInstanceSnapshot { projection_monitor_id: Some("DISPLAY1".into()), projection_bounds: Some(visible), ..base };
+        assert_eq!(Shared::weather_layout_target(&projected), ("DISPLAY1".to_string(), visible), "断屏投射按可见屏与投射边界提交");
+    }
+
+    /// 副屏天气格经原生选档：归属仍在 DISPLAY2、边界为副屏局部 DIP 且留在副屏工作区，落盘重读不变。
+    #[test]
+    fn weather_mode_resize_keeps_secondary_monitor_ownership()
+    {
+        use crate::contracts::{ComponentCapabilityDeclaration, DesktopHostMonitor, WorkspaceCommand, WorkspaceRect};
+        let root = std::env::temp_dir().join(format!("desktop-tools-weather-secondary-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("workspace.json");
+        let declarations = [ComponentCapabilityDeclaration { component_id: "official.weather".into(), creatable: true, removable: true, max_tiles: 1, tile_types: vec![] }];
+        let state = crate::backend::features::workspace::WorkspaceState::load_with_components(path.clone(), &[], &declarations).unwrap();
+        let monitors = [
+            DesktopHostMonitor { id: "DISPLAY1".into(), name: "DISPLAY1".into(), primary: true, x: 0, y: 0, width: 1920, height: 1080, work_x: 0, work_y: 0, work_width: 1920, work_height: 1040, scale_factor: 1.0, dpi: 96 },
+            DesktopHostMonitor { id: "DISPLAY2".into(), name: "DISPLAY2".into(), primary: false, x: -1600, y: 0, width: 1600, height: 900, work_x: -1600, work_y: 0, work_width: 1600, work_height: 900, scale_factor: 1.0, dpi: 96 },
+        ];
+        state.reconcile_host_monitors(&monitors, &[], &[], &[]).unwrap();
+        let created = state.apply_on_monitor(Some("DISPLAY2"), WorkspaceCommand::CreateComponent { component_id: "official.weather".into(), bounds: WorkspaceRect { left: 80.0, top: 80.0, width: 200.0, height: 120.0 }, state: serde_json::json!({ "weatherSource": "qweather", "weatherCityId": "101010100", "weatherModeFixed": false, "weatherMode": "summary" }) }).unwrap();
+        let weather_id = created.components[0].instance_id.clone();
+        let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::to_value(state.snapshot().unwrap()).unwrap()).unwrap();
+        let p = ApplicationPreferences::default();
+        let plugins = std::cell::RefCell::new(PluginStage::load(&scene, &p, None));
+        let mut shared = shared_state(scene, p, None, plugins, None);
+        shared.test_workspace = Some(state);
+        shared.apply_weather_mode(&weather_id, "full");
+        let next = shared.test_workspace.as_ref().unwrap().snapshot().unwrap();
+        let expected = WorkspaceRect { left: 80.0, top: 80.0, width: 454.0, height: 372.0 };
+        let tile = next.components.iter().find(|component| component.instance_id == weather_id).expect("天气格应仍在");
+        assert_eq!(next.components.len(), 1, "不得额外生成主屏格子");
+        assert_eq!(tile.monitor_id, "DISPLAY2", "副屏天气选档后归属必须仍在副屏");
+        assert!(tile.projection_monitor_id.is_none(), "副屏在线不得改成临时投射");
+        assert_eq!(tile.bounds, expected, "选 full 档后的边界为副屏局部 DIP，原点不跳主屏");
+        assert!(tile.bounds.left >= 0.0 && tile.bounds.top >= 0.0 && tile.bounds.left + tile.bounds.width <= 1600.0 && tile.bounds.top + tile.bounds.height <= 900.0, "边界应留在副屏工作区内");
+        assert_eq!(tile.state["weatherMode"], "full", "尺寸提交成功后写模式");
+        assert_eq!(tile.state["weatherModeFixed"], false, "明确选档不替用户打开固定");
+        drop(shared);
+        let persisted = crate::backend::features::workspace::WorkspaceState::load_with_components(path, &[], &declarations).unwrap().snapshot().unwrap();
+        let tile = persisted.components.iter().find(|component| component.instance_id == weather_id).expect("重读后天气格应仍在");
+        assert_eq!(tile.monitor_id, "DISPLAY2", "落盘重读后仍归副屏");
+        assert_eq!(tile.bounds, expected);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]
@@ -7113,10 +7861,16 @@ mod hover_expand_tests
     fn content_popup_click_changes_visible_rows_and_instance_directory()
     {
         let root = std::env::temp_dir().join(format!("desktop-tools-menu-fixture-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
-        let collect = root.join("collect");
-        std::fs::create_dir(&collect).unwrap();
-        for name in ["a.md", "z.md", "m.md"] { std::fs::write(collect.join(name), name).unwrap(); std::thread::sleep(Duration::from_millis(20)); }
+        // 通过领域创建事务写入清单与正文，不能绕过 collect.json 直接往 collect 目录放文件。
+        let a = crate::backend::features::collect::create(&root, "a").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let z = crate::backend::features::collect::create(&root, "z").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let m = crate::backend::features::collect::create(&root, "m").unwrap();
+        for (old, name) in [(a.name, "a.md"), (z.name, "z.md"), (m.name, "m.md")]
+        {
+            crate::backend::features::collect::rename(&root, &old, name, None).unwrap();
+        }
         let deep = root.join("tree").join("a").join("b").join("c");
         std::fs::create_dir_all(&deep).unwrap();
         let mut s = scene();
@@ -7920,7 +8674,7 @@ mod tile_gesture_tests
     {
         let start = crate::contracts::WorkspaceRect { left: 100.0, top: 100.0, width: 400.0, height: 380.0 };
         let prefs = ApplicationPreferences::default();
-        let fence = crate::native_ui::render::workspace_scene::fence_minimum(None, &prefs);
+        let fence = crate::native_ui::render::workspace_scene::fence_minimum(None, &prefs, &crate::native_ui::render::ui_params::UiParams::baseline());
         // 从左上角抓，把指针拖到右下很远：西边与北边越过对侧，只能退回各自下限。
         let squeezed = tile_gesture_bounds(start, (100.0, 100.0), (2000.0, 2000.0), TileGestureKind::Resize { north: true, east: false, south: false, west: true }, &[], (1280.0, 720.0), false, fence);
         assert_eq!((squeezed.width, squeezed.height), fence, "拖动只钳到共享一格下限");
@@ -8005,6 +8759,162 @@ mod tile_gesture_tests
         let unsnapped_local = tile_gesture_bounds(start, (100.0, 100.0), (100.0, 100.0), TileGestureKind::Move, &[crate::contracts::WorkspaceRect { left: 106.0, top: 300.0, width: 100.0, height: 100.0 }], (1280.0, 720.0), false, MIN);
         assert_eq!(unsnapped_local.left, 100.0, "同屏移动同样不吸附");
     }
+
+    use crate::contracts::{DesktopHostMonitor, WorkspaceRect};
+
+    /// 构造手势单测用的显示器事实（工作区与屏幕同大小，不模拟任务栏）。
+    fn test_monitor(id: &str, primary: bool, work_x: i32, work_y: i32, work_width: u32, work_height: u32, dpi: u32) -> DesktopHostMonitor
+    {
+        DesktopHostMonitor { id: id.to_string(), name: id.to_string(), primary, x: work_x, y: work_y, width: work_width, height: work_height, work_x, work_y, work_width, work_height, scale_factor: f64::from(dpi) / 96.0, dpi }
+    }
+
+    /// 构造同屏起点的手势：抓取偏移由按下指针相对格子左上角决定。
+    fn test_gesture(kind: TileGestureKind, start: WorkspaceRect, origin: (f32, f32), monitors: Vec<DesktopHostMonitor>, target_monitor: Option<&str>) -> TileGesture
+    {
+        TileGesture { id: "tile".into(), kind, start, persist: (start.width, start.height), minimum: MIN, origin, current: start, grab: (origin.0 - start.left as f32, origin.1 - start.top as f32), monitors, target_monitor: target_monitor.map(str::to_string) }
+    }
+
+    /// 次屏同屏松手：移动与缩放都必须显式提交源屏（次屏），不能再因 target_monitor=None 回退主屏。
+    #[test]
+    fn secondary_same_screen_release_keeps_secondary_for_move_and_resize()
+    {
+        let primary = test_monitor("DISPLAY1", true, 0, 0, 1920, 1040, 96);
+        let secondary = test_monitor("DISPLAY2", false, 1920, 0, 1600, 900, 96);
+        let source = GestureScreen::from_monitor(&secondary);
+        let start = WorkspaceRect { left: 100.0, top: 100.0, width: 400.0, height: 300.0 };
+        let monitors = vec![primary, secondary];
+        let moved = test_gesture(TileGestureKind::Move, start, (120.0, 120.0), monitors.clone(), None);
+        let physical = (source.origin.0 + 220.0 * source.scale, source.origin.1 + 180.0 * source.scale);
+        let (monitor, bounds) = gesture_release_plan(&moved, &source, physical, |_| Vec::new(), true).expect("次屏内拖动松手应提交");
+        assert_eq!(monitor, "DISPLAY2", "次屏同屏移动必须显式提交次屏");
+        assert_eq!(bounds, WorkspaceRect { left: 200.0, top: 160.0, width: 400.0, height: 300.0 });
+        let east = TileGestureKind::Resize { north: false, east: true, south: false, west: false };
+        let resized = test_gesture(east, start, (120.0, 120.0), monitors, None);
+        let physical = (source.origin.0 + 220.0 * source.scale, source.origin.1 + 120.0 * source.scale);
+        let (monitor, bounds) = gesture_release_plan(&resized, &source, physical, |_| Vec::new(), false).expect("次屏内缩放松手应提交");
+        assert_eq!(monitor, "DISPLAY2", "次屏缩放必须仍提交次屏");
+        assert_eq!(bounds, WorkspaceRect { left: 100.0, top: 100.0, width: 500.0, height: 300.0 });
+    }
+
+    /// 指针进入任务栏（不在任何工作区）不取消缩放：仍按源屏工作区钳制并提交；无枚举事实时回退源屏。
+    #[test]
+    fn taskbar_outside_work_keeps_resize_and_clamps_to_source()
+    {
+        let primary = test_monitor("DISPLAY1", true, 0, 0, 1920, 1040, 96);
+        let secondary = test_monitor("DISPLAY2", false, 1920, 0, 1600, 900, 96);
+        let source = GestureScreen::from_monitor(&secondary);
+        let start = WorkspaceRect { left: 100.0, top: 100.0, width: 400.0, height: 300.0 };
+        let east_south = TileGestureKind::Resize { north: false, east: true, south: true, west: false };
+        let gesture = test_gesture(east_south, start, (120.0, 120.0), vec![primary, secondary], None);
+        // 次屏工作区高 900 DIP；指针本地 y=960 已落在任务栏，x 前进 80。
+        let physical = (source.origin.0 + 200.0 * source.scale, source.origin.1 + 960.0 * source.scale);
+        assert!(monitor_at_point(&gesture.monitors, physical).is_none(), "任务栏不属于工作区");
+        let step = gesture_pointer_step(&gesture, &source, physical, |_| Vec::new(), false);
+        assert_eq!((step.screen.id.as_str(), step.crossing), ("DISPLAY2", false), "缩放进任务栏仍留在源屏且不跨屏");
+        assert_eq!(step.bounds, WorkspaceRect { left: 100.0, top: 100.0, width: 480.0, height: 800.0 }, "东/南边按工作区右/下边钳制");
+        let (monitor, bounds) = gesture_release_plan(&gesture, &source, physical, |_| Vec::new(), false).expect("越界松手仍按边界提交");
+        assert_eq!(monitor, "DISPLAY2");
+        assert_eq!(bounds, step.bounds);
+        // 枚举失败导致 monitors 为空时，Resize 也必须回退源屏而不是取消/主屏。
+        let no_monitors = test_gesture(east_south, start, (120.0, 120.0), Vec::new(), None);
+        let (monitor, _) = gesture_release_plan(&no_monitors, &source, physical, |_| Vec::new(), false).expect("缺枚举事实也按源屏提交");
+        assert_eq!(monitor, "DISPLAY2", "target_monitor=None 且无命中回退源屏");
+    }
+
+    /// 移动进任务栏/屏外：已跨屏用最后有效目标屏钳制，未跨屏用源屏钳制，不再取消或提交主屏。
+    #[test]
+    fn move_out_of_work_uses_last_valid_monitor_or_source()
+    {
+        let primary = test_monitor("DISPLAY1", true, 0, 0, 1920, 1040, 96);
+        let secondary = test_monitor("DISPLAY2", false, -1920, 0, 2400, 1440, 144);
+        let source = GestureScreen::from_monitor(&primary);
+        let target = GestureScreen::from_monitor(&secondary);
+        let start = WorkspaceRect { left: 100.0, top: 100.0, width: 400.0, height: 300.0 };
+        let monitors = vec![primary, secondary];
+        // 已跨到次屏（target_monitor=Some(DISPLAY2)）；次屏工作区高 960 DIP，指针在其下 20 DIP 的任务栏。
+        let crossed = test_gesture(TileGestureKind::Move, start, (120.0, 120.0), monitors.clone(), Some("DISPLAY2"));
+        let taskbar = (target.origin.0 + 600.0 * target.scale, target.origin.1 + 980.0 * target.scale);
+        assert!(monitor_at_point(&crossed.monitors, taskbar).is_none());
+        let step = gesture_pointer_step(&crossed, &source, taskbar, |_| Vec::new(), false);
+        assert_eq!((step.screen.id.as_str(), step.crossing), ("DISPLAY2", true));
+        assert_eq!(step.bounds.top, 660.0, "次屏任务栏钳到目标屏工作区底部");
+        assert!(step.bounds.left >= 0.0 && step.bounds.left + step.bounds.width <= 1600.0);
+        let (monitor, bounds) = gesture_release_plan(&crossed, &source, taskbar, |_| Vec::new(), false).expect("任务栏松手提交最后有效目标屏");
+        assert_eq!(monitor, "DISPLAY2");
+        assert_eq!(bounds, step.bounds);
+        // 从未跨屏（target_monitor=None）时在源屏任务栏移动：回退源屏工作区钳制。
+        let same = test_gesture(TileGestureKind::Move, start, (120.0, 120.0), monitors, None);
+        let source_taskbar = (source.origin.0 + 500.0 * source.scale, source.origin.1 + 1040.0 * source.scale);
+        assert!(monitor_at_point(&same.monitors, source_taskbar).is_none());
+        let (monitor, bounds) = gesture_release_plan(&same, &source, source_taskbar, |_| Vec::new(), false).expect("源屏任务栏移动仍提交源屏");
+        assert_eq!(monitor, "DISPLAY1");
+        assert_eq!((bounds.left, bounds.top), (480.0, 740.0), "源屏内位移与底部钳制");
+        let (monitor, _) = gesture_release_plan(&same, &source, (-5000.0, -5000.0), |_| Vec::new(), false).expect("屏外移动同样回退源屏");
+        assert_eq!(monitor, "DISPLAY1", "屏外未跨屏仍提交源屏");
+    }
+
+    /// 负原点、异 DPI 的次屏：跨屏命中正常，且握持偏移换算到目标屏 DIP，物理抓取点不漂移。
+    #[test]
+    fn cross_dpi_move_keeps_physical_grab_offset_on_negative_origin_monitor()
+    {
+        let primary = test_monitor("DISPLAY1", true, 0, 0, 1920, 1040, 96);
+        let secondary = test_monitor("DISPLAY2", false, -1920, 0, 2400, 1440, 144);
+        let source = GestureScreen::from_monitor(&primary);
+        let start = WorkspaceRect { left: 100.0, top: 100.0, width: 400.0, height: 300.0 };
+        let gesture = test_gesture(TileGestureKind::Move, start, (120.0, 130.0), vec![primary, secondary], None);
+        // 次屏物理原点 -1920、DPI 144（scale=1.5）；指针在该屏工作区物理 (-1000,500)。
+        let physical = (-1000.0, 500.0);
+        assert_eq!(monitor_at_point(&gesture.monitors, physical).map(|monitor| monitor.id.as_str()), Some("DISPLAY2"), "负原点次屏应命中");
+        let step = gesture_pointer_step(&gesture, &source, physical, |_| Vec::new(), false);
+        assert_eq!((step.screen.id.as_str(), step.crossing), ("DISPLAY2", true));
+        // 源屏抓取偏移 (20,30) DIP = 物理 (20,30)px；目标屏左/上 = (920-20)/1.5、(500-30)/1.5。
+        assert!((step.bounds.left - 600.0).abs() < 1e-3, "异 DPI 跨屏保持物理抓取点：left={}", step.bounds.left);
+        assert!((step.bounds.top - 470.0 / 1.5).abs() < 1e-3, "异 DPI 跨屏保持物理抓取点：top={}", step.bounds.top);
+        assert_eq!((step.bounds.width, step.bounds.height), (400.0, 300.0), "跨屏保持逻辑尺寸");
+    }
+
+    /// 缩放最小尺寸大于工作区、对侧边不足下限、起点越界时，结果仍合法地留在工作区内。
+    #[test]
+    fn resize_minimum_and_opposite_edge_stay_inside_work_area()
+    {
+        let start = WorkspaceRect { left: 100.0, top: 100.0, width: 100.0, height: 60.0 };
+        let east_south = TileGestureKind::Resize { north: false, east: true, south: true, west: false };
+        // 最小外框 300×200 比工作区 160×120 还大：封顶到工作区，不产生负坐标/越界尺寸。
+        let huge = tile_gesture_bounds(start, (100.0, 100.0), (500.0, 500.0), east_south, &[], (160.0, 120.0), true, (300.0, 200.0));
+        assert_eq!((huge.left, huge.top, huge.width, huge.height), (0.0, 0.0, 160.0, 120.0), "下限大于工作区时封顶到工作区");
+        // 西/北动边把指针拖向远处：起点较小时对侧边向工作区内补足下限，不出现负 left/top。
+        let west_north = TileGestureKind::Resize { north: true, east: false, south: false, west: true };
+        let small = WorkspaceRect { left: 0.0, top: 0.0, width: 40.0, height: 30.0 };
+        let expanded = tile_gesture_bounds(small, (10.0, 10.0), (-40.0, -40.0), west_north, &[], (1280.0, 720.0), true, MIN);
+        assert_eq!((expanded.left, expanded.top, expanded.width, expanded.height), (0.0, 0.0, 80.0, 48.0), "对侧边向工作区内补足最小尺寸");
+        // 东边靠近工作区右端且起点宽度不足下限：对侧边整体左移让出最小宽度；未动的纵向也补足并留在工作区。
+        let near_end = WorkspaceRect { left: 900.0, top: 600.0, width: 80.0, height: 60.0 };
+        let east = TileGestureKind::Resize { north: false, east: true, south: false, west: false };
+        let grown = tile_gesture_bounds(near_end, (980.0, 630.0), (980.0, 630.0), east, &[], (1000.0, 720.0), true, (300.0, 200.0));
+        assert_eq!((grown.left, grown.top, grown.width, grown.height), (700.0, 520.0, 300.0, 200.0), "右/下端让位并合法铺满工作区下限");
+        assert_eq!((grown.left + grown.width, grown.top + grown.height), (1000.0, 720.0), "结果不越出工作区");
+    }
+
+    /// Esc 取消两态且不提交；原地松手（纯点击）也不产生提交计划。
+    #[test]
+    fn escape_cancels_tile_gesture_and_plain_click_does_not_commit()
+    {
+        let secondary = test_monitor("DISPLAY2", false, -1600, 0, 1600, 900, 96);
+        let source = GestureScreen::from_monitor(&secondary);
+        let start = WorkspaceRect { left: 100.0, top: 100.0, width: 400.0, height: 300.0 };
+        let gesture = test_gesture(TileGestureKind::Resize { north: false, east: true, south: false, west: false }, start, (500.0, 250.0), vec![secondary], None);
+        let mut press = Some(gesture.clone());
+        let mut drag = Some(gesture.clone());
+        assert!(cancel_tile_gesture(&mut press, &mut drag), "Esc 取消进行中的手势应报告已处理");
+        assert!(press.is_none() && drag.is_none(), "Esc 同时清空按下与拖动状态，不保留会话");
+        assert!(!cancel_tile_gesture(&mut press, &mut drag), "没有手势时 Esc 不误报");
+        let mut press_only = Some(gesture.clone());
+        let mut empty_drag = None;
+        assert!(cancel_tile_gesture(&mut press_only, &mut empty_drag) && press_only.is_none(), "仅按下阶段也可取消");
+        // 纯点击（原地松手且未跨屏）不产生提交计划。
+        let release = (source.origin.0 + 500.0 * source.scale, source.origin.1 + 250.0 * source.scale);
+        assert_eq!(gesture_release_plan(&gesture, &source, release, |_| Vec::new(), false), None, "纯点击不提交");
+    }
 }
 
 #[cfg(test)]
@@ -8049,6 +8959,7 @@ mod weather_forecast_tests
     #[test]
     fn one_forecast_reaches_both_consumers()
     {
+        let _wake_guard = super::super::island_runtime::lock_test_island_wake();
         let forecast = serde_json::json!({ "source": "foreca", "city": { "id": "c-1" }, "revision": 3 });
         let key = forecast_binding_key(&forecast);
         // 岛未运行时**不入槽**（不积累）：先断言这一点。
@@ -8379,21 +9290,24 @@ mod hit_inputs_tests
         let geometry = HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, 800, 600), DpiScale::new(96));
         let preferences = ApplicationPreferences::default();
         let mut scene = WorkspaceSnapshot::default();
-        let inputs = HitInputs::capture(&scene, geometry, None, &preferences, None);
-        assert!(inputs.same_as(&scene, geometry, None, &preferences, None));
+        let generation = crate::native_ui::render::typography::FontGeneration::ZERO;
+        let inputs = HitInputs::capture(&scene, geometry, None, &preferences, None, generation);
+        assert!(inputs.same_as(&scene, geometry, None, &preferences, None, generation));
         scene.revision = 8;
-        assert!(!inputs.same_as(&scene, geometry, None, &preferences, None), "工作区修订变化必须重算");
+        assert!(!inputs.same_as(&scene, geometry, None, &preferences, None, generation), "工作区修订变化必须重算");
         let mut transient = inputs.scene.clone();
         transient.tile_appearances.insert("fence:f".into(), crate::contracts::TileAppearance::default());
-        assert!(!inputs.same_as(&transient, geometry, None, &preferences, None), "悬停临时展开不递增修订，但命中区仍须重算");
-        assert!(!inputs.same_as(&scene, geometry, Some("slot"), &preferences, None), "焦点变化必须重算");
+        assert!(!inputs.same_as(&transient, geometry, None, &preferences, None, generation), "悬停临时展开不递增修订，但命中区仍须重算");
+        assert!(!inputs.same_as(&scene, geometry, Some("slot"), &preferences, None, generation), "焦点变化必须重算");
         let mut changed = preferences.clone();
         changed.font_size = changed.font_size.wrapping_add(1);
-        assert!(!inputs.same_as(&scene, geometry, None, &changed, None), "偏好变化必须重算");
+        assert!(!inputs.same_as(&scene, geometry, None, &changed, None, generation), "偏好变化必须重算");
         let tiles = crate::native_ui::render_tree::PluginTiles::new();
-        assert!(!inputs.same_as(&scene, geometry, None, &preferences, Some(&tiles)), "插件帧出现必须重算");
-        let with_tiles = HitInputs::capture(&scene, geometry, None, &preferences, Some(&tiles));
-        assert!(with_tiles.same_as(&scene, geometry, None, &preferences, Some(&tiles)));
+        assert!(!inputs.same_as(&scene, geometry, None, &preferences, Some(&tiles), generation), "插件帧出现必须重算");
+        let changed_generation = crate::native_ui::render::typography::FontGeneration::next();
+        assert!(!inputs.same_as(&scene, geometry, None, &preferences, None, changed_generation), "实际字体源代次变化必须重算命中");
+        let with_tiles = HitInputs::capture(&scene, geometry, None, &preferences, Some(&tiles), generation);
+        assert!(with_tiles.same_as(&scene, geometry, None, &preferences, Some(&tiles), generation));
     }
 }
 
@@ -8429,10 +9343,13 @@ mod rename_entry_tests
             HitEntry::new("desktop-file", TargetKind::Item, tile, 0., Vec::new(), 70, 0, None),
             fence_entry,
         ], None);
-        assert_eq!(desktop_item_name_rect(&snapshot, &hits, "desktop-file"), Some(item_name_rect(tile, false)));
-        assert_eq!(desktop_item_name_rect(&snapshot, &hits, "fence-member"), Some(item_name_rect(member, true)), "部分可见成员取原始绘制框，不用裁剪后的命中框");
-        assert_ne!(item_name_rect(member, true), item_name_rect(member, false), "列表与平铺的名称盒不同");
-        assert!(desktop_item_name_rect(&snapshot, &hits, "missing").is_none());
+        let p = ApplicationPreferences::default();
+        let item_face = super::super::workspace_scene::ItemNameFace::resolve(&p, crate::native_ui::render::typography::Role::DesktopItemName);
+        let member_face = super::super::workspace_scene::ItemNameFace::resolve(&p, crate::native_ui::render::typography::Role::FenceMemberName);
+        assert_eq!(desktop_item_name_rect(&snapshot, &hits, "desktop-file", &p), Some(item_name_rect(tile, false, &item_face)));
+        assert_eq!(desktop_item_name_rect(&snapshot, &hits, "fence-member", &p), Some(item_name_rect(member, true, &member_face)), "部分可见成员取原始绘制框，不用裁剪后的命中框");
+        assert_ne!(item_name_rect(member, true, &member_face), item_name_rect(member, false, &member_face), "列表与平铺的名称盒不同");
+        assert!(desktop_item_name_rect(&snapshot, &hits, "missing", &p).is_none());
     }
 
     /// 取消语义在提交前就截住：空名与原值不发 Shell 请求；新名原样交给既有 Shell 重命名。
@@ -8444,18 +9361,673 @@ mod rename_entry_tests
         assert_eq!(desktop_rename_name("旧名.txt", "新名.txt"), Some("新名.txt"));
     }
 
-    /// 围栏成员获焦时焦点仍是围栏容器：F2 必须按单选成员改项目名，多选跳过且不回退改围栏标题。
+    /// F2 只保留围栏标题入口：焦点在围栏上打开标题编辑窗；桌面项目与围栏成员不再由 F2 触发。
     #[test]
-    fn f2_renames_focused_fence_member_instead_of_fence_title()
+    fn f2_only_renames_focused_fence_title()
     {
         let snapshot = rename_test_snapshot();
-        let member = vec!["fence-member".to_string()];
-        assert_eq!(f2_rename_action(&snapshot, Some("f"), &member), Some(F2RenameAction::Item("fence-member".into())));
-        assert_eq!(f2_rename_action(&snapshot, Some("f"), &[]), Some(F2RenameAction::Fence("f".into())), "围栏标题无选中成员时沿用原入口");
-        let mut two = member.clone();
-        two.push("another-member".into());
-        assert_eq!(f2_rename_action(&snapshot, Some("f"), &two), None, "多选成员不能误改围栏标题");
-        assert_eq!(f2_rename_action(&snapshot, Some("other-component"), &member), None, "焦点在无关格子时不抢 F2");
-        assert_eq!(f2_rename_action(&snapshot, None, &member), None, "背景焦点不触发桌面重命名");
+        assert_eq!(f2_fence_rename_target(&snapshot, Some("f")), Some("f".to_string()), "围栏焦点沿用原有 F2 入口");
+        assert_eq!(f2_fence_rename_target(&snapshot, Some("fence-member")), None, "围栏成员不再走桌面项 F2");
+        assert_eq!(f2_fence_rename_target(&snapshot, Some("desktop-file")), None, "桌面项目不再响应 F2");
+        assert_eq!(f2_fence_rename_target(&snapshot, None), None, "背景焦点不触发 F2");
+    }
+
+    /// 系统菜单 rename 动词选中的项目进入常驻编辑队列，由同一常驻循环按名称盒打开编辑窗；不经过 Tauri 事件。
+    #[test]
+    fn shell_rename_request_queues_single_desktop_item()
+    {
+        let _ = PENDING_RENAME_ITEM.lock().unwrap_or_else(|error| error.into_inner()).take(); // 清掉可能残留的请求。
+        request_desktop_item_rename("desktop-file".to_string());
+        assert_eq!(PENDING_RENAME_ITEM.lock().unwrap_or_else(|error| error.into_inner()).take().as_deref(), Some("desktop-file"));
+    }
+}
+
+#[cfg(test)]
+mod wallpaper_topology_tests
+{
+    use super::*;
+
+    /// 构造只含句柄身份的 Explorer 桌面层快照，用于纯分派单测。
+    fn shell(explorer_host: isize, def_view: isize, list_view: isize) -> ShellDesktopState
+    {
+        ShellDesktopState { explorer_host, def_view, list_view, original_items_visible: true }
+    }
+
+    /// 拓扑事件按“宿主已失效立即重建、发现失败等下一代事件、同层确认、换层重附着”分派。
+    #[test]
+    fn topology_event_confirms_reattaches_retries_or_rebuilds_without_recompose()
+    {
+        let current = shell(20, 10, 30);
+        let same = shell(20, 10, 30);
+        assert_eq!(decide_topology(current, true, || Ok(same)), TopologyDecision::Confirm(same), "同一 Explorer 层只确认");
+        let new_host = shell(21, 10, 30);
+        assert_eq!(decide_topology(current, true, || Ok(new_host)), TopologyDecision::Reattach(new_host), "Explorer 宿主变化必须重新附着");
+        let new_view = shell(20, 11, 30);
+        assert_eq!(decide_topology(current, true, || Ok(new_view)), TopologyDecision::Reattach(new_view), "DefView 重建必须重新附着");
+        let new_list = shell(20, 10, 31);
+        assert_eq!(decide_topology(current, true, || Ok(new_list)), TopologyDecision::Reattach(new_list), "桌面项目列表重建必须重新附着");
+        assert_eq!(decide_topology(current, true, || Err("Explorer 正在重建".into())), TopologyDecision::Retry, "发现瞬间不完整时等下一次窗口事件，不无限重试");
+        assert_eq!(decide_topology(current, false, || panic!("原宿主失效时不应再重新发现或尝试重新附着")), TopologyDecision::Rebuild, "原 HWND 随父级销毁时直接整组重建");
+    }
+}
+
+#[cfg(test)]
+mod portal_rename_tests
+{
+    use super::*;
+    use crate::backend::commands::folder_portal::PortalRenameTicket;
+    use crate::native_ui::render::portal_tile::{PortalState, PortalView};
+
+    fn temp_portal(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)
+    {
+        let base = std::env::temp_dir().join(format!("desktop-tools-portal-resident-{tag}-{}-{}", std::process::id(), crate::backend::infrastructure::tools::time::next_timeline_timestamp()));
+        let root = base.join("root");
+        let config = base.join("config");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        (base, root, config)
+    }
+
+    fn portal_scene(root: &str, collapsed: bool) -> WorkspaceSnapshot
+    {
+        serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [], "components": [],
+            "folderPortals": [{ "id": "p1", "rootPath": root, "monitorId": "A",
+                "bounds": { "left": 0, "top": 0, "width": 480, "height": 360 }, "zIndex": 0,
+                "appearance": { "title": null, "titleMode": "fixed", "buttonMode": "hover", "collapsed": collapsed, "autoExpand": false } }]
+        }))
+        .expect("门户场景应可反序列化")
+    }
+
+    fn portal_prefs() -> ApplicationPreferences
+    {
+        ApplicationPreferences { folder_portal_enabled: true, font_size: 13, ..Default::default() }
+    }
+
+    /// 真实目录 junction 夹具（cmd 的 /J 只创建重解析点目录项）。
+    fn make_junction(link: &std::path::Path, target: &std::path::Path)
+    {
+        use std::os::windows::process::CommandExt;
+        let output = std::process::Command::new("cmd").arg("/C").raw_arg(format!("mklink /J \"{}\" \"{}\"", link.display(), target.display())).output().expect("应能启动 cmd mklink /J");
+        assert!(output.status.success(), "环境应允许创建临时目录 junction：stdout={}，stderr={}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    }
+
+    /// 只删 junction 目录项自身，不递归进入目标目录。
+    fn remove_junction(link: &std::path::Path)
+    {
+        std::fs::remove_dir(link).expect("remove_dir 只删除 junction 自身，不进入目标");
+    }
+
+    fn portal_ticket(view: &PortalView, name: &str) -> PortalRenameTicket
+    {
+        let identity = crate::backend::platform::shell::PortalItemIdentity::capture(&std::path::Path::new(&view.current).join(name)).expect("测试条目应可采集身份");
+        PortalRenameTicket { portal_id: "p1".into(), root_path: view.root.clone(), current_path: view.current.clone(), name: name.into(), identity }
+    }
+
+    /// 测试辅助：复现常驻泵线程的纯内存 guard 后，再由提交/后台线程调用查盘的 precheck。
+    fn portal_rename_precheck(s: &WorkspaceSnapshot, content: Option<&Content>, target: &PortalItemTarget) -> std::result::Result<(), String>
+    {
+        let guard = portal_rename_guard(s, content, target)?;
+        portal_rename_guard_precheck(&guard, target)
+    }
+
+    /// 门户提交前过滤空名/空白/原值（含首尾空白后仍为原名），仅大小写变化允许；编辑窗字号优先跟门户布局字号。
+    #[test]
+    fn portal_rename_name_and_editor_font_size()
+    {
+        assert_eq!(portal_rename_name("旧名.txt", ""), None);
+        assert_eq!(portal_rename_name("旧名.txt", "   "), None);
+        assert_eq!(portal_rename_name("旧名.txt", "旧名.txt"), None);
+        assert_eq!(portal_rename_name("旧名.txt", "  旧名.txt  "), None);
+        assert_eq!(portal_rename_name("旧名.txt", "  新名.txt  "), Some("新名.txt"), "提交 trimmed 后的新名称");
+        assert_eq!(portal_rename_name("case.txt", "CASE.txt"), Some("CASE.txt"), "仅大小写变化合法");
+        let checked = crate::backend::commands::folder_portal::checked_portal_new_name;
+        assert_eq!(checked("  新名.txt  "), Ok("新名.txt"));
+        for invalid in ["", "   ", ".", "..", "坏/名", "坏\\名", "坏:名", "坏*名", "结尾."]
+        {
+            assert_eq!(checked(invalid), Err("新名称无效"), "非法新名称在常驻层本地拦下，不进 Shell：{invalid:?}");
+        }
+        let p = portal_prefs();
+        assert_eq!(rename_editor_font_size(&p, Some(17.4)), 17.4, "门户行按当前布局字号，保留 DIP 小数不提前圆整");
+        assert_eq!(rename_editor_font_size(&p, Some(2.0)), 8.0);
+        assert_eq!(rename_editor_font_size(&p, Some(99.0)), 32.0);
+        assert_eq!(rename_editor_font_size(&p, None), 13.0, "未覆盖时复用 FenceTitle 角色最终字号（13 基线）");
+        // 旧独立 edit 键不再读取；标准字号+显式差值走同一加性模型，结果保留 f32。
+        let mut old = p.clone();
+        old.ui_params.insert("edit.fence-title.fontSize".into(), 17.0);
+        assert_eq!(rename_editor_font_size(&old, None), 13.0, "旧 edit.fence-title.fontSize 不生效");
+        let mut styled = p.clone();
+        styled.font_size = 14;
+        styled.ui_params.insert("fence.title.fontOffset".into(), 4.0);
+        assert_eq!(rename_editor_font_size(&styled, None), 18.0, "标准 14 + 固定差值 4 → 18");
+        let mut half = p.clone();
+        half.ui_params.insert("fence.title.fontOffset".into(), 0.5);
+        let size = rename_editor_font_size(&half, None);
+        assert_eq!(size, 13.5, "半 DIP 字号保留为 f32");
+        assert_eq!(super::super::rename_edit::rename_font_pixel_height(size, 1.5), -20, "物理像素按 13.5×1.5 取整，不先圆成 14 再放大");
+        assert_eq!(super::super::rename_edit::rename_font_pixel_height(size, 2.0), -27);
+    }
+
+    /// 名称盒只在当前可见门户、正确显示器、同一根/目录/条目且行完整露出时返回；滚动裁切、导航离开、折叠与陈旧请求均放弃。
+    #[test]
+    fn portal_item_name_box_tracks_visibility_and_current_view()
+    {
+        let (base, root, config) = temp_portal("namebox");
+        std::fs::create_dir(root.join("子目录")).unwrap();
+        for index in 0..20
+        {
+            std::fs::write(root.join(format!("file{index:02}.txt")), b"x").unwrap();
+        }
+        let s = portal_scene(&root.to_string_lossy(), false);
+        let p = portal_prefs();
+        let mut content = Content::read(&config, &s, &p);
+        let view = content.portal_view("p1").expect("门户会话");
+        assert_eq!(view.state, PortalState::Ready);
+        assert_eq!(view.items.iter().map(|item| item.name.as_str()).collect::<Vec<_>>()[..3], ["子目录", "file00.txt", "file01.txt"]);
+        let g = HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, 480, 360), DpiScale::new(96));
+        let ticket = portal_ticket(&view, "file00.txt");
+        let (rect, font_size) = portal_item_name_box(&s, &p, &content, "A", g, &ticket).expect("当前可见行应有名称盒");
+        assert_eq!(font_size, 13.0, "编辑窗字号取门户布局字号");
+        let area = crate::native_ui::render::workspace_scene::portal_content_box(&s, &p, "A", g, "p1").expect("门户内容盒");
+        let layout = crate::native_ui::render::portal_tile::layout(&view, area, content.portal_scroll("p1"), p.font_size as f32);
+        let row = layout.rows.iter().find(|row| row.index == 1).expect("第二行与滚动区相交");
+        assert_eq!(rect, row.name, "编辑窗定位到当前布局的名称盒");
+        // 144 DPI 与屏幕工作区偏移下的物理像素换算：与 RenameEdit::open 同一 rename_pixels 路径。
+        let pixels = rename_pixels(rect, DpiScale::new(144).scale(), (1920, 40));
+        let left = 1920 + (rect.x * 1.5).round() as i32;
+        let top = 40 + (rect.y * 1.5).round() as i32;
+        let width = ((rect.width * 1.5).round() as i32).max(1);
+        let height = ((rect.height * 1.5).round() as i32).max(1);
+        assert_eq!((pixels.left, pixels.top, pixels.right, pixels.bottom), (left, top, left + width, top + height), "DIP 名称盒按 144 DPI + 屏幕偏移映射为物理像素");
+
+        content.portals_mut().set_scroll("p1", 15.0);
+        let clipped = portal_ticket(&view, "子目录");
+        assert!(portal_item_name_box(&s, &p, &content, "A", g, &clipped).is_none(), "首行名称被滚动裁切后不打开编辑窗");
+        assert!(portal_item_name_box(&s, &p, &content, "A", g, &ticket).is_some(), "仍完整露出的第二行可编辑");
+        content.portals_mut().set_scroll("p1", 0.0);
+
+        let sub = std::path::Path::new(&view.root).join("子目录");
+        content.portals_mut().to_path("p1", sub.to_str().unwrap());
+        assert_ne!(content.portal_view("p1").unwrap().current, view.current);
+        assert!(portal_item_name_box(&s, &p, &content, "A", g, &ticket).is_none(), "导航到子目录后原根目录的编辑请求失效");
+        content.portals_mut().to_root("p1");
+        assert_eq!(content.portal_view("p1").unwrap().current, view.current);
+        assert!(portal_item_name_box(&s, &p, &content, "A", g, &ticket).is_some(), "回到原目录后同一可见行恢复定位");
+
+        let mut wrong = ticket.clone();
+        wrong.name = "不存在.txt".into();
+        assert!(portal_item_name_box(&s, &p, &content, "A", g, &wrong).is_none());
+        wrong = ticket.clone();
+        wrong.portal_id = "other".into();
+        assert!(portal_item_name_box(&s, &p, &content, "A", g, &wrong).is_none());
+        wrong = ticket.clone();
+        wrong.root_path = r"C:\不存在的根".into();
+        assert!(portal_item_name_box(&s, &p, &content, "A", g, &wrong).is_none());
+        wrong = ticket.clone();
+        wrong.current_path = sub.to_string_lossy().into_owned();
+        assert!(portal_item_name_box(&s, &p, &content, "A", g, &wrong).is_none());
+        assert!(portal_item_name_box(&s, &p, &content, "B", g, &ticket).is_none(), "别的显示器不定位该门户");
+        let mut removed = s.clone();
+        removed.folder_portals.clear();
+        assert!(portal_item_name_box(&removed, &p, &content, "A", g, &ticket).is_none(), "门户已从工作区移除");
+        let collapsed = portal_scene(&root.to_string_lossy(), true);
+        assert!(portal_item_name_box(&collapsed, &p, &content, "A", g, &ticket).is_none(), "折叠门户没有内容盒");
+        let mut disabled = p.clone();
+        disabled.folder_portal_enabled = false;
+        assert!(portal_item_name_box(&s, &disabled, &content, "A", g, &ticket).is_none(), "门户功能关闭后不打开编辑窗");
+        drop(content);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// 提交前复核覆盖门户移除/换绑根、离开目录、条目离开会话与文件内容变化/删除；只有全部仍匹配才允许调用 Shell。
+    #[test]
+    fn portal_rename_precheck_rejects_stale_portal_directory_item_or_file()
+    {
+        let (base, root, config) = temp_portal("precheck");
+        std::fs::create_dir(root.join("子目录")).unwrap();
+        std::fs::write(root.join("file01.txt"), b"one").unwrap();
+        std::fs::write(root.join("file02.txt"), b"two").unwrap();
+        let s = portal_scene(&root.to_string_lossy(), false);
+        let p = portal_prefs();
+        let mut content = Content::read(&config, &s, &p);
+        let view = content.portal_view("p1").expect("门户会话");
+        let target = |name: &str| PortalItemTarget { portal_id: "p1".into(), root_path: view.root.clone(), current_path: view.current.clone(), original_name: name.into(), identity: crate::backend::platform::shell::PortalItemIdentity::capture(&std::path::Path::new(&view.current).join(name)).unwrap() };
+        let good = target("file01.txt");
+        assert!(portal_rename_precheck(&s, Some(&content), &good).is_ok(), "同一门户、目录、条目且文件未变可提交");
+        let good_guard = portal_rename_guard(&s, Some(&content), &good).expect("泵线程纯内存过滤通过");
+        assert!(portal_rename_guard_precheck(&good_guard, &good).is_ok(), "后台提交线程的规范化根与身份复核通过");
+        assert!(portal_rename_precheck(&s, None, &good).is_err(), "没有门户会话不能提交");
+        let mut other_portal = good.clone();
+        other_portal.portal_id = "missing".into();
+        assert_eq!(portal_rename_precheck(&s, Some(&content), &other_portal).unwrap_err(), "门户已不存在");
+        let mut removed = s.clone();
+        removed.folder_portals.clear();
+        assert_eq!(portal_rename_precheck(&removed, Some(&content), &good).unwrap_err(), "门户已不存在");
+        let mut rebound = s.clone();
+        let sub = std::path::Path::new(&view.root).join("子目录");
+        rebound.folder_portals[0].root_path = sub.to_string_lossy().into_owned();
+        assert_eq!(portal_rename_precheck(&rebound, Some(&content), &good).unwrap_err(), "门户绑定目录已变化");
+        let rebound_guard = portal_rename_guard(&rebound, Some(&content), &good).expect("泵线程 guard 只做内存会话检查，不查盘也不 canonicalize 场景根");
+        assert_eq!(portal_rename_guard_precheck(&rebound_guard, &good).unwrap_err(), "门户绑定目录已变化", "换绑根的规范化核对在后台线程 precheck 拒绝");
+        let mut unreachable = s.clone();
+        unreachable.folder_portals[0].root_path = base.join("不可达根").to_string_lossy().into_owned();
+        let unreachable_guard = portal_rename_guard(&unreachable, Some(&content), &good).expect("泵线程 guard 纯内存检查不访问不存在的绑定目录，慢盘不会冻消息泵");
+        assert_eq!(portal_rename_guard_precheck(&unreachable_guard, &good).unwrap_err(), "绑定目录已不可访问", "绑定目录的查盘 canonicalize 只在提交后台线程执行并可拒绝");
+        let mut missing_item = good.clone();
+        missing_item.original_name = "不存在.txt".into();
+        assert_eq!(portal_rename_precheck(&s, Some(&content), &missing_item).unwrap_err(), "条目已不在当前目录");
+
+        content.portals_mut().to_path("p1", sub.to_str().unwrap());
+        assert_eq!(portal_rename_precheck(&s, Some(&content), &good).unwrap_err(), "门户已离开原目录");
+        content.portals_mut().to_root("p1");
+        assert!(portal_rename_precheck(&s, Some(&content), &good).is_ok(), "回到原目录仍匹配文件身份可提交");
+        assert!(content.portals_mut().rename_item("p1", "file01.txt", "别的.txt"));
+        assert_eq!(portal_rename_precheck(&s, Some(&content), &good).unwrap_err(), "条目已不在当前目录", "本地会话改名后旧目标失效");
+        content.portals_mut().to_root("p1");
+        assert!(portal_rename_precheck(&s, Some(&content), &good).is_ok(), "目录重读恢复条目后可提交");
+
+        let second = target("file02.txt");
+        std::fs::write(std::path::Path::new(&good.current_path).join("file01.txt"), b"one changed longer").unwrap();
+        assert_eq!(portal_rename_precheck(&s, Some(&content), &good).unwrap_err(), "文件已变化或不存在", "编辑期间文件被改写必须保持原名");
+        std::fs::remove_file(std::path::Path::new(&second.current_path).join("file02.txt")).unwrap();
+        assert_eq!(portal_rename_precheck(&s, Some(&content), &second).unwrap_err(), "文件已变化或不存在", "编辑期间文件被删除必须保持原名");
+        drop(content);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Shell 确认回执只更新仍停留在原目录的同一门户行并请求命中重建；未确认、重复回执或已离开目录的同名条目都不受影响。
+    #[test]
+    fn confirmed_portal_rename_notice_updates_only_matching_current_session()
+    {
+        let (base, root, config) = temp_portal("apply");
+        std::fs::create_dir(root.join("子目录")).unwrap();
+        std::fs::write(root.join("子目录").join("a.txt"), b"sub").unwrap();
+        for name in ["a.txt", "b.txt", "z.txt"]
+        {
+            std::fs::write(root.join(name), b"root").unwrap();
+        }
+        let s = portal_scene(&root.to_string_lossy(), false);
+        let p = portal_prefs();
+        let content = Content::read(&config, &s, &p);
+        let plugins = std::cell::RefCell::new(crate::native_ui::render::workspace_scene::PluginStage::load(&s, &p, None));
+        let mut shared = shared_state(s.clone(), p.clone(), Some(content), plugins, None);
+        let view = shared.session.content.as_ref().unwrap().portal_view("p1").unwrap();
+        assert_eq!(view.items.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), ["子目录", "a.txt", "b.txt", "z.txt"]);
+        shared.session.content.as_mut().unwrap().portals_mut().select("p1", Some(3));
+        assert!(shared.session.content.as_mut().unwrap().portals_mut().hover("p1", Some(3)));
+        let done = PortalRenameDone { portal_id: "p1".into(), root_path: view.root.clone(), current_path: view.current.clone(), old_name: "z.txt".into(), new_name: "0.txt".into(), confirmed: true };
+        assert!(!shared.hits_request);
+        assert!(apply_portal_rename_confirmed(&mut shared, &done), "确认回执应用本地投影");
+        assert!(shared.hits_request, "行顺序变化必须请求重建命中");
+        let updated = shared.session.content.as_ref().unwrap().portal_view("p1").unwrap();
+        assert_eq!(updated.items.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), ["子目录", "0.txt", "a.txt", "b.txt"]);
+        assert_eq!((updated.selected, updated.hover), (Some(1), Some(1)), "选中与悬停跟随被改名行");
+        shared.hits_request = false;
+        assert!(!apply_portal_rename_confirmed(&mut shared, &done), "旧名已换掉，重复回执不重复应用");
+        assert!(!shared.hits_request);
+        let unconfirmed = PortalRenameDone { portal_id: "p1".into(), root_path: view.root.clone(), current_path: view.current.clone(), old_name: "a.txt".into(), new_name: "aa.txt".into(), confirmed: false };
+        assert!(!apply_portal_rename_confirmed(&mut shared, &unconfirmed), "Shell 未确认时不乐观改名");
+        assert!(!shared.hits_request);
+        let still = shared.session.content.as_ref().unwrap().portal_view("p1").unwrap();
+        assert!(still.items.iter().any(|item| item.name == "a.txt") && !still.items.iter().any(|item| item.name == "aa.txt"));
+
+        let sub = std::path::Path::new(&done.root_path).join("子目录");
+        shared.session.content.as_mut().unwrap().portals_mut().to_path("p1", sub.to_str().unwrap());
+        let stale = PortalRenameDone { portal_id: "p1".into(), root_path: done.root_path.clone(), current_path: done.current_path.clone(), old_name: "a.txt".into(), new_name: "aa.txt".into(), confirmed: true };
+        assert!(!apply_portal_rename_confirmed(&mut shared, &stale), "离开原目录后同名的 a.txt 不能被旧回执误改");
+        let sub_view = shared.session.content.as_ref().unwrap().portal_view("p1").unwrap();
+        assert_eq!(sub_view.items.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), ["a.txt"]);
+        assert!(!shared.hits_request);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// 菜单前基线身份用于常驻校验：同名文件被替换/改写/删除后不能继续打开旧票据的编辑窗；新采集的替代对象身份不能当基线。
+    #[test]
+    fn portal_ticket_identity_is_menu_baseline_and_rejects_same_name_replacement()
+    {
+        let (base, root, _config) = temp_portal("baseline");
+        let path = root.join("a.txt");
+        std::fs::write(&path, b"same content").unwrap();
+        let identity = crate::backend::platform::shell::PortalItemIdentity::capture(&path).unwrap();
+        let ticket = PortalRenameTicket { portal_id: "p1".into(), root_path: root.to_string_lossy().into_owned(), current_path: root.to_string_lossy().into_owned(), name: "a.txt".into(), identity: identity.clone() };
+        assert!(portal_ticket_still_current(&ticket), "同一对象基线仍匹配时可打开编辑窗");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"same content").unwrap();
+        let replacement = crate::backend::platform::shell::PortalItemIdentity::capture(&path).unwrap();
+        assert_ne!(replacement, identity);
+        assert!(replacement.matches(&path), "磁盘当前对象确实存在且可匹配新采集身份");
+        assert!(!portal_ticket_still_current(&ticket), "同名同内容替换也必须是新文件身份，旧票据拒绝打开（不能重新采集新对象当基线）");
+        std::fs::remove_file(&path).unwrap();
+        assert!(!portal_ticket_still_current(&ticket), "基线路径已删除时拒绝打开");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// 后台目录刷新裁决：在途旧快照不能清待核对链；看到最终名或磁盘真实缺失/回退时泵线程才消费结果并采纳目录事实。
+    #[test]
+    fn portal_refresh_resolver_accepts_only_authoritative_directory_truth_for_chains()
+    {
+        use crate::native_ui::render::content::RELOAD_PORTAL;
+        let (base, root, config) = temp_portal("refresh");
+        std::fs::write(root.join("a.txt"), b"a").unwrap();
+        let s = portal_scene(&root.to_string_lossy(), false);
+        let p = portal_prefs();
+        let mut local = Content::read(&config, &s, &p);
+        assert!(local.portals_mut().rename_item("p1", "a.txt", "b.txt"));
+        let watches = local.portals_mut().pending_rename_watches();
+        assert_eq!(watches.len(), 1);
+        // 目录当时为空的一份旧快照（fresh Empty）同样看不到尚未出现的最终名 b；普通文件 b 仍可呈现时不得清保护。
+        let parked = base.join("parked-during-empty.txt");
+        std::fs::rename(root.join("a.txt"), &parked).unwrap();
+        let empty_before = Content::read(&config, &s, &p);
+        assert_eq!(empty_before.portal_view("p1").unwrap().state, crate::native_ui::render::portal_tile::PortalState::Empty);
+        std::fs::rename(&parked, root.join("a.txt")).unwrap();
+        let stale_before = Content::read(&config, &s, &p); // 读于磁盘改名之前，仍是 a。
+        std::fs::rename(root.join("a.txt"), root.join("b.txt")).unwrap();
+        assert!(resolve_portal_rename_watches(&stale_before, &watches).is_empty(), "磁盘已有最终名 b：旧的 a 快照只是读于确认前的在途结果，不清理保护");
+        assert!(resolve_portal_rename_watches(&empty_before, &watches).is_empty(), "旧 Empty 快照缺少仍可正常呈现的普通文件 b：按确认前在途旧快照保留保护");
+
+        let mut stale_before = stale_before;
+        local.merge_kinds(&mut stale_before, RELOAD_PORTAL);
+        assert_eq!(local.portal_view("p1").unwrap().items.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), ["b.txt"], "旧 a 快照不覆盖已确认 b");
+        assert!(!local.portals_mut().pending_rename_watches().is_empty(), "在途旧快照不清 pending 历史");
+
+        let fresh_b = Content::read(&config, &s, &p);
+        let resolved = resolve_portal_rename_watches(&fresh_b, &watches);
+        assert_eq!(resolved.len(), 1, "新快照看到最终名 b，后台裁决可清理对应历史");
+        local.portals_mut().resolve_authoritative_renames(&resolved);
+        let mut fresh_b = fresh_b;
+        local.merge_kinds(&mut fresh_b, RELOAD_PORTAL);
+        assert_eq!(local.portal_view("p1").unwrap().items[0].name, "b.txt");
+        assert!(local.portals_mut().pending_rename_watches().is_empty());
+
+        // 连续第二次确认 b→c：延迟的中间 b 快照在磁盘已有 c 后仍不得贴回或清掉 c 的保护。
+        assert!(local.portals_mut().rename_item("p1", "b.txt", "c.txt"));
+        let watches_c = local.portals_mut().pending_rename_watches();
+        assert_eq!(watches_c[0].2, "c.txt");
+        let stale_b = Content::read(&config, &s, &p); // 磁盘仍为 b 时读到。
+        std::fs::rename(root.join("b.txt"), root.join("c.txt")).unwrap();
+        assert!(resolve_portal_rename_watches(&stale_b, &watches_c).is_empty(), "延迟的 b 快照不能清掉 b→c 的更新保护");
+        let mut stale_b = stale_b;
+        local.merge_kinds(&mut stale_b, RELOAD_PORTAL);
+        assert_eq!(local.portal_view("p1").unwrap().items[0].name, "c.txt", "中间旧快照不覆盖更新的 c");
+        assert!(!local.portals_mut().pending_rename_watches().is_empty());
+        let fresh_c = Content::read(&config, &s, &p);
+        let resolved = resolve_portal_rename_watches(&fresh_c, &watches_c);
+        assert_eq!(resolved.len(), 1);
+        local.portals_mut().resolve_authoritative_renames(&resolved);
+        let mut fresh_c = fresh_c;
+        local.merge_kinds(&mut fresh_c, RELOAD_PORTAL);
+        assert_eq!(local.portal_view("p1").unwrap().items[0].name, "c.txt");
+        assert!(local.portals_mut().pending_rename_watches().is_empty());
+
+        // Shell 未实际改名或外部回退：本地确认 c→d、磁盘最终名 d 真实不存在，后台裁决后才能清保护并采纳磁盘上的 c。
+        assert!(local.portals_mut().rename_item("p1", "c.txt", "d.txt"));
+        let watches_d = local.portals_mut().pending_rename_watches();
+        assert_eq!(watches_d[0].2, "d.txt");
+        let truth_c = Content::read(&config, &s, &p);
+        let resolved = resolve_portal_rename_watches(&truth_c, &watches_d);
+        assert_eq!(resolved.len(), 1, "最终名 d 在磁盘缺失：目录事实权威，可清理对应 pending");
+        local.portals_mut().resolve_authoritative_renames(&resolved);
+        let mut truth_c = truth_c;
+        local.merge_kinds(&mut truth_c, RELOAD_PORTAL);
+        assert_eq!(local.portal_view("p1").unwrap().items[0].name, "c.txt", "磁盘没有 d 时最终以目录事实为准");
+        assert!(local.portals_mut().pending_rename_watches().is_empty());
+
+        // 外部回退到最早名称：新确认 c→e 后磁盘被改回 a，权威重读最终显示 a 并清理 pending。
+        assert!(local.portals_mut().rename_item("p1", "c.txt", "e.txt"));
+        let watches_e = local.portals_mut().pending_rename_watches();
+        std::fs::rename(root.join("c.txt"), root.join("a.txt")).unwrap();
+        let fresh_reverted = Content::read(&config, &s, &p);
+        let resolved = resolve_portal_rename_watches(&fresh_reverted, &watches_e);
+        assert_eq!(resolved.len(), 1);
+        local.portals_mut().resolve_authoritative_renames(&resolved);
+        let mut fresh_reverted = fresh_reverted;
+        local.merge_kinds(&mut fresh_reverted, RELOAD_PORTAL);
+        assert_eq!(local.portal_view("p1").unwrap().items.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), ["a.txt"], "外部回退后最终采纳目录事实");
+        assert!(local.portals_mut().pending_rename_watches().is_empty());
+
+        // 空目录权威事实：本地确认 a→empty-final.txt，但磁盘上 a 被删除且最终名不存在，fresh Empty 缺最终名时后台裁决清链并采纳 Empty。
+        assert!(local.portals_mut().rename_item("p1", "a.txt", "empty-final.txt"));
+        let watches_empty = local.portals_mut().pending_rename_watches();
+        assert_eq!(watches_empty[0].2, "empty-final.txt");
+        std::fs::remove_file(root.join("a.txt")).unwrap();
+        let fresh_empty = Content::read(&config, &s, &p);
+        let empty_view = fresh_empty.portal_view("p1").unwrap();
+        assert_eq!(empty_view.state, crate::native_ui::render::portal_tile::PortalState::Empty);
+        assert!(empty_view.items.is_empty());
+        let resolved = resolve_portal_rename_watches(&fresh_empty, &watches_empty);
+        assert_eq!(resolved.len(), 1, "fresh Empty 且普通最终名在磁盘 NotFound：目录事实权威，清理对应 pending");
+        local.portals_mut().resolve_authoritative_renames(&resolved);
+        let mut fresh_empty = fresh_empty;
+        local.merge_kinds(&mut fresh_empty, RELOAD_PORTAL);
+        let view = local.portal_view("p1").unwrap();
+        assert_eq!(view.state, crate::native_ui::render::portal_tile::PortalState::Empty, "采纳真实空目录，不保留旧 Ready 行");
+        assert!(view.items.is_empty());
+        assert_eq!(view.error, None);
+        assert!(local.portals_mut().pending_rename_watches().is_empty());
+        drop(local);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// 真实 Shell 给 .lnk/.url 补回后缀：成功后以实际名和实际对象身份确认投影、图标事实与旧的 a/b 保护，最后权威重读一致。
+    #[test]
+    fn confirmed_shortcut_rename_uses_shell_actual_names_and_projects_them()
+    {
+        use crate::native_ui::render::content::RELOAD_PORTAL;
+        let (base, root, config) = temp_portal("shortcuts");
+        std::fs::write(root.join("shortcut.lnk"), b"shortcut fixture").unwrap();
+        std::fs::write(root.join("site.url"), b"[InternetShortcut]\r\nURL=https://example.invalid/\r\n").unwrap();
+        let s = portal_scene(&root.to_string_lossy(), false);
+        let p = portal_prefs();
+        let mut content = Content::read(&config, &s, &p);
+        let view = content.portal_view("p1").unwrap();
+        let stale_before = Content::read(&config, &s, &p);
+        let _serial = crate::backend::platform::windows::drag_test_lock();
+        crate::backend::platform::windows::initialize_shell_apartment().unwrap();
+        let owner = crate::backend::platform::windows::ShellMenuOwner::create().unwrap();
+        for (old, input, actual) in [("shortcut.lnk", "新快捷", "新快捷.lnk"), ("site.url", "新网址", "新网址.url")]
+        {
+            let source_path = root.join(old);
+            let identity = crate::backend::platform::shell::PortalItemIdentity::capture(&source_path).unwrap();
+            let request = crate::backend::commands::folder_portal::PortalRenameRequest { root_path: view.root.clone(), current_path: view.current.clone(), name: old.into(), new_name: input.into(), expected: Some(identity.clone()) };
+            let result = crate::backend::platform::windows::rename_desktop_item(&owner, &source_path.to_string_lossy(), input).unwrap();
+            assert!(result.items.iter().any(|item| item.succeeded), "真实 Shell 返回成功：{result:?}");
+            let confirmed = crate::backend::commands::folder_portal::confirmed_portal_rename_name(&request, &result).expect("实际名与对象身份都应可确认");
+            assert_eq!(confirmed, actual, "不得把用户输入（{input}）当成实际新名称；.lnk/.url 由 Shell 补后缀");
+            assert!(root.join(actual).is_file(), "实际路径存在：{actual}");
+            assert!(!root.join(old).exists(), "旧路径已消失：{old}");
+            assert!(identity.matches(&root.join(actual)), "成功结果实际对象仍等于提交前身份");
+            assert!(content.portals_mut().rename_item("p1", old, &confirmed), "确认回执按 Shell 实际名称投影本地门户行");
+        }
+        drop(owner);
+        crate::backend::platform::windows::uninitialize_shell_apartment();
+        drop(_serial);
+        let view = content.portal_view("p1").unwrap();
+        let names = view.items.iter().map(|item| item.name.as_str()).collect::<Vec<_>>();
+        assert!(names.contains(&"新快捷.lnk") && names.contains(&"新网址.url"), "投影包含带实际后缀的新名：{names:?}");
+        assert!(!names.iter().any(|name| *name == "shortcut.lnk" || *name == "site.url"), "旧名不残留：{names:?}");
+        assert!(view.icon_facts.iter().any(|fact| fact.path.ends_with("新快捷.lnk")), "快捷方式图标事实路径使用实际名");
+        assert!(view.icon_facts.iter().any(|fact| fact.path.ends_with("新网址.url")), "URL 图标事实路径使用实际名");
+        let watches = content.portals_mut().pending_rename_watches();
+        assert_eq!(watches.len(), 1);
+        assert_eq!(watches[0].2, "新网址.url");
+        let mut stale_before = stale_before;
+        content.merge_kinds(&mut stale_before, RELOAD_PORTAL);
+        assert!(content.portal_view("p1").unwrap().items.iter().any(|item| item.name == "新快捷.lnk") && content.portal_view("p1").unwrap().items.iter().any(|item| item.name == "新网址.url"), "改名前的旧快照不得回贴 shortcut.lnk/site.url");
+        assert!(!content.portals_mut().pending_rename_watches().is_empty(), "旧快照不清链式保护");
+        let fresh = Content::read(&config, &s, &p);
+        let resolved = resolve_portal_rename_watches(&fresh, &watches);
+        assert_eq!(resolved.len(), 1, "权威快照读到两个最终实际名后允许清理链");
+        content.portals_mut().resolve_authoritative_renames(&resolved);
+        let mut fresh = fresh;
+        content.merge_kinds(&mut fresh, RELOAD_PORTAL);
+        let final_view = content.portal_view("p1").unwrap();
+        assert!(final_view.items.iter().any(|item| item.name == "新快捷.lnk") && final_view.items.iter().any(|item| item.name == "新网址.url"));
+        assert!(content.portals_mut().pending_rename_watches().is_empty());
+        drop(content);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// 确认改名后目录读取 Error：后台裁决清 pending，泵采纳 Error（保留重试入口、不保留旧 Ready 行），恢复/回退后的成功快照正常更新。
+    #[test]
+    fn error_refresh_clears_pending_and_is_adopted_until_directory_recovers()
+    {
+        use crate::native_ui::render::content::RELOAD_PORTAL;
+        let (base, root, config) = temp_portal("error-refresh");
+        std::fs::write(root.join("a.txt"), b"a").unwrap();
+        let s = portal_scene(&root.to_string_lossy(), false);
+        let p = portal_prefs();
+        let mut local = Content::read(&config, &s, &p);
+        let first = local.portal_view("p1").unwrap();
+        assert_eq!(first.state, PortalState::Ready);
+        assert_eq!(first.items.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), ["a.txt"]);
+        assert!(local.portals_mut().rename_item("p1", "a.txt", "b.txt"));
+        let watches = local.portals_mut().pending_rename_watches();
+        assert_eq!(watches[0].2, "b.txt");
+        std::fs::rename(root.join("a.txt"), root.join("b.txt")).unwrap();
+
+        // 目录整体不可访问（改名后的真实目录临时移走）：按生产导航目标读取，fresh 得到 Error。
+        let targets = local.portals_mut().navigation_targets();
+        let hidden = base.join("root-hidden");
+        std::fs::rename(&root, &hidden).unwrap();
+        let fresh_error = Content::read_kinds_with_portals(&config, &s, &p, RELOAD_PORTAL, &targets);
+        let error_view = fresh_error.portal_view("p1").unwrap();
+        assert_eq!(error_view.state, PortalState::Error);
+        assert!(error_view.error.is_some() && error_view.items.is_empty());
+        let resolved = resolve_portal_rename_watches(&fresh_error, &watches);
+        assert_eq!(resolved.len(), 1, "Error 必须产生可清理该门户/目录 pending 链的裁决");
+        local.portals_mut().resolve_authoritative_renames(&resolved);
+        let mut fresh_error = fresh_error;
+        local.merge_kinds(&mut fresh_error, RELOAD_PORTAL);
+        let view = local.portal_view("p1").unwrap();
+        assert_eq!(view.state, PortalState::Error, "fresh Error 不得被 pending 保护吞掉");
+        assert!(view.items.is_empty(), "采纳 Error 后不保留旧 Ready 行，也不乐观保留已确认的新名 b");
+        assert!(view.error.is_some(), "保留错误正文与重试入口");
+        assert!(local.portals_mut().pending_rename_watches().is_empty(), "Error 裁决清除对应的 pending 链");
+
+        // 目录恢复可访问：下一次成功快照恢复真实行 b，错误态清除。
+        std::fs::rename(&hidden, &root).unwrap();
+        let targets = local.portals_mut().navigation_targets();
+        let fresh_recovered = Content::read_kinds_with_portals(&config, &s, &p, RELOAD_PORTAL, &targets);
+        assert_eq!(fresh_recovered.portal_view("p1").unwrap().state, PortalState::Ready);
+        assert!(resolve_portal_rename_watches(&fresh_recovered, &[]).is_empty());
+        let mut fresh_recovered = fresh_recovered;
+        local.merge_kinds(&mut fresh_recovered, RELOAD_PORTAL);
+        let view = local.portal_view("p1").unwrap();
+        assert_eq!(view.state, PortalState::Ready);
+        assert_eq!(view.items.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), ["b.txt"]);
+        assert_eq!(view.error, None);
+        assert!(local.portals_mut().pending_rename_watches().is_empty());
+
+        // Error 后真实回退：再次确认 b→c 但磁盘实际改回 a，隐藏目录得 Error，恢复后成功快照采纳真实旧名 a。
+        assert!(local.portals_mut().rename_item("p1", "b.txt", "c.txt"));
+        let watches_revert = local.portals_mut().pending_rename_watches();
+        assert_eq!(watches_revert[0].2, "c.txt");
+        std::fs::rename(root.join("b.txt"), root.join("a.txt")).unwrap();
+        let targets = local.portals_mut().navigation_targets();
+        std::fs::rename(&root, &hidden).unwrap();
+        let fresh_error = Content::read_kinds_with_portals(&config, &s, &p, RELOAD_PORTAL, &targets);
+        let resolved = resolve_portal_rename_watches(&fresh_error, &watches_revert);
+        assert_eq!(resolved.len(), 1, "回退场景的 fresh Error 同样必须清掉 c 的 pending 保护");
+        local.portals_mut().resolve_authoritative_renames(&resolved);
+        let mut fresh_error = fresh_error;
+        local.merge_kinds(&mut fresh_error, RELOAD_PORTAL);
+        let view = local.portal_view("p1").unwrap();
+        assert_eq!(view.state, PortalState::Error);
+        assert!(view.items.is_empty());
+        assert!(local.portals_mut().pending_rename_watches().is_empty());
+        std::fs::rename(&hidden, &root).unwrap();
+        let targets = local.portals_mut().navigation_targets();
+        let fresh_fallback = Content::read_kinds_with_portals(&config, &s, &p, RELOAD_PORTAL, &targets);
+        assert_eq!(fresh_fallback.portal_view("p1").unwrap().state, PortalState::Ready);
+        let mut fresh_fallback = fresh_fallback;
+        local.merge_kinds(&mut fresh_fallback, RELOAD_PORTAL);
+        let view = local.portal_view("p1").unwrap();
+        assert_eq!(view.state, PortalState::Ready, "Error 后下一次成功快照能正常采纳回退后的目录事实");
+        assert_eq!(view.items.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), ["a.txt"]);
+        assert_eq!(view.error, None);
+        assert!(local.portals_mut().pending_rename_watches().is_empty());
+        drop(local);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// 确认改名的真实目录 junction：目标可呈现时旧快照仍保留保护；目标删除/悬空后 fresh 缺最终名是权威事实，清 pending 并采纳 Ready/Empty。
+    #[test]
+    fn dangling_junction_after_confirmed_rename_clears_pending_and_adopts_real_directory()
+    {
+        use crate::native_ui::render::content::RELOAD_PORTAL;
+        for empty in [false, true]
+        {
+            let (base, root, config) = temp_portal(if empty { "junction-empty" } else { "junction-ready" });
+            let target = base.join("target");
+            std::fs::create_dir_all(&target).unwrap();
+            std::fs::write(target.join("inside.txt"), b"inside").unwrap();
+            if !empty
+            {
+                std::fs::write(root.join("keep.txt"), b"keep").unwrap();
+            }
+            let link_old = root.join("junction-old");
+            let link_new = root.join("junction-new");
+            make_junction(&link_old, &target);
+            let s = portal_scene(&root.to_string_lossy(), false);
+            let p = portal_prefs();
+            let mut local = Content::read(&config, &s, &p);
+            let view = local.portal_view("p1").unwrap();
+            assert_eq!(view.state, PortalState::Ready);
+            assert!(view.items.iter().any(|item| item.name == "junction-old" && item.is_dir), "真实 junction 出现在初始目录行中：{:?}", view.items);
+            assert!(local.portals_mut().rename_item("p1", "junction-old", "junction-new"));
+            let watches = local.portals_mut().pending_rename_watches();
+            assert_eq!(watches[0].2, "junction-new");
+            let stale_before = Content::read(&config, &s, &p); // 改名之前读到的旧行 junction-old，缺最终名。
+            std::fs::rename(&link_old, &link_new).unwrap(); // 只改名 junction 目录项自身。
+            assert!(target.join("inside.txt").is_file(), "改 junction 名不动目标内容");
+            assert!(resolve_portal_rename_watches(&stale_before, &watches).is_empty(), "目标可达的有效 junction 被 fresh 缺最终名时仍视为确认前旧快照，保留保护");
+            let mut stale_before = stale_before;
+            local.merge_kinds(&mut stale_before, RELOAD_PORTAL);
+            let shown = local.portal_view("p1").unwrap();
+            assert!(shown.items.iter().any(|item| item.name == "junction-new"), "旧快照不覆盖本地已确认的 junction-new 投影");
+            assert_eq!(local.portals_mut().pending_rename_watches().len(), 1);
+
+            // 删除目标目录：junction-new 成为悬空重解析点；symlink_metadata 仍 Ok，但跟随 metadata 失败，read_snapshot 过滤它。
+            std::fs::remove_dir_all(&target).unwrap();
+            assert!(std::fs::symlink_metadata(&link_new).is_ok(), "悬空 junction 目录项自身仍在磁盘");
+            assert!(std::fs::metadata(&link_new).is_err(), "跟随的 junction 目标已不可达");
+            let fresh = Content::read(&config, &s, &p);
+            let fresh_view = fresh.portal_view("p1").unwrap();
+            let expected_state = if empty { PortalState::Empty } else { PortalState::Ready };
+            assert_eq!(fresh_view.state, expected_state, "fresh 真实状态：空目录 Empty，有 keep.txt 时 Ready");
+            assert!(!fresh_view.items.iter().any(|item| item.name == "junction-new"), "fresh 权威行集合不含不可呈现的悬空 junction");
+            let resolved = resolve_portal_rename_watches(&fresh, &watches);
+            assert_eq!(resolved.len(), 1, "重解析点目标不可达/无法呈现：不得仅因链接自身存在而永久判陈旧，必须清对应 pending");
+            local.portals_mut().resolve_authoritative_renames(&resolved);
+            let mut fresh = fresh;
+            local.merge_kinds(&mut fresh, RELOAD_PORTAL);
+            let view = local.portal_view("p1").unwrap();
+            assert_eq!(view.state, expected_state, "泵采纳 fresh 的真实目录状态，不保留旧投影");
+            assert!(!view.items.iter().any(|item| item.name == "junction-new"), "旧 junction 行不残留");
+            if empty
+            {
+                assert!(view.items.is_empty(), "Empty 目录显示空真实行集合");
+            }
+            else
+            {
+                assert_eq!(view.items.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), ["keep.txt"]);
+            }
+            assert_eq!(view.error, None);
+            assert!(local.portals_mut().pending_rename_watches().is_empty());
+            // 清理只删悬空 junction 自身；并用另一个有效 junction 验证 remove_dir 不进入目标。
+            remove_junction(&link_new);
+            assert!(root.is_dir());
+            let cleanup_target = base.join("cleanup-target");
+            let cleanup_link = base.join("cleanup-link");
+            std::fs::create_dir_all(&cleanup_target).unwrap();
+            std::fs::write(cleanup_target.join("keep.txt"), b"keep").unwrap();
+            make_junction(&cleanup_link, &cleanup_target);
+            remove_junction(&cleanup_link);
+            assert_eq!(std::fs::read(cleanup_target.join("keep.txt")).unwrap(), b"keep", "只删 junction 自身，目标目录与内容保持完整");
+            std::fs::remove_dir_all(&cleanup_target).unwrap();
+            drop(local);
+            std::fs::remove_dir_all(&base).unwrap();
+        }
     }
 }

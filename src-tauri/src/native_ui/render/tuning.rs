@@ -8,7 +8,7 @@ use super::{
     draw::{Color, DrawCommand, DrawList, Rect, TextAlign},
     geometry::HostGeometry,
     theme,
-    ui_params::UiParams,
+    ui_params::{is_font_offset_key, UiParams},
 };
 use crate::contracts::settings::ApplicationPreferences;
 use serde::{Deserialize, Serialize};
@@ -388,7 +388,7 @@ pub(in crate::native_ui::render) fn wheel(component: &str, _p: &ApplicationPrefe
     let state = slot.as_mut()?;
     let key = selected_key(state, &keys)?;
     let (_, value, base, min, max) = *keys.iter().find(|(candidate, ..)| *candidate == key)?;
-    let step = if ctrl && key.ends_with("fontSize") { 0.5 } else { 1. };
+    let step = if ctrl && (key.ends_with("fontSize") || is_font_offset_key(&key)) { 0.5 } else { 1. };
     let next = stepped(value, delta, step, min, max, base);
     let changed = set_field(&mut state.overrides, &key, next);
     if changed
@@ -501,16 +501,23 @@ pub(in crate::native_ui::render) fn append_overlay(list: &mut DrawList, g: HostG
                     {
                         line(list, 3, format!("可调键 {}/{}（Tab 切换，数字键选择）", index + 1, keys.len()), muted);
                         let (start, count) = window(keys.len(), index);
-                        for (offset, (key, value, base, ..)) in keys.iter().skip(start).take(count).enumerate()
+                        for (offset, (key, value, _base, min, max)) in keys.iter().skip(start).take(count).enumerate()
                         {
                             let slot = offset + 1;
                             let source = if overrides.contains_key(key) { "覆盖" } else if theme.ui.contains_key(key) { "主题" } else { "内置" };
                             let selected_row = current.as_deref() == Some(key.as_str());
                             let prefix = if selected_row { "▶" } else { " " };
-                            let text_value = format!("{prefix}{slot} {key} = {value:.1} [{source}]");
+                            let text_value = if is_font_offset_key(key)
+                            {
+                                let final_size = crate::native_ui::render::typography::Typography::final_size_from_bounds(p.font_size as f32, *value, *min, *max);
+                                format!("{prefix}{slot} {key} = Δ{value:+.1} DIP → 最终字号 {final_size:.1} DIP [{source}]")
+                            }
+                            else
+                            {
+                                format!("{prefix}{slot} {key} = {value:.1} [{source}]")
+                            };
                             line(list, row, text_value, if selected_row { select } else { text });
                             row += 1;
-                            let _ = base;
                         }
                         // 配置里存在、但本场景没被任何面板读到的键：直接列出来，主题写错时不用翻日志。
                         let prefix = format!("{component}.");

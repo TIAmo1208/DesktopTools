@@ -17,6 +17,39 @@ use std::{
 use super::portal_tile::{Breadcrumb, PortalIconFact, PortalItem, PortalState, PortalView, content_box, layout};
 use crate::contracts::FolderPortalInstance;
 
+/// 纯文本规范化门户路径用于后台刷新与泵线程比较（不访问文件系统）；去掉 extended-length 前缀、统一分隔符与大小写。
+fn normalized_portal_path_text(path: &str) -> String
+{
+    let value = if let Some(unc) = path.strip_prefix(r"\\?\UNC\") { format!(r"\\{unc}") } else if let Some(rest) = path.strip_prefix(r"\\?\") { rest.to_string() } else { path.to_string() };
+    value.replace('/', "\\").trim_end_matches('\\').to_lowercase()
+}
+
+/// 两条门户路径文本是否指向同一位置（仅字符串比较；真正的绑定核对仍在读取/提交后台线程做）。
+pub(super) fn same_portal_path_text(left: &str, right: &str) -> bool { normalized_portal_path_text(left) == normalized_portal_path_text(right) }
+
+/// 纯文本判断 `path` 是否位于 `root` 之下（含根自身）。
+pub(super) fn portal_path_within_text(root: &str, path: &str) -> bool
+{
+    let root = normalized_portal_path_text(root);
+    let path = normalized_portal_path_text(path);
+    path == root || path.strip_prefix(&root).is_some_and(|rest| rest.starts_with('\\'))
+}
+
+/// 后台读取时核对门户配置根与本地目标规范根仍属同一绑定：先比规范文本前缀，再按真实路径核对父目录（根已失联时也能对齐别名）。
+fn binding_root_matches_target(configured: &str, target_root: &str) -> bool
+{
+    if same_portal_path_text(configured, target_root) || std::fs::canonicalize(configured).is_ok_and(|path| same_portal_path_text(&path.to_string_lossy(), target_root))
+    {
+        return true;
+    }
+    let path = std::path::Path::new(configured);
+    match (path.parent(), path.file_name())
+    {
+        (Some(parent), Some(name)) => std::fs::canonicalize(parent).is_ok_and(|parent| same_portal_path_text(&parent.join(name).to_string_lossy(), target_root)),
+        _ => false,
+    }
+}
+
 #[path = "diagnostics.rs"]
 mod diagnostics;
 pub use diagnostics::run_portal;
@@ -29,9 +62,23 @@ mod tests;
 pub(super) struct PortalSessions
 {
     sessions: BTreeMap<String, Session>,
+    /// 已由 Shell 确认但尚未被权威目录重读核对的本地改名链：按门户保留多条历史，防止任意旧快照把旧名贴回界面。
+    pending_renames: BTreeMap<String, Vec<PendingPortalRename>>,
+    /// 本地确认改名的全局递增序号：后台刷新快照只能清理它读取前已存在的那段历史，不能清掉之后的新确认。
+    pending_sequence: u64,
     on_read: Option<fn()>, // 常驻输入只排队，独立诊断同步读取。
     /// 会话内部代数：导航/滚动/选中/悬停/视图任何变化都自增，块缓存据此判断门户块是否重建。
     generation: u64,
+}
+
+/// 一条本地已确认、待目录事实核对的门户改名记录。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PendingPortalRename
+{
+    directory: String,
+    old_name: String,
+    new_name: String,
+    sequence: u64,
 }
 
 /// 一个门户实例的会话。
@@ -54,9 +101,12 @@ struct Session
 impl Session
 {
     /// 从绑定根目录起步读取一次；失败时保留绑定路径并进入错误态。
-    fn read(root: &str) -> Self
+    fn read(root: &str) -> Self { Self::read_at(root, root) }
+
+    /// 从指定根/当前目录起步读取一次（调用方已在后台核对仍属同一绑定）；失败时保留规范根与目标目录，供错误态重试当前目录。
+    fn read_at(root: &str, current: &str) -> Self
     {
-        let mut session = Self { root: root.to_string(), current: root.to_string(), items: Vec::new(), icon_facts: Vec::new(), state: PortalState::Loading, error: None, scroll: 0.0, selected: None, hover: None, view: Default::default() };
+        let mut session = Self { root: root.to_string(), current: current.to_string(), items: Vec::new(), icon_facts: Vec::new(), state: PortalState::Loading, error: None, scroll: 0.0, selected: None, hover: None, view: Default::default() };
         session.reload();
         session
     }
@@ -163,25 +213,106 @@ impl PortalSessions
         }
     }
 
+    /// Shell 已确认重命名成功：立即把当前会话的旧名称行改成新名称并重排，选中/悬停跟随该行；目录事实随后由重读核对。
+    pub(super) fn rename_item(&mut self, id: &str, old_name: &str, new_name: &str) -> bool
+    {
+        let directory = {
+            let Some(session) = self.sessions.get_mut(id)
+            else
+            {
+                return false;
+            };
+            let Some(index) = session.items.iter().position(|item| item.name == old_name)
+            else
+            {
+                return false; // 已离开原目录或条目已变化：不改本地行，交给目录重读显示真实结果。
+            };
+            // 记录选中/悬停指向的项目名称（改名行用新名称），重排后按项目找回新索引，不误指向别的行。
+            let followed = |slot: Option<usize>| slot.and_then(|slot| session.items.get(slot).map(|item| if slot == index { new_name.to_string() } else { item.name.clone() }));
+            let selected_name = followed(session.selected);
+            let hover_name = followed(session.hover);
+            session.items[index].name = new_name.to_string();
+            if let Some(fact) = session.icon_facts.get_mut(index)
+            {
+                fact.path = std::path::Path::new(&session.current).join(new_name).to_string_lossy().into_owned();
+            }
+            // 与目录读取侧保持同一排序：目录优先、名称不区分大小写升序；图标事实同步换位。
+            let mut paired: Vec<(PortalItem, PortalIconFact)> = session.items.drain(..).zip(session.icon_facts.drain(..)).collect();
+            paired.sort_by_cached_key(|(item, _)| (!item.is_dir, item.name.to_lowercase(), item.name.clone()));
+            session.items = paired.iter().map(|(item, _)| item.clone()).collect();
+            session.icon_facts = paired.into_iter().map(|(_, fact)| fact).collect();
+            session.selected = selected_name.and_then(|name| session.items.iter().position(|item| item.name == name));
+            session.hover = hover_name.and_then(|name| session.items.iter().position(|item| item.name == name));
+            session.current.clone()
+        };
+        // 追加而非覆盖：连续改名 a→b→c 时保留整条历史，迟到的 a 旧快照也不能越过更新的 c。
+        self.pending_sequence = self.pending_sequence.wrapping_add(1);
+        self.pending_renames.entry(id.to_string()).or_default().push(PendingPortalRename {
+            directory,
+            old_name: old_name.to_string(),
+            new_name: new_name.to_string(),
+            sequence: self.pending_sequence,
+        });
+        self.touch();
+        true
+    }
+
+    /// 后台刷新线程读取目录时带走的内存快照：每个门户+目录只取最后一条确认名及其序号（无文件系统访问）。
+    pub(super) fn pending_rename_watches(&self) -> Vec<(String, String, String, u64)>
+    {
+        let mut groups: BTreeMap<(String, String), (String, u64)> = BTreeMap::new();
+        for (portal_id, entries) in &self.pending_renames
+        {
+            for entry in entries
+            {
+                groups.insert((portal_id.clone(), entry.directory.clone()), (entry.new_name.clone(), entry.sequence));
+            }
+        }
+        groups.into_iter().map(|((portal_id, directory), (new_name, sequence))| (portal_id, directory, new_name, sequence)).collect()
+    }
+
+    /// 泵线程只消费后台裁决：目录事实已追上确认链（看到最终名或磁盘已无最终名）时清理对应且已被该快照观察到的历史，保留更新的确认。
+    pub(super) fn resolve_authoritative_renames(&mut self, resolved: &[(String, String, u64)])
+    {
+        for (portal_id, directory, through_sequence) in resolved
+        {
+            let Some(entries) = self.pending_renames.get_mut(portal_id)
+            else
+            {
+                continue;
+            };
+            entries.retain(|entry| entry.directory != *directory || entry.sequence > *through_sequence);
+            if entries.is_empty()
+            {
+                self.pending_renames.remove(portal_id);
+            }
+        }
+    }
+
     /// 导航快照：后台读目录时按“目标门户当前目录”读取，而不是一律回根。
     pub(super) fn navigation_targets(&self) -> Vec<(String, String, String)> { self.sessions.iter().map(|(id, session)| (id.clone(), session.root.clone(), session.current.clone())).collect() }
 
     /// 按给定导航目标读取：根与当前目录都属于该实例时读当前目录，否则回到绑定根。
     pub(super) fn read_targets(portals: &[FolderPortalInstance], enabled: bool, targets: &[(String, String, String)]) -> Self
     {
-        let mut sessions = Self::read(portals, enabled);
-        for (id, root, current) in targets
+        let mut sessions = Self::default();
+        if !enabled
         {
-            let Some(session) = sessions.sessions.get_mut(id)
-            else
+            return sessions; // 关闭门户功能时不读取任何目录。
+        }
+        for portal in portals
+        {
+            let target = targets.iter().find(|(id, _, _)| *id == portal.id);
+            // 绑定根核对在后台刷新线程进行：根仍可规范化时按真实路径比较；已失联时退化为纯文本/父目录核对（不阻塞泵线程）。
+            let same_binding = target.is_some_and(|(_, root, _)| binding_root_matches_target(&portal.root_path, root));
+            let session = match target
             {
-                continue;
+                // 仍绑定同一根：直接以目标当前目录读取一次；即使失败也保留规范根/目标目录供 Error 态显示重试，不退回原始绑定根。
+                Some((_, root, current)) if same_binding && portal_path_within_text(root, current) => Session::read_at(root, current),
+                // 换绑了：用新根重新读，不沿用旧根下的深目录。
+                _ => Session::read(&portal.root_path),
             };
-            if session.root != *root
-            {
-                continue; // 换绑了：用新根重新读。
-            }
-            session.navigate(std::path::PathBuf::from(current),None);
+            sessions.sessions.insert(portal.id.clone(), session);
         }
         sessions
     }
@@ -195,6 +326,21 @@ impl PortalSessions
         {
             match old.remove(&id)
             {
+                // 目录错误态是权威事实：同一绑定根（含读取失败回落到原始绑定根）的错误快照绝不能被 pending 或旧导航比较吞掉。
+                Some(current) if session.state == PortalState::Error && same_portal_path_text(&current.root, &session.root) && (same_portal_path_text(&current.current, &session.current) || same_portal_path_text(&session.current, &session.root)) =>
+                {
+                    if !same_portal_path_text(&current.current, &session.current)
+                    {
+                        // 读取在原始绑定根失败、未对齐本地规范深目录：采纳错误态与空行，但保留本地导航路径，重试仍针对当前目录。
+                        session.root = current.root.clone();
+                        session.current = current.current.clone();
+                    }
+                    session.scroll = current.scroll;
+                    session.selected = current.selected;
+                    session.hover = current.hover;
+                    session.view = current.view;
+                    self.sessions.insert(id, session);
+                }
                 Some(current) if current.root != session.root || current.current != session.current =>
                 {
                     // 本地导航/换绑更新：丢弃这次读到旧目录的结果。
@@ -202,6 +348,24 @@ impl PortalSessions
                 }
                 Some(current) =>
                 {
+                    // 仅可访问的 Ready/Empty 快照参与 pending 保护（Error 已在上面权威采纳）；纯内存：链末确认名 c 未被此快照看到时保留本地投影。
+                    let pending_final = self.pending_renames.get(&id).and_then(|entries| entries.iter().rev().find(|entry| entry.directory == current.current).map(|entry| entry.new_name.clone()));
+                    let fresh_names: std::collections::BTreeSet<&str> = session.items.iter().map(|item| item.name.as_str()).collect();
+                    let seen_final = pending_final.as_ref().is_some_and(|new_name| fresh_names.contains(new_name.as_str()));
+                    if pending_final.is_some() && !seen_final
+                    {
+                        self.sessions.insert(id, current);
+                        continue;
+                    }
+                    if seen_final && let Some(entries) = self.pending_renames.get_mut(&id)
+                    {
+                        // 新快照已经看到最终名：目录事实追上确认链，清除该目录历史后正常采纳 fresh。
+                        entries.retain(|entry| entry.directory != current.current);
+                        if entries.is_empty()
+                        {
+                            self.pending_renames.remove(&id);
+                        }
+                    }
                     session.scroll = current.scroll;
                     session.selected = current.selected;
                     session.hover = current.hover;
@@ -212,6 +376,8 @@ impl PortalSessions
             }
         }
         // 剩余旧会话对应已被移除的门户，不再回到界面。
+        let active = self.sessions.keys().cloned().collect::<std::collections::BTreeSet<_>>();
+        self.pending_renames.retain(|id, _| active.contains(id));
     }
 
     /// 会话内部代数（导航/滚动/选中/悬停/视图变化都会推进）。

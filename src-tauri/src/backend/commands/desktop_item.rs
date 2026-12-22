@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::contracts::{DESKTOP_ITEM_SNAPSHOT_CHANGED_EVENT, DESKTOP_RENAME_ITEM_EVENT, DesktopItemError, DesktopItemSnapshot, ShellOperationResult, WORKSPACE_SNAPSHOT_CHANGED_EVENT, WorkspaceContextMenuTarget, WorkspaceSnapshot};
+use crate::contracts::{DESKTOP_ITEM_SNAPSHOT_CHANGED_EVENT, DesktopItemError, DesktopItemSnapshot, ShellOperationResult, WORKSPACE_SNAPSHOT_CHANGED_EVENT, WorkspaceContextMenuTarget, WorkspaceSnapshot};
 use crate::backend::app::host::DesktopHostRuntime;
-use crate::backend::platform::windows::NativeMenuTarget;
+use crate::backend::platform::windows::{NativeMenuOutcome, NativeMenuTarget};
 use crate::backend::platform::windows::ShellChangeEvent;
 use crate::backend::platform::shell::DesktopItemState;
 use crate::backend::features::workspace::WorkspaceState;
@@ -160,19 +160,6 @@ pub async fn prepare_desktop_item_drag(state: State<'_, DesktopItemState>, item_
 pub async fn prepare_collect_drag(app: AppHandle, names: Vec<String>) -> Result<crate::contracts::ShellDragPreparation, DesktopItemError> { tauri::async_runtime::spawn_blocking(move || execute_prepare_collect_drag(&app, names)).await.map_err(|error| DesktopItemError::shell_operation_failed(&error))? }
 
 /// 从磁盘读取权威收集项并把双表示交给现有 Shell STA。
-/// 收集拖出并带上"最后已提交行"的像素快照与物理抓取点；缺图时不要用本入口。
-pub(crate) fn execute_prepare_collect_drag_with_image(app: &AppHandle, names: Vec<String>, image: std::sync::Arc<crate::backend::platform::windows::shell_image::ShellImage>, grab: (i32, i32)) -> Result<crate::contracts::ShellDragPreparation, DesktopItemError>
-{
-    let preferences = app.state::<crate::preferences::SettingsState>().preferences().map_err(|error| DesktopItemError::shell_operation_failed(&error))?;
-    let config = crate::preferences::resolve_config_directory(&preferences.config_directory).map_err(|error| DesktopItemError::shell_operation_failed(&error))?;
-    let export = crate::backend::features::collect::prepare_export(&config, &names).map_err(|error| DesktopItemError::shell_operation_failed(&error))?;
-    if export.result.skipped > 0 || !export.result.failures.is_empty()
-    {
-        return Err(DesktopItemError::shell_operation_failed(&"收集拖出存在不可导入条目"));
-    }
-    app.state::<DesktopItemState>().prepare_collect_drag_with_image(export.paths, export.text, export.names, image, grab)
-}
-
 pub(crate) fn execute_prepare_collect_drag(app: &AppHandle, names: Vec<String>) -> Result<crate::contracts::ShellDragPreparation, DesktopItemError>
 {
     let preferences = app.state::<crate::preferences::SettingsState>().preferences().map_err(|error| DesktopItemError::shell_operation_failed(&error))?; // 当前共享配置目录。
@@ -204,6 +191,22 @@ pub(crate) fn execute_show_workspace_context_menu(app: &AppHandle, state: &Deskt
     Ok(snapshot)
 }
 
+/// 解释项目菜单的产品选择：只有 Shell 返回的 Desktop Tools 产品编号才交给产品动作解释。
+fn desktop_menu_product_command(outcome: Option<NativeMenuOutcome>) -> Option<u32>
+{
+    match outcome
+    {
+        Some(NativeMenuOutcome::Product(id)) => Some(id),
+        Some(NativeMenuOutcome::Rename) | None => None,
+    }
+}
+
+/// 系统 Shell 菜单自带的 rename 动词只对单选桌面项目生成编辑请求；取消、产品命令或多选不触发编辑。
+fn desktop_shell_rename_target(outcome: Option<NativeMenuOutcome>, item_ids: &[String]) -> Option<String>
+{
+    (outcome == Some(NativeMenuOutcome::Rename) && item_ids.len() == 1).then(|| item_ids[0].clone())
+}
+
 /// 为 Tauri 与本地 transport 共享原生菜单领域协调。
 pub(crate) fn show_workspace_context_menu_state(app: &AppHandle, state: &DesktopItemState, workspace: &WorkspaceState, runtime: &DesktopHostRuntime, monitor_id: &str, target: WorkspaceContextMenuTarget, client_x: f64, client_y: f64) -> Result<WorkspaceSnapshot, DesktopItemError>
 {
@@ -211,25 +214,36 @@ pub(crate) fn show_workspace_context_menu_state(app: &AppHandle, state: &Desktop
     let host_snapshot = runtime.snapshot().map_err(|error| DesktopItemError::shell_operation_failed(&error.message))?; // 当前宿主环境。
     let monitor = host_snapshot.hosts.iter().find(|host| host.monitor.id == monitor_id).map(|host| &host.monitor).ok_or_else(|| DesktopItemError::shell_operation_failed(&"当前显示器宿主不存在"))?; // 目标显示器。
     let snapshot = workspace.snapshot().map_err(|error| DesktopItemError::shell_operation_failed(&error))?; // 菜单打开前的事实。
+    // 系统菜单 rename 动词选中的单选桌面项目 id；菜单线程写，本线程在菜单关闭后取走。
+    let mut shell_rename_item: Option<String> = None;
     let action = super::workspace_menu::choose_workspace_menu(&snapshot, monitor, target, client_x, client_y, |target, x, y, commands| {
-        let target = match target
+        let (target, item_ids) = match target
         {
-            NativeMenuTarget::Items(ids) => NativeMenuTarget::Items(state.selection_references(&ids)?),
-            target => target,
+            NativeMenuTarget::Items(ids) => (NativeMenuTarget::Items(state.selection_references(&ids)?), ids),
+            target => (target, Vec::new()),
         }; // 进入 STA 前校验 Shell 引用。
-        state.show_menu(target, x, y, commands)
+        let outcome = state.show_menu(target, x, y, commands)?;
+        if outcome == Some(NativeMenuOutcome::Rename)
+        {
+            shell_rename_item = desktop_shell_rename_target(outcome, &item_ids);
+            if shell_rename_item.is_none()
+            {
+                crate::log_warn!("菜单：Shell rename 仅支持单选桌面项目");
+            }
+            return Ok(None); // 由常驻层的临时编辑窗承接，不直接调用 Shell 默认动词。
+        }
+        Ok(desktop_menu_product_command(outcome))
     })?; // 已解释的产品选择。
+    if let Some(item_id) = shell_rename_item.take()
+    {
+        // 系统菜单自带的「重命名」只转交常驻层的临时编辑窗；提交仍走既有 Shell 重命名，此处不改布局与名称。
+        crate::log_info!("菜单：系统 Shell rename 动词选中，交常驻层打开编辑窗，项目={item_id}");
+        crate::native_ui::render::request_desktop_item_rename(item_id);
+        return Ok(snapshot);
+    }
     let command = match action
     {
         super::workspace_menu::WorkspaceMenuAction::None => return Ok(snapshot),
-        super::workspace_menu::WorkspaceMenuAction::RenameItem { item_id } =>
-        {
-            app.emit(DESKTOP_RENAME_ITEM_EVENT, &item_id).map_err(|error| {
-                crate::log_error!("菜单：发布桌面项目重命名请求失败，错误：{error}");
-                DesktopItemError::event_publish_failed(&error)
-            })?;
-            return Ok(snapshot); // 重命名由常驻层打开编辑窗并在提交时调用既有 Shell 重命名，此处不改布局。
-        }
         super::workspace_menu::WorkspaceMenuAction::Refresh =>
         {
             let item_snapshot = state.refresh()?; // 刷新后的 Shell 事实。

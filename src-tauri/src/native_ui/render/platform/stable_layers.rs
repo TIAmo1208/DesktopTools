@@ -1,5 +1,6 @@
 //! 同一个 HWND 内，按内容身份保留卡面像素；布局/命中与动画时钟仍属于调用者。
 use super::*;
+use crate::native_ui::render::typography::FontGeneration;
 
 /// 自底向顶的一层；内容在局部 DIP 中绘制，不拉伸。位置/整体透明度是合成属性。
 #[derive(Clone, Debug, PartialEq)]
@@ -14,7 +15,8 @@ pub(in crate::native_ui::render) struct StableLayer
 /// 每张卡仅保留最后成功发布的像素，不跨宿主或设备共享。
 pub(super) struct LayerTree
 {
-    font: String,
+    /// 实际解析字族与私有字体源的身份代次；同名同族但字节变化也必须重光栅化。
+    font: FontGeneration,
     cards: Vec<(StableLayer, IDCompositionSurface, IDCompositionVisual)>,
 }
 
@@ -66,7 +68,8 @@ impl SurfaceHost
     pub(in crate::native_ui::render) fn submit_layers(&mut self, geometry: HostGeometry, painter: &mut Painter, devices: &Devices, layers: &[StableLayer]) -> FrameResult<PaintOutcome>
     {
         let bounds = surface_bounds(geometry).map_err(FrameFailure::Content)?;
-        let prev = self.layers.as_mut().filter(|t| self.geometry.dpi == geometry.dpi && t.font == painter.family() && surface_bounds(self.geometry).ok() == Some(bounds));
+        let generation = painter.refresh_font_generation();
+        let prev = self.layers.as_mut().filter(|t| self.geometry.dpi == geometry.dpi && t.font == generation && surface_bounds(self.geometry).ok() == Some(bounds));
         let scale = geometry.dpi.scale();
         let mut ids = std::collections::HashSet::with_capacity(layers.len());
         for layer in layers
@@ -136,7 +139,7 @@ impl SurfaceHost
             cards.push((layer.clone(), surface, visual));
         }
         self.publish_root(devices, root)?;
-        self.layers = Some(LayerTree { font: painter.family().to_owned(), cards });
+        self.layers = Some(LayerTree { font: generation, cards });
         self.geometry = geometry;
         self.current = None;
         self.back = None;
@@ -199,6 +202,12 @@ mod tests
         assert_eq!((patch.rasters, patch.raster_pixels), (1, 64 * 28));
         let scaled = HostGeometry::for_work_area(geometry.work_area, DpiScale::new(120));
         assert_eq!(host.submit_layers(scaled, &mut painter, &devices, &cards)?.raster_pixels, 2 * 80 * 35);
+        let before_font = painter.font_generation();
+        assert!(painter.set_family("SimSun")?, "测试字族应与默认字族不同");
+        assert_ne!(before_font, painter.font_generation(), "换实际字族必须换字体代次");
+        let regenerated = host.submit_layers(scaled, &mut painter, &devices, &cards)?;
+        assert_eq!(regenerated.rasters, 2, "字体代次变化必须丢弃旧图层像素并重光栅化");
+        assert_eq!(host.submit_layers(scaled, &mut painter, &devices, &cards)?.rasters, 0, "同代次同内容仍复用");
         let flat_again = host.submit(geometry, &mut painter, &devices, &after, dirty)?;
         assert!(flat_again.full);
         eprintln!("WARP hidden HWND 96 DPI: flat move layout_requests={flat_layouts} area={} commits={}; retained move layout_requests=0 area={} commits={}; idle commits={}; retained BGRA content=2×64×28×4 bytes, excluding DComp allocation overhead", flat_move.raster_pixels, flat_move.commits, moved.raster_pixels, moved.commits, still.commits);

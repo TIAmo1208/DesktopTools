@@ -134,8 +134,8 @@ pub struct ApplicationPreferences
     pub music_enabled: bool,                   // 音乐控制显隐，默认关闭且保留布局。
     pub collect_enabled: bool,                 // 收集箱格子显隐。
     pub collect_auto_save_on_exit: bool,       // 编辑窗退出时自动保存。
-    pub collect_image_import_mode: String,     // 图片收入方式：copy、move 或 link。
-    pub collect_file_copy_move_limit_bytes: u64, // 收集箱图片复制/移动大小限制（字节）；超过时改走映射，0 表示不限制。
+    pub collect_file_import_mode: String,      // 文件收入方式：copy、move 或 link，作用于所有普通文件与文档插图。
+    pub collect_file_copy_move_limit_bytes: u64, // 收集箱文件复制/移动大小限制（字节）；超限改为只保存链接，0 表示不限制。
     pub collect_image_preview_width: u16,      // 列表图片宽度，单位 DIP。
     pub music_show_source: bool,               // 音乐控制显示媒体来源。
     pub music_lyrics_enabled: bool,            // 音乐控制显示歌词，默认开启。
@@ -228,7 +228,7 @@ impl Default for ApplicationPreferences
             music_enabled: false,
             collect_enabled: true,
             collect_auto_save_on_exit: false,
-            collect_image_import_mode: "copy".to_string(),
+            collect_file_import_mode: "copy".to_string(),
             collect_file_copy_move_limit_bytes: 32 * 1024 * 1024,
             collect_image_preview_width: 78,
             music_show_source: true,
@@ -589,9 +589,9 @@ impl ApplicationPreferences
                 return Err(format!("{label}不能为空，且不能包含未知变量或特殊字符"));
             }
         }
-        if !matches!(self.collect_image_import_mode.as_str(), "copy" | "move" | "link")
+        if !matches!(self.collect_file_import_mode.as_str(), "copy" | "move" | "link")
         {
-            return Err("图片收入方式无效".to_string());
+            return Err("文件收入方式无效".to_string());
         }
         self.desktop_grid.validate()?;
         if !(48..=156).contains(&self.collect_image_preview_width)
@@ -1073,5 +1073,30 @@ mod appearance_tests
         assert!(linked.validate().is_ok(), "联动先覆盖岛色");
         let separate = ApplicationPreferences { appearance_mode: AppearanceMode::Separate, island_appearance: Some(IslandAppearance { accent_color: "red".into(), ..Default::default() }), ..Default::default() };
         assert!(separate.validate().is_err(), "分开时岛色必须合法");
+    }
+
+    /// 文件收入方式直接替换图片专用字段：camelCase 往返、默认 copy、非法值拒绝保存。
+    #[test]
+    fn collect_file_import_mode_roundtrip_and_validation()
+    {
+        let defaults: ApplicationPreferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaults.collect_file_import_mode, "copy");
+        let value = serde_json::to_value(&defaults).unwrap();
+        assert_eq!(value["collectFileImportMode"], "copy");
+        assert!(value.get("collectImageImportMode").is_none(), "旧字段不再序列化");
+        for mode in ["copy", "move", "link"]
+        {
+            let preferences = ApplicationPreferences { collect_file_import_mode: mode.into(), ..defaults.clone() };
+            assert!(preferences.validate().is_ok(), "{mode}");
+            assert_eq!(serde_json::to_value(&preferences).unwrap()["collectFileImportMode"], mode);
+        }
+        for invalid in ["", "delete", "Copy", "link "]
+        {
+            let preferences = ApplicationPreferences { collect_file_import_mode: invalid.into(), ..defaults.clone() };
+            assert_eq!(preferences.validate().unwrap_err(), "文件收入方式无效");
+        }
+        // 旧键不被读取：缺失新字段回退当前默认值。
+        let legacy: ApplicationPreferences = serde_json::from_str(r#"{"collectImageImportMode":"link"}"#).unwrap();
+        assert_eq!(legacy.collect_file_import_mode, "copy");
     }
 }

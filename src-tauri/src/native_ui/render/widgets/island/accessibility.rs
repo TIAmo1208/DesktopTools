@@ -37,7 +37,7 @@ fn entries(rt: &IslandRuntime) -> Vec<(Focus, Rect)>
         {
             Body::Music(m) =>
             {
-                for (i, b) in card_music::Music::buttons(body).into_iter().enumerate()
+                for (i, b) in c.music_buttons(body).into_iter().enumerate()
                 {
                     if m.view.button_enabled(i)
                     {
@@ -46,12 +46,12 @@ fn entries(rt: &IslandRuntime) -> Vec<(Focus, Rect)>
                 }
                 if !c.folded && m.range.is_some()
                 {
-                    add(Some(Action::Seek), card_music::Music::seek_box(body));
+                    add(Some(Action::Seek), c.music_seek_box(body));
                 }
             }
             Body::Collect { items, limit } =>
             {
-                for (i, (r, (item, _))) in cards::collect_rects(items, if c.folded { *limit } else { 50 }).into_iter().zip(items).enumerate()
+                for (i, (r, (item, _))) in cards::collect_rects(items, if c.folded { *limit } else { 50 }, &c.fonts).into_iter().zip(items).enumerate()
                 {
                     if item.available
                     {

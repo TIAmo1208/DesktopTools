@@ -114,6 +114,10 @@ pub(in crate::native_ui::render) struct BlockKeys
     pub portal: std::collections::HashMap<String, u64>,
     pub fence_scroll_hover: Option<String>,
     pub fence_scroll_pressed: Option<String>,
+    /// 标准字号/角色差值指纹（含设置层 fontOffset；主题/调参层由 SceneCache 参数指纹整屏失效）。
+    pub typography: u64,
+    /// 阶段 0 字体代次原始序值：字体源变化时块指纹必须不同。
+    pub font_generation: u64,
 }
 
 impl BlockKeys
@@ -209,16 +213,18 @@ pub(in crate::native_ui::render) fn fence_scrollbar(p: &ApplicationPreferences, 
 /// 仅缓存可见行。成员顺序由 SceneCache 的场景修订负责，临时滚动和缩放分别比较偏移与视口。
 #[derive(Default)]
 struct FenceRows {
-    geometry: Option<(Rect, FenceLayoutMode, u64)>,
+    /// 视口、布局、滚动、字号行盒、字体代次与文字色：任一变化都重排/重画成员行。
+    geometry: Option<(Rect, FenceLayoutMode, u64, f32, f32, u64, u32)>,
     images: Option<(usize, u64)>,
     rows: Vec<(usize, Rect, DrawList)>,
     #[cfg(test)] records: usize,
 }
 
 impl FenceRows {
-    fn prepare(&mut self, fence: &crate::contracts::FenceSnapshot, p: &ApplicationPreferences, clip: Rect, text: Color, thumbs: Option<&Thumbs>) {
+    fn prepare(&mut self, fence: &crate::contracts::FenceSnapshot, p: &ApplicationPreferences, clip: Rect, text: Color, thumbs: Option<&Thumbs>, face: &ItemNameFace) {
         let scroll = fence_scroll_top(p, fence, clip); // 内容收缩后旧偏移不沿用，否则会空出一行。
-        let geometry = (clip, fence.layout_mode, u64::from(scroll.to_bits()));
+        let generation = crate::native_ui::render::text_metrics::current_generation().raw();
+        let geometry = (clip, fence.layout_mode, u64::from(scroll.to_bits()), face.size, face.line, generation, text.0);
         let moved = self.geometry != Some(geometry);
         if moved {
             self.geometry = Some(geometry);
@@ -236,7 +242,7 @@ impl FenceRows {
             self.images = images;
             for (index, rect, list) in &mut self.rows {
                 *list = DrawList::new();
-                draw_item_keyed(list, &fence.members[*index], *rect, fence.layout_mode == FenceLayoutMode::List, text, false, thumbs, Some((crate::native_ui::render::geometry_dump::keys::FENCE_ITEM_IMAGE, crate::native_ui::render::geometry_dump::keys::FENCE_ITEM_NAME)));
+                draw_item_keyed(list, &fence.members[*index], *rect, fence.layout_mode == FenceLayoutMode::List, text, false, thumbs, Some((crate::native_ui::render::geometry_dump::keys::FENCE_ITEM_IMAGE, crate::native_ui::render::geometry_dump::keys::FENCE_ITEM_NAME)), face);
                 #[cfg(test)] { self.records += 1; }
             }
         }
@@ -313,6 +319,11 @@ fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
     let theme = crate::native_ui::render::theme::resolve(p);
     let text = theme.palette.resolve_name("--fence-text").unwrap_or(Color(0xe8eff0ff));
     let item_shadow = theme.item_text_shadow;
+    // 名称角色字号按当前偏好解析一次：未归类项用 DesktopItemName，围栏成员用 FenceMemberName（默认均为标准−1）。
+    let item_name_face = ItemNameFace::resolve(p, crate::native_ui::render::typography::Role::DesktopItemName);
+    let member_name_face = ItemNameFace::resolve(p, crate::native_ui::render::typography::Role::FenceMemberName);
+    // 字体指纹与标题/名称共用同一全局混入：字号或字体代次变化时旧内容块不能沿用。
+    let font_mix = keys.map_or(0, |keys| keys.typography ^ keys.font_generation);
     let mut blocks: Vec<Block> = Vec::new();
     // 外壳与绘制同源：几何、颜色与标题文字都取自 `shell_with_commands`。
     for item in &s.unclassified_items
@@ -326,8 +337,8 @@ fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
         let mut l = DrawList::new();
         // 未归类项目直接落在壁纸上：图像 + 带阴影的名称（规范要求阴影保证可读性）。
         if hover == Some(item.stable_reference.as_str()) { draw_item_hover(&mut l, rect, theme.palette.resolve_name("--color-focus").unwrap_or(text), hover_selected); }
-        draw_item(&mut l, &item.stable_reference, rect, false, text, item_shadow, thumbs);
-        // 未归类桌面项在前端是 `desktop-item`，优先级 70（比围栏/门户/组件本体都高）。
+        draw_item(&mut l, &item.stable_reference, rect, false, text, item_shadow, thumbs, &item_name_face);
+        // 未归类桌面项始终铺在格子下层：层级键单独分一层，不让持久 zIndex 越过任何格子。
         blocks.push(Block { layout: BlockLayout { id: item.stable_reference.clone(), kind: TargetKind::Item, rect, header: 0., members: Vec::new(), actions: Vec::new(), content_clip: None, priority: 70, z: item.z_index as i32, component_id: None }, list: l });
     }
     for f in &s.fences
@@ -340,6 +351,8 @@ fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
         let collapsed = a.map_or(f.collapsed, |a| a.collapsed);
         // 手势期的围栏用临时边界排版：拖边过程中成员网格按新尺寸实时重排，释放才写回持久布局。
         let live_bounds = live.filter(|(live_id, _)| *live_id == f.id).map(|(_, bounds)| bounds);
+        // 围栏标题角色快照：固定外壳/收起高度/悬浮覆盖标题轨道与字号全部取它。
+        let title_face = FenceTitleFace::resolve(p, params);
         // 固定按钮偏好时工具列常显；其余跟随标题悬停轨道，展开态保持透明。
         let commands_opacity = Some(if a.is_some_and(|a| a.button_mode != Default::default()) { 1. } else { titles.map_or(0., |titles| titles.opacity(&f.id)) });
         let (mut l, r, header) = shell_with_commands(
@@ -349,7 +362,7 @@ fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
             &f.title,
             a,
             collapsed,
-            HEADER + 4.,
+            title_face.closed_height(),
             None,
             commands_opacity,
             None,
@@ -373,7 +386,7 @@ fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
             let cached = cache.is_some();
             let mut scratch = FenceRows::default();
             let rows = cache.as_deref_mut().map_or(&mut scratch, |cache| cache.fence_rows.entry(f.id.clone()).or_default());
-            rows.prepare(f, p, clip, text, thumbs);
+            rows.prepare(f, p, clip, text, thumbs, &member_name_face);
             let accent = theme.palette.resolve_name("--color-focus").unwrap_or(text);
             for (index, rect, commands) in &rows.rows {
                 let member = &f.members[*index];
@@ -393,16 +406,15 @@ fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
             }
             l.push(DrawCommand::PopClip);
         }
-        // 悬浮标题围栏没有标题轨道：工具列悬停时临时覆盖在内容顶部 28 DIP，内容不动。
+        // 悬浮标题围栏没有布局标题轨道：工具列悬停时临时覆盖在内容顶部同一角色轨道（13 基线 28 DIP），内容不动。
         if header == 0. && titles.is_some_and(|titles| titles.presented(&f.id))
         {
-            l.append(&super::shell::header_band(r, HEADER, p.corner_radius.min(8) as f32, theme.decor.bevel, theme.palette.resolve_name("--fence-surface").unwrap_or(Color(0x20262894))));
+            l.append(&super::shell::header_band(r, title_face.track, p.corner_radius.min(8) as f32, theme.decor.bevel, theme.palette.resolve_name("--fence-surface").unwrap_or(Color(0x20262894))));
             let label = a.and_then(|a| a.title.as_deref()).unwrap_or(&f.title).to_string();
             // 悬浮标题只取原始轨道：固定按钮偏好只让命令组常显 1，标题仍按 200ms 轨道淡入淡出。
             let title_opacity = titles.map_or(0., |titles| titles.opacity(&f.id));
-            let title_size = params.len_scoped("fence", "title.fontSize", super::title_size_base("fence", p), 6., 32.);
             let title_weight = params.len_scoped("fence", "title.fontWeight", theme.decor.title_weight.unwrap_or(650) as f32, 100., 900.) as u16;
-            draw_fence_header(&mut l, r, HEADER, label, title_size, title_weight, text, commands_opacity.unwrap_or(0.), title_opacity, FenceHeaderStyle { collapsed, sort: f.sort_mode, list_layout: f.layout_mode == FenceLayoutMode::List }, g.dpi.scale());
+            draw_fence_header(&mut l, r, title_face.track, label, title_face.size, title_weight, text, commands_opacity.unwrap_or(0.), title_opacity, FenceHeaderStyle { collapsed, sort: f.sort_mode, list_layout: f.layout_mode == FenceLayoutMode::List }, g.dpi.scale());
         }
         // 围栏本体：`1000 + 持久 z`、优先级 50。
         blocks.push(Block { layout: BlockLayout { id: f.id.clone(), kind: TargetKind::Fence, rect: r, header, members, actions, content_clip, priority: 50, z: TILE_Z_BASE + f.z_index as i32, component_id: None }, list: l });
@@ -428,6 +440,7 @@ fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
         let block_key = keys
             .and_then(|keys| keys.component(&c.component_id, &c.instance_id))
             .map(|key| {
+                let key = key.wrapping_add(font_mix);
                 // 音乐块按实例代次区分：控件命中/bump 只影响该实例，全局键会误复用旧块。
                 if c.component_id == "official.music-control"
                 {
@@ -577,7 +590,7 @@ fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
     {
         // 手势期的门户用临时边界排版：拖边过程中列表/面包屑按新尺寸实时重排；临时帧不进缓存。
         let live_bounds = live.filter(|(live_id, _)| *live_id == portal.id).map(|(_, bounds)| bounds);
-        let portal_key = keys.and_then(|keys| keys.portal.get(&portal.id).copied()).filter(|_| live_bounds.is_none());
+        let portal_key = keys.and_then(|keys| keys.portal.get(&portal.id).copied()).map(|key| key.wrapping_add(font_mix)).filter(|_| live_bounds.is_none());
         if let (Some(state), Some(key)) = (cache.as_deref_mut(), portal_key)
             && let Some((_cached_key, block)) = state.blocks.get(&portal.id).filter(|(cached, _)| *cached == key)
         {
@@ -649,12 +662,13 @@ fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
         }
     }
 
-    // 唯一的排序点：层级低者先画/后被命中；同层按 priority，再按插入顺序（组件在门户之前）。
-    blocks.sort_by_key(|block| (block.z, block.priority));
+    // 唯一的排序点：未归类桌面项独占最底层，永远先画、后被命中；其余仍按 z、priority 与插入顺序。
+    // 不能用 `1000 + z_index` 比较项和格子：项和格子的持久 z_index 来自同一个计数器，数值大小不代表层级。
+    blocks.sort_by_key(|block| (block.layout.kind != TargetKind::Item, block.z, block.priority));
     if let Some(focus) = focus
     {
-        // 焦点块整体上移：内容与边框一起画到最后，命中时也最先被查到。
-        if let Some(index) = blocks.iter().position(|block| block.id == focus)
+        // 只有格子整体临时置顶（内容与边框一起上移）；未归类桌面项即使获焦也不改变层级。
+        if let Some(index) = blocks.iter().position(|block| block.id == focus && block.layout.kind != TargetKind::Item)
         {
             let focused = blocks.remove(index);
             blocks.push(focused);
@@ -677,14 +691,15 @@ pub(in crate::native_ui::render) fn tile_frame(s: &WorkspaceSnapshot, p: &Applic
     if let Some(c) = s.components.iter().find(|c| c.instance_id == id && c.projection_monitor_id.as_deref().unwrap_or(&c.monitor_id) == monitor)
     {
         let a = s.tile_appearances.get(&format!("component:{}", c.instance_id));
-        let (rect, _) = shell_rects(component_bounds(c, a, p), g, a, a.is_some_and(|a| a.collapsed), component_closed_height(&c.component_id));
+        let (rect, _) = component_shell_rects(c, a, p, g);
         return Some(TileFrame { id: c.instance_id.clone(), component_id: Some(c.component_id.clone()), rect });
     }
     if let Some(f) = s.fences.iter().find(|f| f.id == id && f.projection_monitor_id.as_deref().unwrap_or(&f.monitor_id) == monitor)
     {
         let a = s.tile_appearances.get(&format!("fence:{}", f.id));
         let collapsed = a.map_or(f.collapsed, |a| a.collapsed);
-        let (rect, _) = shell_rects(f.projection_monitor_id.as_ref().and(f.projection_bounds).unwrap_or(f.bounds), g, a, collapsed, HEADER + 4.);
+        let params = UiParams::load(p);
+        let (rect, _) = super::shell::fence_shell_rects(f.projection_monitor_id.as_ref().and(f.projection_bounds).unwrap_or(f.bounds), g, a, collapsed, p, &params);
         return Some(TileFrame { id: f.id.clone(), component_id: None, rect });
     }
     let portal = s.folder_portals.iter().find(|p| p.id == id && p.monitor_id == monitor)?;
@@ -804,7 +819,7 @@ fn finish_blocks(mut blocks: Vec<Block>, p: &ApplicationPreferences, g: HostGeom
         if let Some(block) = blocks.iter_mut().rev().find(|block| block.id == focus)
             && !(block.kind == crate::native_ui::render::input::TargetKind::Item && selected.iter().any(|id| id == &block.id))
         {
-            // 焦点边框画在该块自己的指令末尾：和内容同层，随块一起被抬到最上层。
+            // 焦点边框画在该块自己的指令末尾：和内容同层；格子获焦时随块上移，未归类项仍留在下层。
             let r = block.rect;
             let radius = if block.kind == crate::native_ui::render::input::TargetKind::Item { ITEM_SURFACE_RADIUS } else { block.component_id.as_deref().map_or(radius, |component| params.len(&format!("{component}.card.radius"), radius, 0., CARD_RADIUS_MAX)) };
             // 主题冷光（decoration.light）：原生桌面上唯一稳定的「活动表面」是焦点块，冷光跟随焦点描边。
@@ -1138,5 +1153,92 @@ mod block_cache_tests
         // 取消：回到持久边界，临时帧没有污染缓存。
         let restored = scene_blocks_cached(&scene, &p, "A", g, None, None, None, None, None, None, &mut cache, &keys, None, None);
         assert_eq!((rect_of(&restored, "f").width, rect_of(&restored, "p").width), (320., 300.));
+    }
+
+    /// 字号/字体指纹实际进入内容块键：字体代次或 Typography 指纹变化时组件与门户块都重建，不能沿用旧列表；
+    /// 键不变时仍照常复用（不破坏原按功能区分块重建的缓存语义）。
+    #[test]
+    fn font_generation_and_typography_keys_rebuild_content_blocks()
+    {
+        let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "revision": 7, "fences": [], "unclassifiedItems": [],
+            "components": [
+                { "instanceId": "clock", "componentId": "official.local-clock", "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 200, "height": 80 }, "stateVersion": 1, "state": {} },
+                { "instanceId": "weather", "componentId": "official.weather", "monitorId": "A", "bounds": { "left": 220, "top": 0, "width": 360, "height": 280 }, "stateVersion": 1, "state": {} },
+                { "instanceId": "collect", "componentId": "official.collect-box", "monitorId": "A", "bounds": { "left": 0, "top": 300, "width": 360, "height": 280 }, "stateVersion": 1, "state": {} }
+            ],
+            "folderPortals": [
+                { "id": "p1", "rootPath": "C:\\资料", "monitorId": "A", "bounds": { "left": 400, "top": 300, "width": 260, "height": 300 }, "zIndex": 0, "appearance": { "title": null, "titleMode": "fixed", "buttonMode": "hover", "collapsed": false, "autoExpand": true } }
+            ]
+        })).expect("缓存场景");
+        let p = ApplicationPreferences { weather_enabled: true, ..Default::default() };
+        let g = HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, 1920, 1080), DpiScale::new(96));
+        let mut cache = SceneCache::default();
+        let mut keys = BlockKeys { clock: 1, music: 1, ..Default::default() };
+        keys.weather.insert("weather".into(), 10);
+        keys.collect.insert("collect".into(), 20);
+        keys.portal.insert("p1".into(), 30);
+        let draw = |cache: &mut SceneCache, keys: &BlockKeys| scene_blocks_cached(&scene, &p, "A", g, None, None, None, None, None, None, cache, keys, None, None);
+        draw(&mut cache, &keys);
+        assert_eq!((cache.rebuilt, cache.reused), (4, 0), "首帧四块都建");
+        // 字体代次变化：即使其它功能键全不变，所有依赖文本排版的内容块都必须重建。
+        keys.font_generation = 1;
+        draw(&mut cache, &keys);
+        assert_eq!((cache.rebuilt, cache.reused), (4, 0), "字体代次变化使四块全部重建");
+        // 同键再次绘制：仍复用旧块，防缓存被测试写成“每帧重建”。
+        draw(&mut cache, &keys);
+        assert_eq!((cache.rebuilt, cache.reused), (0, 4), "键未变时四块复用");
+        // Typography 指纹（标准字号/角色差值指纹）变化同样使旧内容块失效。
+        keys.typography = 2;
+        draw(&mut cache, &keys);
+        assert_eq!((cache.rebuilt, cache.reused), (4, 0), "Typography 指纹变化使四块全部重建");
+    }
+
+    /// 标准字号变化：围栏标题轨道/成员视口/成员名一起重排，旧行缓存不得继续显示 12px 名称。
+    /// 用户平铺格子仍固定 68×90，列表行高仍 46；不按字号放大格子。
+    #[test]
+    fn fence_rows_and_header_follow_standard_font_size_with_fixed_cells()
+    {
+        let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "revision": 29, "components": [], "unclassifiedItems": [],
+            "fences": [{"id":"f", "title":"围栏", "monitorId":"A", "bounds":{"left":0,"top":0,"width":320,"height":320}, "members":["a","b","c","d"], "layoutMode":"list", "scrollTop":0, "collapsed":false, "autoExpand":false,"lastExpandedHeight":320,"zIndex":1}]
+        })).unwrap();
+        let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 400, 360), DpiScale::new(96));
+        let p13 = ApplicationPreferences::default();
+        let p18 = ApplicationPreferences { font_size: 18, ..p13.clone() };
+        let mut cache = SceneCache::default();
+        let keys = BlockKeys::default();
+        let draw = |prefs: &ApplicationPreferences, cache: &mut SceneCache| scene_blocks_cached(&scene, prefs, "A", g, None, None, None, None, None, None, cache, &keys, None, None).remove(0);
+        let small = draw(&p13, &mut cache);
+        assert_eq!(small.header, 28., "13 基线轨道 28");
+        assert_eq!((small.members[0].1.height, small.members[0].1.width), (46., small.content_clip.unwrap().width - 16.), "列表行高固定 46");
+        let small_name = small.list.commands().iter().find_map(|command| match command {
+            DrawCommand::Text { text, size, max_lines, .. } if text == "a" => Some((*size, *max_lines)),
+            _ => None,
+        }).expect("13 基线成员名");
+        assert_eq!(small_name, (12., 2), "13 基线成员名 12px、最多两行");
+        assert_eq!(cache.fence_rows["f"].records, 4);
+        let big = draw(&p18, &mut cache);
+        assert!(big.header > 28., "18 标题轨道随实测行盒增高：{}", big.header);
+        assert_eq!((big.members[0].1.height, big.members[0].1.width), (46., big.content_clip.unwrap().width - 16.), "标准 18 列表行高/宽仍固定");
+        assert!((big.members[0].1.y - (big.content_clip.unwrap().y + 8.)).abs() < 0.01, "成员从新内容视口内距 8 起");
+        assert!((big.members[0].1.y - small.members[0].1.y - (big.header - small.header)).abs() < 0.02, "视口起点随轨道差下移，格子尺寸不动");
+        let big_name = big.list.commands().iter().find_map(|command| match command {
+            DrawCommand::Text { text, size, max_lines, .. } if text == "a" => Some((*size, *max_lines)),
+            _ => None,
+        }).expect("18 成员名");
+        assert_eq!(big_name, (17., 2), "字号变化后成员行缓存重建为 17px、两行");
+        // 参数指纹使 SceneCache 整清 fences 时新条目从 4 起计；若条目保留，FenceRows 自己的几何键含
+        // 字号/行盒/字体代次，也会重建并累加为 8。两条路径都不得沿用旧 12px 列表。
+        assert!(matches!(cache.fence_rows["f"].records, 4 | 8), "字号变化后行缓存必须重建而不是沿用旧列表：{}", cache.fence_rows["f"].records);
+        // 缩小：轨道仍不低于 28，行盒与成员名字号变小。
+        let p12 = ApplicationPreferences { font_size: 12, ..p13.clone() };
+        let tiny = draw(&p12, &mut cache);
+        assert_eq!(tiny.header, 28., "标准 12 的标题轨道仍保底 28");
+        let tiny_name = tiny.list.commands().iter().find_map(|command| match command {
+            DrawCommand::Text { text, size, .. } if text == "a" => Some(*size),
+            _ => None,
+        }).expect("12 成员名");
+        assert_eq!(tiny_name, 11., "标准 12 → 成员名 11px");
     }
 }

@@ -15,3 +15,15 @@ fn started_event_fires_once_on_first_commit()
     assert!(!runtime.note_native_takeover(true), "退出后重新接手仍不补发；启动事件只在进程内首次");
     assert!(runtime.snapshot().expect("快照可读").committed, "接管状态本身照常跟随最后一次写入");
 }
+
+/// 拓扑重附着后运行时快照更新 Explorer 句柄，但不重复发首次接管事件或改变接管状态。
+#[test]
+fn shell_update_replaces_discovered_handles_without_touching_commit_latch()
+{
+    let runtime = DesktopHostRuntime { data: std::sync::Mutex::new(DesktopHostRuntimeData { shell: ShellDesktopState { def_view: 1, explorer_host: 1, list_view: 2, original_items_visible: true }, native_monitors: Vec::new(), native_committed: false, started_event_sent: true }) };
+    let next = ShellDesktopState { def_view: 11, explorer_host: 21, list_view: 31, original_items_visible: false };
+    runtime.note_native_shell(next);
+    assert_eq!(runtime.shell_state().expect("当前 shell 可读"), next, "重新发现后的宿主句柄应写回运行时");
+    assert!(!runtime.snapshot().expect("快照可读").committed, "仅更新句柄不能把未接管标成已接管");
+    assert!(!runtime.note_native_takeover(true), "已发过首次事件后仍不重复发");
+}

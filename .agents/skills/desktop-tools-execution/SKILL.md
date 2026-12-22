@@ -14,10 +14,10 @@ whenToUse: 在 E:\Project\WebView\DesktopTools 改代码、跑验证、同步事
 
 | 任务类型 | 先读 | 继续 |
 | --- | --- | --- |
-| 修复、回归 | `docs/agents/修复验收轮次.md` | `references/acceptance.md` |
+| 修复、回归 | `docs/agents/修复验收轮次.md` | 命令看 `docs/agents/验收取证.md`；判据看 `docs/validation/验收流程.md`；专题只在命中触发时读 |
 | 构建、启动、环境 | `docs/agents/构建运行.md` | `references/bootstrap.md` |
-| UI、视觉、交互验证 | `docs/validation/验收流程.md` | `references/evidence.md` |
-| 主题、插件样式 | `docs/design/主题变量契约.md` | `references/theme.md` |
+| UI、视觉、交互验证 | `docs/agents/验收取证.md` | 日常命令与判据看 `docs/validation/验收流程.md`；原生绘制看 `docs/validation/原生渲染验收.md`，真机看 `docs/validation/真机取证.md` |
+| 主题、插件样式 | `docs/design/主题变量契约.md` | `references/theme.md`；外观验收看 `docs/validation/主题外观验收.md` |
 | 安装包、版本、分发 | `docs/agents/构建运行.md` | `references/installer.md` |
 | 新界面、改布局 | `docs/design/设计确认流程.md` | 确认后再实现 |
 | 纯文档、ADR | `docs/agents/事实文档执行.md` | 直接做 |
@@ -28,7 +28,7 @@ whenToUse: 在 E:\Project\WebView\DesktopTools 改代码、跑验证、同步事
 
 1. **制品一致**：调试和验收用同一份构建产物；改前端先 `npm run build`，改 Rust 先构建，改主题先同步。只跑源码测试不算调试。
 2. **复现同层**：缺陷在哪一层就在哪一层写会失败的复现；纯逻辑用单测，样式/交互动用断言页，原生用窗口盒或真机。
-3. **证据不冒充**：软件模拟、浏览器断言、运行时探针、真机日志、人眼截图分开记录；低层通过不能证明高层正确。
+3. **证据不冒充**：软件模拟、原生绘制快照、浏览器断言、运行时探针、真机日志、人眼截图分开记录；低层通过不能证明高层正确。
 
 ## 3. 环境（每轮做一次）
 
@@ -47,7 +47,7 @@ whenToUse: 在 E:\Project\WebView\DesktopTools 改代码、跑验证、同步事
 - `cl.exe D8050`：先检查 `TMP`，不要改 MSVC 版本、`_CL_`、`/Z7`、`/Brepro` 或排查安全软件。
 - 开发版 exit 0 且日志止于「初始化完成」：按互斥体处理，不要当成启动成功。
 - 用户未确认：不得宣称修复完成；审核 pass 也不等于验收通过。
-- 环境性失败：按 `docs/validation/验收流程.md` §6 的清单判定，清单外的失败按真实缺陷处理。
+- 环境性失败：按 `docs/validation/环境性失败.md` 的清单判定，清单外的失败按真实缺陷处理。
 
 ## 5. 收尾
 
@@ -59,8 +59,8 @@ whenToUse: 在 E:\Project\WebView\DesktopTools 改代码、跑验证、同步事
 ## References
 
 - [bootstrap](references/bootstrap.md)：环境预检、产物路径、互斥体、端口与后台任务。
-- [acceptance](references/acceptance.md)：修复七步、红绿、制品指纹、审核包、收尾。
-- [evidence](references/evidence.md)：L0–L4、八项人眼清单、探针、样式表缓存。
 - [theme](references/theme.md)：主题目录同步、缓存键、CSSOM 核对顺序。
 - [installer](references/installer.md)：安装包验证的前置与安全边界。
 - [review-packet](references/review-packet.md)：冻结 diff 与证据包模板。
+
+验收的层定义、各层命令与专题（原生绘制、真机、环境性失败、主题外观）见 `docs/validation/验收流程.md`；先跑哪条命令见 `docs/agents/验收取证.md`。

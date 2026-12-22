@@ -79,6 +79,14 @@ pub(crate) fn source_drag_session(data: &IDataObject) -> Option<std::sync::Arc<S
     (expected == actual).then_some(session)
 }
 
+/// 当前数据对象是否由本进程收集项拖出；桌面与浮岛收集目标共用同一来源判据。
+///
+/// 只认真实登记过的 COM 身份，外部对象即使携带同样的文件格式或正文也不得冒充收集来源。
+pub(crate) fn collect_drag_origin(data: &IDataObject) -> bool
+{
+    source_drag_session(data).is_some_and(|session| session.collect_names.is_some())
+}
+
 /// 在宿主 OLE 线程等待 Shell STA 结果，同时持续处理窗口和 COM 消息。
 pub(crate) fn wait_transfer<T>(result: std::sync::mpsc::Receiver<Result<T, String>>) -> Result<T, String>
 {
@@ -220,6 +228,12 @@ pub(crate) fn collect_shell_paths(data: &IDataObject) -> Option<Vec<String>> { s
 /// 提取 Shell 文件系统路径，桌面目标保留完整选择校验。
 fn shell_drop_items(data: &IDataObject, strict: bool) -> Option<Vec<String>>
 {
+    shell_item_array_paths(data, strict).or_else(|| cf_hdrop_paths(data, strict))
+}
+
+/// 通过 Shell 项数组解析标准数据对象；自建收集数据对象没有该项表示，交给 CF_HDROP 回退。
+fn shell_item_array_paths(data: &IDataObject, strict: bool) -> Option<Vec<String>>
+{
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{IShellItemArray, SHCreateShellItemArrayFromDataObject, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH};
     let items: IShellItemArray = unsafe { SHCreateShellItemArrayFromDataObject(data) }.ok()?; // Shell 统一解析真实数据格式。
@@ -244,6 +258,31 @@ fn shell_drop_items(data: &IDataObject, strict: bool) -> Option<Vec<String>>
             value.ok()
         })
         .collect::<Option<Vec<_>>>()?;
+    validate_drop_references(references, strict)
+}
+
+/// 只读真实 CF_HDROP 的绝对路径作为回退：收集拖出用 SHCreateDataObject 只写文件列表与纯文本，
+/// 不提供 Shell 项数组；对普通文件系统项，其绝对路径与桌面解析名一致，可继续进入传输链路。
+fn cf_hdrop_paths(data: &IDataObject, strict: bool) -> Option<Vec<String>>
+{
+    use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+    let format = FORMATETC { cfFormat: 15, dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32, ..Default::default() }; // CF_HDROP。
+    // 先确认存在文件列表，避免 collect_file_paths 在无该格式时回到本函数形成递归。
+    if unsafe { data.QueryGetData(&format) } != windows::Win32::Foundation::S_OK
+    {
+        return None;
+    }
+    let references = super::drop_content::collect_file_paths(data).ok()?; // 有界读取并校验绝对路径。
+    if strict && references.iter().any(|path| std::fs::metadata(path).is_err())
+    {
+        return None;
+    }
+    validate_drop_references(references, strict)
+}
+
+/// 拒绝重复根或父子重叠，避免同一内容执行两次。
+fn validate_drop_references(references: Vec<String>, strict: bool) -> Option<Vec<String>>
+{
     let paths = references.iter().map(|reference| reference.trim_end_matches(['\\', '/']).to_lowercase()).collect::<Vec<_>>(); // 拒绝重复根或父子重叠，避免同一内容执行两次。
     if strict && paths.iter().enumerate().any(|(index, path)| paths.iter().enumerate().any(|(other, parent)| index != other && (path == parent || path.starts_with(&format!("{parent}\\")))))
     {

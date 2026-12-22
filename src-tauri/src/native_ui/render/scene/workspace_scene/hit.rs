@@ -1,5 +1,4 @@
 use super::*;
-use crate::native_ui::render::content::collect_bands;
 
 /// 指针落在哪个可交互控件上：收集箱滚动条滑块、天气翻页按钮（只返回可用控件）。
 /// 诊断与常驻运行器共用；命中几何与绘制都从同一个内容盒算出。
@@ -26,7 +25,7 @@ fn component_control_at_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences,
     let instance = &component.instance_id;
     let appearance = s.tile_appearances.get(&format!("component:{instance}"));
     let collapsed = appearance.is_some_and(|a| a.collapsed);
-    let (r, header) = shell_rects(component_bounds(component, appearance, p), desktop, appearance, collapsed, component_closed_height(&component.component_id));
+    let (r, header) = component_shell_rects(component, appearance, p, desktop);
     if component.component_id == "official.weather" && p.weather_enabled {
         let hot = titles.is_some_and(|titles| titles.presented(instance));
         if (header > 0. || hot) && point.1 < r.y + 2. + HEADER {
@@ -44,7 +43,8 @@ fn component_control_at_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences,
     // 排序按钮在按钮下沿弹出排序/筛选菜单（会话内排序 + 写回组件 state 的筛选）。
     if component.component_id == "official.collect-box" && (header > 0. || titles.is_some_and(|titles| titles.presented(instance)))
     {
-        let layout = collect_header_layout(r, header, p.font_size as f32, false);
+        let face = content.collect_face();
+        let layout = collect_header_layout(r, header, &face, false);
         if layout.collapse.contains(point.0, point.1) { return Some("collect-collapse".into()); }
         if layout.create.contains(point.0, point.1) && content.collect_ready() { return Some("collect-create".into()); }
         if layout.sort.contains(point.0, point.1) { return Some("collect-sort".into()); }
@@ -69,7 +69,7 @@ fn component_control_at_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences,
     if collapsed || !area.contains(point.0, point.1) { return None; }
     if component.component_id == "official.collect-box"
     {
-        if let Some((track, thumb)) = content.collect_scrollbar(collect_bands(area).0, &component.instance_id)
+        if let Some((track, thumb)) = content.collect_scrollbar(content.collect_bands(area).0, &component.instance_id)
             && (thumb.contains(point.0, point.1) || allow_collect_track && track.contains(point.0, point.1))
         {
             return Some("scrollbar".to_string());
@@ -131,11 +131,14 @@ pub(in crate::native_ui::render) fn scene_hits(s: &WorkspaceSnapshot, p: &Applic
         let actions = block.actions.into_iter().filter_map(|(action, rect)| intersect(rect, viewport).map(|visible| (action, visible))).collect();
         // 标题轨道隐藏（hover 模式 header=0）时仍要留出一条标题带：命中先归标题，
         // 否则点在即将浮现的标题上会落到下面的成员，看起来像「标题没接住点击」。
+        // 围栏悬浮标题带按当前角色字号派生同一轨道；其余未迁移组件/门户仍按公共 HEADER。
         // 桌面项目没有标题轨道：补默认带会让图标上半截命中 Header，点击无法进入选择集合。
         let header = if block.header > 0. {
             block.header
         } else if block.kind == crate::native_ui::render::input::TargetKind::Item {
             0.
+        } else if block.kind == crate::native_ui::render::input::TargetKind::Fence {
+            super::FenceTitleFace::resolve(p, params).track
         } else {
             crate::native_ui::render::input::HEADER
         };

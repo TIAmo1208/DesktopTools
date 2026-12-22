@@ -22,6 +22,8 @@ pub mod draw;
 pub mod geometry;
 #[path = "scene/workspace_scene.rs"]
 mod workspace_scene;
+#[path = "typography.rs"]
+pub(crate) mod typography;
 
 #[path = "platform/painter.rs"]
 pub mod painter;
@@ -141,6 +143,7 @@ pub use geometry_dump::workbench_frame;
 pub use spec_diff::run_spec_diff;
 pub use live::run_live;
 pub use resident::{run_resident, spawn_native_desktop};
+pub(crate) use resident::request_desktop_item_rename;
 pub(crate) use resident::{collect_saved, weather_forecast};
 pub use preview_window::run_preview;
 pub use island_runtime::{NativeIslandRuntime, spawn_native_island};

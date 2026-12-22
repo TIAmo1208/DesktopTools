@@ -359,7 +359,7 @@ pub(super) fn drag_layers(rt: &mut IslandRuntime) -> Option<Vec<super::super::ho
         if height <= 0. { continue; }
         let visible = Rect::new(rect.x, y, rect.width, height);
         let local=Rect::new(0.,0.,rect.width,height);
-        let list=super::card_layer(&rt.config.cards[i],local,rt.geometry.radius,surface,text,border,rt.dpi,None,&rt.theme.ui,true,None);
+        let list=super::card_layer(&rt.config.cards[i],local,rt.geometry.radius,surface,text,border,rt.dpi,None,true,None);
         layers.push(StableLayer {id:format!("card:{}",rt.config.cards[i].id),rect:visible,list,opacity:1.});
     }
     if let Some(thumb) = rt.expanded.thumb(&rt.theme) {
@@ -413,7 +413,7 @@ fn sort_slot_uses_wide_gap_band_and_preview_shifts_cards()
 {
     let (capsule, hover_content) = test_content();
     let mut fixture = fixture_cards();
-    fixture.push(IslandCard::prepared("third", "第三", cards::Body::Plugin("第三张".into()), false));
+    fixture.push(IslandCard::prepared("third", "第三", cards::Body::Plugin("第三张".into()), false, &IslandFonts::baseline(), &mut cards::DirectMeasure).unwrap());
     for card in &mut fixture
     {
         card.height = 60.;

@@ -1,6 +1,7 @@
 //! hover 只读投影：锚点全集、当前详情和固定的命中轨道；窗口位置由 island 负责。
 use super::{capsule, *};
 use island_content::{AnchorKind, MainLineSource};
+use crate::native_ui::render::typography::{Role, Typography};
 #[path = "hover_probe.rs"]
 mod diagnostic;
 pub(super) use diagnostic::probe;
@@ -91,7 +92,9 @@ impl Hover
         self.anchors = island_content::ordered_anchors(&present, &self.input.order);
         self.selected = previous.and_then(|a| self.anchors.iter().position(|e| *e == a)).or_else(|| (!self.anchors.is_empty()).then_some(0));
         let mut capsule = Capsule::with_font(content, vertical, self.font_size, &mut measure)?;
-        let font = self.font_size;
+        let font = self.title_size();
+        let artist = self.artist_size();
+        let meta = self.meta_size();
         capsule.artwork = self.input.music.anchor_artwork.clone();
         capsule.notice_glyph = self.capsule_glyph.clone();
         let mut natural = ((self.anchors.len() + usize::from(self.receiving.is_some())).max(1) as f32 * STEP - ANCHOR_GAP).min(ANCHOR_RAIL_MAX);
@@ -102,7 +105,7 @@ impl Hover
                 AnchorKind::Music =>
                 {
                     let mut w = 0f32;
-                    for (s, n) in [(self.input.music.title.as_deref().unwrap_or("音乐"), font), (&self.artist, font - 1.), (&self.app, font - 2.)]
+                    for (s, n) in [(self.input.music.title.as_deref().unwrap_or("音乐"), font), (&self.artist, artist), (&self.app, meta)]
                     {
                         w = w.max(measure(s, n)?);
                     }
@@ -116,7 +119,7 @@ impl Hover
                     {
                         self.notice_widths[i] = measure(&format!("{source} · {msg}"), font)?.ceil();
                         w = w.max(self.notice_widths[i]);
-                        self.time_width = self.time_width.max(measure(time, 11.)?.ceil());
+                        self.time_width = self.time_width.max(measure(time, meta)?.ceil());
                     }
                     self.notice_icon_rail() + w + self.time_width + 2. * NOTICE_GAP + BUTTON
                 }
@@ -179,18 +182,28 @@ impl Hover
     fn columns(&self) -> usize { ((((self.width - 2. * PAD).min(ANCHOR_RAIL_MAX) + ANCHOR_GAP) / STEP).floor() as usize).max(1) }
     fn rows(&self) -> usize { (self.anchors.len() + usize::from(self.receiving.is_some())).max(1).div_ceil(self.columns()) }
     fn detail_y(&self) -> f32 { PAD + self.rows() as f32 * STEP - ANCHOR_GAP + 8. }
+    /// 标准/标题、艺人、副行三个角色只由 `font_size` 经 Typography 派生（13 基线 13/12/11），不再按倍率缩放。
+    fn title_size(&self) -> f32 { Typography::new(self.font_size).size(Role::IslandHoverTitle) }
+    fn artist_size(&self) -> f32 { Typography::new(self.font_size).size(Role::IslandHoverArtist) }
+    fn meta_size(&self) -> f32 { Typography::new(self.font_size).size(Role::IslandHoverMeta) }
+    /// 消息正文行盒：13 基线 19、18 标准 24；不算字体的固定 28 DIP 关闭键轨。
+    fn message_line(&self) -> f32 { self.title_size() + 6. }
+    /// 单行插件/时钟/投放提示详情行盒：13 基线 20、18 标准 25。
+    fn text_line(&self) -> f32 { self.title_size() + 7. }
+    /// 音乐三行行盒（标题/艺人/来源）各自为角色字号 + 3（13 基线 16/15/14），总和至少保持封面 48。
+    fn music_detail_height(&self) -> f32 { (self.title_size() + 3. + self.artist_size() + 3. + self.meta_size() + 3.).max(48.) }
     pub(super) fn height(&self) -> f32
     {
         if self.receiving.is_some()
         {
-            return self.detail_y() + 20. + PAD;
+            return self.detail_y() + self.text_line() + PAD;
         }
         self.detail_y()
             + match self.selected.and_then(|i| self.anchors.get(i))
             {
-                Some(AnchorKind::Music) => 48.,
+                Some(AnchorKind::Music) => self.music_detail_height(),
                 Some(AnchorKind::Messages) => (self.notices.len().clamp(1, 5) as f32) * BUTTON,
-                _ => 20.,
+                _ => self.text_line(),
             }
             + PAD
     }
@@ -266,7 +279,7 @@ impl Hover
     fn notice_body(&self, card: Rect, i: usize) -> Rect {
         let close = self.control(card,i,false);
         let x = card.x + PAD + self.notice_icon_rail();
-        let h = (self.font_size * (19. / 13.)).round().min(close.height);
+        let h = self.message_line().min(close.height);
         Rect::new(x, close.y+(close.height-h)/2., (close.x-2.*NOTICE_GAP-self.time_width-x).max(0.), h)
     }
 
@@ -321,7 +334,9 @@ impl Hover
             }
         }
         let d = Rect::new(r.x + PAD, r.y + self.detail_y(), r.width - 2. * PAD, self.height() - self.detail_y() - PAD);
-        let font = self.font_size;
+        let font = self.title_size();
+        let artist = self.artist_size();
+        let meta = self.meta_size();
         let label = |l: &mut DrawList, r: Rect, s: &str, size| capsule::caption(l, r, s.into(), size, text, TextAlign::Start);
         if let Some(accept) = self.receiving
         {
@@ -350,9 +365,12 @@ impl Hover
                     }
                 }
                 let width = (d.width - 48. - 16. - 3. * BUTTON).max(0.);
-                for (i, (s, size)) in [(self.input.music.title.as_deref().unwrap_or("音乐"), font), (&self.artist, font - 1.), (&self.app, font - 2.)].into_iter().enumerate()
+                let mut row_y = d.y;
+                for (s, size) in [(self.input.music.title.as_deref().unwrap_or("音乐"), font), (self.artist.as_str(), artist), (self.app.as_str(), meta)]
                 {
-                    label(list, Rect::new(d.x + 56., d.y + i as f32 * 16., width, 16.), s, size);
+                    let row_h = size + 3.;
+                    label(list, Rect::new(d.x + 56., row_y, width, row_h), s, size);
+                    row_y += row_h;
                 }
                 for (i, s) in [
                     include_str!("../../../../../../resources/music-skip-back.svg"),
@@ -403,7 +421,7 @@ impl Hover
                         label(list, Rect::new(body.x-self.text_offset,body.y,self.notice_widths[i],body.height), &line, font);
                         list.push(DrawCommand::PopClip);
                     } else { label(list, body, &line, font); }
-                    capsule::caption(list, Rect::new(time_x, body.y, self.time_width, body.height), time.clone(), 11., text.with_alpha(0.78), TextAlign::End);
+                    capsule::caption(list, Rect::new(time_x, body.y, self.time_width, body.height), time.clone(), meta, text.with_alpha(0.78), TextAlign::End);
                     if let Some((row,pressed))=self.close_feedback && row==i {
                         list.push(DrawCommand::FillRoundRect { rect:close,radius:4.,color:text.with_alpha(if pressed {0.18} else {0.12}) });
                     }

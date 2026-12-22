@@ -9,17 +9,17 @@ use std::{
 use chrono::Timelike;
 use tauri::{AppHandle, Emitter, Listener, Manager};
 
-/// 主题数据 + 调参覆盖：浮岛绘制只读 `theme.ui`，覆盖层在这里并进同一份主题。
-fn theme_with_overrides(preferences: &crate::contracts::settings::ApplicationPreferences) -> super::theme::NativeTheme
+/// 主题数据 + 调参覆盖：浮岛绘制只读 `theme.ui`；字号不在快照里注入旧 `.fontSize` 键，统一由角色 Δ 解析。
+fn island_theme_and_params(preferences: &crate::contracts::settings::ApplicationPreferences) -> (super::theme::NativeTheme, super::ui_params::UiParams)
 {
     let mut theme = super::theme::resolve_for(preferences, super::theme::ThemeScope::Island); // 浮岛独立解析，不借用桌面缓存。
-    theme.ui = super::ui_params::UiParams::load_with_theme(preferences, &theme).merged_ui(); // 同一 scope 的 theme.ui 再叠调参覆盖。
-    // 明确覆盖仍优先，未配置的正文卡片字号随全局设置。
-    let font = f32::from(preferences.font_size);
-    for (key, value) in [("island.card.title.fontSize", font), ("island.card.plugin.fontSize", font), ("island.card.message.fontSize", font * (12. / 13.))] {
-        theme.ui.entry(key.into()).or_insert(value);
-    }
-    theme
+    let params = super::ui_params::UiParams::load_with_theme(preferences, &theme);
+    theme.ui = params.merged_ui(); // 同一 scope 的 theme.ui 只保留主题与显式覆盖值。
+    (theme, params)
+}
+fn theme_with_overrides(preferences: &crate::contracts::settings::ApplicationPreferences) -> super::theme::NativeTheme
+{
+    island_theme_and_params(preferences).0
 }
 use windows::{
     Win32::{
@@ -39,10 +39,11 @@ use crate::{
         draw::Rect,
         geometry::{DpiScale, PixelRect},
         host::Devices,
-        island::{IslandCard, IslandConfig, IslandEdge, IslandState, IslandWindow, RuntimeAction},
+        island::{IslandCard, IslandConfig, IslandEdge, IslandFonts, IslandState, IslandWindow, RuntimeAction},
         island_content::{self, CapsuleInput, MusicInput},
         painter::Painter,
         presentation::device_loss::device_lost,
+        typography::{TextMeasure, TextStyle, Typography},
     },
 };
 
@@ -201,6 +202,36 @@ pub(crate) fn wake_island()
     {
         let _ = sender.send(Signal::WeatherReady);
     }
+}
+
+/// 收集缩略图后台完成后叫醒岛循环重读收集卡；只要求 official.collect-box，不触发其它卡或整包重投影。
+pub(crate) fn refresh_collect_card()
+{
+    if let Ok(wake) = ISLAND_WAKE.lock()
+        && let Some(sender) = wake.as_ref()
+        && sender.send(Signal::CardChanged("official.collect-box")).is_ok()
+    {
+        #[cfg(test)]
+        TEST_COLLECT_CARD_REFRESHES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// 测试观察点：浮岛收集卡重读请求次数（只在测试构建存在，生产路径不计数）。
+#[cfg(test)]
+static TEST_COLLECT_CARD_REFRESHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn take_test_collect_card_refreshes() -> usize
+{
+    TEST_COLLECT_CARD_REFRESHES.swap(0, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// 测试用：串行化对进程级 ISLAND_WAKE 假端口的安装/断言/撤销。
+#[cfg(test)]
+pub(crate) fn lock_test_island_wake() -> std::sync::MutexGuard<'static, ()>
+{
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|error| error.into_inner())
 }
 
 /// 测试用：装一个假的岛唤醒端，让"岛在运行"这条分支可被断言；返回撤销用的一次性句柄。
@@ -373,6 +404,9 @@ pub(super) fn build_config(projection: &IslandProjection, plugin_notices: &[supe
     let music_visible = p.island_anchor_visible.get("music").copied().unwrap_or(true);
     let message_visible = p.island_anchor_visible.get("message").copied().unwrap_or(true);
     let now = now_millis();
+    let (_, params) = island_theme_and_params(p);
+    let typography = Typography::from_preferences(p);
+    let fonts = IslandFonts::resolve(&typography, &params);
     let capsule_plugins = plugin_notices.iter().filter(|notice| notice.expires_at().is_none_or(|deadline| now < deadline)).cloned().collect::<Vec<_>>();
     let messages = |reading| if message_visible { island_sources::message_anchor(&projection.messages, if reading { plugin_notices } else { &capsule_plugins }, now, reading) } else { island_sources::MessageAnchor::default() };
     let reading_messages = messages(true);
@@ -400,19 +434,20 @@ pub(super) fn build_config(projection: &IslandProjection, plugin_notices: &[supe
     let mut hover = Hover::new(input, notices, notice_glyphs, projection.music.view.artist.clone(), projection.music.view.source.clone());
     hover.capsule_messages = Some(collapsed_messages.input);
     hover.capsule_glyph = collapsed_messages.glyph;
-    hover.font_size = f32::from(p.font_size);
+    // hover 标题角色（默认 Δ0 = 标准字号）驱动胶囊与详情三档角色。
+    hover.font_size = fonts.hover_title;
     hover.plugin_ids = plugin_ids;
     hover.media_controls = projection.music.view.enabled;
     hover.media_session = projection.music.session_id.clone();
     hover.notice_ids = combined.iter().map(|item| item.2.clone()).collect();
     hover.notice_links = combined.iter().map(|item| item.3).collect();
     hover.notice_apps = combined.iter().map(|item| item.5).collect();
-    let mut capsule = hover.refresh(matches!(edge(&p.island_edge), IslandEdge::Left | IslandEdge::Right), |s, n| painter.measure_caption_width(s, n, 400))?;
+    let mut capsule = hover.refresh(matches!(edge(&p.island_edge), IslandEdge::Left | IslandEdge::Right), |s, n| TextMeasure::new(&mut *painter).width(s, &TextStyle::caption(n, 400)))?;
     capsule.advancing = projection.music.view.playback == "playing";
     capsule.sampled_at = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
     capsule.timeline = projection.music.position_ms.map(|pos| (pos, projection.music.lyric_span));
-    let message_size = theme_with_overrides(p).ui.get("island.card.message.fontSize").copied().filter(|size| (6. ..=32.).contains(size)).unwrap_or(12.);
-    let mut rows = MessageRow::recent(projection.messages.clone(), clock, painter, message_size)?;
+    let mut measure = TextMeasure::new(painter);
+    let mut rows = MessageRow::recent(projection.messages.clone(), clock, &mut measure, &fonts)?;
     // 展开卡只额外收录有校验过的打开目标的插件消息；原生消息不猜链接。
     for notice in plugin_notices.iter().filter(|notice| notice.uri.is_some())
     {
@@ -421,7 +456,7 @@ pub(super) fn build_config(projection: &IslandProjection, plugin_notices: &[supe
             r#type: island_sources::notice_type(notice.tone).into(),
             loading: false, progress: None, icon_url: None, app_user_model_id: None, external: false,
         };
-        let mut plugin = MessageRow::recent(vec![projected], clock, painter, message_size)?;
+        let mut plugin = MessageRow::recent(vec![projected], clock, &mut measure, &fonts)?;
         if let Some(row) = plugin.first_mut() { row.key.clone_from(&notice.key); row.navigable = true; }
         rows.append(&mut plugin);
     }
@@ -431,13 +466,13 @@ pub(super) fn build_config(projection: &IslandProjection, plugin_notices: &[supe
     {
         let body = match &card.body
         {
-            CardBody::Music => Body::Music(Music::projected(&projection.music)),
+            CardBody::Music => Body::Music(Music::projected(&projection.music, &mut measure, &fonts)?),
             CardBody::Weather(value) => Body::weather(&value, chrono::Utc::now()),
             CardBody::Collect { items, collapsed_count } => Body::Collect { items: items.clone(), limit: *collapsed_count },
             CardBody::Messages => Body::Messages(rows.clone()),
             CardBody::Plugin(plugin) => Body::Plugin(if plugin.summary.is_empty() { plugin.name.clone() } else { plugin.summary.clone() }),
         };
-        let mut prepared = IslandCard::prepared(&card.id, &card.title, body, card.collapsed);
+        let mut prepared = IslandCard::prepared(&card.id, &card.title, body, card.collapsed, &fonts, &mut measure)?;
         if let CardBody::Plugin(plugin) = &card.body && plugin.component_id == "plugin.dsh-status" && plugin.ready
         {
             if let Some(super::island_messages::PluginSummaryState::Visible { status, uri, .. }) = plugin.declared_summary.as_ref() && status.as_deref() != Some("failed") { prepared.open_uri = uri.clone(); }
@@ -446,7 +481,7 @@ pub(super) fn build_config(projection: &IslandProjection, plugin_notices: &[supe
     }
     if cards.is_empty()
     {
-        cards.push(IslandCard::prepared("official.empty", "浮岛", Body::Plugin("暂无卡片".into()), false));
+        cards.push(IslandCard::prepared("official.empty", "浮岛", Body::Plugin("暂无卡片".into()), false, &fonts, &mut measure)?);
     }
     Ok(IslandConfig { edge: edge(&p.island_edge), offset: p.island_offset as f32, radius: p.island_radius as f32, notch: p.island_form == "notch", cards, capsule, hover_content: hover })
 }
@@ -481,9 +516,9 @@ fn open_surface(app: &AppHandle, sender: &mpsc::Sender<Signal>, projection: &Isl
     Ok(Surface { _drop: drop, window })
 }
 
-fn start_collect_drag(app: &AppHandle, owner: isize, name: String, image:super::draw::ImageRef, grab:(i32,i32))
+fn start_collect_drag(app: &AppHandle, owner: isize, name: String)
 {
-    let result=crate::backend::commands::desktop_item::execute_prepare_collect_drag_with_image(app,vec![name],image.arc(),grab);
+    let result = crate::backend::commands::desktop_item::execute_prepare_collect_drag(app, vec![name]);
     let Ok(prepared) = result
     else
     {
@@ -527,9 +562,9 @@ fn persist(app: &AppHandle, owner: isize, local_messages: &mut super::island_mes
             let _ = island_sources::activate_notice(app, id);
             return;
         }
-        RuntimeAction::DragCollect(name,image,grab) =>
+        RuntimeAction::DragCollect(name) =>
         {
-            start_collect_drag(app, owner, name,image,grab);
+            start_collect_drag(app, owner, name);
             return;
         }
         RuntimeAction::Landing { edge, offset } => crate::preferences::PreferencesWriter::apply_island_landing(settings.inner(), &edge, offset).ok().flatten(),

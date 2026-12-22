@@ -26,8 +26,17 @@ fn check_targets(hits: &[HitTarget]) -> Result<(), String>
 pub(super) fn check(list: &DrawList, prefs: &ApplicationPreferences, hits: &[HitTarget], scope: &str) -> Result<(), String>
 {
     let title_color = theme::resolve(prefs).palette.resolve_name("--fence-text").ok_or("主题缺少标题颜色 --fence-text")?;
-    // 标题字号按作用域取默认（天气/收集箱比正文小 3 DIP），契约检查与装配用同一份默认值。
-    let expected_title = crate::native_ui::render::workspace_scene::title_size_base(scope, prefs);
+    // 收集箱/围栏标题按 Typography 角色（可被组件/全局 fontOffset 覆盖）与装配同源；其余未迁移作用域暂留默认。
+    let expected_title = if matches!(scope, "official.collect-box" | "fence")
+    {
+        let params = crate::native_ui::render::ui_params::UiParams::load(prefs);
+        let role = if scope == "fence" { crate::native_ui::render::typography::Role::FenceTitle } else { crate::native_ui::render::typography::Role::ReducedCardTitle };
+        crate::native_ui::render::workspace_scene::title_size_typography(scope, role, prefs, &params)
+    }
+    else
+    {
+        crate::native_ui::render::workspace_scene::title_size_base(scope, prefs)
+    };
     let mut frame = None;
     let mut weather_bar = [None; 2];
     for (i, cmd) in list.commands().iter().enumerate() {

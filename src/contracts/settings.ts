@@ -191,8 +191,8 @@ export interface ApplicationPreferences {
     musicEnabled: boolean; // 音乐格子显隐。
     collectEnabled: boolean; // 收集箱格子显隐。
     collectAutoSaveOnExit: boolean; // 编辑窗退出时自动保存。
-    collectImageImportMode: "copy" | "move" | "link"; // 图片收入方式。
-    collectFileCopyMoveLimitBytes: number; // 收集箱图片复制/移动大小限制（字节）；超过时改走映射，0 表示不限制。
+    collectFileImportMode: "copy" | "move" | "link"; // 文件收入方式：图片、媒体、文档与其他文件共用。
+    collectFileCopyMoveLimitBytes: number; // 收集箱文件复制/移动大小限制（字节）；超限改为只保存链接，0 表示不限制。
     collectImagePreviewWidth: number; // 列表图片宽度，单位 DIP。
     musicShowSource: boolean; // 音乐格子显示媒体来源。
     musicLyricsEnabled: boolean; // 音乐格子显示歌词。
@@ -310,13 +310,13 @@ export const parsePreferences = (value: unknown): ApplicationPreferences => {
         features[key] = candidate[key];
     }
     if (
-        candidate.collectImageImportMode !== undefined &&
-        candidate.collectImageImportMode !== "copy" &&
-        candidate.collectImageImportMode !== "move" &&
-        candidate.collectImageImportMode !== "link"
+        candidate.collectFileImportMode !== undefined &&
+        candidate.collectFileImportMode !== "copy" &&
+        candidate.collectFileImportMode !== "move" &&
+        candidate.collectFileImportMode !== "link"
     )
-        throw new Error("图片收入方式无效");
-    const collectImageImportMode = (candidate.collectImageImportMode as "copy" | "move" | "link" | undefined) ?? "copy";
+        throw new Error("文件收入方式无效");
+    const collectFileImportMode = (candidate.collectFileImportMode as "copy" | "move" | "link" | undefined) ?? "copy";
     const collectFileCopyMoveLimitBytes =
         candidate.collectFileCopyMoveLimitBytes === undefined
             ? DEFAULT_COLLECT_COPY_MOVE_LIMIT_BYTES
@@ -403,7 +403,7 @@ export const parsePreferences = (value: unknown): ApplicationPreferences => {
         desktopGrid: parseGridPreferences(candidate.desktopGrid === undefined ? DEFAULT_DESKTOP_GRID : candidate.desktopGrid),
         fenceGrid: parseGridPreferences(candidate.fenceGrid === undefined ? DEFAULT_FENCE_GRID : candidate.fenceGrid),
         ...features,
-        collectImageImportMode,
+        collectFileImportMode,
         collectFileCopyMoveLimitBytes,
         collectImagePreviewWidth,
         musicSpectrumDevice,

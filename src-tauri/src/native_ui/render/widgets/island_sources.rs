@@ -527,12 +527,14 @@ pub(super) fn project_collect(app: &AppHandle, collapsed_count: usize) -> Result
     items.truncate(50);
     let images = app.state::<crate::backend::platform::shell::DesktopItemState>();
     let deadline = Instant::now() + Duration::from_secs(2); // 首屏全部缩略图共用一条有界等待，不按条目叠加超时。
-    let projected = items
+    // 先为全部图片排队（同一底层加载表的去重后台任务），再在后台读取线程等待；
+    // 一张慢图只消耗自己的等待，不阻止后续图片的本地回退任务先完成并被缓存。
+    let mut projected: Vec<(CollectItem, Option<ImageRef>)> = items
         .into_iter()
         .map(|item| {
             let thumbnail = if item.kind == CollectKind::Image && item.available
             {
-                item.path.as_deref().and_then(|path| super::content::collect_thumbnail(&images.images, path, deadline))
+                item.path.as_deref().and_then(|path| super::content::collect_thumbnail_lookup(&images.images, path, super::content::COLLECT_THUMB_PIXELS))
             }
             else
             {
@@ -541,6 +543,14 @@ pub(super) fn project_collect(app: &AppHandle, collapsed_count: usize) -> Result
             (item, thumbnail)
         })
         .collect();
+    for (item, thumbnail) in &mut projected
+    {
+        if item.kind == CollectKind::Image && item.available && thumbnail.is_none()
+            && let Some(path) = item.path.as_deref()
+        {
+            *thumbnail = super::content::collect_thumbnail(&images.images, path, deadline);
+        }
+    }
     Ok((projected, collapsed_count.clamp(1, 10)))
 }
 

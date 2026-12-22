@@ -19,10 +19,19 @@ pub(crate) struct PreviewFrame
     pub bgra: Vec<u8>,
 }
 
-/// 整幅解码路径的单边最大像素；非隔行 PNG 流式采样不持有整幅源图，不受此限制。
-const MAX_SIDE: u32 = 4096;
-/// 整幅解码路径的总像素上限（约 1600 万，解码内存 64 MiB 量级）；流式 PNG 只受目标尺寸约束。
-const MAX_PIXELS: u64 = 4096 * 4096;
+/// 单次整幅解码的尺寸与分配预算；非隔行 PNG 流式采样不持有整幅源图，不套用此预算。
+#[derive(Clone, Copy)]
+struct DecodeBudget
+{
+    max_side: u32,
+    max_pixels: u64,
+    max_alloc: u64,
+}
+
+/// 悬停预览的整幅解码预算：单边 `32768`、总像素 `128 Mi`、分配上限约 `528 MiB`，覆盖高分辨率插画/照片（真机图片最高 6858×9000）。
+const PREVIEW_BUDGET: DecodeBudget = DecodeBudget { max_side: 32768, max_pixels: 128 * 1024 * 1024, max_alloc: (128 * 1024 * 1024) * 4 + 16 * 1024 * 1024 };
+/// 收集箱 96px 本地回退与媒体封面的旧预算：整幅单边 `4096`、总像素 `4096²`、分配上限约 `65 MiB`，不让工作线程池或小封面承担预览级内存。
+const COMPACT_BUDGET: DecodeBudget = DecodeBudget { max_side: 4096, max_pixels: 4096 * 4096, max_alloc: (4096 * 4096) * 4 + 1024 * 1024 };
 
 /// 解码一张图片的首帧；格式不支持、尺寸超限、文件损坏或不是图片都返回可读原因。
 pub(crate) fn decode_first_frame(path: &Path) -> Result<PreviewFrame, String>
@@ -30,13 +39,25 @@ pub(crate) fn decode_first_frame(path: &Path) -> Result<PreviewFrame, String>
     decode_preview_sized(path, (1040, 840))
 }
 
-/// 目标是最终绘制区的物理像素；普通 PNG 可顺序解压扫描线而不用保留整幅原图。
+/// 悬停预览：目标是最终绘制区的物理像素；普通 PNG 可顺序解压扫描线而不用保留整幅原图。
 pub(crate) fn decode_preview_sized(path:&Path, target:(u32,u32))->Result<PreviewFrame,String>
+{
+    decode_sized_with_budget(path, target, PREVIEW_BUDGET)
+}
+
+/// 收集箱 96px 本地回退缩略图：沿用较小整幅预算，大图继续交给 Shell 图像服务。
+pub(crate) fn decode_compact_thumbnail_sized(path: &Path, target: (u32, u32)) -> Result<PreviewFrame, String>
+{
+    decode_sized_with_budget(path, target, COMPACT_BUDGET)
+}
+
+/// 按调用方预算解码首帧并采样到目标尺寸。
+fn decode_sized_with_budget(path:&Path, target:(u32,u32), budget: DecodeBudget)->Result<PreviewFrame,String>
 {
     use std::io::Seek;
     if target.0==0 || target.1==0 {return Err("图片目标尺寸为空".into());}
     let reader=image::ImageReader::open(path).and_then(|r|r.with_guessed_format()).map_err(|e|format!("打开图片失败：{e}"))?;
-    if reader.format()!=Some(image::ImageFormat::Png) {return decode_reader_sized(reader,Some(target));}
+    if reader.format()!=Some(image::ImageFormat::Png) {return decode_reader_sized(reader,Some(target),budget);}
     let mut input=reader.into_inner();
     let mut decoder=png::Decoder::new_with_limits(&mut input,png::Limits{bytes:64*1024*1024});
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
@@ -45,7 +66,7 @@ pub(crate) fn decode_preview_sized(path:&Path, target:(u32,u32))->Result<Preview
     if w==0 || h==0 {return Err("PNG 尺寸无效".into());}
     // Adam7 跨行拼装，动图首帧还涉及偏移和混合；交给已有的有界首帧解码器。
     let mut rows=decoder.read_info().map_err(|e|format!("读取 PNG 失败：{e}"))?;
-    if rows.info().interlaced || rows.info().animation_control.is_some() {drop(rows);input.rewind().map_err(|e|e.to_string())?;return decode_reader_sized(image::ImageReader::with_format(input,image::ImageFormat::Png),Some(target));}
+    if rows.info().interlaced || rows.info().animation_control.is_some() {drop(rows);input.rewind().map_err(|e|e.to_string())?;return decode_reader_sized(image::ImageReader::with_format(input,image::ImageFormat::Png),Some(target),budget);}
     let (width,height)=target_size(w,h,target);
     let (kind,depth)=rows.output_color_type();
     if depth!=png::BitDepth::Eight {return Err("PNG 位深不受支持".into());}
@@ -71,10 +92,10 @@ pub(crate) fn decode_preview_sized(path:&Path, target:(u32,u32))->Result<Preview
 /// 文件预览与系统媒体封面共用格式白名单、分配限制和预乘像素转换。
 pub(super) fn decode_reader<R: std::io::BufRead + std::io::Seek>(reader: image::ImageReader<R>) -> Result<PreviewFrame, String>
 {
-    decode_reader_sized(reader, None)
+    decode_reader_sized(reader, None, COMPACT_BUDGET)
 }
 
-fn decode_reader_sized<R: std::io::BufRead + std::io::Seek>(reader: image::ImageReader<R>, size: Option<(u32,u32)>) -> Result<PreviewFrame, String>
+fn decode_reader_sized<R: std::io::BufRead + std::io::Seek>(reader: image::ImageReader<R>, size: Option<(u32,u32)>, budget: DecodeBudget) -> Result<PreviewFrame, String>
 {
     let mut reader = reader.with_guessed_format().map_err(|error| format!("识别图片格式失败：{error}"))?;
     let format = reader.format().ok_or_else(|| "无法识别的图片格式".to_string())?;
@@ -83,13 +104,13 @@ fn decode_reader_sized<R: std::io::BufRead + std::io::Seek>(reader: image::Image
         return Err(format!("预览暂不支持该图片格式：{format:?}"));
     }
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_SIDE);
-    limits.max_image_height = Some(MAX_SIDE);
-    limits.max_alloc = Some(MAX_PIXELS * 4 + 1024 * 1024); // 解码分配上限：像素缓冲 + 一帧余量。
+    limits.max_image_width = Some(budget.max_side);
+    limits.max_image_height = Some(budget.max_side);
+    limits.max_alloc = Some(budget.max_alloc); // 整帧解码的像素缓冲与解码器工作余量共用当前预算。
     reader.limits(limits);
     let decoded = reader.decode().map_err(|error| format!("解码图片失败：{error}"))?;
     let (width, height) = (decoded.width(), decoded.height());
-    if width == 0 || height == 0 || width as u64 * height as u64 > MAX_PIXELS
+    if width == 0 || height == 0 || width as u64 * height as u64 > budget.max_pixels
     {
         return Err("图片尺寸超限".to_string());
     }
@@ -214,5 +235,78 @@ mod tests
         std::fs::remove_file(&path).expect("清理样例");
         let missing = std::env::temp_dir().join(format!("desktop-tools-preview-missing-{}.png", std::process::id()));
         assert!(decode_first_frame(&missing).is_err(), "不存在的文件应报错");
+    }
+
+    /// 回归：整幅解码的 JPEG 超过旧的 4096 单边上限（真机大图 5000×2812、5202×9000）仍能采样到预览目标尺寸。
+    #[test]
+    fn large_jpeg_beyond_old_side_limit_decodes_to_target()
+    {
+        let path = std::env::temp_dir().join(format!("desktop-tools-preview-large-{}.jpg", std::process::id()));
+        let source = image::RgbImage::from_pixel(5000, 320, image::Rgb([50, 160, 220])); // 宽度超过旧上限、像素总量很小以便测试快速生成。
+        source.save(&path).expect("写高分辨率 JPEG");
+        let frame = decode_preview_sized(&path, (1040, 840)).expect("大 JPEG 应能预览");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!((frame.width, frame.height), target_size(5000, 320, (1040, 840)));
+        assert_eq!(frame.bgra.len(), (frame.width * frame.height * 4) as usize);
+        for pixel in [&frame.bgra[..4], &frame.bgra[frame.bgra.len() - 4..]]
+        {
+            assert!(pixel[0].abs_diff(220) <= 12 && pixel[1].abs_diff(160) <= 12 && pixel[2].abs_diff(50) <= 12 && pixel[3] == 255, "采样像素 {pixel:?} 应接近源色");
+        }
+    }
+
+    /// 回归：真实整帧超过旧分配上限的 JPEG（5202×4500 RGB 整帧 70,227,000 字节 > 旧 68,157,440）能整幅解码并采样到预览尺寸。
+    #[test]
+    fn large_jpeg_beyond_old_allocation_budget_decodes_to_target()
+    {
+        let path = std::env::temp_dir().join(format!("desktop-tools-preview-large-alloc-{}.jpg", std::process::id()));
+        image::RgbImage::from_pixel(5202, 4500, image::Rgb([30, 180, 110])).save(&path).expect("写大分配 JPEG");
+        let frame = decode_preview_sized(&path, (1040, 840)).expect("超过旧分配上限的 JPEG 应能预览");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!((frame.width, frame.height), target_size(5202, 4500, (1040, 840)));
+        assert_eq!(frame.bgra.len(), (frame.width * frame.height * 4) as usize);
+        for pixel in [&frame.bgra[..4], &frame.bgra[frame.bgra.len() - 4..]]
+        {
+            assert!(pixel[0].abs_diff(110) <= 14 && pixel[1].abs_diff(180) <= 14 && pixel[2].abs_diff(30) <= 14 && pixel[3] == 255, "采样像素 {pixel:?} 应接近源色");
+        }
+    }
+
+    /// 分档边界：悬停预览放宽不抬高收集箱 96px 回退与媒体封面的整幅预算，大图仍按旧上限拒绝给既有调用方。
+    #[test]
+    fn compact_thumbnail_and_artwork_budgets_keep_old_side_limit()
+    {
+        let path = std::env::temp_dir().join(format!("desktop-tools-preview-compact-{}.jpg", std::process::id()));
+        image::RgbImage::from_pixel(5000, 320, image::Rgb([50, 160, 220])).save(&path).expect("写高分辨率 JPEG");
+        let thumbnail_error = decode_compact_thumbnail_sized(&path, (96, 96)).expect_err("96px 回退仍应拒绝超过旧整幅上限的图");
+        assert!(thumbnail_error.contains("Image size exceeds limit"), "{thumbnail_error}");
+        let bytes = std::fs::read(&path).unwrap();
+        let artwork_error = decode_reader(image::ImageReader::new(std::io::Cursor::new(bytes))).expect_err("媒体封面仍应沿用旧整幅预算");
+        assert!(artwork_error.contains("Image size exceeds limit"), "{artwork_error}");
+        let frame = decode_preview_sized(&path, (1040, 840)).expect("同一文件在悬停预览中应成功");
+        assert_eq!((frame.width, frame.height), target_size(5000, 320, (1040, 840)));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// 回归：整幅解码的分配上限要覆盖真实高像素 JPEG（如 5202×9000 整帧约 140 MB），不能沿用旧的 65 MiB 预算。
+    #[test]
+    fn large_bitmap_declaration_is_not_rejected_by_old_allocation_budget()
+    {
+        let path = std::env::temp_dir().join(format!("desktop-tools-preview-large-{}.bmp", std::process::id()));
+        let mut bytes = Vec::new(); // 只写 54 字节头：5200×4500 的 24 位整帧需要 70,200,000 字节，已超过旧分配上限。
+        bytes.extend_from_slice(b"BM");
+        bytes.extend_from_slice(&54u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&54u32.to_le_bytes());
+        bytes.extend_from_slice(&40u32.to_le_bytes());
+        bytes.extend_from_slice(&5200i32.to_le_bytes());
+        bytes.extend_from_slice(&4500i32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&24u16.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 24]); // 压缩、图像大小、分辨率、调色板等字段为零。
+        std::fs::write(&path, bytes).unwrap();
+        let error = decode_preview_sized(&path, (1040, 840)).expect_err("没有像素数据的 BMP 仍应失败关闭");
+        std::fs::remove_file(&path).unwrap();
+        assert!(!error.contains("Memory limit exceeded"), "不能先被旧分配上限拒绝：{error}");
+        assert!(!error.contains("Image size exceeds limit"), "不能先被旧单边上限拒绝：{error}");
     }
 }

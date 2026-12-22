@@ -14,7 +14,7 @@ use windows::Win32::System::Ole::DROPEFFECT;
 use windows::core::AgileReference;
 
 use crate::contracts::{DesktopItem, DesktopItemAvailability, DesktopItemError, DesktopItemSnapshot, ShellOperationKind, ShellOperationResult};
-use crate::backend::platform::windows::{NativeMenuCommand, NativeMenuTarget, ShellChangeEvent, ShellChangeWatcher, ShellCompensationAction, ShellMenuOwner, compensate_desktop_items, delete_desktop_items, enumerate_desktop_items, initialize_shell_apartment, open_desktop_items, paste_desktop_items, paste_folder_portal_items, rename_desktop_item, set_desktop_item_clipboard, set_desktop_item_clipboard_for_paths, show_native_context_menu, start_shell_change_watcher, uninitialize_shell_apartment};
+use crate::backend::platform::windows::{NativeMenuCommand, NativeMenuOutcome, NativeMenuTarget, ShellChangeEvent, ShellChangeWatcher, ShellCompensationAction, ShellMenuOwner, compensate_desktop_items, delete_desktop_items, enumerate_desktop_items, initialize_shell_apartment, open_desktop_items, paste_desktop_items, paste_folder_portal_items, rename_desktop_item, set_desktop_item_clipboard, set_desktop_item_clipboard_for_paths, show_native_context_menu, start_shell_change_watcher, uninitialize_shell_apartment};
 
 /// 单笔源交接的原子状态：宿主松键只撤回待启动项，显式取消/关闭也会通知已启动的 OLE 源。
 #[derive(Default)]
@@ -29,14 +29,57 @@ impl DragLifetime {
     pub(crate) fn cancelled(&self) -> bool { self.0.load(Ordering::Acquire) == Self::CANCELLED }
 }
 
+/// 门户单项重命名前的文件身份：同一卷内稳定文件索引 + 修改时间与大小，防止编辑期间被替换或改动。
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PortalItemIdentity
+{
+    /// 对象所在卷的序列号。
+    volume: u64,
+    /// 卷内稳定文件索引（128 位原始字节）。
+    index: [u8; 16],
+    /// 最近写入时间（FILETIME 100ns 刻度）。
+    modified: u64,
+    /// 对象字节大小。
+    length: u64,
+}
+
+impl PortalItemIdentity
+{
+    /// 采集路径自身（不跟随符号链接或目录链接）的身份与当前状态。
+    pub(crate) fn capture(path: &std::path::Path) -> Result<Self, String>
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo, GetFileInformationByHandleEx};
+        // 先确认路径存在且可 stat；不跟随目录链接，创建/更新门户链接本身。
+        let metadata = std::fs::symlink_metadata(path).map_err(|error| format!("无法访问门户项目：{error}"))?;
+        // 只申请读取属性（不读内容）就能取得 FileIdInfo；目录 junction 对 GENERIC_READ + OPEN_REPARSE_POINT 可能返回 ACCESS_DENIED。
+        let file = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES.0).share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0).open(path).map_err(|error| format!("无法打开门户项目：{error}"))?; // 打开阶段同样不跟随重解析点。
+        let opened = file.metadata().map_err(|error| format!("无法读取门户项目状态：{error}"))?;
+        if metadata.last_write_time() != opened.last_write_time() || metadata.file_size() != opened.file_size() || metadata.file_attributes() != opened.file_attributes()
+        {
+            return Err("门户项目在记录身份时发生变化".to_string());
+        }
+        // 当前打开对象的稳定文件身份。
+        let mut identity = FILE_ID_INFO::default();
+        unsafe { GetFileInformationByHandleEx(HANDLE(file.as_raw_handle()), FileIdInfo, (&mut identity as *mut FILE_ID_INFO).cast(), std::mem::size_of::<FILE_ID_INFO>() as u32) }.map_err(|error| format!("读取门户项目身份失败：{error}"))?;
+        Ok(Self { volume: identity.VolumeSerialNumber, index: identity.FileId.Identifier, modified: opened.last_write_time(), length: opened.file_size() })
+    }
+
+    /// 当前路径仍指向同一对象且修改时间、大小与属性未变。
+    pub(crate) fn matches(&self, path: &std::path::Path) -> bool { Self::capture(path).is_ok_and(|current| current == *self) }
+}
+
 /// 表示发送到专用 Shell STA 线程的请求。
 enum ShellRequest
 {
     /// 在原指针拖动仍有效时准备完整数据对象，失败向调用方传播。
     PrepareDrag
     {
-        references: Vec<String>, portal_source: bool, collect: Option<(Vec<String>, String)>, image: Option<std::sync::Arc<crate::backend::platform::windows::shell_image::ShellImage>>, /// 冻结图的物理抓取点：按下点 − 行左上；没有冻结图时为 None。
-        grab: Option<(i32, i32)>, reply: SyncSender<Result<Option<ShellDragPreparation>, String>>
+        references: Vec<String>, portal_source: bool, collect: Option<(Vec<String>, String)>, image: Option<std::sync::Arc<crate::backend::platform::windows::shell_image::ShellImage>>,
+        reply: SyncSender<Result<Option<ShellDragPreparation>, String>>
     },
     /// 释放未启动的单次准备，不影响其他窗口更新的准备。
     CancelPreparedDrag(u64),
@@ -57,6 +100,8 @@ enum ShellRequest
         reference: String,
         /// 用户提交的新项目名称。
         new_name: String,
+        /// 门户项目的文件身份；桌面稳定引用为空，入队等待 STA 期间被替换也拒绝。
+        expected: Option<PortalItemIdentity>,
         /// 等待 Shell 实际结果的同步通道。
         reply: SyncSender<Result<ShellOperationResult, String>>,
     },
@@ -133,8 +178,8 @@ enum ShellRequest
         screen_y: i32,
         /// 当前目标支持的 Desktop Tools 产品命令。
         product_commands: Vec<NativeMenuCommand>,
-        /// 等待产品命令选择结果的同步通道。
-        reply: SyncSender<Result<Option<u32>, String>>,
+        /// 等待菜单选择结局（产品命令或 Shell rename 动词）的同步通道。
+        reply: SyncSender<Result<Option<NativeMenuOutcome>, String>>,
     },
     /// 关闭专用 Shell STA 线程。
     Shutdown,
@@ -149,8 +194,7 @@ pub(crate) struct PreparedShellDrag
     pub references: Vec<String>,                                                                   // 已校验的完整来源身份。
     pub portal_source: bool,                                                                       // 门户来源必须执行文件传输，不走内部布局提交。
     pub collect: Option<(Vec<String>, String)>,                                                    // 收集来源的（条目身份，纯文本正文）。
-    pub image: Option<std::sync::Arc<crate::backend::platform::windows::shell_image::ShellImage>>, // 冻结的拖动行图。
-    pub grab: Option<(i32, i32)>,                                                                  // 冻结图物理抓取点；无图时为空。
+    pub image: Option<std::sync::Arc<crate::backend::platform::windows::shell_image::ShellImage>>, // 桌面普通项目已缓存的系统缩略图；收集来源恒为空。
 }
 
 /// 持有专用 Shell STA 线程及其请求通道。
@@ -248,11 +292,11 @@ impl ShellStaRuntime
                     }; // 已排队请求不等待；空队列才进入请求与消息的联合无限等待。
                     match request
                     {
-                        ShellRequest::PrepareDrag { references, portal_source, collect, image, grab, reply } =>
+                        ShellRequest::PrepareDrag { references, portal_source, collect, image, reply } =>
                         {
                             prepared_drag = None;
-                            let prepared = PreparedShellDrag { references, portal_source, collect, image, grab }; // 只保留创建数据对象所需输入。
-                            // 准备阶段用同一构建入口校验（含冻结图），成功后立即丢弃：
+                            let prepared = PreparedShellDrag { references, portal_source, collect, image }; // 只保留创建数据对象所需输入。
+                            // 准备阶段用同一构建入口校验，成功后立即丢弃：
                             // Shell 数据对象不是敏捷对象，真正拖动时必须由调用 DoDragDrop 的线程重建。
                             let result = match crate::backend::platform::windows::build_prepared_drag_data(&prepared)
                             {
@@ -291,9 +335,15 @@ impl ShellStaRuntime
                         {
                             let _ = reply.send(open_desktop_items(&references));
                         }
-                        ShellRequest::Rename { reference, new_name, reply } =>
+                        ShellRequest::Rename { reference, new_name, expected, reply } =>
                         {
-                            let _ = reply.send(rename_desktop_item(&menu_owner, &reference, &new_name));
+                            // 门户路径在真正执行前再核一次身份；入队等待期间被替换或修改就保持原名。
+                            let result = match expected
+                            {
+                                Some(expected) if !expected.matches(std::path::Path::new(&reference)) => Err("门户项目已变化，保持原名".to_string()),
+                                _ => rename_desktop_item(&menu_owner, &reference, &new_name),
+                            };
+                            let _ = reply.send(result);
                         }
                         ShellRequest::Delete { references, permanent, reply } =>
                         {
@@ -470,8 +520,14 @@ impl ShellStaRuntime
     /// 在专用 STA 线程重命名单个 Shell 项目。
     fn rename(&self, reference: String, new_name: String) -> Result<ShellOperationResult, String>
     {
+        self.rename_checked(reference, new_name, None)
+    }
+
+    /// 在专用 STA 线程重命名单个项目；门户附带文件身份，在实际调用 Shell 前再核对一次。
+    fn rename_checked(&self, reference: String, new_name: String, expected: Option<PortalItemIdentity>) -> Result<ShellOperationResult, String>
+    {
         let (reply, response) = mpsc::sync_channel(0); // 等待 Shell 重命名结果的同步通道。
-        self.send(ShellRequest::Rename { reference, new_name, reply })?;
+        self.send(ShellRequest::Rename { reference, new_name, expected, reply })?;
         response.recv().map_err(|_| "Shell STA 线程已经停止".to_string())?
     }
 
@@ -532,7 +588,7 @@ impl ShellStaRuntime
     }
 
     /// 在专用 STA 线程显示原生上下文菜单。
-    fn show_menu(&self, target: NativeMenuTarget, screen_x: i32, screen_y: i32, product_commands: Vec<NativeMenuCommand>) -> Result<Option<u32>, String>
+    fn show_menu(&self, target: NativeMenuTarget, screen_x: i32, screen_y: i32, product_commands: Vec<NativeMenuCommand>) -> Result<Option<NativeMenuOutcome>, String>
     {
         // 等待原生菜单选择结果的同步通道。
         let (reply, response) = mpsc::sync_channel(0);
@@ -736,10 +792,10 @@ impl DesktopItemState
         self.runtime.compensate(ShellOperationKind::Recycle, vec![ShellCompensationAction::Recycle { reference }], vec![proof]).map_err(|error| DesktopItemError::shell_operation_failed(&error)).and_then(|result| self.record_operation(result))
     }
 
-    /// 门户已校验单项使用同一 STA 原生重命名与撤销记录。
-    pub(crate) fn rename_portal_item(&self, reference: String, new_name: String) -> Result<ShellOperationResult, DesktopItemError>
+    /// 门户已校验单项使用同一 STA 原生重命名与撤销记录；文件身份在 STA 执行前再核对。
+    pub(crate) fn rename_portal_item(&self, reference: String, new_name: String, expected: PortalItemIdentity) -> Result<ShellOperationResult, DesktopItemError>
     {
-        let result = self.runtime.rename(reference, new_name).map_err(|error| DesktopItemError::shell_operation_failed(&error))?; // Shell 负责实际文件语义。
+        let result = self.runtime.rename_checked(reference, new_name, Some(expected)).map_err(|error| DesktopItemError::shell_operation_failed(&error))?; // Shell 负责实际文件语义。
         self.record_operation(result)
     }
 
@@ -802,7 +858,7 @@ impl DesktopItemState
         let references = self.selection_references(item_ids)?; // 不从选择中丢弃失效项目。
         let (reply, response) = mpsc::sync_channel(0); // 指针会话不等待，前端异步接收准备结果。
         let image = self.images.cached(&references[0]); // 拖动只消费已经显示或提取完成的内容。
-        self.runtime.send(ShellRequest::PrepareDrag { references, portal_source: false, collect: None, image, grab: None, reply }).map_err(|error| DesktopItemError::shell_operation_failed(&error))?;
+        self.runtime.send(ShellRequest::PrepareDrag { references, portal_source: false, collect: None, image, reply }).map_err(|error| DesktopItemError::shell_operation_failed(&error))?;
         response.recv().map_err(|error| DesktopItemError::shell_operation_failed(&error))?.map_err(|error| DesktopItemError::shell_operation_failed(&error))
     }
 
@@ -810,7 +866,7 @@ impl DesktopItemState
     pub(crate) fn prepare_portal_drag(&self, references: Vec<String>) -> Result<ShellDragPreparation, DesktopItemError>
     {
         let (reply, response) = mpsc::sync_channel(0);
-        self.runtime.send(ShellRequest::PrepareDrag { references, portal_source: true, collect: None, image: None, grab: None, reply }).map_err(|error| DesktopItemError::shell_operation_failed(&error))?;
+        self.runtime.send(ShellRequest::PrepareDrag { references, portal_source: true, collect: None, image: None, reply }).map_err(|error| DesktopItemError::shell_operation_failed(&error))?;
         response.recv().map_err(|error| DesktopItemError::shell_operation_failed(&error))?.map_err(|error| DesktopItemError::shell_operation_failed(&error))?.ok_or_else(|| DesktopItemError::shell_operation_failed(&"无法准备门户文件拖放"))
     }
 
@@ -822,22 +878,7 @@ impl DesktopItemState
             return Err(DesktopItemError::shell_operation_failed(&"收集拖出选择无效"));
         }
         let (reply, response) = mpsc::sync_channel(0); // 与桌面来源共用 STA 及一次性凭据。
-        self.runtime.send(ShellRequest::PrepareDrag { references, portal_source: false, collect: Some((names, text)), image: None, grab: None, reply }).map_err(|error| DesktopItemError::shell_operation_failed(&error))?;
-        response.recv().map_err(|error| DesktopItemError::shell_operation_failed(&error))?.map_err(|error| DesktopItemError::shell_operation_failed(&error))?.ok_or_else(|| DesktopItemError::shell_operation_failed(&"无法准备收集拖放"))
-    }
-
-    /// 收集拖出并带上"最后已提交行"的像素快照与物理抓取点。
-    ///
-    /// 与 [`prepare_collect_drag`] 同一出口、同一凭据语义；只是把拖动图换成实际行内容。
-    /// 缺图时不要调用本方法，走原入口（文件图标），两者不互相冒充。
-    pub(crate) fn prepare_collect_drag_with_image(&self, references: Vec<String>, text: String, names: Vec<String>, image: std::sync::Arc<crate::backend::platform::windows::shell_image::ShellImage>, grab: (i32, i32)) -> Result<ShellDragPreparation, DesktopItemError>
-    {
-        if names.is_empty() || names.len() > 512 || names.iter().any(|name| name.is_empty())
-        {
-            return Err(DesktopItemError::shell_operation_failed(&"收集拖出选择无效"));
-        }
-        let (reply, response) = mpsc::sync_channel(0);
-        self.runtime.send(ShellRequest::PrepareDrag { references, portal_source: false, collect: Some((names, text)), image: Some(image), grab: Some(grab), reply }).map_err(|error| DesktopItemError::shell_operation_failed(&error))?;
+        self.runtime.send(ShellRequest::PrepareDrag { references, portal_source: false, collect: Some((names, text)), image: None, reply }).map_err(|error| DesktopItemError::shell_operation_failed(&error))?;
         response.recv().map_err(|error| DesktopItemError::shell_operation_failed(&error))?.map_err(|error| DesktopItemError::shell_operation_failed(&error))?.ok_or_else(|| DesktopItemError::shell_operation_failed(&"无法准备收集拖放"))
     }
 
@@ -1117,13 +1158,13 @@ impl DesktopItemState
     }
 
     /// 在专用 owner HWND 显示当前语义目标的原生菜单。
-    pub fn show_menu(&self, target: NativeMenuTarget, screen_x: i32, screen_y: i32, product_commands: Vec<NativeMenuCommand>) -> Result<Option<u32>, DesktopItemError>
+    pub fn show_menu(&self, target: NativeMenuTarget, screen_x: i32, screen_y: i32, product_commands: Vec<NativeMenuCommand>) -> Result<Option<NativeMenuOutcome>, DesktopItemError>
     {
         let selected = self.runtime.show_menu(target, screen_x, screen_y, product_commands).map_err(|error| {
             crate::log_error!("Shell：原生上下文菜单失败，错误：{error}");
             DesktopItemError::shell_operation_failed(&error)
         })?;
-        crate::log_debug!("Shell：原生上下文菜单已关闭，产品命令={}", selected.map(|command| command.to_string()).unwrap_or_else(|| "无".to_string()));
+        crate::log_debug!("Shell：原生上下文菜单已关闭，选择={}", selected.map(|outcome| match outcome { NativeMenuOutcome::Product(command) => format!("产品命令 {command}"), NativeMenuOutcome::Rename => "Shell rename".to_string() }).unwrap_or_else(|| "无".to_string()));
         Ok(selected)
     }
 
@@ -1290,4 +1331,63 @@ fn publish_observation(snapshot: &mut DesktopItemSnapshot, observation: Result<V
 mod tests;
 
 #[cfg(test)]
-mod prepare_drag_review_tests;
+mod portal_rename_sta_tests
+{
+    use super::*;
+
+    /// STA 执行前再次核对门户文件身份：身份过期（内容已改）保持原名且不调用 Shell；身份仍匹配时执行真实系统重命名。
+    #[test]
+    fn sta_rename_rechecks_portal_identity_before_shell()
+    {
+        let _serial = crate::backend::platform::windows::drag_test_lock();
+        let root = std::env::temp_dir().join(format!("desktop-tools-portal-sta-{}-{}", std::process::id(), crate::backend::infrastructure::tools::time::next_timeline_timestamp()));
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("旧名.txt");
+        std::fs::write(&source, b"portal sta").unwrap();
+        let reference = source.to_string_lossy().into_owned();
+        let runtime = ShellStaRuntime::start().unwrap();
+        let stale = PortalItemIdentity::capture(std::path::Path::new(&reference)).unwrap();
+        std::fs::write(&source, b"portal sta changed longer").unwrap();
+        let error = runtime.rename_checked(reference.clone(), "不应落盘.txt".into(), Some(stale)).unwrap_err();
+        assert!(error.contains("门户项目已变化，保持原名"), "STA 应以身份过期拒绝：{error}");
+        assert!(source.exists() && !root.join("不应落盘.txt").exists(), "过期身份不得产生任何磁盘改名");
+
+        let current = PortalItemIdentity::capture(std::path::Path::new(&reference)).unwrap();
+        let result = runtime.rename_checked(reference, "已确认.txt".into(), Some(current)).unwrap();
+        assert!(result.items.iter().any(|item| item.succeeded), "身份匹配时真实 Shell 重命名应成功：{result:?}");
+        assert!(root.join("已确认.txt").exists() && !source.exists(), "以磁盘结果验证实际改名");
+        drop(runtime);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// 真实目录 junction：STA 用属性权限身份核对，并以系统 Shell 改名重解析点本身；链接目标必须仍在且不被改写。
+    #[test]
+    fn sta_rename_handles_directory_junction_without_following_target()
+    {
+        use std::os::windows::process::CommandExt;
+        let _serial = crate::backend::platform::windows::drag_test_lock();
+        let base = std::env::temp_dir().join(format!("desktop-tools-portal-sta-junction-{}-{}", std::process::id(), crate::backend::infrastructure::tools::time::next_timeline_timestamp()));
+        let target = base.join("target-dir");
+        let root = base.join("portal-root");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(target.join("inside.txt"), b"junction target").unwrap();
+        let link = root.join("old-link");
+        let output = std::process::Command::new("cmd").arg("/C").raw_arg(format!("mklink /J \"{}\" \"{}\"", link.display(), target.display())).output().unwrap();
+        assert!(output.status.success(), "环境应允许创建临时目录 junction：{}", String::from_utf8_lossy(&output.stderr));
+        let reference = link.to_string_lossy().into_owned();
+        let identity = PortalItemIdentity::capture(std::path::Path::new(&reference)).expect("目录 junction 身份采集不得返回 ACCESS_DENIED");
+        let runtime = ShellStaRuntime::start().unwrap();
+        let result = runtime.rename_checked(reference, "new-link".into(), Some(identity.clone())).unwrap();
+        assert!(result.items.iter().any(|item| item.succeeded), "真实 Shell 应成功改名目录 junction：{result:?}");
+        let renamed = root.join("new-link");
+        assert!(std::fs::symlink_metadata(&renamed).is_ok() && std::fs::symlink_metadata(&link).is_err(), "旧 junction 目录项消失，新 junction 目录项存在");
+        assert!(identity.matches(&renamed), "改名保留 junction 自身文件身份");
+        assert_eq!(std::fs::read(target.join("inside.txt")).unwrap(), b"junction target", "Shell 只改链接目录项，目标目录内容未被改写");
+        assert!(result.items.first().and_then(|item| item.result_name.as_deref()).is_some(), "成功结果应带重命名后的实际名称：{result:?}");
+        drop(runtime);
+        std::fs::remove_dir(&renamed).expect("只移除 junction 目录项");
+        assert!(target.join("inside.txt").is_file(), "移除 junction 后目标目录及文件原样存在");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+}

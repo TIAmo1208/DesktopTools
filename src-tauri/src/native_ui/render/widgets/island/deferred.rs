@@ -206,7 +206,7 @@ pub(super) fn apply_interaction_stage(window: &IslandWindow, rt: &mut IslandRunt
         rt.drop_kind = kind;
         rt.config.hover_content.receiving = (kind != 0).then_some(kind == 1);
         let painter = unsafe { &mut *rt.painter };
-        rt.config.capsule = rt.config.hover_content.refresh(rt.config.edge.horizontal(), |s, n| painter.measure_caption_width(s, n, 400))?;
+        rt.config.capsule = rt.config.hover_content.refresh(rt.config.edge.horizontal(), |s, n| crate::native_ui::render::typography::TextMeasure::new(painter).width(s, &crate::native_ui::render::typography::TextStyle::caption(n, 400)))?;
         rt.hover.pending = None;
         rt.hover_margin_since = None;
         rt.expanded.dwell = Default::default();
@@ -219,7 +219,9 @@ pub(super) fn apply_interaction_stage(window: &IslandWindow, rt: &mut IslandRunt
             rt.config.cards.retain(|c| c.id != "drop-receive");
             if kind != 0
             {
-                rt.config.cards.insert(0, IslandCard::prepared("drop-receive", "拖入", cards::Body::Plugin(if kind == 1 { "松开加入收集箱" } else { "无法接收" }.into()), false));
+                let fonts = rt.config.cards.first().map(|card| card.fonts).unwrap_or_else(cards::IslandFonts::baseline);
+                let mut measure = crate::native_ui::render::typography::TextMeasure::new(painter);
+                rt.config.cards.insert(0, IslandCard::prepared("drop-receive", "拖入", cards::Body::Plugin(if kind == 1 { "松开加入收集箱" } else { "无法接收" }.into()), false, &fonts, &mut measure)?);
             }
             rt.refresh_expanded()?;
             window.publish_frame()?;

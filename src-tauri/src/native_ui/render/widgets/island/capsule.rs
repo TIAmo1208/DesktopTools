@@ -5,6 +5,7 @@ use crate::{
     native_ui::render::{
         draw::{ImageRef, fit_center},
         island_content::{AnchorKind, CapsuleContent, MainLineSource, WidthRule},
+        typography::{Role, Typography},
     },
 };
 use std::sync::Arc;
@@ -68,6 +69,8 @@ pub struct Capsule
     label: String,
     count: Option<String>,
     size: f32,
+    /// 计数/溢出角色最终字号（12 基线，随标准字号差值增长）；锚点圆与档位宽仍是固定 DIP。
+    count_size: f32,
     vertical: bool,
     text_extent: f32,
     count_extent: f32,
@@ -92,6 +95,10 @@ pub struct Capsule
 }
 impl Capsule
 {
+    /// 测试观察点：正文与计数/溢出角色的最终字号，确认加性差值而非倍率。
+    #[cfg(test)]
+    pub(super) fn role_sizes(&self) -> (f32, f32) { (self.size, self.count_size) }
+
     pub fn new(content: CapsuleContent, vertical: bool, measure: impl FnMut(&str, f32) -> Result<f32>) -> Result<Self>
     {
         Self::with_font(content, vertical, 13., measure)
@@ -116,10 +123,12 @@ impl Capsule
             String::new()
         };
         let count = owner.and_then(|i| content.anchors.get(i)).and_then(|a| a.count).filter(|_| !label.is_empty()).map(|n| if n > 99 { "99+".into() } else { n.to_string() });
-        let size = if content.main.source == MainLineSource::Music { font * (11. / 13.) } else { font };
+        let typography = Typography::new(font);
+        let size = if content.main.source == MainLineSource::Music { typography.size(Role::IslandCapsuleTime) } else { typography.size(Role::Standard) };
+        let count_size = typography.size(Role::IslandCapsuleCount);
         let count_extent = match &count
         {
-            Some(s) if !vertical => measure(s, 12.0)?.ceil(),
+            Some(s) if !vertical => measure(s, count_size)?.ceil(),
             Some(_) => 16.0,
             None => 0.0,
         };
@@ -142,7 +151,7 @@ impl Capsule
             measure(&label, size)?.ceil().min(260.0)
         };
         let natural = if content.main.source != MainLineSource::Music { text_extent } else if vertical { label.chars().count() as f32 * size } else { measure(&label, size)?.ceil() };
-        let mut capsule = Self { content, artwork: None, notice_glyph: NoticeGlyph::Bell, owner, label, count, size, vertical, text_extent, count_extent, length: 0., natural, offset: 0., sampled_at: 0, advancing: false, timeline: None, outgoing: None, phase: 1., insert: None, relay: None, old_text: None, new_text: None };
+        let mut capsule = Self { content, artwork: None, notice_glyph: NoticeGlyph::Bell, owner, label, count, size, count_size, vertical, text_extent, count_extent, length: 0., natural, offset: 0., sampled_at: 0, advancing: false, timeline: None, outgoing: None, phase: 1., insert: None, relay: None, old_text: None, new_text: None };
         capsule.refresh_length();
         Ok(capsule)
     }
@@ -408,7 +417,7 @@ impl Capsule
                     run(list, if vertical { Rect::new(boxed.x, boxed.y, boxed.width, (width - extra).max(0.)) } else { Rect::new(boxed.x, boxed.y, (width - extra).max(0.), boxed.height) }, vertical, &self.label, self.size, alpha, text);
                     if let Some(s) = count
                     {
-                        caption(list, cell(start + PAD + width - self.count_extent, self.count_extent), s.to_string(), 12.0, text, TextAlign::Center);
+                        caption(list, cell(start + PAD + width - self.count_extent, self.count_extent), s.to_string(), self.count_size, text, TextAlign::Center);
                     }
                     start += PAD + width;
                 }
@@ -450,7 +459,7 @@ impl Capsule
                 if let Some(s) = &self.count
                 {
                     start += 4.0;
-                    caption(list, cell(start, self.count_extent), s.clone(), 12.0, text, TextAlign::Center);
+                    caption(list, cell(start, self.count_extent), s.clone(), self.count_size, text, TextAlign::Center);
                     start += self.count_extent;
                 }
             }
@@ -458,7 +467,7 @@ impl Capsule
         }
         if self.content.overflow > 0
         {
-            caption(list, cell(start, DOT), format!("+{}", self.content.overflow), 12.0, text, TextAlign::Center);
+            caption(list, cell(start, DOT), format!("+{}", self.content.overflow), self.count_size, text, TextAlign::Center);
         }
     }
 }

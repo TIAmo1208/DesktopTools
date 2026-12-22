@@ -21,8 +21,10 @@ mod fixtures;
 #[cfg(test)]
 mod tests;
 
-pub(super) use collect_box::{CollectMeta, CollectRow, CollectSort, CollectSource, CollectView, collect_bands, collect_scroll_from_pointer};
-pub(super) use collect_box::{collect_cell_preview_list, collect_preview_list, collect_row_with_thumb, collect_summary, collect_thumbnail, collect_title, rasterize_collect_preview};
+pub(super) use collect_box::{CollectFace, CollectMeta, CollectRow, CollectSort, CollectSource, CollectView, collect_scroll_from_pointer};
+#[cfg(test)]
+pub(in crate::native_ui::render) use collect_box::collect_bands;
+pub(super) use collect_box::{COLLECT_THUMB_PIXELS, collect_summary, collect_thumbnail, collect_thumbnail_lookup, collect_title};
 pub(super) use weather::{Weather, weather_bar_fraction, weather_bar_grab};
 pub(super) use fixtures::geometry_content;
 use std::{collections::HashMap, path::Path, time::Duration};
@@ -78,6 +80,8 @@ pub(super) struct Content
     collect_peek: Option<(String, String)>,
     collect_peek_name: Option<String>, // 收起摘要的稳定身份，避免同名标题串改。
     collect_image_width: f32, // 列表图片宽度（偏好 collectImagePreviewWidth，高 = 宽 × 2/3）。
+    /// 收集箱角色字号与行盒快照：标准字号 + UiParams 差值，标题/列表/状态只读这一份。
+    collect_face: CollectFace,
     scrolls: std::cell::RefCell<HashMap<String, f32>>, // 实例 → 收集箱滚动偏移（DIP，不持久化）。
     weather_offsets: std::cell::RefCell<HashMap<String, f32>>, // 实例 → 小时条水平偏移 DIP（不持久化）。
     hovers: std::cell::RefCell<HashMap<String, String>>, // 实例 → 悬停控件（不持久化）。
@@ -166,6 +170,8 @@ impl Content
     /// 纯呈现偏好只改投影，不重新枚举目录、读取天气或解码缩略图。
     pub(super) fn apply_display_preferences(&mut self, p: &ApplicationPreferences) {
         self.collect_image_width = f32::from(p.collect_image_preview_width);
+        // 字号角色跟当前标准字号与 UiParams 差值刷新；collect_key 会随之变化使收集块重建。
+        self.collect_face = CollectFace::resolve(p, &crate::native_ui::render::ui_params::UiParams::load(p));
         for weather in self.weather.values_mut() { weather.font = f32::from(p.font_size); }
         self.update_clock(p);
     }
@@ -173,7 +179,7 @@ impl Content
     /// 内容读取的类别位：通知只重读它自己那一类，别的功能块保留上一次结果。
     pub(super) fn read(dir: &Path, s: &WorkspaceSnapshot, p: &ApplicationPreferences) -> Self { Self::read_with_images(dir, s, p, None) }
 
-    /// 生产读取入口：传入 Shell 图像服务时图片缩略图走 STA 与有界缓存，不再逐行纯解码。
+    /// 生产读取入口：传入 Shell 图像服务时缩略图只取就绪缓存或后台排队，读取线程不等待长提取。
     pub(crate) fn read_with_images(dir: &Path, s: &WorkspaceSnapshot, p: &ApplicationPreferences, images: Option<&crate::backend::platform::shell::ImageRuntime>) -> Self { Self::read_kinds_with_images(dir, s, p, RELOAD_ALL, &[], images) }
 
     /// 按类别重读内容：未请求的类别留空，由 [`Self::merge_kinds`] 合并回原内容。
@@ -189,6 +195,7 @@ impl Content
     pub(crate) fn read_kinds_with_images(dir: &Path, s: &WorkspaceSnapshot, p: &ApplicationPreferences, kinds: u8, portal_targets: &[(String, String, String)], images: Option<&crate::backend::platform::shell::ImageRuntime>) -> Self
     {
         let mut content = Self::default();
+        content.collect_face = CollectFace::resolve(p, &crate::native_ui::render::ui_params::UiParams::load(p));
         if kinds & RELOAD_SCENE != 0
         {
             content.clock = std::cell::RefCell::new(clock_text(Some(crate::backend::infrastructure::tools::time::host_unix_millis()), &Local, p.clock_hour12, p.clock_show_seconds));
@@ -209,10 +216,9 @@ impl Content
             {
                 Ok(items) =>
                 {
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2); // 一次读取共用总等待预算，超时保留槽位。
                     content.collect_peek_name = items.iter().max_by_key(|item|item.created_unix_ms).map(|item|item.name.clone());
                     let meta = items.iter().map(|item| CollectMeta { name: item.name.clone(), available: item.available, pinned: item.pinned, kind: item.kind }).collect();
-                    (items.iter().map(|item| collect_box::collect_row_with_images(item, images.map(|images| (images, deadline)))).collect(), meta, None, collect_box::latest_peek(&items), true)
+                    (items.iter().map(|item| collect_box::collect_row_with_images(item, images)).collect(), meta, None, collect_box::latest_peek(&items), true)
                 }
                 Err(_) => (Vec::new(), Vec::new(), Some("收集项暂不可用".to_string()), None, false),
             };
@@ -274,6 +280,17 @@ impl Content
         self.collect_hover(instance).hash(&mut hasher);
         self.collect_image_width.to_bits().hash(&mut hasher);
         self.collect_ready.hash(&mut hasher);
+        // 字号角色快照与字体代次：改标准字号/显式差值/字体源后不能沿用旧块。
+        self.collect_face.typography.standard().to_bits().hash(&mut hasher);
+        for size in [self.collect_face.header_title, self.collect_face.subtitle, self.collect_face.row_title, self.collect_face.row_detail, self.collect_face.status]
+        {
+            size.to_bits().hash(&mut hasher);
+        }
+        for offset in [self.collect_face.title_offset, self.collect_face.row_title_offset, self.collect_face.row_detail_offset]
+        {
+            offset.to_bits().hash(&mut hasher);
+        }
+        crate::native_ui::render::text_metrics::current_generation().raw().hash(&mut hasher);
         // 收起态摘要（peek）参与标题/副标题，变了必须重建。
         self.collect_peek.as_ref().hash(&mut hasher);
         // 视图（排列/筛选）变了才重建。
@@ -298,6 +315,7 @@ impl Content
     /// 把只重读过某些类别的新内容合并进来：目标类别替换，其余功能块（音乐、时钟、收集、门户…）原样保留。
     pub(super) fn merge_kinds(&mut self, partial: &mut Self, kinds: u8)
     {
+        self.collect_face = partial.collect_face;
         if kinds & RELOAD_WEATHER != 0 { self.bump_kind("weather"); }
         if kinds & RELOAD_COLLECT != 0 { self.bump_kind("collect"); }
         if kinds & RELOAD_PORTAL != 0 { self.bump_kind("portal"); }

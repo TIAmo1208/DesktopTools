@@ -4,7 +4,7 @@ pub(crate) mod credentials;
 mod desktop_host;
 pub(crate) mod directory_watch;
 pub(crate) mod refresh_policy;
-pub(crate) use desktop_host::{SETTINGS_PROTOCOL, active_theme_stylesheet, dispatch_settings_protocol, frontend_asset_response, settings_page_url, ui_overrides_css};
+pub(crate) use desktop_host::{SETTINGS_PROTOCOL, active_theme_stylesheet, anchor_layer_above_shell, dispatch_settings_protocol, frontend_asset_response, settings_page_url, ui_overrides_css};
 mod desktop_sources;
 pub(crate) mod drop_content;
 pub mod drop_target;
@@ -29,7 +29,7 @@ pub(crate) mod system_theme;
 pub(crate) mod theme_font;
 // 数据对象构建工具保留原重导出路径：拖放入口在 shell 模块内直接使用，测试按 `platform::windows` 取。
 #[allow(unused_imports)]
-pub(crate) use shell::{build_prepared_drag_data, collect_data_object, collect_data_object_image, drag_data_object, transfer_desktop_data, transfer_paths_to_directory};
+pub(crate) use shell::{build_prepared_drag_data, collect_data_object, drag_data_object, transfer_desktop_data, transfer_paths_to_directory};
 
 /// 真实 OLE 拖放/公寓测试的进程级串行锁。
 ///
@@ -47,4 +47,4 @@ pub use desktop_host::{monitor_stable_id, monitor_stable_ids, ShellDesktopState,
 pub(crate) use file_system::move_resource_file;
 pub use file_system::replace_file_atomic;
 
-pub use shell::{NativeMenuCommand, NativeMenuTarget, ShellChangeEvent, ShellChangeWatcher, ShellCompensationAction, ShellMenuOwner, compensate_desktop_items, delete_desktop_items, enumerate_desktop_items, initialize_shell_apartment, open_desktop_items, paste_desktop_items, paste_folder_portal_items, rename_desktop_item, set_desktop_item_clipboard, set_desktop_item_clipboard_for_paths, show_native_context_menu, start_desktop_item_drag, start_shell_change_watcher, uninitialize_shell_apartment};
+pub use shell::{NativeMenuCommand, NativeMenuOutcome, NativeMenuTarget, ShellChangeEvent, ShellChangeWatcher, ShellCompensationAction, ShellMenuOwner, compensate_desktop_items, delete_desktop_items, enumerate_desktop_items, initialize_shell_apartment, open_desktop_items, paste_desktop_items, paste_folder_portal_items, rename_desktop_item, set_desktop_item_clipboard, set_desktop_item_clipboard_for_paths, show_native_context_menu, start_desktop_item_drag, start_shell_change_watcher, uninitialize_shell_apartment};

@@ -104,11 +104,11 @@ pub(crate) fn offer(data: &IDataObject, paths: &[String]) -> ContentOffer
     let files = !paths.is_empty() || supports(15) || supports(file_group) || supports(shell_items); // CF_HDROP 或完整解析的 Shell 文件集合。
     if files
     {
-        let collect_source = super::drop_target::source_drag_session(data).is_some_and(|session| session.collect_names.is_some()); // 只信任本进程真实 COM 身份。
         let mut targets = file_targets(paths); // 媒体保持整体白名单。
-        if collect_source && !targets.contains(&COLLECT)
+        // 收集项拖出只面向外部目标：即使导出的路径是真实文件，也不能再被任何收集箱当作可收入内容。
+        if super::drop_target::collect_drag_origin(data)
         {
-            targets.push(COLLECT);
+            targets.retain(|target| *target != COLLECT);
         }
         return ContentOffer { files, targets, ..Default::default() };
     }
@@ -375,5 +375,32 @@ mod tests
             assert!(offered.files && offered.targets.is_empty());
         }
         unsafe { OleUninitialize() };
+    }
+
+    /// 回归：本进程收集项拖出的真实文件路径也不得再被收集箱视为可收入，外部文件仍照常可收。
+    #[test]
+    fn collect_origin_offer_has_no_collect_target()
+    {
+        use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+        let _serial = crate::backend::platform::windows::drag_test_lock();
+        unsafe { OleInitialize(None) }.unwrap();
+        let root = std::env::temp_dir().join(format!("desktop-tools-drop-origin-{}", crate::backend::infrastructure::tools::time::next_timeline_timestamp()));
+        std::fs::create_dir_all(&root).unwrap();
+        let note = root.join("note.md");
+        std::fs::write(&note, "# 正文").unwrap();
+        let paths = vec![note.to_string_lossy().into_owned()];
+        let data = crate::backend::platform::windows::collect_data_object(&paths, "正文").expect("收集数据对象应可创建");
+        // 未登记的同格式数据对象按外部文件处理，普通收集箱仍可收入。
+        assert!(offer(&data, &paths).targets.contains(&COLLECT), "外部真实文件仍可收入");
+        let guard = super::super::drop_target::SourceDragGuard::register(&data, &["note.md".into()], crate::contracts::WorkspacePoint { left: 0., top: 0. }, false, Some(vec!["note.md".into()]), None).unwrap();
+        assert!(super::super::drop_target::collect_drag_origin(&data), "来源登记判据应识别收集拖出");
+        let offered = offer(&data, &paths);
+        assert!(offered.files, "收集项拖出仍提供真实文件清单给外部目标");
+        assert!(!offered.targets.contains(&COLLECT), "收集来源不得自带收集箱目标：{:?}", offered.targets);
+        drop(guard);
+        drop(data);
+        unsafe { OleUninitialize() };
+        std::fs::remove_file(&note).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

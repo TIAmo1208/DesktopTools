@@ -262,7 +262,7 @@ pub(crate) fn route_collect(command: &str, app: &AppHandle, runtime: &DesktopHos
         "import_collect_resource" => Some((|| -> Result<Value, Value> {
             let name: String = command_argument(&arguments, "name", "收集项名称无效").map_err(serialize_error)?;
             let source: String = command_argument(&arguments, "source", "图片路径无效").map_err(serialize_error)?;
-            let mode: String = command_argument(&arguments, "mode", "图片收入方式无效").map_err(serialize_error)?;
+            let mode: String = command_argument(&arguments, "mode", "文件收入方式无效").map_err(serialize_error)?;
             let preferences = app.state::<crate::preferences::SettingsState>().preferences().map_err(serialize_error)?;
             let path = crate::preferences::resolve_config_directory(&preferences.config_directory).map_err(serialize_error)?;
             crate::backend::features::collect::import_resource_with_limit(&path, &name, std::path::Path::new(&source), &mode, preferences.collect_file_copy_move_limit_bytes).map_err(|error| serialize_error(DesktopHostError::invalid_readiness(error.to_string()))).and_then(serialize_result)
@@ -278,7 +278,7 @@ pub(crate) fn route_collect(command: &str, app: &AppHandle, runtime: &DesktopHos
         "import_collect_rendered_resource" => Some((|| -> Result<Value, Value> {
             let name: String = command_argument(&arguments, "name", "收集项名称无效").map_err(serialize_error)?;
             let reference: String = command_argument(&arguments, "reference", "图片引用无效").map_err(serialize_error)?;
-            let mode: String = command_argument(&arguments, "mode", "图片收入方式无效").map_err(serialize_error)?;
+            let mode: String = command_argument(&arguments, "mode", "文件收入方式无效").map_err(serialize_error)?;
             let preferences = app.state::<crate::preferences::SettingsState>().preferences().map_err(serialize_error)?;
             let path = crate::preferences::resolve_config_directory(&preferences.config_directory).map_err(serialize_error)?;
             crate::backend::features::collect::import_rendered_resource_with_limit(&path, &name, &reference, &mode, preferences.collect_file_copy_move_limit_bytes).map_err(|error| serialize_error(DesktopHostError::invalid_readiness(error.to_string()))).and_then(serialize_result)

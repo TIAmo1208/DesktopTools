@@ -10,10 +10,24 @@ pub(in crate::native_ui::render::island) fn probe(window: &IslandWindow, dpi: Dp
         }
     };
     let check = |ok, msg: &str| if ok { Ok(()) } else { Err(Error::new(E_FAIL, msg)) };
+    // 刘海贴边角的补面属于内容，四角的可见性随形态和贴边方向变化：在卡片四角里选一个真实透明的圆角外沿点。
+    let transparent_corner = |rect: Rect| -> Result<(f32, f32)> {
+        for corner in
+            [(rect.x + 1.0, rect.y + rect.height - 1.0), (rect.right() - 1.0, rect.y + rect.height - 1.0), (rect.x + 1.0, rect.y + 1.0), (rect.right() - 1.0, rect.y + 1.0)]
+        {
+            let (px, py) = dpi.dip_point_to_px(corner.0, corner.1);
+            let (x, y) = dpi.px_point_to_dip(px, py);
+            if !super::content_contains(unsafe { &*window.runtime }, x, y)
+            {
+                return Ok(corner);
+            }
+        }
+        Err(Error::new(E_FAIL, "未找到透明圆角采样点"))
+    };
     window.switch(IslandState::Collapsed, "hover 路径探针")?;
     let card = window.geometry().cards[0];
-    // 贴边胶囊的靠边角属于内容（刘海直角色块），透明的是外侧圆角：取卡片下沿的圆角外沿。
-    let corner = (card.x + 0.5, card.y + card.height - 0.5);
+    // 四角候选离边 1 DIP；取整后仍落在矩形 HWND 内，不重复半 DIP 在 100% DPI 越界的旧路。
+    let corner = transparent_corner(card)?;
     let mut win = RECT::default();
     unsafe {
         GetWindowRect(window.hwnd, &mut win)?;
@@ -50,7 +64,7 @@ pub(in crate::native_ui::render::island) fn probe(window: &IslandWindow, dpi: Dp
     send(WM_LBUTTONUP, (action.x + 14., action.y + 14.));
     window.pump_for(10)?;
     check(window.state() == IslandState::Compact && unsafe { (*window.runtime).config.hover_content.input.music.playing } != playing, "音乐控件未生效或误展开")?;
-    let corner = (music_rect.x + 0.5, music_rect.y + 0.5);
+    let corner = transparent_corner(music_rect)?;
     send(WM_MOUSEMOVE, corner);
     let start = unsafe { (*window.runtime).hover_margin_since }.ok_or_else(|| Error::new(E_FAIL, "未登记 hover 透明边距"))?;
     window.tick_compact_pointer(start + 119)?;

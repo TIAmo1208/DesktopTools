@@ -1,6 +1,6 @@
 //! 正式输入目标的单帧清单：绿色叠层取可见矩形，夹具检查同一项的实际尺寸。
 use super::*;
-use crate::native_ui::render::{content::{Content, collect_bands}, portal_tile::{self, PortalHit}, workspace_scene::{self, Block, intersect}};
+use crate::native_ui::render::{content::Content, portal_tile::{self, PortalHit}, workspace_scene::{self, Block, intersect}};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Role { Button, Member, Preview, ScrollThumb, ScrollTrack, Header, Action }
@@ -26,8 +26,18 @@ pub(super) fn targets(component: &str, b: &Block, content: Option<&Content>, pre
             out.push(HitTarget { key, role, rect, visible });
         }
     };
+    // 围栏标题的有效轨道：固定/收起态由 Block.header 携带；悬浮覆盖标题布局轨道为 0，命中带与按钮仍按角色轨道。
+    let fence_track = if component == "fence" && b.header <= 0.
+    {
+        let params = crate::native_ui::render::ui_params::UiParams::load(prefs);
+        workspace_scene::FenceTitleFace::resolve(prefs, &params).track
+    }
+    else
+    {
+        b.header
+    };
     // scene_hits 也从 Block 读取这些区域；不把背景、整个格子或标题文字墨迹当成按钮。
-    add(keys::FRAME_HEADER.into(), Role::Header, Rect::new(b.rect.x, b.rect.y, b.rect.width, b.header), tile);
+    add(keys::FRAME_HEADER.into(), Role::Header, Rect::new(b.rect.x, b.rect.y, b.rect.width, if component == "fence" { fence_track } else { b.header }), tile);
     for (id, rect) in &b.members { add(format!("{}[{id}]", keys::FENCE_ITEM), Role::Member, *rect, b.content_clip.unwrap_or(tile)); }
     for (action, rect) in &b.actions { add(format!("action[{action}]"), Role::Action, *rect, tile); }
     // 围栏标题工具列：三枚按钮与绘制取同一份 `fence_header_buttons`，这里再用真实输入判定
@@ -35,9 +45,9 @@ pub(super) fn targets(component: &str, b: &Block, content: Option<&Content>, pre
     if component == "fence"
     {
         let button_keys = [keys::FRAME_HEADER_COLLAPSE, keys::FRAME_HEADER_SORT, keys::FRAME_HEADER_LAYOUT];
-        for (index, (key, rect)) in button_keys.into_iter().zip(workspace_scene::fence_header_buttons(b.rect)).enumerate()
+        for (index, (key, rect)) in button_keys.into_iter().zip(workspace_scene::fence_header_buttons(b.rect, fence_track)).enumerate()
         {
-            if workspace_scene::fence_header_button_at(b.rect, center(rect)) == Some(index)
+            if workspace_scene::fence_header_button_at(b.rect, fence_track, center(rect)) == Some(index)
             {
                 add(key.into(), Role::Button, rect, tile);
             }
@@ -106,7 +116,8 @@ pub(super) fn targets(component: &str, b: &Block, content: Option<&Content>, pre
             // 新建在首次读取成功前不可用（旧界面 `disabled={!toolbar.ready}`），排序的菜单本轮未接线。
             if b.header > 0.
             {
-                let layout = workspace_scene::collect_header_layout(b.rect, b.header, prefs.font_size as f32, false);
+                let face = data.collect_face();
+                let layout = workspace_scene::collect_header_layout(b.rect, b.header, &face, false);
                 if control(layout.collapse).as_deref() == Some("collect-collapse")
                 {
                     add(keys::FRAME_HEADER_COLLAPSE.into(), Role::Button, layout.collapse, tile);
@@ -120,7 +131,7 @@ pub(super) fn targets(component: &str, b: &Block, content: Option<&Content>, pre
             {
                 return out;
             }
-            let rows = collect_bands(area).0;
+            let rows = data.collect_bands(area).0;
             // collect_layout_for 本身即裁行。用完整内容高度、未滚动的坐标取得本体，再应用此实例的滚动量。
             let full = Rect::new(rows.x, rows.y, rows.width, data.collect_total_height(&b.id));
             for (i, mut rect) in data.collect_layout_for(full, &b.id) {

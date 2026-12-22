@@ -151,7 +151,7 @@ fn migrate_config_directory(source: &std::path::Path, target: &std::path::Path, 
         return Err(io::Error::other("目录不能互相包含，且目标目录必须为空"));
     }
     // 整目录复制，不再按固定名单挑选；不跟随链接或重解析点，插件设置因此一起离开。
-    let mut pending = vec![(source_real.clone(), target_real)]; // 待复制的目录或文件，根目录本身已经存在。
+    let mut pending = vec![(source_real.clone(), target_real.clone())]; // 待复制的目录或文件，根目录本身已经存在。
     while let Some((from, to)) = pending.pop()
     {
         use std::os::windows::fs::MetadataExt;
@@ -185,7 +185,9 @@ fn migrate_config_directory(source: &std::path::Path, target: &std::path::Path, 
             output.sync_all()?;
         }
     }
-    // 复制完成后才切换指针；写调用方传入的目标绝对路径，避免 canonicalize 的 verbatim 形式进入指针。
+    // 复制完成后改写清单与删除包快照中的受管旧前缀，外部链接与 URL 保持不变。
+    crate::backend::features::collect::rewrite_for_migration(&source_real, &target_real)?;
+    // 改写完成后才切换指针；写调用方传入的目标绝对路径，避免 canonicalize 的 verbatim 形式进入指针。
     save_json_atomic(pointer, &target)
 }
 

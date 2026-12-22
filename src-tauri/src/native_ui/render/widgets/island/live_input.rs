@@ -3,6 +3,7 @@ use super::super::island_sources::{IslandAction, MusicProjection};
 use super::*;
 use card_music::Music;
 use cards::Body;
+use crate::native_ui::render::typography::TextStyle;
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Seek
 {
@@ -37,7 +38,8 @@ impl Seek
 }
 impl Music
 {
-    pub(crate) fn projected(p: &MusicProjection) -> Self
+    /// 歌词滚动宽用与绘制完全相同的当前歌词角色字号实测；量测失败交由调用方闭合，不退回旧估算。
+    pub(crate) fn projected(p: &MusicProjection, measure: &mut dyn cards::Measure, fonts: &cards::IslandFonts) -> Result<Self>
     {
         let range = if p.can_seek && !p.session_id.is_empty() && p.view.has_session
         {
@@ -47,7 +49,12 @@ impl Music
         {
             None
         };
-        Self { lyric_width: p.view.current_lyric.and_then(|i| p.view.lyrics.get(i)).map_or(0., |line| crate::native_ui::render::text_metrics::caption_width(&line.0,13.,400).ceil()), lyric_offset: 0., view: p.view.clone(), position_ms: p.position_ms, duration_ms: p.duration_ms, session: p.session_id.clone(), timeline_sample: p.timeline_sample, range }
+        let lyric_width = match p.view.current_lyric.and_then(|i| p.view.lyrics.get(i))
+        {
+            Some(line) => measure.width(&line.0, &TextStyle::caption(fonts.lyric_current, 400))?.ceil(),
+            None => 0.,
+        };
+        Ok(Self { lyric_width, lyric_offset: 0., view: p.view.clone(), position_ms: p.position_ms, duration_ms: p.duration_ms, session: p.session_id.clone(), timeline_sample: p.timeline_sample, range })
     }
     pub(super) fn transport(&self, i: usize) -> Option<RuntimeAction>
     {
@@ -65,7 +72,6 @@ impl Music
         };
         Some(RuntimeAction::Source(IslandAction::MusicTransport { action: op.into(), session_id: self.session.clone() }))
     }
-    pub(super) fn seek_box(b: Rect) -> Rect { Rect::new(b.x, b.y + 90., b.width, 16.) }
 }
 #[derive(Clone, Debug)]
 pub(super) enum Press
@@ -127,7 +133,7 @@ fn hit(rt: &IslandRuntime, x: f32, y: f32) -> Option<Press>
         {
             Body::Collect { items, limit } =>
             {
-                for ((item, _), cell) in items.iter().zip(cards::collect_rects(items, if c.folded { *limit } else { 50 }))
+                for ((item, _), cell) in items.iter().zip(cards::collect_rects(items, if c.folded { *limit } else { 50 }, &c.fonts))
                 {
                     if item.available && cell.contains(x - b.x, y - b.y)
                     {
@@ -137,14 +143,14 @@ fn hit(rt: &IslandRuntime, x: f32, y: f32) -> Option<Press>
             }
             Body::Music(m) =>
             {
-                let track = Music::seek_box(b);
+                let track = c.music_seek_box(b);
                 if !c.folded && track.contains(x, y)
                 {
                     let mut s = Seek::of(m, track)?;
                     s.update(x);
                     return Some(Press::Seek(s));
                 }
-                for (i, button) in Music::buttons(b).iter().enumerate()
+                for (i, button) in c.music_buttons(b).iter().enumerate()
                 {
                     if button.contains(x, y)
                     {
@@ -227,9 +233,9 @@ pub(super) fn input(rt: &mut IslandRuntime, hwnd: HWND, msg: u32, lp: LPARAM) ->
                     let moved = (x - *sx).hypot(y - *sy) > gestures::SLOP;
                     if moved && !up
                     {
-                        if available(rt,name) && let Some((image,grab))=super::drag_pixels::collect_snapshot(rt,name,(*sx,*sy)) {
-                            rt.actions.push(RuntimeAction::DragCollect(name.clone(),image,grab));
-                        } // 未提交或没有可见行时不启动外拖，不能用图标冒充冻结内容。
+                        if available(rt,name) {
+                            rt.actions.push(RuntimeAction::DragCollect(name.clone()));
+                        } // 条目已不可用时只交付身份，由运行时重新校验并拒绝拖出。
                         false
                     }
                     else if up
@@ -403,18 +409,20 @@ mod tests
         p.view.has_session = true;
         p.duration_ms = Some(10000);
         let rect = Rect::new(10., 0., 200., 16.);
-        assert!(Seek::of(&Music::projected(&p), rect).is_none());
+        let fonts = cards::IslandFonts::baseline();
+        let mut measure = cards::DirectMeasure;
+        assert!(Seek::of(&Music::projected(&p, &mut measure, &fonts).unwrap(), rect).is_none());
         p.can_seek = true;
         p.seek_min_ms = Some(2000);
         p.seek_max_ms = Some(8000);
-        let m = Music::projected(&p);
+        let m = Music::projected(&p, &mut measure, &fonts).unwrap();
         let mut s = Seek::of(&m, rect).unwrap();
         s.update(110.);
         assert_eq!(s.value, 5000);
         s.update(1000.);
         assert_eq!(s.value, 8000);
         p.session_id = "b".into();
-        assert!(s.clone().commit(&Music::projected(&p)).is_none());
+        assert!(s.clone().commit(&Music::projected(&p, &mut measure, &fonts).unwrap()).is_none());
         assert!(matches!(s.commit(&m),Some(RuntimeAction::Source(IslandAction::SeekMusic{session_id,position_ms:8000}))if session_id=="a"));
     }
 }

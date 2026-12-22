@@ -31,14 +31,14 @@ use windows::Win32::UI::Shell::CFSTR_LOGICALPERFORMEDDROPEFFECT;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::IShellFolder;
 use windows::Win32::UI::Shell::{
-    CFSTR_PREFERREDDROPEFFECT, CMF_NORMAL, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, CSIDL_DESKTOP, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FOLDERID_Desktop, FOLDERID_PublicDesktop, FileOperation, IContextMenu, IContextMenu2, IContextMenu3, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, ILGetSize, IShellItem, SEE_MASK_IDLIST, SEE_MASK_UNICODE, SHCNE_ALLEVENTS, SHCNE_RENAMEFOLDER, SHCNE_RENAMEITEM, SHCNRF_InterruptLevel, SHCNRF_NewDelivery, SHCNRF_ShellLevel, SHCNRF_SOURCE, SHCONTF_FOLDERS, SHCONTF_INCLUDEHIDDEN, SHCONTF_NONFOLDERS, SHChangeNotification_Lock, SHChangeNotification_Unlock, SHChangeNotifyDeregister, SHChangeNotifyEntry, SHChangeNotifyRegister, SHCreateItemFromIDList, SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SHFILEINFOW, SHGFI_PIDL, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetDesktopFolder, SHGetFileInfoW, SHGetImageList, SHGetKnownFolderIDList, SHGetNameFromIDList, SHGetSpecialFolderLocation, SHIL_EXTRALARGE, SHParseDisplayName, SIGDN,
+    CFSTR_PREFERREDDROPEFFECT, CMF_CANRENAME, CMF_NORMAL, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, CSIDL_DESKTOP, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FOLDERID_Desktop, FOLDERID_PublicDesktop, FileOperation, GCS_VERBW, IContextMenu, IContextMenu2, IContextMenu3, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, ILGetSize, IShellItem, SEE_MASK_IDLIST, SEE_MASK_UNICODE, SHCNE_ALLEVENTS, SHCNE_RENAMEFOLDER, SHCNE_RENAMEITEM, SHCNRF_InterruptLevel, SHCNRF_NewDelivery, SHCNRF_ShellLevel, SHCNRF_SOURCE, SHCONTF_FOLDERS, SHCONTF_INCLUDEHIDDEN, SHCONTF_NONFOLDERS, SHChangeNotification_Lock, SHChangeNotification_Unlock, SHChangeNotifyDeregister, SHChangeNotifyEntry, SHChangeNotifyRegister, SHCreateItemFromIDList, SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SHFILEINFOW, SHGFI_PIDL, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetDesktopFolder, SHGetFileInfoW, SHGetImageList, SHGetKnownFolderIDList, SHGetNameFromIDList, SHGetSpecialFolderLocation, SHIL_EXTRALARGE, SHParseDisplayName, SIGDN,
     SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEEDITING, ShellExecuteExW,
 };
 use windows::Win32::UI::Shell::{ILFindLastID, SHBindToParent};
 use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
-use windows::Win32::UI::WindowsAndMessaging::{AppendMenuW, CREATESTRUCTW, CreatePopupMenu, CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, DrawIconEx, EndMenu, GWL_EXSTYLE, GWLP_USERDATA, GetForegroundWindow, GetWindowLongPtrW, HICON, HWND_NOTOPMOST, HWND_TOPMOST, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_DESTROY, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NCCREATE, WM_NULL, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP};
+use windows::Win32::UI::WindowsAndMessaging::{AppendMenuW, CREATESTRUCTW, CreatePopupMenu, CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, DrawIconEx, EndMenu, GWL_EXSTYLE, GWLP_USERDATA, GetForegroundWindow, GetWindowLongPtrW, HICON, HMENU, HWND_NOTOPMOST, HWND_TOPMOST, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_DESTROY, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NCCREATE, WM_NULL, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP};
 use windows::Win32::UI::WindowsAndMessaging::{MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT, WM_QUIT};
-use windows::core::{BOOL, HRESULT, HSTRING, IUnknown, Interface, PCSTR, PCWSTR, Ref, implement, w};
+use windows::core::{BOOL, HRESULT, HSTRING, IUnknown, Interface, PCSTR, PCWSTR, PSTR, Ref, implement, w};
 
 use crate::contracts::{DesktopItem, DesktopItemAvailability, ShellOperationItemResult, ShellOperationKind, ShellOperationResult};
 
@@ -393,6 +393,21 @@ pub enum NativeMenuTarget
     /// 只显示 Desktop Tools 产品命令。
     ProductOnly,
 }
+
+/// 原生 Shell 菜单返回给调用方的选择结局。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeMenuOutcome
+{
+    /// Desktop Tools 产品命令编号，由调用方按同一份菜单计划解释。
+    Product(u32),
+    /// 用户选中了 Shell 项目菜单自带的 rename 动词；由宿主打开临时编辑窗承接，不直接交给 Shell 的 InvokeCommand。
+    Rename,
+}
+
+/// Shell 菜单命令起始编号（QueryContextMenu 的 idCmdFirst）。
+const SHELL_COMMAND_FIRST: u32 = 1;
+/// Shell 菜单命令结束编号（与产品命令 0x7000 起编号留出间隔）。
+const SHELL_COMMAND_LAST: u32 = 0x6fff;
 
 /// 统一撤销时间线提交给新 IFileOperation 的一个补偿动作。
 pub enum ShellCompensationAction
@@ -1390,17 +1405,13 @@ impl Drop for DragCapture
 
 /// 按已校验输入创建拖放数据对象；只能在真正调用 `DoDragDrop` 的线程上调用。
 ///
-/// 桌面子项与收集条目都走同一入口；有冻结行图时按实际像素与抓取点初始化拖动图。
+/// 桌面子项与收集条目都走同一入口；收集条目只使用普通文件的 48×48 系统图标拖动图。
 pub(crate) fn build_prepared_drag_data(prepared: &crate::backend::platform::shell::PreparedShellDrag) -> Result<IDataObject, String>
 {
     match &prepared.collect
     {
-        // 有冻结图就走按图路径（尺寸/抓取点来自实际行像素），否则保持原来的文件图标语义。
-        Some((_, text)) => match (prepared.image.as_deref(), prepared.grab)
-        {
-            (Some(image), Some(grab)) => collect_data_object_image(&prepared.references, text, image, grab),
-            _ => collect_data_object(&prepared.references, text),
-        },
+        // 收集项只取真实文件的系统图标；桌面普通项目的缓存缩略图不参与收集拖出。
+        Some((_, text)) => collect_data_object(&prepared.references, text),
         None => drag_data_object(HWND::default(), &prepared.references, prepared.portal_source, prepared.image.as_deref()),
     }
 }
@@ -1422,7 +1433,7 @@ pub fn start_desktop_item_drag(prepared: crate::backend::platform::shell::Prepar
     let references = &prepared.references;
     let portal_source = prepared.portal_source;
     let collect_names = prepared.collect.as_ref().map(|(names, _)| names.clone()); // 收集条目身份只取自本进程登记。
-    let collect_source = collect_names.is_some(); // 内部收集箱仍按登记身份识别，跨程序由目标协商操作。
+    let collect_source = collect_names.is_some(); // 收集来源仍与外部文件共用数据对象和系统拖放协商；登记身份只用于拒收本进程收集目标。
     // 阶段日志：准备 → 登记 → DoDragDrop 返回；失败时能直接看出停在哪一步。
     crate::log_info!("拖放：源数据对象准备开始，项目数量={}，收集源={}", references.len(), u8::from(collect_source));
     let data_object = build_prepared_drag_data(&prepared).map_err(|error| {
@@ -1565,8 +1576,59 @@ fn desktop_menu_coordinates(x: i32, y: i32) -> Result<LPARAM, String>
     Ok(LPARAM((u32::from(x as u16) | (u32::from(y as u16) << 16)) as isize))
 }
 
+/// 填充 Shell 项目菜单：调用方声明支持重命名时，Shell 默认菜单才会生成 rename 动词（CMF_CANRENAME）。
+fn query_item_context_menu(context_menu: &IContextMenu, menu: HMENU, allow_rename: bool) -> windows::core::Result<()>
+{
+    // CMF_NORMAL 保留普通操作；桌面项目与门户行由本宿主提供重命名编辑窗，才声明 CMF_CANRENAME。
+    let flags = CMF_NORMAL | if allow_rename { CMF_CANRENAME } else { 0 };
+    unsafe { context_menu.QueryContextMenu(menu, 0, SHELL_COMMAND_FIRST, SHELL_COMMAND_LAST, flags).ok() }
+}
+
+/// 读取 Shell 菜单项的语言无关 canonical 动词；读取失败或没有动词时为空。
+fn shell_command_verb(context_menu: &IContextMenu, command_offset: u32) -> Option<String>
+{
+    // GetCommandString 返回以 0 结尾的 UTF-16 动词；canonical verb 不随系统显示语言改变。
+    let mut buffer = [0u16; 128];
+    unsafe { context_menu.GetCommandString(command_offset as usize, GCS_VERBW, None, PSTR(buffer.as_mut_ptr().cast()), buffer.len() as u32) }.ok()?;
+    let end = buffer.iter().position(|value| *value == 0).unwrap_or(buffer.len());
+    Some(String::from_utf16_lossy(&buffer[..end]))
+}
+
+/// 选中的 Shell 命令是否为标准 rename 动词：按 canonical verb 识别，不写死动态命令编号。
+fn shell_menu_rename_selected(context_menu: &IContextMenu, command_offset: u32) -> bool { shell_command_verb(context_menu, command_offset).is_some_and(|verb| verb.eq_ignore_ascii_case("rename")) }
+
+/// 当前菜单目标是否由本宿主承接 Shell rename 动词：只有桌面项目与门户项目有自己的临时编辑窗。
+fn target_handles_shell_rename(target: &NativeMenuTarget) -> bool
+{
+    matches!(target, NativeMenuTarget::Items(_) | NativeMenuTarget::FolderItems(_))
+}
+
+/// 解释 TrackPopupMenu 的返回编号：桌面项或门户行选择 rename 时交还调用方打开编辑窗，其它 Shell 动词仍由 Shell 执行。
+fn finish_menu_selection(selected: u32, tracking_error: u32, shell_rename: bool, context_menu: Option<&IContextMenu>, owner: HWND, product_commands: &[NativeMenuCommand]) -> Result<Option<NativeMenuOutcome>, String>
+{
+    if selected == 0 && tracking_error != 0
+    {
+        return Err(format!("显示 Shell 菜单失败: 0x{tracking_error:08X}"));
+    }
+    if (SHELL_COMMAND_FIRST..=SHELL_COMMAND_LAST).contains(&selected)
+    {
+        // TrackPopupMenu 返回 idCmdFirst + 偏移；InvokeCommand 与 GetCommandString 都吃相对偏移。
+        let context_menu = context_menu.expect("Shell 命令只来自 Shell 上下文菜单");
+        let offset = selected - SHELL_COMMAND_FIRST;
+        if shell_rename && shell_menu_rename_selected(context_menu, offset)
+        {
+            // Shell 默认 rename 的 InvokeCommand 依赖宿主站点 IFolderView2::DoRename；本进程只有普通菜单 owner。
+            crate::log_debug!("Shell：选中系统菜单 rename 动词，命令={selected}，偏移={offset}，交常驻层打开编辑窗");
+            return Ok(Some(NativeMenuOutcome::Rename));
+        }
+        invoke_menu_command(context_menu, owner, offset, None)?;
+        return Ok(None);
+    }
+    Ok(product_commands.iter().find(|command| command.enabled && command.id == selected).map(|command| NativeMenuOutcome::Product(command.id)))
+}
+
 /// 桌面背景交给 Explorer；项目和围栏仍使用当前应用的上下文菜单。
-pub fn show_native_context_menu(owner: &mut ShellMenuOwner, target: NativeMenuTarget, screen_x: i32, screen_y: i32, product_commands: &[NativeMenuCommand]) -> Result<Option<u32>, String>
+pub fn show_native_context_menu(owner: &mut ShellMenuOwner, target: NativeMenuTarget, screen_x: i32, screen_y: i32, product_commands: &[NativeMenuCommand]) -> Result<Option<NativeMenuOutcome>, String>
 {
     if matches!(&target, NativeMenuTarget::Background)
     {
@@ -1584,13 +1646,10 @@ pub fn show_native_context_menu(owner: &mut ShellMenuOwner, target: NativeMenuTa
         crate::log_info!("Shell：背景菜单已交给 Explorer，视图={view:?}，位置=({screen_x},{screen_y})");
         return Ok(None); // 只确认消息投递；菜单与命令执行完全由 Explorer 持有。
     }
-    /// Shell 菜单命令起始编号。
-    const SHELL_COMMAND_FIRST: u32 = 1;
-    /// Shell 菜单命令结束编号。
-    const SHELL_COMMAND_LAST: u32 = 0x6fff;
-
     // Windows Shell 桌面根目录接口。
     let desktop = unsafe { SHGetDesktopFolder() }.map_err(|error| format!("获取 Shell 桌面命名空间失败: {error}"))?;
+    // 桌面项目与门户行都由本宿主承接系统 rename 动词；产品菜单与背景菜单保持原语义。
+    let shell_rename = target_handles_shell_rename(&target);
     // 保持项目子 PIDL 生命周期覆盖菜单显示的集合。
     let item_pidls = match &target
     {
@@ -1628,7 +1687,7 @@ pub fn show_native_context_menu(owner: &mut ShellMenuOwner, target: NativeMenuTa
     let prepared: Result<(), String> = (|| {
         if let Some(context_menu) = &context_menu
         {
-            unsafe { context_menu.QueryContextMenu(menu, 0, SHELL_COMMAND_FIRST, SHELL_COMMAND_LAST, CMF_NORMAL).ok() }.map_err(|error| format!("填充 Shell 上下文菜单失败: {error}"))?;
+            query_item_context_menu(context_menu, menu, shell_rename).map_err(|error| format!("填充 Shell 上下文菜单失败: {error}"))?;
             owner.set_context_menu(context_menu);
         }
 
@@ -1690,18 +1749,7 @@ pub fn show_native_context_menu(owner: &mut ShellMenuOwner, target: NativeMenuTa
     drop(borrowed); // 菜单已关闭，先解除前台线程附加再退出置顶带。
     drop(topmost); // 菜单已关闭，立即退出置顶带。
     crate::log_debug!("Shell：菜单跟踪结束，命令={selected}，耗时={}ms，错误=0x{:08X}，当前前台={:?}", started.elapsed().as_millis(), tracking_error.0, unsafe { GetForegroundWindow() });
-    let result = if selected == 0 && tracking_error.0 != 0
-    {
-        Err(format!("显示 Shell 菜单失败: 0x{:08X}", tracking_error.0))
-    }
-    else if (SHELL_COMMAND_FIRST..=SHELL_COMMAND_LAST).contains(&selected)
-    {
-        invoke_menu_command(context_menu.as_ref().expect("Shell 命令只来自 Shell 上下文菜单"), owner.hwnd, selected - SHELL_COMMAND_FIRST, None).map(|()| None)
-    }
-    else
-    {
-        Ok(product_commands.iter().find(|command| command.enabled && command.id == selected).map(|command| command.id))
-    }; // 动态菜单及消息处理器保持到执行完成；失败也执行清理。
+    let result = finish_menu_selection(selected, tracking_error.0, shell_rename, context_menu.as_ref(), owner.hwnd, product_commands); // 动态菜单及消息处理器保持到执行完成；失败也执行清理。
     owner.clear_context_menu();
     let _ = unsafe { DestroyMenu(menu) };
     result
@@ -1800,17 +1848,6 @@ pub(crate) fn drag_data_object(hwnd: HWND, references: &[String], portal_source:
     Ok(data_object)
 }
 
-/// 收集拖出 + 实际行像素：按图像自身物理尺寸与真实抓取点写入系统拖动图。
-///
-/// 与 [`collect_data_object`] 同数据表示，只多一张拖动图；数据对象不支持该格式时只记 HRESULT，不影响拖放本身。
-pub(crate) fn collect_data_object_image(references: &[String], text: &str, image: &super::shell_image::ShellImage, grab: (i32, i32)) -> Result<IDataObject, String>
-{
-    let data = collect_data_object(references, text)?;
-    // 岛冻图失败必须**不生成拖放凭据**：否则会悄悄退回文件图标，等于冒充行图。
-    initialize_drag_image_at(&data, references, Some(image), grab)?;
-    Ok(data)
-}
-
 /// 在附加位图之前允许 Shell 显示目标提供的文字；源端不猜目标路径，也不改协商的文件操作。
 fn drag_image_helper() -> windows::core::Result<windows::Win32::UI::Shell::IDragSourceHelper> {
     use windows::Win32::UI::Shell::{CLSID_DragDropHelper, IDragSourceHelper, IDragSourceHelper2, DSH_ALLOWDROPDESCRIPTIONTEXT};
@@ -1821,52 +1858,27 @@ fn drag_image_helper() -> windows::core::Result<windows::Win32::UI::Shell::IDrag
     Ok(helper)
 }
 
-/// 按给定尺寸与抓取点初始化系统拖动图；`image` 为 `None` 时保持原来的 48×48 居中语义。
-///
-/// 图像按自身像素尺寸建位图（不缩放不居中），像素在拷贝时从预乘转成直通——文档要求
-/// `InitializeFromBitmap` 收非预乘位图，否则 alpha 会被再乘一次且不报错。
-fn initialize_drag_image_at(data_object: &IDataObject, references: &[String], image: Option<&super::shell_image::ShellImage>, grab: (i32, i32)) -> Result<(), String>
+/// 测试计数：实际调用 `IDragSourceHelper::InitializeFromBitmap` 的次数。
+#[cfg(test)]
+static DRAG_IMAGE_INITIALIZATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static DRAG_IMAGE_INIT_FAILURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 重置拖动图初始化计数，由串行拖放用例调用。
+#[cfg(test)]
+pub(crate) fn reset_drag_image_initializations()
 {
-    let drag_image_result = (|| -> Result<(), String> {
-        use windows::Win32::UI::Shell::SHDRAGIMAGE;
-        let bitmap = if let Some(image) = image
-        {
-            image.drag_bitmap_sized()?
-        }
-        else
-        {
-            return Ok(());
-        }; // 无图路径不建位图（普通拖动保持原语义）。
-        let size = windows::Win32::Foundation::SIZE { cx: bitmap_width(image), cy: bitmap_height(image) };
-        let initialized = (|| -> windows::core::Result<()> {
-            let helper = drag_image_helper()?;
-            let drag = SHDRAGIMAGE { sizeDragImage: size, ptOffset: windows::Win32::Foundation::POINT { x: grab.0, y: grab.1 }, hbmpDragImage: bitmap.0, crColorKey: windows::Win32::Foundation::COLORREF(0xffffffff) };
-            unsafe { helper.InitializeFromBitmap(&drag, data_object) }
-        })();
-        match initialized
-        {
-            Ok(()) =>
-            {
-                // 成功：句柄归拖动图管理器，调用方不再 DeleteObject（否则与系统双释放）。
-                std::mem::forget(bitmap);
-                Ok(())
-            }
-            Err(error) => Err(format!("初始化系统拖动图像失败：HRESULT={:#010x}，{error}", error.code().0)),
-        }
-    })();
-    let _ = references;
-    match &drag_image_result
-    {
-        Ok(()) => {}
-        Err(error) => crate::log_warn!("拖放：拖动图像未建立：{error}（尺寸取图像物理像素，抓取点为按下点偏移）"),
-    }
-    drag_image_result
+    DRAG_IMAGE_INITIALIZATIONS.store(0, std::sync::atomic::Ordering::Relaxed);
+    DRAG_IMAGE_INIT_FAILURES.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// 拖动图宽（图像自身像素宽）。
-fn bitmap_width(image: Option<&super::shell_image::ShellImage>) -> i32 { image.map_or(48, |image| image.width.max(1)) }
-/// 拖动图高（图像自身像素高）。
-fn bitmap_height(image: Option<&super::shell_image::ShellImage>) -> i32 { image.map_or(48, |image| image.height.max(1)) }
+/// 读取当前进程累计的拖动图初始化次数。
+#[cfg(test)]
+pub(crate) fn drag_image_initializations() -> usize { DRAG_IMAGE_INITIALIZATIONS.load(std::sync::atomic::Ordering::Relaxed) }
+
+/// 读取当前进程拖动图初始化返回失败的次数。
+#[cfg(test)]
+pub(crate) fn drag_image_initialization_failures() -> usize { DRAG_IMAGE_INIT_FAILURES.load(std::sync::atomic::Ordering::Relaxed) }
 
 /// 一次源拖放会话的完整生命周期：闸门 → 原子占位 → 调用方给的启动器 → **一定还原**。
 ///
@@ -1917,7 +1929,13 @@ fn initialize_drag_image(data_object: &IDataObject, references: &[String], cache
             // 光标放在拖动图像左下角：图像往右上展开，让出光标右下那块系统徽标
             // （复制/移动/禁止），否则 48×48 图标正压在光标上，用户只看到一个跟着走的方块。
             let image = SHDRAGIMAGE { sizeDragImage: size, ptOffset: windows::Win32::Foundation::POINT { x: 0, y: 48 }, hbmpDragImage: bitmap.0, crColorKey: windows::Win32::Foundation::COLORREF(0xffffffff) }; // 使用位图 Alpha 而不是色键。
-            unsafe { helper.InitializeFromBitmap(&image, data_object) }
+            let result = unsafe { helper.InitializeFromBitmap(&image, data_object) };
+            #[cfg(test)]
+            {
+                DRAG_IMAGE_INITIALIZATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if result.is_err() { DRAG_IMAGE_INIT_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+            }
+            result
         })(); // 成功即把位图交给拖动图管理器；失败才由调用方回收。
         match initialized
         {

@@ -384,6 +384,114 @@ fn local_background_menu_preserves_desktop_verbs()
     super::uninitialize_shell_apartment();
 }
 
+/// 真实临时文件、快捷方式与网址快捷方式的 Shell 项目菜单必须带 CMF_CANRENAME，并按 canonical verb 识别 rename。
+#[test]
+fn item_menu_flags_expose_canonical_rename_verb_for_files_and_shortcuts()
+{
+    use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemID};
+    super::initialize_shell_apartment().unwrap();
+    let directory = std::env::temp_dir().join(format!("desktop-tools-item-menu-{}-{}", std::process::id(), crate::backend::infrastructure::tools::time::next_timeline_timestamp())); // 测试独占目录，不触碰用户桌面。
+    std::fs::create_dir_all(&directory).unwrap();
+    let fixtures = [("普通文件.txt", b"menu test".to_vec(), "文件"), ("快捷方式.lnk", Vec::new(), "快捷方式"), ("网页.url", b"[InternetShortcut]\r\nURL=https://example.com/\r\n".to_vec(), "网址快捷方式")];
+    for (name, contents, kind) in fixtures
+    {
+        let path = directory.join(name);
+        std::fs::write(&path, contents).unwrap();
+        let pidl = super::parse_desktop_item_reference(path.to_str().unwrap()).unwrap(); // 产品相同的绝对 PIDL 解析。
+        let folder: super::IShellFolder = unsafe { super::SHBindToParent(pidl.0, None) }.unwrap(); // 真实父目录 Shell 接口。
+        let child = unsafe { super::ILFindLastID(pidl.0) }; // 相对子项 PIDL。
+        let children = [child.cast_const()];
+        let menu: super::IContextMenu = unsafe { folder.GetUIObjectOf(super::HWND::default(), &children, None) }.unwrap(); // 与门户项目菜单相同获取路径。
+        let popup = unsafe { CreatePopupMenu() }.unwrap(); // 不显示的 HMENU，只枚举菜单。
+        super::query_item_context_menu(&menu, popup, true).unwrap(); // 生产使用的 CMF_NORMAL | CMF_CANRENAME。
+        let mut rename_offset = None; // QueryContextMenu 当次分配的相对偏移，不能写死命令编号。
+        for index in 0..unsafe { GetMenuItemCount(Some(popup)) }
+        {
+            let id = unsafe { GetMenuItemID(popup, index) }; // 分隔线/子菜单没有普通命令编号。
+            if id < super::SHELL_COMMAND_FIRST || id > super::SHELL_COMMAND_LAST
+            {
+                continue;
+            }
+            let offset = id - super::SHELL_COMMAND_FIRST;
+            if super::shell_menu_rename_selected(&menu, offset)
+            {
+                rename_offset = Some(offset);
+                break;
+            }
+        }
+        let offset = rename_offset.unwrap_or_else(|| panic!("{kind} {name} 的系统菜单缺少 canonical rename 动词"));
+        assert_eq!(super::shell_command_verb(&menu, offset).as_deref(), Some("rename"), "canonical verb 不随系统显示语言改变");
+        let selected = super::SHELL_COMMAND_FIRST + offset; // TrackPopupMenu 返回 idCmdFirst + 偏移。
+        assert_eq!(super::finish_menu_selection(selected, 0, true, Some(&menu), super::HWND::default(), &[]).unwrap(), Some(super::NativeMenuOutcome::Rename), "桌面项命中 rename 必须交常驻层打开编辑窗，不直接 InvokeCommand");
+        unsafe { DestroyMenu(popup) }.unwrap();
+    }
+    std::fs::remove_dir_all(&directory).unwrap();
+    super::uninitialize_shell_apartment();
+}
+
+/// 门户项目使用的 FolderItems 同样声明 CMF_CANRENAME：真实目录与文件的系统菜单都带 canonical rename 动词并交回 Rename 结果。
+#[test]
+fn folder_items_menu_exposes_canonical_rename_verb_for_directories_and_files()
+{
+    use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemID};
+    assert!(super::target_handles_shell_rename(&super::NativeMenuTarget::FolderItems(vec!["项目".into()])), "门户项目菜单由本宿主承接 rename");
+    assert!(super::target_handles_shell_rename(&super::NativeMenuTarget::Items(vec!["项目".into()])), "桌面项目菜单保持原有 rename 承接");
+    assert!(!super::target_handles_shell_rename(&super::NativeMenuTarget::Background), "桌面背景仍交 Explorer");
+    assert!(!super::target_handles_shell_rename(&super::NativeMenuTarget::ProductOnly), "产品菜单不承接 Shell rename");
+    super::initialize_shell_apartment().unwrap();
+    let root = std::env::temp_dir().join(format!("desktop-tools-folder-items-menu-{}-{}", std::process::id(), crate::backend::infrastructure::tools::time::next_timeline_timestamp())); // 测试独占目录。
+    let directory = root.join("门户菜单"); // 不接触用户数据。
+    std::fs::create_dir_all(directory.join("资料目录")).unwrap();
+    std::fs::write(directory.join("资料文件.txt"), b"portal menu").unwrap();
+    for (name, kind) in [("资料目录", "目录"), ("资料文件.txt", "文件")]
+    {
+        let path = directory.join(name);
+        let pidl = super::parse_desktop_item_reference(path.to_str().unwrap()).unwrap(); // 门户 checked_item_paths 最终交给菜单的同一类引用。
+        {
+            let folder: super::IShellFolder = unsafe { super::SHBindToParent(pidl.0, None) }.unwrap();
+            let child = unsafe { super::ILFindLastID(pidl.0) };
+            let children = [child.cast_const()];
+            let menu: super::IContextMenu = unsafe { folder.GetUIObjectOf(super::HWND::default(), &children, None) }.unwrap();
+            let popup = unsafe { CreatePopupMenu() }.unwrap();
+            super::query_item_context_menu(&menu, popup, true).unwrap(); // 门户行与桌面项使用同一 CMF_NORMAL | CMF_CANRENAME。
+            let mut rename_offset = None;
+            for index in 0..unsafe { GetMenuItemCount(Some(popup)) }
+            {
+                let id = unsafe { GetMenuItemID(popup, index) };
+                if id < super::SHELL_COMMAND_FIRST || id > super::SHELL_COMMAND_LAST
+                {
+                    continue;
+                }
+                let offset = id - super::SHELL_COMMAND_FIRST;
+                if super::shell_menu_rename_selected(&menu, offset)
+                {
+                    rename_offset = Some(offset);
+                    break;
+                }
+            }
+            let offset = rename_offset.unwrap_or_else(|| panic!("{kind} {name} 的门户系统菜单缺少 canonical rename 动词"));
+            assert_eq!(super::shell_command_verb(&menu, offset).as_deref(), Some("rename"));
+            let selected = super::SHELL_COMMAND_FIRST + offset;
+            assert_eq!(super::finish_menu_selection(selected, 0, true, Some(&menu), super::HWND::default(), &[]).unwrap(), Some(super::NativeMenuOutcome::Rename), "{kind} 的 rename 必须交回常驻层而非直接 InvokeCommand");
+            unsafe { DestroyMenu(popup) }.unwrap();
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+    super::uninitialize_shell_apartment();
+}
+
+/// 菜单编号解释保留产品命令与取消语义，rename 以外的 Shell 返回编号不会误报为产品命令。
+#[test]
+fn menu_selection_outcome_distinguishes_product_cancel_and_rename()
+{
+    let command = super::NativeMenuCommand { id: 0x7000, label: "产品动作".into(), enabled: true, checked: None, danger: false, separator_before: false }; // 产品编号空间示例。
+    assert_eq!(super::finish_menu_selection(0x7000, 0, true, None, super::HWND::default(), std::slice::from_ref(&command)).unwrap(), Some(super::NativeMenuOutcome::Product(0x7000)), "启用的产品编号原样交回计划层");
+    assert_eq!(super::finish_menu_selection(0, 0, true, None, super::HWND::default(), &[]).unwrap(), None, "用户取消没有动作");
+    assert!(super::finish_menu_selection(0, 1400, true, None, super::HWND::default(), &[]).is_err(), "带错误码的空选择必须报错");
+    let disabled = super::NativeMenuCommand { enabled: false, ..command };
+    assert_eq!(super::finish_menu_selection(0x7000, 0, true, None, super::HWND::default(), &[disabled]).unwrap(), None, "禁用产品编号不返回动作");
+}
+
 /// 实际展开 Shell 新建菜单并创建 TXT，覆盖获取和执行两个阶段。
 #[test]
 fn local_background_menu_creates_text_document()
@@ -616,97 +724,29 @@ fn generic_system_icons_exist_for_files_and_folders()
     }
 }
 
-/// 离线核对：真实收集数据对象 + 临时预乘 BGRA 位图 → `IDragSourceHelper::InitializeFromBitmap`。
-///
-/// 不调 `DoDragDrop`、不碰桌面。只**记录**真实 HRESULT、`GetData` 是否可读、写回的尺寸与
-/// 非居中抓取点；不预设"该格式一定被接受"。
+/// 回归：收集拖出只走普通文件的 48×48 系统图标拖动图，`InitializeFromBitmap` 每次数据对象恰好一次。
 #[test]
-fn drag_image_helper_accepts_temp_bitmap_for_collect_object()
+fn collect_data_object_initializes_system_drag_image_once()
 {
     use super::*;
     let _serial = crate::backend::platform::windows::drag_test_lock(); // 真实 OLE 拖放用例串行。
-    use windows::Win32::{
-        Foundation::{SIZE, POINT},
-        Graphics::Gdi::{BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CreateDIBSection, DIB_RGB_COLORS, DeleteObject},
-        System::Com::{CoCreateInstance, CLSCTX_ALL},
-        UI::Shell::{CLSID_DragDropHelper, IDragSourceHelper, SHDRAGIMAGE},
-    };
     initialize_shell_apartment().unwrap();
     let root = std::env::temp_dir().join(format!("collect-dragimage-{}", crate::backend::infrastructure::tools::time::next_timeline_timestamp()));
     std::fs::create_dir_all(&root).unwrap();
     let note = root.join("note.md");
     std::fs::write(&note, "# 正文").unwrap();
-    let data = collect_data_object(&[note.to_string_lossy().into_owned()], "正文").expect("收集数据对象应可创建");
-
-    // 40×24 预乘 BGRA，抓取点刻意取非居中 (9, 5)。
-    let size = SIZE { cx: 40, cy: 24 };
-    let offset = POINT { x: 9, y: 5 };
-    let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: 40, biHeight: -24, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
-    let mut bits = std::ptr::null_mut();
-    let bitmap = unsafe { CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0) }.expect("DIB 应可创建");
-    assert!(!bits.is_null());
-    let pixels = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), 40 * 24 * 4) };
-    for (index, pixel) in pixels.chunks_exact_mut(4).enumerate() { let v = (index % 200) as u8; pixel.copy_from_slice(&[v, v / 2, 0xFF - v, v]); }
-
-    let helper: IDragSourceHelper = unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_ALL) }.expect("拖动图像服务应可用");
-    let image = SHDRAGIMAGE { sizeDragImage: size, ptOffset: offset, hbmpDragImage: windows::Win32::Graphics::Gdi::HBITMAP(bitmap.0), crColorKey: windows::Win32::Foundation::COLORREF(0xffffffff) };
-    let init = unsafe { helper.InitializeFromBitmap(&image, &data) };
-    match &init { Ok(()) => eprintln!("[dragimage] InitializeFromBitmap HRESULT=S_OK"), Err(error) => eprintln!("[dragimage] InitializeFromBitmap HRESULT={:#010x} {error}", error.code().0) }
-
-    // 实际格式核对：按系统图像列表格式读回，记录能否读到与写回的尺寸/偏移。
-    // 纠错：15 是 CF_HDROP（文件清单），不是拖动图格式。用注册名取真实格式，不假设名字也不看私有布局。
-    let image_list_format = unsafe { windows::Win32::System::DataExchange::RegisterClipboardFormatW(windows::core::w!("Shell ImageList")) };
-    let format = FORMATETC { cfFormat: image_list_format as u16, dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32, ..Default::default() };
-    match unsafe { data.GetData(&format) } {
-        Ok(mut medium) => {
-            let list = unsafe { medium.u.hGlobal };
-            eprintln!("[dragimage] GetData(CFSTR_SHELLIMAGELIST) 可读 hGlobal={:?}", list.0);
-            unsafe { ReleaseStgMedium(&mut medium) };
-        }
-        Err(error) => eprintln!("[dragimage] GetData(CFSTR_SHELLIMAGELIST) 失败 HRESULT={:#010x} {error}", error.code().0),
-    }
-    eprintln!("[dragimage] 请求尺寸={}x{} 抓取点=({},{})", size.cx, size.cy, offset.x, offset.y);
-
-    // 与生产约定一致：初始化成功即把句柄交给拖动图管理器，测试不得再删；失败才回收。
-    if init.is_err()
-    {
-        unsafe { let _ = DeleteObject(bitmap.into()); }
-    }
-    std::fs::remove_file(&note).unwrap();
-    std::fs::remove_dir_all(&root).unwrap();
-    uninitialize_shell_apartment();
-}
-
-/// 生产透传：真实收集数据对象 + 40×24 直通像素 + 非居中抓取点，走 `collect_data_object_image`。
-///
-/// 验证实际 DIB 尺寸、直通像素和带非中心热点的初始化结果；不推断系统显示效果或私有格式。
-#[test]
-fn collect_data_object_image_uses_row_size_and_real_grab_point()
-{
-    use super::*;
-    let _serial = crate::backend::platform::windows::drag_test_lock(); // 真实 OLE 拖放用例串行。
-    use windows::Win32::Graphics::Gdi::GetObjectW;
-    initialize_shell_apartment().unwrap();
-    let root = std::env::temp_dir().join(format!("collect-image-{}", crate::backend::infrastructure::tools::time::next_timeline_timestamp()));
-    std::fs::create_dir_all(&root).unwrap();
-    let note = root.join("note.md");
-    std::fs::write(&note, "# 正文").unwrap();
-    // 预乘 BGRA：alpha=128，颜色已是乘过 alpha 的值。
-    let (w, h) = (40i32, 24i32);
-    let mut bgra = Vec::with_capacity((w * h * 4) as usize);
-    for _ in 0..w * h { bgra.extend_from_slice(&[128, 64, 0, 128]); }
-    let image = super::super::shell_image::ShellImage { width: w, height: h, bgra, data_url: String::new() };
-    let bitmap = image.drag_bitmap_sized().expect("位图应可建立");
-    let mut header = windows::Win32::Graphics::Gdi::BITMAP::default();
-    let got = unsafe { GetObjectW(bitmap.0.into(), std::mem::size_of::<windows::Win32::Graphics::Gdi::BITMAP>() as i32, Some((&mut header as *mut windows::Win32::Graphics::Gdi::BITMAP).cast())) };
-    assert!(got > 0, "应能读回位图");
-    assert_eq!((header.bmWidth, header.bmHeight.abs()), (w, h), "尺寸取图像自身像素，不是固定 48×48");
-    assert_eq!(header.bmBitsPixel, 32);
-    assert!(!header.bmBits.is_null());
-    assert_eq!(unsafe { std::slice::from_raw_parts(header.bmBits.cast::<u8>(), 4) }, &[255, 128, 0, 128], "实际 DIB 首像素应为直通 BGRA");
-    drop(bitmap);
-    // 此生产入口将 InitializeFromBitmap 的错误向上传递；成功不要求额外导出 Shell ImageList。
-    drop(collect_data_object_image(&[note.to_string_lossy().into_owned()], "正文", &image, (9, 5)).expect("非居中抓取点的带图收集对象应初始化成功"));
+    let paths = vec![note.to_string_lossy().into_owned()];
+    // 普通收集对象只在创建数据对象时用系统图标初始化一次，可读出系统图像列表格式。
+    reset_drag_image_initializations();
+    let data = collect_data_object(&paths, "正文").expect("收集数据对象应可创建");
+    assert_eq!((drag_image_initializations(), drag_image_initialization_failures()), (1, 0), "系统拖动图只能初始化一次且必须成功");
+    drop(data);
+    // 即使准备凭据意外残留了桌面缩略图，收集分支也只看真实路径的系统图标，不二次写拖动图。
+    reset_drag_image_initializations();
+    let prepared = crate::backend::platform::shell::PreparedShellDrag { references: paths.clone(), portal_source: false, collect: Some((vec!["note.md".into()], "正文".into())), image: Some(std::sync::Arc::new(super::super::shell_image::ShellImage { width: 48, height: 48, bgra: vec![128; 48 * 48 * 4], data_url: String::new() })) };
+    let data = build_prepared_drag_data(&prepared).expect("收集来源应只建普通系统图标数据对象");
+    assert_eq!((drag_image_initializations(), drag_image_initialization_failures()), (1, 0), "收集来源不得叠加自造或缓存位图");
+    drop(data);
     std::fs::remove_file(&note).unwrap();
     std::fs::remove_dir_all(&root).unwrap();
     uninitialize_shell_apartment();
@@ -750,7 +790,7 @@ fn drag_session_creates_and_registers_its_data_object_on_the_dragging_thread()
     std::fs::create_dir_all(&root).unwrap();
     let note = root.join("drag.txt");
     std::fs::write(&note, "drag").unwrap();
-    let prepared = PreparedShellDrag { references: vec![note.to_string_lossy().into_owned()], portal_source: true, collect: None, image: None, grab: None }; // 门户来源走同一条数据对象与登记路径。
+    let prepared = PreparedShellDrag { references: vec![note.to_string_lossy().into_owned()], portal_source: true, collect: None, image: None }; // 门户来源走同一条数据对象与登记路径。
     let lifetime = Arc::new(DragLifetime::default());
     lifetime.release_before_start(); // 指针已松开：闸门拒绝启动，测试不会进入系统拖放。
     let result = start_desktop_item_drag(prepared, crate::contracts::WorkspacePoint { left: 0., top: 0. }, None, lifetime, None).expect("数据对象创建与源会话登记必须在本线程成功");

@@ -8,6 +8,13 @@ fn draw_snapshot(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g:
     draw_with_focus_content_thumbs_plugins_selected(s, p, id, g, None, None, None, None, &[], None)
 }
 
+/// 只含设置层字体差值的参数快照：不读主题/覆盖文件，几何与测试可直接断言。
+fn ui_params_with(entries: &[(&str, f32)]) -> UiParams
+{
+    let settings = entries.iter().map(|(key, value)| (key.to_string(), *value)).collect();
+    UiParams::build(&settings, &std::collections::BTreeMap::new(), &std::collections::BTreeMap::new())
+}
+
 /// 门户与天气共享双槽外框，只交换功能顺序；绘制不得另算按钮矩形。
 #[test]
 fn portal_header_uses_the_shared_two_button_slots()
@@ -31,16 +38,17 @@ fn fence_minimum_fits_one_complete_member()
     let fixed = TileAppearance { title: None, title_mode: TileTitleMode::Fixed, button_mode: crate::contracts::TileButtonMode::Fixed, collapsed: false, auto_expand: false };
     let hover = TileAppearance { title_mode: TileTitleMode::Hover, ..fixed.clone() };
     let mut p = ApplicationPreferences::default();
+    let params = UiParams::baseline();
     for width in [64, 68, 124] {
         p.fence_grid.width = width;
-        let (outer, height) = fence_minimum(Some(&fixed), &p);
+        let (outer, height) = fence_minimum(Some(&fixed), &p, &params);
         assert_eq!(height, 142.);
         let clip = fence_viewport(Rect::new(0., 0., outer as f32, height as f32), 28.);
         let list = fence_grid(&p, clip.width, FenceLayoutMode::List, 2);
         let tile = fence_grid(&p, clip.width, FenceLayoutMode::Tile, 2);
         assert_eq!((list.width, tile.width, tile.columns), (f32::from(width), f32::from(width), 1));
-        assert_eq!(fence_minimum(Some(&hover), &p), (outer, 114.), "悬浮标题不占标题轨道");
-        assert_eq!(fence_minimum(None, &p), (outer, height));
+        assert_eq!(fence_minimum(Some(&hover), &p, &params), (outer, 114.), "悬浮标题不占标题轨道");
+        assert_eq!(fence_minimum(None, &p, &params), (outer, height));
         assert!(outer >= crate::contracts::TILE_MIN_WIDTH, "持久布局还能接受该宽度");
     }
 }
@@ -65,25 +73,27 @@ fn component_minimum_matches_drawn_weather_size()
     assert_eq!(component_bounds(&clock, Some(&fixed), &p), clock.bounds, "无内容下限时呈现边界等于持久边界");
 }
 
-/// 收集箱折叠标题：没有摘要时单行在 52 DIP 轨道里居中（契约表 6,18.5·330×19）；
-/// 有摘要时「标题 19 + 间距 6 + 摘要 14.4」的两行块仍整体居中，不越出标题轨道。
+/// 收集箱折叠标题：没有摘要时单行在 52 DIP 轨道里居中；有摘要时「标题 + 间距 6 + 摘要 14.4」两行块整体居中。
+/// 来源：旧直达调用把标准字号 13 当成标题字号（19px 行盒），但 13px 基线实际绘制路径一直按收集标题角色 Δ−3（10px→15px 行盒）；
+/// 按已确认加性字号模型统一到 Typography 角色快照，这里同步为真实基线的 15/20.5 与 10.3/31.3，不改容差。
 #[test]
 fn collect_collapsed_header_layout_centres_one_or_two_lines()
 {
     let near = |actual: f32, expected: f32| (actual - expected).abs() < 0.01;
     let r = Rect::new(0., 0., 420., 56.);
-    let single = collect_header_layout(r, 52., 13., false);
-    assert!(near(single.title.x, 6.) && near(single.title.y, 18.5) && near(single.title.width, 330.) && near(single.title.height, 19.), "{:?}", single.title);
+    let face = crate::native_ui::render::content::CollectFace::default();
+    let single = collect_header_layout(r, 52., &face, false);
+    assert!(near(single.title.x, 6.) && near(single.title.y, 20.5) && near(single.title.width, 330.) && near(single.title.height, 15.), "{:?}", single.title);
     assert_eq!(single.subtitle, None, "没有摘要就没有第二行");
     // 旧界面工具列三枚按钮：排序在左、新建居中、折叠在最后一枚（契约表 frame.header.collapse 390,16）。
     assert!(near(single.sort.x, 338.) && near(single.sort.y, 16.) && near(single.sort.width, 24.), "{:?}", single.sort);
     assert!(near(single.create.x, 364.) && near(single.create.y, 16.), "{:?}", single.create);
     assert!(near(single.collapse.x, 390.) && near(single.collapse.y, 16.) && near(single.collapse.width, 24.), "{:?}", single.collapse);
     assert!(near(single.collapse.right() - single.sort.x, 76.) && near(single.collapse.right(), 414.), "三枚按钮 + 两个 2 DIP 间距共 76：{:?}", single);
-    let double = collect_header_layout(r, 52., 13., true);
-    assert!(near(double.title.y, 8.3), "两行块整体居中：{:?}", double.title);
+    let double = collect_header_layout(r, 52., &face, true);
+    assert!(near(double.title.y, 10.3), "两行块整体居中：{:?}", double.title);
     let subtitle = double.subtitle.expect("有摘要应给第二行");
-    assert!(near(subtitle.y, 33.3) && near(subtitle.height, 14.4), "摘要 12px × 1.2：{:?}", subtitle);
+    assert!(near(subtitle.y, 31.3) && near(subtitle.height, 14.4), "摘要 12px × 1.2：{:?}", subtitle);
     assert!(subtitle.bottom() <= 54., "摘要不越出标题轨道：{:?}", subtitle);
 }
 
@@ -298,6 +308,50 @@ fn draw_and_hit_share_one_block_order()
     assert!(last_is_accent, "最后一条应是焦点边框描边");
 }
 
+/// 未归类桌面项即使 zIndex 很大或获得焦点，也永远在围栏、组件、门户下方；格子获焦仍照常置顶。
+#[test]
+fn unfiled_desktop_item_stays_below_tiles_when_focused()
+{
+    use super::super::input::{HitScene, TargetKind};
+    let item = "C:\\Users\\TIAmo\\Desktop\\待归类.txt";
+    let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 1, "revision": 1,
+        "fences": [{"id": "f", "title": "围栏", "monitorId": "A", "bounds": {"left": 0.0, "top": 0.0, "width": 300.0, "height": 220.0}, "members": [], "layoutMode": "tile", "scrollTop": 0, "collapsed": false, "lastExpandedHeight": 220.0, "zIndex": 1}],
+        "components": [{"instanceId": "c", "componentId": "official.local-clock", "monitorId": "A", "bounds": {"left": 20.0, "top": 20.0, "width": 220.0, "height": 120.0}, "stateVersion": 1, "state": {}}],
+        "folderPortals": [{"id": "p", "rootPath": "C:\\资料", "monitorId": "A", "bounds": {"left": 30.0, "top": 30.0, "width": 300.0, "height": 200.0}, "zIndex": 2, "appearance": {"title": null, "titleMode": "fixed", "buttonMode": "hover", "collapsed": false, "autoExpand": false}}],
+        "unclassifiedItems": [{"stableReference": item, "monitorId": "A", "position": {"left": 40.0, "top": 40.0}, "zIndex": 5000}]
+    })).unwrap();
+    let p = ApplicationPreferences::default();
+    let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
+    let blocks = |focus| scene_blocks(&scene, &p, "A", g, None, None, None, None, focus, &UiParams::load(&p));
+    let ids = |focus| blocks(focus).iter().map(|block| block.id.clone()).collect::<Vec<_>>();
+    let hit = |focus| {
+        let hits = scene_hits(&scene, &p, "A", g, focus, None, &UiParams::load(&p));
+        HitScene::new(hits, focus).hit(60.0, 70.0).unwrap()
+    };
+
+    // 不获焦也不靠数值碰运气：项 zIndex=5000 高于所有格子，仍先画。
+    let plain = blocks(None);
+    assert_eq!(plain.first().map(|block| block.id.as_str()), Some(item));
+    assert_eq!(plain.first().map(|block| block.layout.kind), Some(TargetKind::Item));
+    assert!(plain.iter().skip(1).all(|block| block.layout.kind != TargetKind::Item));
+    assert_eq!(hit(None).kind != TargetKind::Item, true, "重叠点应命中上层格子");
+
+    // 项获焦不改变块顺序、不改变重叠点命中，焦点描边仍留在它自己的块内。
+    assert_eq!(ids(Some(item)), ids(None));
+    let focused_item_hit = hit(Some(item));
+    assert_ne!(focused_item_hit.id, item);
+    assert_ne!(focused_item_hit.kind, TargetKind::Item);
+    let list = draw_with_focus_content_thumbs_plugins_selected(&scene, &p, "A", g, Some(item), None, None, None, &[], None);
+    let outline = list.commands().iter().position(|command| matches!(command, DrawCommand::StrokeRoundRect { width, .. } if (*width - 1.0).abs() < f32::EPSILON)).expect("项获焦仍有描边");
+    let tail = &list.commands()[outline + 1..];
+    assert!(tail.iter().any(|command| matches!(command, DrawCommand::Text { text, .. } if text == "围栏")), "项描边之后还应继续画上层格子");
+
+    // 格子获焦照旧整体置顶，重叠点命中变为该格子。
+    assert_eq!(ids(Some("f")).last().map(String::as_str), Some("f"));
+    assert_eq!(hit(Some("f")).id, "f");
+}
+
 /// F2：成员的命中范围是「成员矩形 ∩ 内容框 ∩ 视口」，越出可见区域的片段不参与命中。
 #[test]
 fn members_are_clipped_to_content_and_viewport()
@@ -331,8 +385,9 @@ fn item_draws_placeholder_then_name_inside_cell()
 {
     let tile = Rect::new(100.0, 50.0, 68.0, 90.0);
     let text = Color::rgba(0xE8, 0xEF, 0xF0, 0xFF);
+    let face = ItemNameFace::resolve(&ApplicationPreferences::default(), Role::DesktopItemName);
     let mut list = DrawList::new();
-    super::draw_item(&mut list, r"C:\Users\TIAmo\Desktop\设计稿.png", tile, false, text, true, None);
+    super::draw_item(&mut list, r"C:\Users\TIAmo\Desktop\设计稿.png", tile, false, text, true, None, &face);
     let icon = list.commands().iter().find_map(|command| match command {
         DrawCommand::FillRoundRect { rect, .. } => Some(*rect),
         _ => None,
@@ -351,7 +406,7 @@ fn item_draws_placeholder_then_name_inside_cell()
     // 列表模式：36 外框贴左，名称在图标右侧，不画阴影。
     let row = Rect::new(0.0, 0.0, 200.0, 46.0);
     let mut list = DrawList::new();
-    super::draw_item(&mut list, r"C:\Users\TIAmo\Desktop\设计稿.png", row, true, text, false, None);
+    super::draw_item(&mut list, r"C:\Users\TIAmo\Desktop\设计稿.png", row, true, text, false, None, &face);
     let icon = list.commands().iter().find_map(|command| match command {
         DrawCommand::FillRoundRect { rect, .. } => Some(*rect),
         _ => None,
@@ -472,9 +527,11 @@ fn focus_draw_includes_builtin_content_only_when_provided()
 fn collapsed_collect_box_uses_latest_item_peek_and_hides_rows()
 {
     let dir = std::env::temp_dir().join(format!("desktop-tools-collapsed-peek-{}", std::process::id()));
-    let collect = dir.join("collect");
-    std::fs::create_dir_all(&collect).unwrap();
-    std::fs::write(collect.join("a.md"), "第一条标题\n\n摘要首行\n摘要第二行").unwrap();
+    let _ = std::fs::remove_dir_all(&dir); // 清理同 PID 遗留夹具，避免旧清单位于最新条目之后干扰摘要断言。
+    std::fs::create_dir_all(&dir).unwrap();
+    // 通过领域事务写入 collect.json 与正文，不绕过清单直接向 collect 目录放文件。
+    let item = crate::backend::features::collect::create(&dir, "a").unwrap();
+    crate::backend::features::collect::save(&dir, &item.name, "第一条标题\n\n摘要首行\n摘要第二行").unwrap();
     let scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
         "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [],
         "components": [{ "instanceId": "c1", "componentId": "official.collect-box", "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 360, "height": 280 }, "stateVersion": 1, "state": {} }],
@@ -645,8 +702,9 @@ fn item_draws_real_thumbnail_after_it_arrives()
     let reference = path.to_str().expect("路径可转 UTF-8");
     let thumbs = Thumbs::start(std::collections::HashMap::new()).expect("图像 STA 应可启动");
     let tile = Rect::new(0.0, 0.0, 68.0, 90.0);
+    let face = ItemNameFace::resolve(&ApplicationPreferences::default(), Role::DesktopItemName);
     let mut list = DrawList::new();
-    super::draw_item(&mut list, reference, tile, false, Color::TRANSPARENT, false, Some(&thumbs));
+    super::draw_item(&mut list, reference, tile, false, Color::TRANSPARENT, false, Some(&thumbs), &face);
     // 已知文件在真实缩略图到达前先画系统通用图标（不是空白占位）。
     assert!(list.commands().iter().any(|command| matches!(command, DrawCommand::Image { .. })), "首帧先画系统图标");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -655,7 +713,7 @@ fn item_draws_real_thumbnail_after_it_arrives()
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let mut list = DrawList::new();
-    super::draw_item(&mut list, reference, tile, false, Color::TRANSPARENT, false, Some(&thumbs));
+    super::draw_item(&mut list, reference, tile, false, Color::TRANSPARENT, false, Some(&thumbs), &face);
     let image = list.commands().iter().find_map(|command| match command {
         DrawCommand::Image { rect, .. } => Some(*rect),
         _ => None,
@@ -673,17 +731,17 @@ fn item_draws_real_thumbnail_after_it_arrives()
 fn fence_commands_sit_inside_the_title_track_with_three_24_dip_buttons()
 {
     let wide = Rect::new(0., 0., 480., 360.);
-    assert_eq!(fence_commands_rect(wide), Rect::new(398., 4., 76., 24.));
-    let buttons = fence_header_buttons(wide);
+    assert_eq!(fence_commands_rect(wide, 28.), Rect::new(398., 4., 76., 24.));
+    let buttons = fence_header_buttons(wide, 28.);
     assert_eq!(buttons, [Rect::new(450., 4., 24., 24.), Rect::new(398., 4., 24., 24.), Rect::new(424., 4., 24., 24.)]);
-    assert_eq!(fence_header_button_at(wide, (410., 10.)), Some(1));
-    assert_eq!(fence_header_button_at(wide, (436., 10.)), Some(2));
-    assert_eq!(fence_header_button_at(wide, (462., 10.)), Some(0));
-    assert_eq!(fence_header_button_at(wide, (423., 10.)), None, "间距不是热区");
-    assert_eq!(fence_header_button_at(wide, (410., 40.)), None, "标题轨道下不是热区");
+    assert_eq!(fence_header_button_at(wide, 28., (410., 10.)), Some(1));
+    assert_eq!(fence_header_button_at(wide, 28., (436., 10.)), Some(2));
+    assert_eq!(fence_header_button_at(wide, 28., (462., 10.)), Some(0));
+    assert_eq!(fence_header_button_at(wide, 28., (423., 10.)), None, "间距不是热区");
+    assert_eq!(fence_header_button_at(wide, 28., (410., 40.)), None, "标题轨道下不是热区");
     let narrow = Rect::new(0., 0., 300., 260.);
-    assert_eq!(fence_commands_rect(narrow), Rect::new(218., 4., 76., 24.));
-    assert_eq!(fence_header_buttons(narrow)[0].right(), 294.);
+    assert_eq!(fence_commands_rect(narrow, 28.), Rect::new(218., 4., 76., 24.));
+    assert_eq!(fence_header_buttons(narrow, 28.)[0].right(), 294.);
 }
 
 /// 围栏标题文本右界止于命令组左界再减 2（标题栏 gap），与契约 6,6.5·390×19 一致。
@@ -699,7 +757,7 @@ fn fence_title_stops_before_the_hover_commands()
     }).expect("围栏标题应绘制");
     assert_eq!(title, Rect::new(6., 6.5, 390., 19.));
     let commands = list.commands().iter().find_map(|command| match command {
-        DrawCommand::PushClip { rect } if *rect == fence_commands_rect(Rect::new(0., 0., 480., 360.)) => Some(*rect),
+        DrawCommand::PushClip { rect } if *rect == fence_commands_rect(Rect::new(0., 0., 480., 360.), 28.) => Some(*rect),
         _ => None,
     }).expect("命令组应按契约矩形裁剪");
     assert_eq!(commands.right(), 474.);
@@ -743,8 +801,8 @@ fn portal_view_button_shares_the_toolbar_geometry()
     let r = Rect::new(20., 35., 350., 160.);
     let (view, collapse) = header_buttons(r, true);
     let collapse = collapse.expect("展开门户应有折叠按钮");
-    let fence = fence_header_buttons(r);
-    let collect = super::shell::collect_header_buttons(fence_commands_rect(r));
+    let fence = fence_header_buttons(r, 28.);
+    let collect = super::shell::collect_header_buttons(fence_commands_rect(r, 28.));
     for button in [view, collapse, fence[0], fence[1], fence[2], collect[0], collect[1], collect[2]]
     {
         assert_eq!((button.width, button.height), (24., 24.), "公共标题按钮统一 24 DIP 命中盒：{button:?}");
@@ -1074,4 +1132,257 @@ fn desktop_item_top_hits_content_and_selects_while_tiles_keep_the_default_header
     assert_eq!(fence.header, HEADER, "悬浮标题围栏仍补默认标题带");
     let band = tile_hits.hit(fence.rect.x + fence.rect.width / 2., fence.rect.y + 4.).expect("标题带应可命中");
     assert_eq!(band.region, HitRegion::Header, "组件/围栏顶部仍是标题动作，不是内容");
+}
+
+/// 围栏标题角色：标准字号 12–18 取 `round_tenth(标准 + Δ)`，默认 Δ0；显式差值相对当前标准固定，
+/// `fence.title.fontOffset` 优先、缺失回退 `official.title.fontOffset`，只取代默认值不叠加。
+#[test]
+fn fence_title_role_follows_standard_size_and_scoped_offset()
+{
+    let mut p = ApplicationPreferences::default();
+    let empty = UiParams::baseline();
+    for standard in [12u8, 13, 14, 18]
+    {
+        p.font_size = standard;
+        let face = FenceTitleFace::resolve(&p, &empty);
+        assert_eq!(face.size, f32::from(standard), "围栏标题默认 Δ0 跟随标准字号：{standard}");
+        if standard == 13
+        {
+            assert_eq!((face.line, face.track), (19., 28.), "13 基线行盒 19、轨道 28 保持不变");
+        }
+        assert!(face.track >= 28., "轨道不低于 28");
+        assert!((face.track - (face.line + 9.).max(28.)).abs() < 0.001, "轨道 = max(28, 行盒 + 基线内距 9)：{face:?}");
+    }
+    // 显式差值 D=4：标准 14→18、18→22（夹在角色旧范围 6..32 内）、12→16；不是倍率、不与默认 Δ 叠加。
+    for (standard, expected) in [(14u8, 18.), (18, 22.), (12, 16.)]
+    {
+        p.font_size = standard;
+        let role_override = ui_params_with(&[("fence.title.fontOffset", 4.)]);
+        assert_eq!(FenceTitleFace::resolve(&p, &role_override).size, expected, "标准 {standard} + D4");
+        let global_override = ui_params_with(&[("official.title.fontOffset", 4.)]);
+        assert_eq!(FenceTitleFace::resolve(&p, &global_override).size, expected, "缺失围栏键时回退 official.title.fontOffset");
+    }
+    // 围栏键优先于全局；显式差值只取代默认 Δ，不额外加 0。
+    p.font_size = 14;
+    let scoped = ui_params_with(&[("official.title.fontOffset", 4.), ("fence.title.fontOffset", 2.)]);
+    assert_eq!(FenceTitleFace::resolve(&p, &scoped).size, 16., "围栏显式键覆盖全局键");
+    // 越界/非有限回退角色默认，不夹紧成另一个字号。
+    p.font_size = 14;
+    let invalid = ui_params_with(&[("fence.title.fontOffset", 99.)]);
+    assert_eq!(FenceTitleFace::resolve(&p, &invalid).size, 14., "越界差值的命中记录回退，不改布局");
+    // 标准 18 默认与 D4 都让轨道随行盒变高，标题不裁切。
+    p.font_size = 18;
+    let large = FenceTitleFace::resolve(&p, &empty);
+    assert!(large.line > 19. && large.track > 28., "放大后行盒与轨道真实增大：{large:?}");
+    let explicit = FenceTitleFace::resolve(&p, &ui_params_with(&[("fence.title.fontOffset", 4.)]));
+    assert!(explicit.track > face18_track(&p, &empty), "显式差值再放大时轨道继续增高");
+}
+
+/// 标准 18 的围栏标题角色轨道基准（避免在断言里重复解析）。
+fn face18_track(p: &ApplicationPreferences, params: &UiParams) -> f32
+{
+    let mut p = p.clone();
+    p.font_size = 18;
+    FenceTitleFace::resolve(&p, params).track
+}
+
+/// 围栏标题变大：外壳轨道/收起高度/手势下限/标题盒/按钮纵向居中/成员视口与命中全部同源跟随；
+/// 平铺格子仍为用户固定尺寸，不按字号撑大；标准 12 变小轨道不低于 28，文本行盒真实变小并保持居中。
+#[test]
+fn fence_title_track_reflows_shell_draw_hits_and_gesture_minimum_together()
+{
+    use crate::native_ui::render::input::{HitRegion, HitScene, TargetKind};
+    let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 1920, 1080), DpiScale::new(96));
+    let params = UiParams::baseline();
+    let near = |a: f32, b: f32, what: &str| assert!((a - b).abs() < 0.02, "{what}：{a} vs {b}");
+    let mut p = ApplicationPreferences::default();
+    for (standard, offset) in [(12u8, None), (13, None), (18, None), (14, Some(4f32)), (18, Some(4.))]
+    {
+        p.font_size = standard;
+        let params_scoped = offset.map_or_else(UiParams::baseline, |value| ui_params_with(&[("fence.title.fontOffset", value)]));
+        let face = FenceTitleFace::resolve(&p, &params_scoped);
+        let mut scene = header_scene("fence", "fixed", "fixed");
+        scene.fences[0].bounds = WorkspaceRect { left: 0., top: 0., width: 480., height: 360. };
+        scene.fences[0].members = vec!["a".into(), "b".into()];
+        let blocks = scene_blocks(&scene, &p, "A", g, None, None, None, None, None, &params_scoped);
+        let block = blocks.iter().find(|block| block.id == "f1").expect("围栏块");
+        assert_eq!(block.header, face.track, "标准 {standard} 差值 {offset:?}：块标题轨道取角色快照");
+        assert_eq!((block.rect.width, block.rect.height), (480., 360.), "外壳持久边界不被字号改变");
+        // 绘制标题：字号、实测行盒、垂直居中在轨道内，底边不越过轨道底。
+        let (title_rect, title_size) = block.list.commands().iter().find_map(|command| match command {
+            DrawCommand::Text { rect, text, size, .. } if text == "围栏" => Some((*rect, *size)),
+            _ => None,
+        }).expect("围栏标题应绘制");
+        assert_eq!(title_size, face.size, "标题字号走角色最终字号");
+        near(title_rect.height, face.line, "标题行盒取实测值");
+        near(title_rect.y, block.rect.y + 2. + (face.track - face.line).max(0.) / 2., "文本在轨道内垂直居中");
+        assert!(title_rect.bottom() <= block.rect.y + 2. + face.track + 0.01, "标题不被轨道裁切");
+        assert!(title_rect.x >= block.rect.x + 6., "左内边距 4 + 边框 2");
+        // 工具列按钮固定 24×24、纵向随轨道居中、x 贴右；命中几何与显示盒同源。
+        let buttons = fence_header_buttons(block.rect, face.track);
+        for (index, key) in ["frame.header.collapse", "frame.header.sort", "frame.header.layout"].into_iter().enumerate()
+        {
+            let drawn = block.list.boxes().iter().find(|(tag, _, _)| *tag == key).map(|(_, rect, _)| *rect).expect("绘制按钮盒");
+            assert_eq!(drawn, buttons[index], "按钮 {key} 命中与绘制同源");
+            assert_eq!((drawn.width, drawn.height), (24., 24.), "按钮尺寸固定 24×24");
+            near(drawn.y, block.rect.y + 2. + (face.track - 24.).max(0.) / 2., "按钮垂直居中");
+            assert_eq!(fence_header_button_at(block.rect, block.header, (drawn.x + 12., drawn.y + 12.)), Some(index), "按钮中心命中同一枚");
+        }
+        // 内容视口与成员格子：平铺格子仍是固定 68×90，只有起点随轨道下移。
+        let clip = block.content_clip.expect("展开围栏应有内容视口");
+        near(clip.y, block.rect.y + 2. + face.track, "内容视口在轨道下方内缩 2");
+        let grid = fence_grid(&p, clip.width, FenceLayoutMode::Tile, scene.fences[0].members.len());
+        assert_eq!((grid.width, grid.height), (f32::from(p.fence_grid.width), f32::from(p.fence_grid.height)), "平铺格子不随字号增高");
+        let member = block.members.iter().find(|(id, _)| id == "a").map(|(_, rect)| *rect).expect("成员 a");
+        assert_eq!((member.width, member.height), (grid.width, grid.height));
+        near(member.y, clip.y + 8., "成员从内容视口内距 8 起");
+        // 命中条目携带同一个标题轨道，成员命中仍是整个格子。
+        let hits = HitScene::new(scene_hits(&scene, &p, "A", g, None, None, &params_scoped), None);
+        let entry = hits.entries().into_iter().find(|entry| entry.id == "f1").expect("围栏命中条目");
+        assert_eq!(entry.header, face.track, "命中标题带与块轨道同源");
+        assert_eq!(entry.rect, block.rect);
+        let hit_member = entry.members.iter().find(|(id, _)| id == "a").map(|(_, rect)| *rect).expect("成员命中");
+        assert!((hit_member.x - member.x).abs() < 0.02 && (hit_member.y - member.y).abs() < 0.02 && (hit_member.width - member.width).abs() < 0.02 && (hit_member.height - member.height).abs() < 0.02, "成员命中仍是格子矩形（视口裁剪只差浮点误差）：{hit_member:?} vs {member:?}");
+        let top = hits.hit(member.x + member.width / 2., block.rect.y + face.track - 1.).expect("标题带命中");
+        assert_eq!(top.region, HitRegion::Header, "派生轨道下沿仍是 Header");
+        let below = hits.hit(member.x + member.width / 2., member.y + member.height / 2.).expect("成员命中");
+        assert_eq!(below.kind, TargetKind::Fence);
+        // 手势下限与外壳同源：110 内容 + 4 外壳 + 当前轨道；hover 标题不占下限轨道。
+        let fixed = TileAppearance { title: None, title_mode: TileTitleMode::Fixed, button_mode: crate::contracts::TileButtonMode::Fixed, collapsed: false, auto_expand: false };
+        let (width, height) = fence_minimum(Some(&fixed), &p, &params_scoped);
+        assert_eq!(width, f64::from(p.fence_grid.width) + 20., "宽度 68 + 16 内距 + 4 外壳");
+        assert_eq!(height, (110. + 4. + f64::from(face.track)).ceil(), "手势下限高度 = 110 + 4 + 角色轨道");
+    }
+    // 收起态高度与轨道同源：13 基线 32；标准 18 收起后仍多出同一轨道差。
+    p.font_size = 13;
+    let mut collapsed = header_scene("fence", "fixed", "fixed");
+    collapsed.fences[0].collapsed = true;
+    collapsed.tile_appearances.clear(); // 无外观覆盖时读围栏自身的 collapsed 字段（固定标题、收起态）。
+    let small = scene_blocks(&collapsed, &p, "A", g, None, None, None, None, None, &params)[0].clone();
+    assert_eq!((small.rect.height, small.header), (32., 28.), "13 基线收起高度 32、轨道 28");
+    p.font_size = 18;
+    let face18 = FenceTitleFace::resolve(&p, &params);
+    let tall = scene_blocks(&collapsed, &p, "A", g, None, None, None, None, None, &params)[0].clone();
+    assert_eq!((tall.rect.height, tall.header), (face18.closed_height(), face18.track), "收起高度 = 轨道 + 4 外壳");
+    assert!(tall.rect.height > 32., "标准 18 收起高度随轨道增高");
+}
+
+/// 悬浮标题围栏：布局轨道仍为 0（内容与下限 114 不占轨道），但顶部命中带与覆盖标题取当前角色轨道；
+/// 标题变大后仍由同一份 `fence_title_rect` 定位重命名编辑窗。
+#[test]
+fn hover_fence_uses_role_track_for_hit_band_and_rename_box()
+{
+    use crate::native_ui::render::input::{HitRegion, HitScene};
+    let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 1920, 1080), DpiScale::new(96));
+    let mut p = ApplicationPreferences { font_size: 18, ..Default::default() };
+    let params = UiParams::baseline();
+    let scene = header_scene("fence", "hover", "hover");
+    let face = FenceTitleFace::resolve(&p, &params);
+    assert!(face.track > 28.);
+    let hits = scene_hits(&scene, &p, "A", g, None, None, &params);
+    let entry = hits.iter().find(|entry| entry.id == "f1").expect("围栏命中");
+    assert_eq!(entry.header, face.track, "悬浮围栏命中标题带取角色轨道");
+    let hit = HitScene::new(hits, None);
+    let header = hit.hit(10., face.track - 1.).expect("顶部应命中");
+    assert_eq!(header.region, HitRegion::Header, "角色轨道内是标题带");
+    let content = hit.hit(10., face.track + 1.).expect("轨道下是内容");
+    assert_ne!(content.region, HitRegion::Header, "超过角色轨道不再算标题");
+    let fixed = TileAppearance { title: None, title_mode: TileTitleMode::Hover, button_mode: crate::contracts::TileButtonMode::Hover, collapsed: false, auto_expand: false };
+    assert_eq!(fence_minimum(Some(&fixed), &p, &params).1, 114., "悬浮标题不占手势下限轨道");
+    // 未呈现覆盖层时也能给出标题盒供重命名定位；与固定态同一角色行盒与列宽。
+    let title = fence_title_rect(&scene, &p, g, "f1", &params).expect("悬浮标题盒");
+    assert!((title.height - face.line).abs() < 0.01, "标题盒高取角色行盒");
+    assert!((title.right() - (fence_commands_rect(Rect::new(0., 0., 300., 200.), face.track).x - 2.)).abs() < 0.01);
+    // 标准 12 变小：轨道仍 28，但行盒真实变小且在轨道内居中（不裁切）。
+    p.font_size = 12;
+    let small = FenceTitleFace::resolve(&p, &params);
+    assert!(small.line < 19. && small.track == 28.);
+    let small_box = fence_title_rect(&scene, &p, g, "f1", &params).expect("小字号标题盒");
+    assert!(small_box.height < 19. && small_box.y > 2. + 4., "小字号行盒变小、在 28 轨道中垂直居中");
+    assert!((small_box.y - (2. + (28. - small.line) / 2.)).abs() < 0.01);
+}
+
+/// 成员名/未归类项名称角色：标准 13→12、18→17；固定 68×90 平铺格子内可用 2 行→标准 18 只能容 1 整行；
+/// 列表 46 行高固定内标准 18 仍容 2 行；名称盒变短不撑大格子，命中仍是格子矩形。
+#[test]
+fn member_and_item_names_use_role_size_measured_line_and_clamp_to_fixed_cells()
+{
+    use crate::native_ui::render::input::{HitRegion, HitScene, TargetKind};
+    let p13 = ApplicationPreferences::default();
+    let p18 = ApplicationPreferences { font_size: 18, ..p13.clone() };
+    let member13 = ItemNameFace::resolve(&p13, Role::FenceMemberName);
+    let item13 = ItemNameFace::resolve(&p13, Role::DesktopItemName);
+    let member18 = ItemNameFace::resolve(&p18, Role::FenceMemberName);
+    let item18 = ItemNameFace::resolve(&p18, Role::DesktopItemName);
+    assert_eq!((member13.size, item13.size), (12., 12.), "基线成员名/未归类项 12px");
+    assert_eq!((member18.size, item18.size), (17., 17.), "标准 18 → 标准−1 = 17px");
+    assert_eq!(member13.line, 14.5, "基线行盒校准 14.5，两整行恰好是旧名称区 29 DIP");
+    assert!(member18.line > 19.5 && member18.line < 21.5, "行盒按实测比例随字号伸缩（17px 约 20.4，允许字体度量整像素差异）：{}", member18.line);
+    assert!(member18.line > member13.line);
+    // 平铺 68×90：图标 48 底 107 + 间距 4 → 名称区 111..140 可用 29；13 基线下 2×14.5=29 容两整行；18 只容 1 行。
+    let tile = Rect::new(100., 50., 68., 90.);
+    let (name13, lines13) = item_name_layout(tile, false, &member13);
+    let (name18, lines18) = item_name_layout(tile, false, &member18);
+    assert_eq!((lines13, lines18), (2, 1), "平铺最多两行，剩余高度容不下的整行省略");
+    assert_eq!(name13.width, name18.width, "名称宽度仍为格子宽 − 8，与字号无关");
+    assert_eq!(name13.width, 60.);
+    assert!(name13.bottom() <= tile.bottom() + 0.01 && name18.bottom() <= tile.bottom() + 0.01, "名称盒不越出格子");
+    assert_eq!(name13.height, 29., "13 基线名称盒高度与原绘制矩形 29 DIP 逐值一致");
+    assert!((name18.height - member18.line).abs() < 0.01, "单行高为实测行盒，不拉满剩余高度");
+    assert_eq!((name18.x, name18.y), (name13.x, name13.y), "起点不随字号改变");
+    // 列表 46 行高固定：可用高度 46；13/18 均可容两整行，名称盒不撑高行。
+    let row = Rect::new(0., 10., 200., 46.);
+    let row13 = item_name_layout(row, true, &member13);
+    let row18 = item_name_layout(row, true, &member18);
+    assert_eq!((row13.1, row18.1), (2, 2), "列表 46 行高内最多两整行");
+    assert_eq!((row13.0.x, row18.0.x), (48., 48.), "图标右 8 DIP 起点固定");
+    assert_eq!((row13.0.width, row18.0.width), (152., 152.), "列表名称占右侧余宽");
+    assert_eq!(row13.0.height, 29.);
+    assert!((row18.0.height - 2. * member18.line).abs() < 0.01 && row18.0.bottom() <= row.bottom() + 0.01);
+    // 装配：标准 18 的未归类桌面项外盒仍是桌面格子 68×90（不增高），名称 17px、1 行；命中矩形是格子不是文字盒。
+    let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 1280, 720), DpiScale::new(96));
+    let item = "C:\\Users\\TIAmo\\Desktop\\长名称项目.txt";
+    let mut scene: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 1, "revision": 1, "fences": [], "components": [], "unclassifiedItems": [
+            { "stableReference": item, "monitorId": "A", "position": { "left": 40., "top": 40. }, "zIndex": 0 }
+        ]
+    })).unwrap();
+    scene.unclassified_items[0].position.left = 40.;
+    scene.unclassified_items[0].position.top = 40.;
+    let blocks = scene_blocks(&scene, &p18, "A", g, None, None, None, None, None, &UiParams::baseline());
+    let item_block = blocks.iter().find(|block| block.layout.kind == TargetKind::Item).expect("未归类项块");
+    assert_eq!((item_block.rect.x, item_block.rect.y, item_block.rect.width, item_block.rect.height), (40., 40., 68., 90.), "未归类项盒保持用户固定格子尺寸（不增高）");
+    let (name_rect, name_size, name_lines) = item_block.list.commands().iter().filter_map(|command| match command {
+        DrawCommand::Text { rect, size, max_lines, .. } => Some((*rect, *size, *max_lines)),
+        _ => None,
+    }).last().expect("名称文本");
+    assert_eq!((name_size, name_lines), (17., 1), "未归类项名称 17px，平铺可用 1 整行");
+    assert!(name_rect.bottom() <= item_block.rect.bottom() + 0.01 && name_rect.width == 60.);
+    let hits = scene_hits(&scene, &p18, "A", g, None, None, &UiParams::baseline());
+    let item_hit = hits.iter().find(|entry| entry.kind == TargetKind::Item).expect("未归类项命中");
+    assert_eq!(item_hit.rect, item_block.rect, "命中仍是格子矩形，不是文字盒");
+    let selected = HitScene::new(hits, None).hit(name_rect.x + name_rect.width / 2., name_rect.y + name_rect.height - 1.).expect("名称区仍命中项目");
+    assert_eq!((selected.kind, selected.region), (TargetKind::Item, HitRegion::Content), "名称区落在项目内容而非标题");
+    // 装配：标准 18 的围栏平铺/列表成员由行缓存按同一名称角色绘制；命中仍是固定格子/46 行高。
+    let mut fence_scene = header_scene("fence", "fixed", "fixed");
+    fence_scene.fences[0].bounds = WorkspaceRect { left: 0., top: 0., width: 320., height: 290. };
+    fence_scene.fences[0].layout_mode = FenceLayoutMode::List;
+    fence_scene.fences[0].members = vec!["a".into(), "b".into(), "c".into(), "d".into()];
+    let blocks = scene_blocks(&fence_scene, &p18, "A", g, None, None, None, None, None, &UiParams::baseline());
+    let fence_block = blocks.iter().find(|block| block.id == "f1").expect("围栏块");
+    let grid = fence_grid(&p18, fence_block.content_clip.unwrap().width, FenceLayoutMode::List, 4);
+    assert_eq!(grid.height, 46., "列表行高固定 46，不随字号增高");
+    let row_a = fence_block.members.iter().find(|(id, _)| id == "a").map(|(_, rect)| *rect).unwrap();
+    assert_eq!(row_a.height, 46.);
+    let (name18_list, lines18_list) = item_name_layout(row_a, true, &member18);
+    assert_eq!(lines18_list, 2, "列表行仍容两行");
+    assert!(name18_list.height < row_a.height && name18_list.bottom() <= row_a.bottom() + 0.01, "名称盒不越过 46 行");
+    let texts: Vec<_> = fence_block.list.commands().iter().filter_map(|command| match command {
+        DrawCommand::Text { text, size, max_lines, .. } if text == "a" => Some((*size, *max_lines)),
+        _ => None,
+    }).collect();
+    assert_eq!(texts, vec![(17., 2)], "围栏列表成员名称 17px、最多两行");
+    let hits = scene_hits(&fence_scene, &p18, "A", g, None, None, &UiParams::baseline());
+    let fence_hit = hits.iter().find(|entry| entry.id == "f1").expect("围栏命中");
+    assert_eq!(fence_hit.members.iter().find(|(id, _)| id == "a").map(|(_, rect)| *rect), Some(row_a), "围栏命中仍是固定列表格子矩形");
 }

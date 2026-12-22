@@ -338,11 +338,11 @@ export const FeatureSettings = ({
                 <div className="settings__rows">
                     <p className="feature-settings__hint">多个收集箱格子共享同一批条目。</p>
                     <label className="feature-settings__row">
-                        <span>图片文件收入方式</span>
+                        <span>文件收入方式</span>
                         <select
                             disabled={unavailable}
-                            value={preferences?.collectImageImportMode ?? "copy"}
-                            onChange={(event) => onPreferences({ collectImageImportMode: event.currentTarget.value as "copy" | "move" | "link" })}
+                            value={preferences?.collectFileImportMode ?? "copy"}
+                            onChange={(event) => onPreferences({ collectFileImportMode: event.currentTarget.value as "copy" | "move" | "link" })}
                         >
                             <option value="copy">复制到资源目录</option>
                             <option value="move">移动到资源目录</option>

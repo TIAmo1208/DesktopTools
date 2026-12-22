@@ -12,7 +12,6 @@ mod deferred;
 mod drop_probe;
 mod expanded;
 mod expanded_input;
-mod drag_pixels;
 mod expanded_probe;
 mod gesture_probe;
 mod gestures;
@@ -25,6 +24,7 @@ use super::island_content::{self, CapsuleInput, MessageInput, MusicInput};
 use capsule::Capsule;
 pub(crate) use card_music::Music as ProductionMusic;
 pub(crate) use cards::{Body as ProductionBody, MessageRow as ProductionMessageRow};
+pub(crate) use cards::IslandFonts;
 pub(crate) use hover::Hover as ProductionHover;
 use hover::{Hit, Hover};
 use std::sync::OnceLock;
@@ -44,6 +44,7 @@ use super::{
     geometry::{DpiScale, HostGeometry, PixelRect},
     host::{ComApartment, Devices, SurfaceHost},
     painter::Painter,
+    typography::{TextMeasure, TextStyle},
 };
 
 /// 展开态内容列宽（与 `islandGeometry.ts::ISLAND_EXPANDED_COLUMN_WIDTH` 一致）。
@@ -168,6 +169,9 @@ pub struct IslandCard
     body: cards::Body,
     folded: bool,
     pub height: f32,
+    /// 该卡准备时的角色字号快照；绘制、重测与命中都读这一份。
+    pub(super) fonts: cards::IslandFonts,
+    metrics: cards::CardMetrics,
 }
 
 /// 浮岛配置：贴边、偏移、圆角、形态、三态与卡片顺序。
@@ -544,23 +548,23 @@ fn compact_margin(rt: &mut IslandRuntime, now: u64)
 }
 
 /// 正常绘制与保留图层共享一份卡片内容；卡片坐标系由调用者指定。
-fn paint_card_body(list: &mut DrawList, card: &IslandCard, rect: Rect, text: Color, border: Color, dpi: DpiScale, draft: Option<u64>, ui: &std::collections::BTreeMap<String, f32>)
+fn paint_card_body(list: &mut DrawList, card: &IslandCard, rect: Rect, text: Color, border: Color, dpi: DpiScale, draft: Option<u64>)
 {
     list.push(DrawCommand::PushClip { rect });
-    card.paint(list, rect, text, border, dpi, draft, ui);
+    card.paint(list, rect, text, border, dpi, draft);
     list.push(DrawCommand::PopClip);
 }
 
 /// 一张已展示卡片的纯图层片段：表面铺底后按同一矩形裁切绘制正文；滚动保留图层、单卡局部提交、拖动预览与整帧绘制共用这一份顺序。
 /// `body_visible=false` 时只铺底不裁切正文；`inner_opacity` 给正文额外压一层透明度，外层淡入仍由调用者包裹。
-fn card_layer(card: &IslandCard, rect: Rect, radius: f32, surface: Color, text: Color, border: Color, dpi: DpiScale, draft: Option<u64>, ui: &std::collections::BTreeMap<String, f32>, body_visible: bool, inner_opacity: Option<f32>) -> DrawList
+fn card_layer(card: &IslandCard, rect: Rect, radius: f32, surface: Color, text: Color, border: Color, dpi: DpiScale, draft: Option<u64>, body_visible: bool, inner_opacity: Option<f32>) -> DrawList
 {
     let mut list = DrawList::new();
     list.push(DrawCommand::FillRoundRect { rect, radius, color: surface });
     if body_visible
     {
         if let Some(opacity) = inner_opacity { list.push(DrawCommand::PushOpacity { opacity }); }
-        paint_card_body(&mut list, card, rect, text, border, dpi, draft, ui);
+        paint_card_body(&mut list, card, rect, text, border, dpi, draft);
         if inner_opacity.is_some() { list.push(DrawCommand::PopOpacity); }
     }
     list
@@ -581,7 +585,7 @@ fn scroll_layers(rt: &IslandRuntime) -> Option<Vec<super::host::StableLayer>>
     {
         if rect.height > height || rect.height <= 0. || rect.width <= 0. { return None; }
         let local = Rect::new(0., 0., rect.width, rect.height);
-        let list = card_layer(card, local, rt.geometry.radius, surface, text, border, rt.dpi, None, &rt.theme.ui, true, None);
+        let list = card_layer(card, local, rt.geometry.radius, surface, text, border, rt.dpi, None, true, None);
         layers.push(StableLayer { id: format!("card:{}", card.id), list, rect, opacity: 1. });
     }
     layers.push(scrollbar_layer(thumb));
@@ -663,7 +667,7 @@ fn draw_with_draft(config: &IslandConfig, geometry: &IslandGeometry, theme: &sup
         if fading { list.push(DrawCommand::PushOpacity { opacity: alpha }); }
         let visible = rect.bottom() > 0. && rect.y < geometry.window.height;
         // 正文额外淡入一层，保留既有 reveal²；外层透明度包住整张卡。
-        list.append(&card_layer(card, rect, geometry.radius, surface, text, theme.palette.resolve_name("--fence-border").unwrap_or(muted), dpi, draft, &theme.ui, visible, fading.then_some(alpha)));
+        list.append(&card_layer(card, rect, geometry.radius, surface, text, theme.palette.resolve_name("--fence-border").unwrap_or(muted), dpi, draft, visible, fading.then_some(alpha)));
         if fading { list.push(DrawCommand::PopOpacity); }
         list.finish_block(&card.id);
     }
@@ -709,7 +713,7 @@ impl ClockSource
 pub(crate) enum RuntimeAction
 {
     Source(super::island_sources::IslandAction),
-    DragCollect(String,super::draw::ImageRef,(i32,i32)),
+    DragCollect(String),
     OpenNotice(String),
     /// 按系统通知的 AUMID 启动来源应用；稳定消息 id 由运行时重新解析。
     ActivateApp(u64),
@@ -935,7 +939,7 @@ impl IslandWindow
 
             let rt = unsafe { &mut *self.runtime };
             let painter = rt.painter;
-            if let deferred::CardActionOutcome::ContinueOuter = deferred::explain_card_actions(rt, |text, size| unsafe { (&mut *painter).measure_caption_width(text, size, 400) })?
+            if let deferred::CardActionOutcome::ContinueOuter = deferred::explain_card_actions(rt, |text, size| TextMeasure::new(unsafe { &mut *painter }).width(text, &TextStyle::caption(size, 400)))?
             {
                 continue;
             }
@@ -1497,7 +1501,7 @@ impl IslandWindow
         let border = rt.theme.palette.resolve_name("--fence-border").unwrap_or(muted);
         let surface = base_surface.with_alpha(IslandState::Expanded.surface_alpha());
         let visible = rect.bottom()>0. && rect.y<rt.geometry.window.height;
-        let list = card_layer(card,rect,rt.geometry.radius,surface,text,border,rt.dpi,live_input::draft(rt),&rt.theme.ui,visible,None);
+        let list = card_layer(card,rect,rt.geometry.radius,surface,text,border,rt.dpi,live_input::draft(rt),visible,None);
         let (x,y,w,h)=window_pixels(&rt.geometry,rt.work_px,rt.dpi);let key=HostGeometry::for_work_area(PixelRect::from_xywh(x,y,w,h),rt.dpi);
         let view=Rect::new(0.,0.,rt.geometry.window.width,rt.geometry.window.height);
         let result=rt.frames.flush_block(id,list,view,|list,rs|rt.host.submit_regions(key,unsafe{&mut *rt.painter},unsafe{&*rt.devices},list,Some(rs)))?;
@@ -1509,7 +1513,8 @@ impl IslandWindow
     pub(crate) fn replace_card_body(&self,id:&str,body:ProductionBody)->Result<()> {
         let rt=unsafe{&mut *self.runtime}; let Some(index)=rt.config.cards.iter().position(|c|c.id==id) else{return Ok(())};
         // 同一条目重新投影时保留小时条偏移：按 source + city.id 判定，不用展示名（内容侧接口）。
-        let mut next=IslandCard::prepared(id,&rt.config.cards[index].title,body,rt.config.cards[index].folded);
+        let (title, folded, fonts) = { let current = &rt.config.cards[index]; (current.title.clone(), current.folded, current.fonts) };
+        let mut next = { let mut measure = TextMeasure::new(unsafe { &mut *rt.painter }); IslandCard::prepared(id, &title, body, folded, &fonts, &mut measure)? };
         next.keep_weather_scroll(&rt.config.cards[index]);
         let old=rt.config.cards[index].height; rt.config.cards[index]=next; live_input::reconcile(rt);
         if rt.hover.current!=IslandState::Expanded {return Ok(());}
@@ -1522,7 +1527,7 @@ impl IslandWindow
         let rt = unsafe { &mut *self.runtime };
         let mut changed = false;
         let mut resized = false;
-        for card in &mut rt.config.cards { if let cards::Body::Music(m) = &mut card.body && m.view.bins != bins { let old = m.height(card.folded); m.view.bins.clear(); m.view.bins.extend_from_slice(bins); let delta = m.height(card.folded)-old; card.height += delta; resized |= delta != 0.; changed = true; } }
+        for card in &mut rt.config.cards { if let cards::Body::Music(m) = &mut card.body && m.view.bins != bins { let old = card.height; m.view.bins.clear(); m.view.bins.extend_from_slice(bins); card.recompute_height(); let delta = card.height-old; resized |= delta != 0.; changed = true; } }
         if resized && rt.hover.current == IslandState::Expanded { return self.refresh_geometry(); }
         if changed && rt.geometry.state == IslandState::Expanded && rt.motion.is_none() && unsafe { IsWindowVisible(self.hwnd).as_bool() } { self.publish_card("official.music-control")?; }
         Ok(())
@@ -2010,6 +2015,12 @@ mod tests
 {
     use super::*;
 
+    /// 测试夹具：标准 13 基线角色表 + 直接真实量测入口（失败即显式 panic，不静默兜底）。
+    fn fixture_card(id: &str, title: &str, body: cards::Body, folded: bool) -> IslandCard
+    {
+        IslandCard::prepared(id, title, body, folded, &IslandFonts::baseline(), &mut cards::DirectMeasure).expect("夹具卡片量测")
+    }
+
     /// 会建窗/读全局计数器的用例串行执行，避免并行互相干扰（计数器是进程级的）。
     static ISLAND_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -2020,7 +2031,7 @@ mod tests
     {
         use crate::native_ui::render::music_tile::MusicView;
         let music = cards::Body::Music(card_music::Music { lyric_width: 0., lyric_offset: 0., view: MusicView { has_session: true, title: "晴天".into(), artist: "周杰伦".into(), source: "诊断".into(), playback: "playing".into(), bins, ..Default::default() }, session: "s".into(), timeline_sample: None, range: None, position_ms: Some(62_000), duration_ms: Some(185_000) });
-        IslandConfig { edge: IslandEdge::Top, capsule: test_content().0, hover_content: test_content().1, offset: 0.0, radius: 12.0, notch: false, cards: vec![IslandCard::prepared("official.music-control", "音乐", music, false)] }
+        IslandConfig { edge: IslandEdge::Top, capsule: test_content().0, hover_content: test_content().1, offset: 0.0, radius: 12.0, notch: false, cards: vec![fixture_card("official.music-control", "音乐", music, false)] }
     }
 
     /// 在两条测试窗口消息的分发之间检查状态，不依靠时间预算只跑一轮。
@@ -2594,7 +2605,7 @@ mod tests
         let dpi = DpiScale::new(96);
         let work = rect_from_pixels(pixel, dpi);
         let mut config = config();
-        config.cards = (0..8).map(|i| IslandCard::prepared(&format!("static-{i}"), "卡片", cards::Body::Plugin("适合复用".into()), false)).collect();
+        config.cards = (0..8).map(|i| fixture_card(&format!("static-{i}"), "卡片", cards::Body::Plugin("适合复用".into()), false)).collect();
         let collapsed = geometry(&config, IslandState::Collapsed, work).unwrap();
         let window = IslandWindow::open(config, IslandState::Collapsed, crate::native_ui::render::theme::builtin(&Default::default()), &mut painter, &mut devices, pixel, work, dpi).unwrap();
         window.set_motion_enabled(true);
@@ -3472,7 +3483,7 @@ pub struct IslandReport
 
 /// 诊断用卡片：音乐 + 天气各一张（缺数据时正文留空走降级）。
 #[cfg(test)]
-fn fixture_cards() -> Vec<IslandCard> { vec![IslandCard::prepared("music", "音乐", cards::Body::Plugin("播放状态".into()), false), IslandCard::prepared("weather", "天气", cards::Body::Plugin("暂无内容".into()), false)] }
+fn fixture_cards() -> Vec<IslandCard> { vec![IslandCard::prepared("music", "音乐", cards::Body::Plugin("播放状态".into()), false, &IslandFonts::baseline(), &mut cards::DirectMeasure).expect("夹具卡片量测"), IslandCard::prepared("weather", "天气", cards::Body::Plugin("暂无内容".into()), false, &IslandFonts::baseline(), &mut cards::DirectMeasure).expect("夹具卡片量测")] }
 
 /// 跑一次浮岛诊断：三态几何、矩形输入、悬停消抖、滚动与退出残留。
 pub fn run_island() -> Result<IslandReport>
@@ -3494,10 +3505,10 @@ pub fn run_island() -> Result<IslandReport>
     let input = CapsuleInput { clock: "10:52".into(), music: MusicInput { session: true, playing: true, title: Some("晴天".into()), ..Default::default() }, messages: MessageInput { count: 103, text: Some("已加入收集箱".into()) }, plugins: vec!["fixture.plugin".into(), "fixture.other".into()], order: Vec::new() };
     let notices = (0..input.messages.count).map(|i| ("收集箱".into(), if i == 0 { "已加入收集箱".into() } else { format!("收录条目 {i}") }, "10:52".into())).collect();
     let mut hover_content = Hover::new(input, notices, Vec::new(), "周杰伦".into(), "诊断播放器".into());
-    let capsule = hover_content.refresh(edge.horizontal(), |text, size| painter.measure_caption_width(text, size, 400))?;
+    let capsule = hover_content.refresh(edge.horizontal(), |text, size| TextMeasure::new(&mut painter).width(text, &TextStyle::caption(size, 400)))?;
     let mut cards = card_samples::injected(&hover_content, &mut painter)?;
     // 强制本次诊断存在溢出，无论用户工作区有多高，都能实际操作滑块。
-    let mut spacer = IslandCard::prepared("scroll-fixture", "展开滚动夹具", cards::Body::Plugin("滚至末卡".into()), false);
+    let mut spacer = IslandCard::prepared("scroll-fixture", "展开滚动夹具", cards::Body::Plugin("滚至末卡".into()), false, &IslandFonts::baseline(), &mut TextMeasure::new(&mut painter))?;
     spacer.height = work.height;
     cards.push(spacer);
     let config = IslandConfig { edge, offset: prefs.island_offset as f32, radius: prefs.island_radius as f32, notch: prefs.island_form == "notch", cards, capsule, hover_content };
@@ -3514,7 +3525,9 @@ pub fn run_island() -> Result<IslandReport>
         states.push(format!("{}: window=({:.0},{:.0}) {:.0}x{:.0} cards={:?} overhang={:.0}", state.as_str(), geometry.window.x, geometry.window.y, geometry.window.width, geometry.window.height, geometry.cards.iter().map(|rect| (rect.x, rect.y, rect.width, rect.height)).collect::<Vec<_>>(), geometry.overhang));
     }
 
-    let window = IslandWindow::open(config.clone(), IslandState::Compact, crate::native_ui::render::theme::resolve(&prefs), &mut painter, &mut devices, work_px, work, dpi)?;
+    // 无人值守诊断不读取桌面真实光标：脚本坐标固定在展开卡列中心，真实光标轮询由单元测试的注入序列覆盖。
+    let sampler = CursorSampler::script(vec![(work.width / 2.0, work.height / 2.0)]);
+    let window = IslandWindow::open_with_sampler(config.clone(), IslandState::Compact, crate::native_ui::render::theme::resolve(&prefs), &mut painter, &mut devices, work_px, work, dpi, sampler)?;
     let (ex_style, style) = window_styles(window.hwnd);
     let compact = window.geometry();
     let (wx, wy, ww, wh) = window_pixels(&compact, work_px, dpi);
@@ -3617,7 +3630,7 @@ pub fn run_island() -> Result<IslandReport>
     let residual_windows = count_island_windows();
     let fingerprint_after = crate::native_ui::render::workspace_scene::layout_fingerprint()?;
     let _ = apartment;
-    Ok(IslandReport { pid: std::process::id(), edge: format!("{edge:?}"), notch: config.notch, radius: config.radius, style_ex: format!("0x{ex_style:08X}"), style: format!("0x{style:08X}"), states, penetration, penetration_ok, events, residual_windows, fingerprint_unchanged: fingerprint_before == fingerprint_after, exit_code: 0, notes: vec!["三态均为完整矩形 HWND。透明列内点击归浮岛并回落，窗口外不拦截。".to_string(), "诊断无动画：切态是直接换区域与内容，未做前后帧并集；动画在途的并集策略留到正式接入".to_string(), "五类展开卡均注入只读快照样本，不订阅 SMTC、访问天气或收集文件，也不加载插件。收起与关闭仅改诊断内存。".to_string(), "未接真实桌面接管、未验证多屏/混合 DPI/IME/无障碍".to_string()] })
+    Ok(IslandReport { pid: std::process::id(), edge: format!("{edge:?}"), notch: config.notch, radius: config.radius, style_ex: format!("0x{ex_style:08X}"), style: format!("0x{style:08X}"), states, penetration, penetration_ok, events, residual_windows, fingerprint_unchanged: fingerprint_before == fingerprint_after, exit_code: 0, notes: vec!["三态均为完整矩形 HWND。透明列内点击归浮岛并回落，窗口外不拦截。".to_string(), "诊断无动画：切态是直接换区域与内容，未做前后帧并集；动画在途的并集策略留到正式接入".to_string(), "五类展开卡均注入只读快照样本，不订阅 SMTC、访问天气或收集文件，也不加载插件。收起与关闭仅改诊断内存。".to_string(), "诊断光标由脚本固定在工作区中心（卡列内），不读取真实鼠标位置；真实光标的透明边距轮询由单元测试的注入序列覆盖。".to_string(), "未接真实桌面接管、未验证多屏/混合 DPI/IME/无障碍".to_string()] })
 }
 
 /// 统计仍存活的浮岛窗口。

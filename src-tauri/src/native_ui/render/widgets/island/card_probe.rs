@@ -24,8 +24,10 @@ pub(super) fn probe(window: &IslandWindow, dpi: DpiScale, events: &mut Vec<Strin
         window.pump_for(8)
     };
     let (i, r) = scroll_to("official.music-control")?;
-    let body = unsafe { (&*window.runtime).config.cards[i].body_box(r) };
-    let button = card_music::Music::buttons(body)[1];
+    let button = unsafe {
+        let card = &(&*window.runtime).config.cards[i];
+        card.music_buttons(card.body_box(r))[1]
+    };
     click(button)?;
     check(!unsafe { (*window.runtime).config.hover_content.input.music.playing }, "展开播放按钮没有更新同一份诊断快照")?;
     click(button)?;
