@@ -82,6 +82,8 @@ pub(crate) mod island_motion;
 pub mod menu;
 #[path = "widgets/preview.rs"]
 mod preview;
+#[path = "widgets/preview_animation.rs"]
+mod preview_animation;
 #[path = "widgets/preview_hover.rs"]
 mod preview_hover;
 

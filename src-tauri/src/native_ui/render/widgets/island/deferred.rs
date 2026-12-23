@@ -165,7 +165,7 @@ pub(super) fn explain_card_actions(rt: &mut IslandRuntime, measure: impl FnMut(&
             rt.expanded.focus = rt.config.cards.iter().skip(i).chain(rt.config.cards[..i].iter()).find(|c| c.id != "scroll-fixture").map(|c| accessibility::Focus { id: c.id.clone(), action: None });
         }
     }
-    rt.config.capsule = h.refresh(rt.config.edge.horizontal(), measure)?;
+    rt.config.capsule = h.refresh(false, measure)?;
     rt.repaint_hover = true;
     rt.expanded.dirty = rt.hover.current == IslandState::Expanded;
     rt.events.push(format!("[cards] 诊断快照操作 {action:?}"));
@@ -190,7 +190,7 @@ pub(super) fn apply_interaction_stage(window: &IslandWindow, rt: &mut IslandRunt
         // 在途帧链会重定向；没有帧链时立即落位。
         window.refresh_geometry()?;
     }
-    rt.expanded.update_preview(&mut rt.config.cards, now);
+    rt.expanded.update_preview_using(&mut rt.config.cards, now, Some(&rt.geometry.cards));
     rt.expanded.sort_autoscroll(&rt.config.cards, now);
     if rt.hover.current == IslandState::Expanded && rt.expanded.collapse
     {
@@ -206,7 +206,7 @@ pub(super) fn apply_interaction_stage(window: &IslandWindow, rt: &mut IslandRunt
         rt.drop_kind = kind;
         rt.config.hover_content.receiving = (kind != 0).then_some(kind == 1);
         let painter = unsafe { &mut *rt.painter };
-        rt.config.capsule = rt.config.hover_content.refresh(rt.config.edge.horizontal(), |s, n| crate::native_ui::render::typography::TextMeasure::new(painter).width(s, &crate::native_ui::render::typography::TextStyle::caption(n, 400)))?;
+        rt.config.capsule = rt.config.hover_content.refresh(false, |s, n| crate::native_ui::render::typography::TextMeasure::new(painter).width(s, &crate::native_ui::render::typography::TextStyle::caption(n, 400)))?;
         rt.hover.pending = None;
         rt.hover_margin_since = None;
         rt.expanded.dwell = Default::default();
@@ -264,7 +264,7 @@ pub(super) fn apply_visible_stage(window: &IslandWindow, rt: &mut IslandRuntime,
     if rt.geometry.state == IslandState::Compact && rt.motion.is_none()
     {
         let h = &mut rt.config.hover_content;
-        let changed = h.sample_pointer(rt.geometry.cards[0], rt.last_pointer, rt.press.map(|(_, _, hit)| hit), now, rt.motion_enabled);
+        let changed = h.sample_pointer_with(rt.geometry.cards[0], rt.last_pointer, rt.press.map(|(_, _, hit)| hit), now, rt.motion_enabled, rt.geometry.compact_anchor);
         let step = if rt.motion_enabled && h.has_loading_row() { super::notice_glyph::loading_step() % 36 } else { 0 };
         if changed || h.loading_step != step { h.loading_step = step; window.publish_frame()?; }
     }

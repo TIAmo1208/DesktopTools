@@ -417,7 +417,7 @@ impl Capsule
                     run(list, if vertical { Rect::new(boxed.x, boxed.y, boxed.width, (width - extra).max(0.)) } else { Rect::new(boxed.x, boxed.y, (width - extra).max(0.), boxed.height) }, vertical, &self.label, self.size, alpha, text);
                     if let Some(s) = count
                     {
-                        caption(list, cell(start + PAD + width - self.count_extent, self.count_extent), s.to_string(), self.count_size, text, TextAlign::Center);
+                        centered_caption(list, cell(start + PAD + width - self.count_extent, self.count_extent), s.to_string(), self.count_size, text, TextAlign::Center);
                     }
                     start += PAD + width;
                 }
@@ -442,13 +442,12 @@ impl Capsule
                             if !music && j >= limit { break; }
                             let y = r.y + j as f32 * self.size - offset + dy;
                             if y + self.size <= r.y || y >= r.bottom() { continue; }
-                            caption(list, Rect::new(r.x, y, r.width, self.size.min(r.bottom() - y)), if clipped && j + 1 == limit { '…' } else { ch }.to_string(), self.size, text, TextAlign::Center);
+                            centered_caption(list, Rect::new(r.x, y, r.width, self.size.min(r.bottom() - y)), if clipped && j + 1 == limit { '…' } else { ch }.to_string(), self.size, text, TextAlign::Center);
                         }
                     }
                     else
                     {
-                        let h = self.size * 1.5;
-                        caption(list, Rect::new(r.x - offset, r.y + (r.height - h) / 2. + dy, r.width + offset, h), label.into(), self.size, text, TextAlign::Start);
+                        centered_caption(list, Rect::new(r.x - offset, r.y + dy, r.width + offset, r.height), label.into(), self.size, text, TextAlign::Start);
                     }
                     list.push(DrawCommand::PopOpacity);
                 };
@@ -459,7 +458,7 @@ impl Capsule
                 if let Some(s) = &self.count
                 {
                     start += 4.0;
-                    caption(list, cell(start, self.count_extent), s.clone(), self.count_size, text, TextAlign::Center);
+                    centered_caption(list, cell(start, self.count_extent), s.clone(), self.count_size, text, TextAlign::Center);
                     start += self.count_extent;
                 }
             }
@@ -467,7 +466,7 @@ impl Capsule
         }
         if self.content.overflow > 0
         {
-            caption(list, cell(start, DOT), format!("+{}", self.content.overflow), self.count_size, text, TextAlign::Center);
+            centered_caption(list, cell(start, DOT), format!("+{}", self.content.overflow), self.count_size, text, TextAlign::Center);
         }
     }
 }
@@ -485,18 +484,19 @@ fn run(list: &mut DrawList, rect: Rect, vertical: bool, label: &str, size: f32, 
         {
             if j >= limit { break; }
             let y = rect.y + j as f32 * size;
-            caption(list, Rect::new(rect.x, y, rect.width, size.min(rect.bottom() - y)), ch.to_string(), size, text, TextAlign::Center);
+            centered_caption(list, Rect::new(rect.x, y, rect.width, size.min(rect.bottom() - y)), ch.to_string(), size, text, TextAlign::Center);
         }
     }
     else
     {
-        let h = size * 1.5;
-        caption(list, Rect::new(rect.x, rect.y + (rect.height - h) / 2., rect.width, h), label.into(), size, text, TextAlign::Start);
+        centered_caption(list, rect, label.into(), size, text, TextAlign::Start);
     }
     list.push(DrawCommand::PopOpacity);
     list.push(DrawCommand::PopClip);
 }
 pub(super) fn caption(list: &mut DrawList, rect: Rect, text: String, size: f32, color: Color, align: TextAlign) { list.push(DrawCommand::Caption { rect, text, size, weight: 400, color, align }); }
+/// 收起胶囊专用：真实字形行框在整行格内垂直居中；不改变详情/卡片正文的既有顶对齐。
+fn centered_caption(list: &mut DrawList, rect: Rect, text: String, size: f32, color: Color, align: TextAlign) { list.push(DrawCommand::CenteredCaption { rect, text, size, weight: 400, color, align }); }
 
 /// 只解析编译期内置的 SVG；像素为 painter 所需的预乘 BGRA。
 /// 旋转到指定角度的图标：按 30° 分档缓存，避免每帧重新解析与栅格化。
@@ -591,7 +591,7 @@ mod tests
         let input = CapsuleInput { messages: MessageInput { count: 120, text: Some("最新\n消息".into()) }, music: MusicInput { session: true, ..Default::default() }, plugins: vec!["一".into(), "二".into()], ..Default::default() };
         let c = prepare(input, false);
         let list = frame(&c, false);
-        let labels: Vec<_> = list.commands().iter().filter_map(|op| if let DrawCommand::Caption { text, rect, .. } = op { Some((text.as_str(), *rect)) } else { None }).collect();
+        let labels: Vec<_> = list.commands().iter().filter_map(|op| match op { DrawCommand::CenteredCaption { text, rect, .. } => Some((text.as_str(), *rect)), _ => None }).collect();
         assert_eq!(labels.iter().map(|l| l.0).collect::<Vec<_>>(), ["最新 消息", "99+", "+1"]);
         let images: Vec<_> = list.commands().iter().filter_map(|op| if let DrawCommand::Image { image, rect } = op { Some((image, *rect)) } else { None }).collect();
         assert_eq!(images.len(), 3);
@@ -632,7 +632,7 @@ mod tests
                 assert_eq!(c.length, extent);
                 for op in frame(&c, vertical).commands()
                 {
-                    if let DrawCommand::Caption { rect, .. } = op
+                    if let DrawCommand::CenteredCaption { rect, .. } = op
                     {
                         assert!(if vertical { rect.bottom() } else { rect.right() } <= extent - 8.);
                     }
@@ -667,7 +667,7 @@ mod tests
         assert!(!current.sample(1000, true), "起始帧已由 resume 解算，无需额外重绘");
         assert!(current.sample(1150, true));
         assert_eq!(current.phase, ease_out(0.5));
-        let labels: Vec<String> = frame(&current, false).commands().iter().filter_map(|cmd| if let DrawCommand::Caption { text, .. } = cmd { Some(text.clone()) } else { None }).collect();
+        let labels: Vec<String> = frame(&current, false).commands().iter().filter_map(|cmd| if let DrawCommand::CenteredCaption { text, .. } = cmd { Some(text.clone()) } else { None }).collect();
         assert!(labels.iter().any(|text| text == "旧消息") && labels.iter().any(|text| text == "新消息"), "上一行与下一行同时可见：{labels:?}");
         assert!(current.sample(1310, true));
         assert!(current.outgoing.is_none());
@@ -750,9 +750,40 @@ mod tests
         refreshed.resume(&current, 250, true);
         assert_eq!(refreshed.phase, ease_out(0.5));
         let list = frame(&refreshed, false);
-        assert_eq!(list.commands().iter().filter(|cmd| matches!(cmd, DrawCommand::Caption { .. })).count(), 2);
+        assert_eq!(list.commands().iter().filter(|cmd| matches!(cmd, DrawCommand::CenteredCaption { .. })).count(), 2);
         assert!(refreshed.sample(251, false));
         assert!(refreshed.outgoing.is_none());
+    }
+    /// 胶囊所有可绘制文字（主文、计数、溢出、音乐歌词、横/竖排及接力新旧两段）都走同一个
+    /// 段落纵向居中指令；旧顶对齐 Caption 仅供卡片、hover 等非胶囊正文使用。
+    #[test]
+    fn every_capsule_text_role_uses_centered_caption_commands()
+    {
+        let cases = [
+            ("时钟", CapsuleInput { clock: "10:52".into(), ..Default::default() }),
+            ("消息计数与溢出", CapsuleInput { clock: "10:52".into(), messages: MessageInput { count: 120, text: Some("最新消息".into()) }, plugins: vec!["一".into(), "二".into(), "三".into(), "四".into()], ..Default::default() }),
+            ("音乐歌词", CapsuleInput { clock: "10:52".into(), music: MusicInput { playing: true, session: true, title: Some("晴天".into()), lyric: Some("乘着风唱歌的声音".into()), ..Default::default() }, ..Default::default() }),
+        ];
+        for vertical in [false, true]
+        {
+            for (role, input) in &cases
+            {
+                let list = frame(&prepare(input.clone(), vertical), vertical);
+                let old = list.commands().iter().filter(|cmd| matches!(cmd, DrawCommand::Caption { .. })).count();
+                let centered = list.commands().iter().filter(|cmd| matches!(cmd, DrawCommand::CenteredCaption { .. })).count();
+                assert_eq!(old, 0, "{role}（竖排={vertical}）不得回落顶对齐文本");
+                assert!(centered > 0, "{role}（竖排={vertical}）应产生实际可见文本");
+            }
+        }
+        // 新旧来源正文交接的展开段：新正文与紧随其后的计数同时绘制，两个指令都必须居中。
+        let both = |text: Option<&str>| prepare(CapsuleInput { clock: "10:52".into(), messages: MessageInput { count: 7, text: text.map(str::to_owned) }, music: MusicInput { session: true, title: Some("晴天".into()), ..Default::default() }, ..Default::default() }, false);
+        let mut relay = both(Some("新消息"));
+        relay.resume(&both(None), 1000, true);
+        assert!(relay.sample(1390, true) && relay.new_text.is_some(), "必须处于新正文展开的接力阶段");
+        let list = frame(&relay, false);
+        assert!(!list.commands().iter().any(|cmd| matches!(cmd, DrawCommand::Caption { .. })));
+        let centered: Vec<&str> = list.commands().iter().filter_map(|cmd| if let DrawCommand::CenteredCaption { text, .. } = cmd { Some(text.as_str()) } else { None }).collect();
+        assert!(centered.iter().any(|text| *text == "新消息") && centered.iter().any(|text| *text == "7"), "接力新正文与计数都需居中：{centered:?}");
     }
     #[test]
     fn ease_out_matches_css_curve()
@@ -778,6 +809,6 @@ mod tests
         assert_eq!(empty.label, "10:52");
         let retained = prepare(CapsuleInput { clock: "10:52".into(), messages: MessageInput { count: 1, text: None }, ..Default::default() }, false);
         assert_eq!(retained.length, 44.);
-        assert!(!frame(&retained, false).commands().iter().any(|op| matches!(op, DrawCommand::Caption { .. })));
+        assert!(!frame(&retained, false).commands().iter().any(|op| matches!(op, DrawCommand::CenteredCaption { .. })));
     }
 }

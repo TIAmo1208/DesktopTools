@@ -10,7 +10,7 @@ import {
     type ApplicationPreferences,
 } from "../../../contracts/settings";
 import type { FolderPortalInstance, WorkspaceCommand, WorkspaceSnapshot } from "../../../contracts/workspace";
-import { SettingsSwitch } from "../ui";
+import { SettingsInfo, SettingsSwitch } from "../ui";
 import { MusicLyricsRow, MusicSpectrumBarsRow, MusicSpectrumFpsRow, MusicSpectrumRow } from "../ui";
 import plusIcon from "../../../../resources/collect-new.svg?raw";
 import backIcon from "../../../../resources/weather-back.svg?raw";
@@ -337,9 +337,16 @@ export const FeatureSettings = ({
             ) : detail === "collect" ? (
                 <div className="settings__rows">
                     <p className="feature-settings__hint">多个收集箱格子共享同一批条目。</p>
-                    <label className="feature-settings__row">
-                        <span>文件收入方式</span>
+                    <div className="feature-settings__row">
+                        <span className="feature-settings__row-title">
+                            <label htmlFor="collect-file-import-mode">文件收入方式</label>
+                            <SettingsInfo
+                                label="文件收入方式"
+                                description="拖动时按住 Ctrl 复制、Shift 移动、Ctrl+Shift 只保存链接；未按修饰键使用这里选择的默认方式。超过大小限制的复制或移动仍会回退为链接。"
+                            />
+                        </span>
                         <select
+                            id="collect-file-import-mode"
                             disabled={unavailable}
                             value={preferences?.collectFileImportMode ?? "copy"}
                             onChange={(event) => onPreferences({ collectFileImportMode: event.currentTarget.value as "copy" | "move" | "link" })}
@@ -348,7 +355,7 @@ export const FeatureSettings = ({
                             <option value="move">移动到资源目录</option>
                             <option value="link">只保存原路径链接</option>
                         </select>
-                    </label>
+                    </div>
                     <label className="feature-settings__row">
                         <span className="feature-settings__row-title">
                             文件复制/移动大小限制

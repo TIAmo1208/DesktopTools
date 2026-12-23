@@ -2,6 +2,7 @@
 
 pub(crate) mod collect;
 pub(crate) mod component_runtime;
+pub(crate) mod image_formats;
 pub(crate) mod notifications;
 pub(crate) mod weather;
 pub(crate) mod workspace;

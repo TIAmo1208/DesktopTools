@@ -30,6 +30,7 @@ struct ProbePort
 impl IslandDropPort for ProbePort
 {
     fn collect_accepting(&self) -> bool { true }
+    fn collect_default_mode(&self) -> String { "copy".into() }
     fn island_drop_fact(&self, f: IslandDropFact)
     {
         let kind = if !f.active

@@ -39,7 +39,16 @@ pub(super) fn probe(w: &IslandWindow, dpi: DpiScale, events: &mut Vec<String>) -
     w.switch(IslandState::Expanded, "排序和键盘探针")?;
     let ids = || unsafe { (&*w.runtime).config.cards.iter().map(|c| c.id.clone()).collect::<Vec<_>>() };
     let before = ids();
+    // 左右侧首次展开按屏幕相对锚点选初滚动位置；诊断追加了一张整屏高的滚动夹具，
+    // 可能停在末卡。这里先用真实滚轮消息回顶，再按首卡探针；否则负坐标的按下不进入首卡手势。
+    let initial = w.geometry();
+    let (wheel_x, wheel_y) = dpi.dip_point_to_px(initial.cards[0].x + initial.cards[0].width / 2., 16.);
+    unsafe {
+        SendMessageW(w.hwnd, WM_MOUSEWHEEL, Some(WPARAM((i16::MAX as usize) << 16)), Some(LPARAM(((wheel_y as isize) << 16) | wheel_x as u16 as isize)));
+    }
+    w.pump_for(8)?;
     let g = w.geometry();
+    ok(g.cards[0].y >= 0. && g.cards[0].bottom() <= g.window.height, "诊断滚轮未回到首卡完整可见的位置")?;
     let a = g.cards[0];
     let b = g.cards[1];
     let (hx, hy) = (a.x + a.width / 2., a.y + 30.);

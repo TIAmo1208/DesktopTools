@@ -27,16 +27,16 @@ fn registered_phase_route_negotiates_before_any_content_or_layout_mutation(){
     store.apply(WorkspaceCommand::MoveItemToFence{item_id:sample_ids[1].clone(),fence_id:fence_id.clone(),before_item_id:None}).unwrap();
     let scene=Arc::new(Mutex::new(DropScene{internal: false,open_fences: Default::default(),fence_pointer: None, fence_scroll: None, committed_scroll: None, dragged: Vec::new(), copying: false, collect_rows: Default::default(),monitor_id:"primary".into(),work_x:100,work_y:200,scale:1.,regions:[("collect","component"),("music","component"),("folder","component"),(fence_id.as_str(),"fence"),("disabled","component"),("blank","workspace-background")].into_iter().enumerate().map(|(i,(id,kind))|crate::contracts::HitRegion{id:id.into(),kind:kind.into(),left:i as f64*50.,top:0.,width:50.,height:40.,priority:10,target_path:None}).collect()}));
     let check=fail.clone();let music=played.clone();let fc=fences.clone();let ws=store.clone();let native_ws=store.clone();let cfg=config.clone();let dest=portal.clone();
-    let handler=phase_handler(scene.clone(),move|r,_|{if check.get(){return Err("fixture:权限已变".into())}Ok(match r.id.as_str(){"collect"=>Target::Collect,"music"=>Target::Music,"folder"=>Target::Portal,_=>Target::Reject})},move|r,_,row,content,_|{
-        match r.id.as_str(){"collect"=>collect::receive(&cfg,row.as_deref(),content,"copy",false).map(|v|v.processed>0),"music"=>{assert!(matches!(content, collect::IncomingContent::Files(files) if files.len()==1));music.set(music.get()+1);Ok(true)},_=>panic!("非内容目标进入内容出口")}
+    let handler=phase_handler(scene.clone(),move|r,_|{if check.get(){return Err("fixture:权限已变".into())}Ok(match r.id.as_str(){"collect"=>Target::Collect,"music"=>Target::Music,"folder"=>Target::Portal,_=>Target::Reject})},move|r,_,row,content,mode,_|{
+        match r.id.as_str(){"collect"=>collect::receive(&cfg,row.as_deref(),content,&mode,false),"music"=>{assert!(matches!(content, collect::IncomingContent::Files(files) if files.len()==1));music.set(music.get()+1);Ok(collect::ReceiveResult{processed:1,..Default::default()})},_=>panic!("非内容目标进入内容出口")}
     },move|input,source,free| {
         let snapshot=native_ws.snapshot().unwrap();
         crate::backend::app::desktop_drop::apply_layout_drop(&native_ws,snapshot,input,source.item_ids.clone(),&source.pointer_offset,free,source.source_positions.as_deref()).map(|v|v.is_some())
     },move|_,input,files,_,effect|{
         match region_at(&input.regions,input.pointer.left,input.pointer.top).unwrap().id.as_str(){
-            "folder"=>{let owner=shell::ShellMenuOwner::create().unwrap();let result=shell::transfer_paths_to_directory(&owner,effect,dest.to_str(),&files)?;assert!(result.items.iter().any(|i|i.succeeded));},
+            "folder"=>{let owner=shell::ShellMenuOwner::create().unwrap();let result=shell::transfer_paths_to_directory(&owner,effect,dest.to_str(),&files)?;if !result.items.iter().any(|i|i.succeeded){eprintln!("fixture 文件夹传输未成功：{result:?}");return Err(format!("fixture 文件夹传输未成功：{result:?}"));}},
             id if id==fence_id=>{assert_eq!(files.len(),1);let rev=ws.snapshot().unwrap();let next=crate::backend::app::desktop_drop::apply_layout_drop(&ws,rev,input,files,&WorkspacePoint{left:0.,top:0.},false,None)?;assert!(next.is_some());fc.set(fc.get()+1)},_=>panic!("被拒目标穿透到布局")};Ok(effect)
-    });
+    }, || "copy".into());
     let target=create_drop_target(None,handler);
     let phases=|obj:&IDataObject,index:i32,keys:MODIFIERKEYS_FLAGS,allow:DROPEFFECT,mode:&str|{
         let pos=POINTL{x:105+index*50,y:208};let mut e=allow;unsafe{target.DragEnter(obj,keys,pos,&mut e)}.unwrap();let enter=e;
@@ -46,7 +46,8 @@ fn registered_phase_route_negotiates_before_any_content_or_layout_mutation(){
     };
     let both=DROPEFFECT_COPY|DROPEFFECT_MOVE;let none=(DROPEFFECT_NONE,DROPEFFECT_NONE,DROPEFFECT_NONE);let cp=(DROPEFFECT_COPY,DROPEFFECT_COPY,DROPEFFECT_COPY);let plain=MODIFIERKEYS_FLAGS(0);let ctrl=MODIFIERKEYS_FLAGS(MK_CONTROL.0);
     assert_eq!(phases(&data,0,plain,both,""),cp);assert_eq!(collect::list_existing(&config).unwrap().len(),1);
-    assert_eq!(phases(&data,0,plain,DROPEFFECT_MOVE,""),none);assert_eq!(phases(&data,0,MODIFIERKEYS_FLAGS(MK_SHIFT.0),both,""),none);
+    assert_eq!(phases(&data,0,plain,DROPEFFECT_MOVE,""),none,"默认复制但来源只允许移动时拒绝，不静默搬走文件");
+    let shift=MODIFIERKEYS_FLAGS(MK_SHIFT.0);let collect_point=POINTL{x:105,y:208};let mut negotiated=both;unsafe{target.DragEnter(&data,shift,collect_point,&mut negotiated)}.unwrap();assert_eq!(negotiated,DROPEFFECT_MOVE,"Shift 临时把默认复制切换为移动");negotiated=both;unsafe{target.DragOver(shift,collect_point,&mut negotiated)}.unwrap();assert_eq!(negotiated,DROPEFFECT_MOVE);unsafe{target.DragLeave()}.unwrap();assert!(note.exists(),"仅协商不投放时不能移动文件");
     assert_eq!(phases(&audio,1,plain,both,""),cp);assert_eq!(played.get(),1);assert_eq!(phases(&mixed,1,plain,both,""),none);assert_eq!(phases(&data,1,plain,both,""),none);
     let no_drop=(DROPEFFECT_COPY,DROPEFFECT_COPY,DROPEFFECT_NONE);
     assert_eq!(phases(&data,0,plain,both,"query-fails"),no_drop);assert_eq!(phases(&data,0,plain,both,"cancel"),no_drop);assert_eq!(phases(&data,4,plain,both,""),none);

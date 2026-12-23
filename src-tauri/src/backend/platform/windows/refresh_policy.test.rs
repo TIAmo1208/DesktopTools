@@ -51,3 +51,19 @@ fn pause_policy_follows_switches_and_foreground_facts()
     assert_eq!(hosts.into_iter().collect::<Vec<_>>(), ["covered"], "只停被完全覆盖的那屏");
     assert!(paused_by_policy(&snapshot(Some(true), None), fullscreen).1.is_empty(), "覆盖查询失败时不逐屏暂停");
 }
+
+/// 频谱是跨屏共享生产：仅副屏被覆盖时仍须发布；全屏焦点暂停、全部覆盖或锁屏才停发。
+#[test]
+fn shared_spectrum_keeps_publishing_while_another_monitor_is_unpaused()
+{
+    let both = [Coverage { monitor_id: "primary".into(), work: true, screen: false }, Coverage { monitor_id: "secondary".into(), work: true, screen: false }];
+    let only_secondary = [Coverage { monitor_id: "secondary".into(), work: true, screen: false }];
+    let one_host_paused = PausedState { all: false, hosts: ["secondary".to_string()].into_iter().collect() };
+    assert!(spectrum_publishing_for(Some(false), Some(&both), &one_host_paused), "副屏暂停不能冻结主屏桌面和浮岛的共享频谱");
+    assert!(!spectrum_publishing_for(Some(false), Some(&only_secondary), &one_host_paused), "所有屏都被覆盖暂停时共享频谱没有消费者，应停发");
+    assert!(spectrum_publishing_for(Some(false), None, &one_host_paused), "覆盖查询未知时不能误判所有屏已暂停");
+    assert!(spectrum_publishing_for(Some(false), Some(&both), &PausedState::default()), "两项关闭后应继续发布");
+    assert!(!spectrum_publishing_for(Some(false), Some(&both), &PausedState { all: true, ..Default::default() }), "焦点暂停应停发");
+    assert!(!spectrum_publishing_for(Some(true), Some(&both), &PausedState::default()), "锁屏仍需停发");
+    assert!(spectrum_publishing_for(None, Some(&both), &PausedState::default()), "锁定状态未知不能误判为锁屏");
+}

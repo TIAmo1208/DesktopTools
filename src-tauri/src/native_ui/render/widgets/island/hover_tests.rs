@@ -224,3 +224,51 @@ fn larger_hover_uses_additive_role_line_boxes_and_capsule_roles()
     let capsule = hover.refresh(false, measure).unwrap();
     assert_eq!(capsule.role_sizes(), (16., 17.));
 }
+
+/// 下半屏的向上排布不是镜像：列与文字顺序保持从左到右/从上到下，只有锚点首行贴底、
+/// 后续行向上追加，详情在锚点上方。绘制、命中、关闭键与媒体控制必须引用同一份几何。
+#[test]
+fn bottom_anchor_keeps_reading_order_and_aligns_paint_with_hit_controls()
+{
+    let input = CapsuleInput { music: MusicInput { session: true, playing: true, title: Some("歌名".into()), ..Default::default() }, messages: MessageInput { count: 1, text: Some("消息".into()) }, plugins: (0..15).map(|i| format!("插件{i}")).collect(), ..Default::default() };
+    let mut hover = Hover::new(input, vec![("来源".into(), "实际的正文".into(), "10:52".into())], vec![NoticeGlyph::Bell], "艺人".into(), "播放器".into());
+    hover.refresh(false, measure).unwrap();
+    assert!(hover.anchors.len() > hover.columns());
+    let r = Rect::new(30., 20., hover.width, hover.height());
+    let columns = hover.columns();
+    for i in 0..hover.anchors.len()
+    {
+        let top = hover.anchor_rect_with(r, i, CompactAnchor::Top);
+        let bottom = hover.anchor_rect_with(r, i, CompactAnchor::Bottom);
+        assert_eq!((bottom.x, bottom.width, bottom.height), (top.x, top.width, top.height), "Bottom 不镜像列顺序与锚点大小");
+        if i < columns
+        {
+            assert_eq!(bottom.bottom(), r.bottom() - PAD, "首行贴住卡片底部内边距");
+        }
+        assert_eq!(hover.hit_with(r, bottom.x + bottom.width / 2., bottom.y + bottom.height / 2., CompactAnchor::Bottom), Hit::Anchor(i));
+        if i >= columns
+        {
+            assert_eq!(hover.anchor_rect_with(r, i, CompactAnchor::Bottom).y, hover.anchor_rect_with(r, i - columns, CompactAnchor::Bottom).y - STEP, "后续行向上追加");
+        }
+    }
+    let messages = hover.anchors.iter().position(|anchor| matches!(anchor, AnchorKind::Messages)).unwrap();
+    let music = hover.anchors.iter().position(|anchor| matches!(anchor, AnchorKind::Music)).unwrap();
+    hover.selected = Some(messages);
+    let mut list = DrawList::new();
+    hover.paint_with(&mut list, r, Color(0xffffffff), Color(0x000000ff), 1., CompactAnchor::Bottom);
+    let selected = hover.anchor_rect_with(r, messages, CompactAnchor::Bottom);
+    assert!(list.commands().iter().any(|cmd| matches!(cmd, DrawCommand::StrokeRoundRect { rect, radius, width, .. } if *radius == 15. && *width == 2. && rect.x == selected.x - 1. && rect.y == selected.y - 1. && rect.width == selected.width + 2.)), "高亮必须与底边锚点实际位置一致");
+    let close = hover.control_with(r, 0, false, CompactAnchor::Bottom);
+    assert_eq!(hover.hit_with(r, close.x + close.width / 2., close.y + close.height / 2., CompactAnchor::Bottom), Hit::Dismiss(0));
+    let detail = hover.detail_rect(r, CompactAnchor::Bottom);
+    assert_eq!(detail.y, r.y + PAD, "详情从顶部内边距开始");
+    assert!(detail.bottom() <= selected.y, "详情不得压住底部锚点行");
+    let body = list.commands().iter().find_map(|cmd| match cmd { DrawCommand::Caption { rect, text, .. } if text.contains("实际的正文") => Some(*rect), _ => None }).expect("消息正文");
+    assert!(detail.contains(body.x + 0.5, body.y + 0.5), "正文指令必须落在 Bottom 的详情命中矩形内");
+    assert!(hover.sample_pointer_with(r, Some((close.x + 1., close.y + 1.)), None, 0, true, CompactAnchor::Bottom));
+    assert_eq!(hover.close_feedback, Some((0, false)), "关闭键反馈使用同一底边控件矩形");
+    hover.selected = Some(music);
+    let toggle = hover.control_with(r, 1, true, CompactAnchor::Bottom);
+    assert_eq!(hover.hit_with(r, toggle.x + toggle.width / 2., toggle.y + toggle.height / 2., CompactAnchor::Bottom), Hit::TogglePlayback);
+    assert!(toggle.bottom() <= r.bottom() - PAD && toggle.y > detail.y, "媒体控制位于上方详情块内");
+}

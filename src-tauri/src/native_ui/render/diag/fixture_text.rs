@@ -13,7 +13,7 @@ pub(super) fn check_text(list: &DrawList) -> Result<(), String>
         let (rect, text, size, weight, align, limit, caption, tabular) = match cmd
         {
             DrawCommand::Text { rect, text, size, weight, align, max_lines, .. } if *max_lines > 0 => (rect, text, size, weight, align, *max_lines, false, false),
-            DrawCommand::Caption { rect, text, size, weight, align, .. } => (rect, text, size, weight, align, 1, true, false),
+            DrawCommand::Caption { rect, text, size, weight, align, .. } | DrawCommand::CenteredCaption { rect, text, size, weight, align, .. } => (rect, text, size, weight, align, 1, true, false),
             DrawCommand::TabularCaption { rect, text, size, weight, align, .. } => (rect, text, size, weight, align, 1, true, true),
             // 普通不限行正文没有标签契约，允许换行或只显示一段。
             _ => continue,

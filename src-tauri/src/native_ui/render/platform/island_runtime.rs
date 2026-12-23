@@ -87,6 +87,7 @@ struct RuntimeDropPort
 impl crate::backend::drop_bridge::IslandDropPort for RuntimeDropPort
 {
     fn collect_accepting(&self) -> bool { crate::backend::drop_bridge::IslandDropPort::collect_accepting(&self.inner) }
+    fn collect_default_mode(&self) -> String { crate::backend::drop_bridge::IslandDropPort::collect_default_mode(&self.inner) }
     fn island_drop_fact(&self, fact: crate::backend::drop_bridge::IslandDropFact)
     {
         let kind = if !fact.active
@@ -387,6 +388,18 @@ struct Surface
     window: IslandWindow,
 }
 
+/// 一次同步收集项拖出的胶囊态守卫。
+/// 实际收回已在创建前完成；正常返回、错误或 unwind 离开作用域时都清除拖出标记并保持胶囊。
+struct CollectDragCapsule<'a>
+{
+    window: &'a IslandWindow,
+}
+
+impl Drop for CollectDragCapsule<'_>
+{
+    fn drop(&mut self) { self.window.end_collect_outgoing_drag(); }
+}
+
 fn edge(value: &str) -> IslandEdge
 {
     match value
@@ -442,7 +455,8 @@ pub(super) fn build_config(projection: &IslandProjection, plugin_notices: &[supe
     hover.notice_ids = combined.iter().map(|item| item.2.clone()).collect();
     hover.notice_links = combined.iter().map(|item| item.3).collect();
     hover.notice_apps = combined.iter().map(|item| item.5).collect();
-    let mut capsule = hover.refresh(matches!(edge(&p.island_edge), IslandEdge::Left | IslandEdge::Right), |s, n| TextMeasure::new(&mut *painter).width(s, &TextStyle::caption(n, 400)))?;
+    // 四边胶囊都使用横向内容规则；左右侧仅贴屏方向与宽度伸展方向不同。
+    let mut capsule = hover.refresh(false, |s, n| TextMeasure::new(&mut *painter).width(s, &TextStyle::caption(n, 400)))?;
     capsule.advancing = projection.music.view.playback == "playing";
     capsule.sampled_at = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
     capsule.timeline = projection.music.position_ms.map(|pos| (pos, projection.music.lyric_span));
@@ -516,7 +530,7 @@ fn open_surface(app: &AppHandle, sender: &mpsc::Sender<Signal>, projection: &Isl
     Ok(Surface { _drop: drop, window })
 }
 
-fn start_collect_drag(app: &AppHandle, owner: isize, name: String)
+fn start_collect_drag(app: &AppHandle, owner: isize, window: &IslandWindow, name: String)
 {
     let result = crate::backend::commands::desktop_item::execute_prepare_collect_drag(app, vec![name]);
     let Ok(prepared) = result
@@ -531,13 +545,21 @@ fn start_collect_drag(app: &AppHandle, owner: isize, name: String)
         let _ = state.cancel_prepared_drag(prepared.token);
         return;
     }
+    if let Err(error) = window.begin_collect_outgoing_drag()
+    {
+        crate::log_warn!("原生浮岛：收集项拖出前收回胶囊失败，已取消本次拖出：{error}");
+        let _ = state.cancel_prepared_drag(prepared.token);
+        return;
+    }
+    // 同步 DoDragDrop 尚未开始就已是真实胶囊；守卫覆盖启动失败、正常投放、取消与 unwind。
+    let _capsule = CollectDragCapsule { window };
     // 浮岛有自己的 HWND 和输入泵，不能把 OLE 捕获交给设置窗所在的 Tauri 线程。
     if let Err(error) = crate::backend::commands::desktop_item::start_cancellable_drag_on_caller(&state, prepared.token, crate::contracts::WorkspacePoint { left: 0., top: 0. }, None, Arc::default(), Some(owner)) {
         crate::log_warn!("浮岛收集项拖出失败：{}", error.message);
     }
 }
 
-fn persist(app: &AppHandle, owner: isize, local_messages: &mut super::island_messages::IslandMessages, projection: &mut IslandProjection, session_folds: &mut SessionFolds, action: RuntimeAction)
+fn persist(app: &AppHandle, owner: isize, window: &IslandWindow, local_messages: &mut super::island_messages::IslandMessages, projection: &mut IslandProjection, session_folds: &mut SessionFolds, action: RuntimeAction)
 {
     let settings = app.state::<crate::preferences::SettingsState>();
     let saved = match action
@@ -564,7 +586,7 @@ fn persist(app: &AppHandle, owner: isize, local_messages: &mut super::island_mes
         }
         RuntimeAction::DragCollect(name) =>
         {
-            start_collect_drag(app, owner, name);
+            start_collect_drag(app, owner, window, name);
             return;
         }
         RuntimeAction::Landing { edge, offset } => crate::preferences::PreferencesWriter::apply_island_landing(settings.inner(), &edge, offset).ok().flatten(),
@@ -919,7 +941,7 @@ fn run_surfaces(app: AppHandle, receiver: &mpsc::Receiver<Signal>, sender: mpsc:
             }
             for a in s.window.drain_actions()
             {
-                persist(&app, s.window.hwnd.0 as isize, &mut notice_projection.messages, &mut projection, &mut session_folds, a);
+                persist(&app, s.window.hwnd.0 as isize, &s.window, &mut notice_projection.messages, &mut projection, &mut session_folds, a);
             }
             let changes = s.window.take_runtime_changes();
             topology_changed = changes.0;

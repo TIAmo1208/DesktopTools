@@ -120,6 +120,11 @@ pub enum DrawCommand
     {
         rect: Rect, text: String, size: f32, weight: u16, color: Color, align: TextAlign
     },
+    /// 单行省略正文，按真实字体行框在给定矩形内垂直居中；收起胶囊的所有文字共用该指令。
+    CenteredCaption
+    {
+        rect: Rect, text: String, size: f32, weight: u16, color: Color, align: TextAlign
+    },
     /// 单行等宽数字文本（时钟）：启用表格数字特性，走秒时字宽不跳。
     TabularCaption
     {
@@ -324,6 +329,7 @@ fn command_rect(command: &DrawCommand) -> Option<Rect>
         | DrawCommand::StrokeRoundRect { rect, .. }
         | DrawCommand::Text { rect, .. }
         | DrawCommand::Caption { rect, .. }
+        | DrawCommand::CenteredCaption { rect, .. }
         | DrawCommand::TabularCaption { rect, .. }
         | DrawCommand::Image { rect, .. }
         | DrawCommand::ImageSlice { rect, .. } => Some(*rect),
@@ -564,6 +570,7 @@ impl DrawList
                 DrawCommand::StrokePolygon { points, width, color } => DrawCommand::StrokePolygon { points: points.iter().map(|(x, y)| (x + dx, y + dy)).collect(), width: *width, color: *color },
                 DrawCommand::Text { rect, text, size, weight, color, align, max_lines } => DrawCommand::Text { rect: shift(rect), text: text.clone(), size: *size, weight: *weight, color: *color, align: *align, max_lines: *max_lines },
                 DrawCommand::Caption { rect, text, size, weight, color, align } => DrawCommand::Caption { rect: shift(rect), text: text.clone(), size: *size, weight: *weight, color: *color, align: *align },
+                DrawCommand::CenteredCaption { rect, text, size, weight, color, align } => DrawCommand::CenteredCaption { rect: shift(rect), text: text.clone(), size: *size, weight: *weight, color: *color, align: *align },
                 DrawCommand::TabularCaption { rect, text, size, weight, color, align } => DrawCommand::TabularCaption { rect: shift(rect), text: text.clone(), size: *size, weight: *weight, color: *color, align: *align },
                 DrawCommand::PushClip { rect } => DrawCommand::PushClip { rect: shift(rect) },
                 DrawCommand::PopClip => DrawCommand::PopClip,

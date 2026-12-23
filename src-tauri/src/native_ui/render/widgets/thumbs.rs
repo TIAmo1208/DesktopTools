@@ -30,6 +30,7 @@ use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 
 use crate::backend::platform::windows::shell_image::ShellImage;
 use crate::backend::platform::shell::ImageRuntime;
+use crate::backend::features::image_formats;
 
 /// 一次提取的结果通道（`None` 表示没有缩略图，属正常回退）。
 type ThumbReply = mpsc::Receiver<Option<Arc<ShellImage>>>;
@@ -477,10 +478,14 @@ enum PortalPreviewKind
 /// 按扩展名判断是否有内容预览；无法判断时返回 `None`，走系统图标。
 fn portal_preview_kind(path: &str) -> Option<PortalPreviewKind>
 {
-    let extension = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
-    match extension.as_str()
+    let extension = Path::new(path).extension()?.to_str()?;
+    if image_formats::spec_by_extension(extension).is_some_and(|spec| spec.shell_preview)
     {
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "avif" => Some(PortalPreviewKind::Image),
+        return Some(PortalPreviewKind::Image);
+    }
+    // 音视频仍按扩展名提示内容预览；图片提示只读登记表的 shell_preview 列，不把 ICO/SVG 扩进来。
+    match extension.to_ascii_lowercase().as_str()
+    {
         "mp4" | "mkv" | "mov" | "avi" | "wmv" | "webm" | "m4v" | "flv" => Some(PortalPreviewKind::Video),
         "mp3" | "flac" | "wav" | "m4a" | "aac" | "ogg" | "opus" | "wma" | "mid" | "midi" => Some(PortalPreviewKind::Audio),
         _ => None,
@@ -735,6 +740,11 @@ mod tests
     fn portal_preview_falls_back_and_view_switch_reuses_the_same_request()
     {
         assert_eq!(portal_preview_kind("a.PNG"), Some(PortalPreviewKind::Image));
+        assert_eq!(portal_preview_kind("a.TIF"), Some(PortalPreviewKind::Image), "TIFF 只保留既有 Shell 缩略图提示");
+        assert_eq!(portal_preview_kind("a.heic"), Some(PortalPreviewKind::Image));
+        assert_eq!(portal_preview_kind("a.avif"), Some(PortalPreviewKind::Image));
+        assert_eq!(portal_preview_kind("a.ico"), None, "ICO 不新增内容缩略图提示，仍走系统图标");
+        assert_eq!(portal_preview_kind("a.svg"), None, "SVG 不进入门户 Shell 缩略图提示");
         assert_eq!(portal_preview_kind("a.mp4"), Some(PortalPreviewKind::Video));
         assert_eq!(portal_preview_kind("a.mp3"), Some(PortalPreviewKind::Audio));
         assert_eq!(portal_preview_kind("a.txt"), None, "其它文件只取系统图标");

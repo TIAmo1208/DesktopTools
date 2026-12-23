@@ -192,14 +192,15 @@ impl Hover
     fn text_line(&self) -> f32 { self.title_size() + 7. }
     /// 音乐三行行盒（标题/艺人/来源）各自为角色字号 + 3（13 基线 16/15/14），总和至少保持封面 48。
     fn music_detail_height(&self) -> f32 { (self.title_size() + 3. + self.artist_size() + 3. + self.meta_size() + 3.).max(48.) }
-    pub(super) fn height(&self) -> f32
+    /// 指定选中锚点时的完整详情高度；不修改当前选中，供切卡前预留侧边 hover 的稳定顶边。
+    fn height_for(&self, selected: Option<&AnchorKind>) -> f32
     {
         if self.receiving.is_some()
         {
             return self.detail_y() + self.text_line() + PAD;
         }
         self.detail_y()
-            + match self.selected.and_then(|i| self.anchors.get(i))
+            + match selected
             {
                 Some(AnchorKind::Music) => self.music_detail_height(),
                 Some(AnchorKind::Messages) => (self.notices.len().clamp(1, 5) as f32) * BUTTON,
@@ -207,23 +208,56 @@ impl Hover
             }
             + PAD
     }
-    pub(super) fn anchor_rect(&self, r: Rect, i: usize) -> Rect { Rect::new(r.x + PAD + (i % self.columns()) as f32 * STEP, r.y + PAD + (i / self.columns()) as f32 * STEP, BUTTON, BUTTON) }
-    fn control(&self, r: Rect, i: usize, music: bool) -> Rect
+    pub(super) fn height(&self) -> f32 { self.height_for(self.selected.and_then(|i| self.anchors.get(i))) }
+    pub(super) fn hit(&self, r: Rect, x: f32, y: f32) -> Hit
     {
+        self.hit_with(r, x, y, CompactAnchor::Top)
+    }
+    pub(super) fn anchor_rect(&self, r: Rect, i: usize) -> Rect { self.anchor_rect_with(r, i, CompactAnchor::Top) }
+    /// 锚点按增长方向排布：Top 从顶向下追加行；Bottom 首行贴底、后续行向上追加，列与文字顺序不变。
+    pub(super) fn anchor_rect_with(&self, r: Rect, i: usize, anchor: CompactAnchor) -> Rect
+    {
+        let column = (i % self.columns()) as f32;
+        let row = (i / self.columns()) as f32;
+        let y = match anchor
+        {
+            CompactAnchor::Top => r.y + PAD + row * STEP,
+            CompactAnchor::Bottom => r.bottom() - PAD - BUTTON - row * STEP,
+        };
+        Rect::new(r.x + PAD + column * STEP, y, BUTTON, BUTTON)
+    }
+    /// 详情块的共同矩形：Top 在锚点行下方，Bottom 在锚点行上方；初始滚动与消息行均按该矩形定位。
+    fn detail_rect(&self, r: Rect, anchor: CompactAnchor) -> Rect
+    {
+        let y = match anchor
+        {
+            CompactAnchor::Top => r.y + self.detail_y(),
+            CompactAnchor::Bottom => r.y + PAD,
+        };
+        let height = self.height() - self.detail_y() - PAD;
+        Rect::new(r.x + PAD, y, r.width - 2. * PAD, height)
+    }
+    pub(super) fn control_with(&self, r: Rect, i: usize, music: bool, anchor: CompactAnchor) -> Rect
+    {
+        let detail = self.detail_rect(r, anchor);
         if music
         {
-            Rect::new(r.right() - PAD - (3 - i) as f32 * BUTTON, r.y + self.detail_y() + 10., BUTTON, BUTTON)
+            Rect::new(r.right() - PAD - (3 - i) as f32 * BUTTON, detail.y + 10., BUTTON, BUTTON)
         }
         else
         {
-            Rect::new(r.right() - PAD - BUTTON, r.y + self.detail_y() + i as f32 * BUTTON, BUTTON, BUTTON)
+            Rect::new(r.right() - PAD - BUTTON, detail.y + i as f32 * BUTTON, BUTTON, BUTTON)
         }
     }
-    pub(super) fn hit(&self, r: Rect, x: f32, y: f32) -> Hit
+    fn control(&self, r: Rect, i: usize, music: bool) -> Rect
+    {
+        self.control_with(r, i, music, CompactAnchor::Top)
+    }
+    pub(super) fn hit_with(&self, r: Rect, x: f32, y: f32, anchor: CompactAnchor) -> Hit
     {
         for i in 0..self.anchors.len()
         {
-            if self.anchor_rect(r, i + usize::from(self.receiving.is_some())).contains(x, y)
+            if self.anchor_rect_with(r, i + usize::from(self.receiving.is_some()), anchor).contains(x, y)
             {
                 return Hit::Anchor(i);
             }
@@ -236,7 +270,7 @@ impl Hover
             {
                 for i in 0..3
                 {
-                    if self.control(r, i, true).contains(x, y)
+                    if self.control_with(r, i, true, anchor).contains(x, y)
                     {
                         return if !self.media_controls[i]
                         {
@@ -257,10 +291,11 @@ impl Hover
             {
                 for i in 0..self.notices.len().min(5)
                 {
-                    let close = self.control(r, i, false);
+                    let close = self.control_with(r, i, false, anchor);
                     // 链接条目打开 URI；普通系统通知整行可点，直接启动来源应用。
                     let clickable = self.notice_links.get(i) == Some(&true) || self.notice_apps.get(i).copied().flatten().is_some();
-                    if clickable && Rect::new(r.x + PAD, close.y, (close.x - r.x - PAD - 8.).max(0.), BUTTON).contains(x, y)
+                    let detail = self.detail_rect(r, anchor);
+                    if clickable && Rect::new(detail.x, close.y, (close.x - detail.x - 8.).max(0.), BUTTON).contains(x, y)
                     {
                         return Hit::OpenNotice(i);
                     }
@@ -277,20 +312,26 @@ impl Hover
     }
     /// 正文与关闭键共用同一行；只移动当前行文字，不改变时间列、窗口尺寸与命中。
     fn notice_body(&self, card: Rect, i: usize) -> Rect {
-        let close = self.control(card,i,false);
+        self.notice_body_with(card, i, CompactAnchor::Top)
+    }
+    fn notice_body_with(&self, card: Rect, i: usize, anchor: CompactAnchor) -> Rect {
+        let close = self.control_with(card,i,false,anchor);
         let x = card.x + PAD + self.notice_icon_rail();
         let h = self.message_line().min(close.height);
         Rect::new(x, close.y+(close.height-h)/2., (close.x-2.*NOTICE_GAP-self.time_width-x).max(0.), h)
     }
 
     pub(super) fn sample_pointer(&mut self, card: Rect, pointer: Option<(f32,f32)>, down: Option<Hit>, now: u64, motion: bool) -> bool {
+        self.sample_pointer_with(card, pointer, down, now, motion, CompactAnchor::Top)
+    }
+    pub(super) fn sample_pointer_with(&mut self, card: Rect, pointer: Option<(f32,f32)>, down: Option<Hit>, now: u64, motion: bool, anchor: CompactAnchor) -> bool {
         let previous = (self.close_feedback,self.scrolling_row.map(|r|r.0),self.text_offset);
         self.close_feedback = None;
         let row = pointer.and_then(|(x,y)| {
             if self.receiving.is_some() || self.selected.and_then(|i|self.anchors.get(i)) != Some(&AnchorKind::Messages) { return None; }
             for i in 0..self.notices.len().min(5) {
-                if self.control(card,i,false).contains(x,y) { self.close_feedback=Some((i,down==Some(Hit::Dismiss(i)))); return None; }
-                let body=self.notice_body(card,i);
+                if self.control_with(card,i,false,anchor).contains(x,y) { self.close_feedback=Some((i,down==Some(Hit::Dismiss(i)))); return None; }
+                let body=self.notice_body_with(card,i,anchor);
                 if motion && body.contains(x,y) && self.notice_widths[i]>body.width { return Some((i,self.notice_widths[i]-body.width)); }
             }
             None
@@ -306,11 +347,15 @@ impl Hover
 
     pub(super) fn paint(&self, list: &mut DrawList, r: Rect, text: Color, border: Color, scale: f32)
     {
+        self.paint_with(list, r, text, border, scale, CompactAnchor::Top);
+    }
+    pub(super) fn paint_with(&self, list: &mut DrawList, r: Rect, text: Color, border: Color, scale: f32, anchor: CompactAnchor)
+    {
         let image = |l: &mut DrawList, rect: Rect, s: &'static str, color: Color| l.push(DrawCommand::Image { rect, image: capsule::icon(s, color, scale * rect.width / 20.) });
         let inset = |r: Rect, n: f32| Rect::new(r.x + n, r.y + n, r.width - 2. * n, r.height - 2. * n);
         for (i, a) in self.anchors.iter().enumerate()
         {
-            let cell = self.anchor_rect(r, i + usize::from(self.receiving.is_some()));
+            let cell = self.anchor_rect_with(r, i + usize::from(self.receiving.is_some()), anchor);
             let selected = self.receiving.is_none() && self.selected == Some(i);
             if selected
             {
@@ -333,7 +378,7 @@ impl Hover
                 AnchorKind::Plugin(_) => image(list, icon_cell, PLUGIN, text),
             }
         }
-        let d = Rect::new(r.x + PAD, r.y + self.detail_y(), r.width - 2. * PAD, self.height() - self.detail_y() - PAD);
+        let d = self.detail_rect(r, anchor);
         let font = self.title_size();
         let artist = self.artist_size();
         let meta = self.meta_size();
@@ -341,7 +386,7 @@ impl Hover
         if let Some(accept) = self.receiving
         {
             const RELEASE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><path fill="none" stroke="currentColor" stroke-width="1.75" d="M10 2v10m-4-4 4 4 4-4M3 12v5h14v-5"/></svg>"#;
-            image(list, inset(self.anchor_rect(r, 0), 4.), RELEASE, text);
+            image(list, inset(self.anchor_rect_with(r, 0, anchor), 4.), RELEASE, text);
             label(list, d, if accept { "松开加入收集箱" } else { "无法接收" }, font);
             return;
         }
@@ -387,16 +432,16 @@ impl Hover
                 .into_iter()
                 .enumerate()
                 {
-                    image(list, inset(self.control(r, i, true), 6.), s, if self.media_controls[i] { text } else { text.with_alpha(0.48) });
+                    image(list, inset(self.control_with(r, i, true, anchor), 6.), s, if self.media_controls[i] { text } else { text.with_alpha(0.48) });
                 }
             }
             Some(AnchorKind::Messages) =>
             {
                 for (i, (source, msg, time)) in self.notices.iter().take(5).enumerate()
                 {
-                    let close = self.control(r, i, false);
+                    let close = self.control_with(r, i, false, anchor);
                     // 相对同一行中心定位图标、正文与时间，不动媒体封面。
-                    let body = self.notice_body(r,i);
+                    let body = self.notice_body_with(r,i,anchor);
                     let icon = Rect::new(d.x, close.y + (close.height - NOTICE_ICON) / 2., NOTICE_ICON, NOTICE_ICON);
                     match self.notice_glyphs.get(i)
                     {
@@ -431,7 +476,7 @@ impl Hover
             Some(AnchorKind::Plugin(s)) => label(list, d, s.as_str(), font),
             None =>
             {
-                image(list, inset(self.anchor_rect(r, 0), 4.), capsule::CLOCK, text);
+                image(list, inset(self.anchor_rect_with(r, 0, anchor), 4.), capsule::CLOCK, text);
                 label(list, d, &self.input.clock, font);
             }
         }

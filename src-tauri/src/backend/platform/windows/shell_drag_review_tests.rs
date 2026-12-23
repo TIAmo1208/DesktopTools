@@ -2,7 +2,7 @@
 use super::*;
 use super::super::drop_target::DragStartBlocker;
 use super::super::shell_image::ShellImage;
-use windows::Win32::System::Ole::{DROPEFFECT_COPY,DROPEFFECT_NONE};
+use windows::Win32::System::Ole::{DROPEFFECT_COPY,DROPEFFECT_LINK,DROPEFFECT_MOVE,DROPEFFECT_NONE};
 
 #[test]
 fn source_gate_claims_once_rejects_reentry_and_releases_after_cancel_or_unwind(){
@@ -41,10 +41,12 @@ fn shell_dib_preserves_bgra_order_and_unpremultiplies_before_handoff(){
 #[test]
 fn collect_data_object_leaves_effect_to_external_targets(){
     let _serial = crate::backend::platform::windows::drag_test_lock(); // 进程级拖放闸门/COM 用例串行。
+    assert_eq!(drag_allowed_effects(true),DROPEFFECT_COPY,"收集条目只能复制出，外部目标不能拿走收集库底稿");
+    assert_eq!(drag_allowed_effects(false),DROPEFFECT_COPY|DROPEFFECT_MOVE|DROPEFFECT_LINK,"普通桌面项目的拖放协商不变");
     initialize_shell_apartment().unwrap();
     let root=std::env::temp_dir().join(format!("dt-format-review-{}",crate::backend::infrastructure::tools::time::next_timeline_timestamp()));std::fs::create_dir(&root).unwrap();let path=root.join("sample.txt");std::fs::write(&path,b"sample").unwrap();
     let refs=vec![path.to_string_lossy().into_owned()];let data=collect_data_object(&refs,"sample").unwrap();
-    assert!(read_drop_effect(&data, CFSTR_PREFERREDDROPEFFECT).is_none(), "收集箱不替外部目标指定首选操作");
+    assert_eq!(read_drop_effect(&data, CFSTR_PREFERREDDROPEFFECT),Some(DROPEFFECT_COPY), "收集箱对外首选复制，目标不得借拖出移走库内源文件");
     // 用公开的 Shell 格式读回完整提示，长标签不能拆断 UTF-16 代理对。
     use windows::Win32::UI::Shell::{CFSTR_DROPDESCRIPTION,DROPDESCRIPTION,DROPIMAGE_MOVE,DROPIMAGE_INVALID};
     let label = format!("{}😀", "栏".repeat(258));

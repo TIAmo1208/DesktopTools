@@ -340,7 +340,7 @@ impl GeometryElement
                     element.color = Some(hex(*color));
                 }
             }
-            DrawCommand::Text { rect, size, weight, color, .. } | DrawCommand::Caption { rect, size, weight, color, .. } | DrawCommand::TabularCaption { rect, size, weight, color, .. } =>
+            DrawCommand::Text { rect, size, weight, color, .. } | DrawCommand::Caption { rect, size, weight, color, .. } | DrawCommand::CenteredCaption { rect, size, weight, color, .. } | DrawCommand::TabularCaption { rect, size, weight, color, .. } =>
             {
                 element.rect = Some(geometry_rect(*rect));
                 if text

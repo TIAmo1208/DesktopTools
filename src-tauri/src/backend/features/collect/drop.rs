@@ -158,6 +158,7 @@ pub(crate) fn receive_with_progress(config: &Path, target: Option<&str>, content
                             if mode == "move" && !over_limit
                             {
                                 result.had_move = true;
+                                result.moved += 1;
                             }
                             append_text(config, target, &format!("![{}](<{}>)", escape_label(&display), escape_reference(&reference))).map_err(|error| format!("正文保存失败，图片保留在 {reference}：{error}"))
                         })
@@ -199,6 +200,10 @@ pub(crate) fn receive_with_progress(config: &Path, target: Option<&str>, content
                     {
                         result.processed += 1;
                         result.had_move |= moved;
+                        if moved
+                        {
+                            result.moved += 1;
+                        }
                     }
                     Err(error) => result.failures.push(super::CollectFailure { name: source, error: error.to_string() }),
                 }
@@ -273,7 +278,8 @@ mod tests
         assert_eq!(manifest.find(&text.name).unwrap().source.origin.as_deref(), Some("https://example.com/"));
         let paths = vec![root.join("missing.png").to_string_lossy().into_owned(), image.to_string_lossy().into_owned(), file.to_string_lossy().into_owned(), root.to_string_lossy().into_owned()]; // 失效项不阻止后续同类型项。
         let result = receive(&root, None, IncomingContent::Files(paths), "move", false).unwrap();
-        assert_eq!((result.processed, result.skipped, result.failures.len(), result.had_move), (2, 1, 1, true));
+        assert_eq!((result.processed, result.skipped, result.failures.len(), result.had_move, result.moved), (2, 1, 1, true, 2));
+        assert!(!result.moved_every_source(4), "有失效、目录跳过与失败时不能向源声明全部移动完成");
         assert!(!image.exists()); // 统一移动偏好：图片与普通文件都移入 collect 根目录。
         assert!(!file.exists());
         let listed = list(&root).unwrap();
@@ -294,7 +300,8 @@ mod tests
         let result = receive(&root, Some(&text.name), IncomingContent::Files(vec![image.to_string_lossy().into_owned(), file.to_string_lossy().into_owned()]), "copy", true).unwrap();
         assert_eq!((result.processed, result.skipped, result.failures.len()), (0, 1, 1), "编辑中图片拒绝、非图片文档跳过");
         let result = receive(&root, Some(&text.name), IncomingContent::Files(vec![image.to_string_lossy().into_owned()]), "move", false).unwrap();
-        assert_eq!((result.processed, result.had_move), (1, true));
+        assert_eq!((result.processed, result.had_move, result.moved), (1, true, 1));
+        assert!(result.moved_every_source(1));
         assert!(!image.exists());
         assert!(get_item(&root, &text.name).unwrap().content.contains("sample.jpg"));
         assert_eq!(list(&root).unwrap().len(), 3, "图片插入已有文本项不新增清单条目");
@@ -434,7 +441,8 @@ mod tests
         let move_files = ["doc.pdf", "voice.wav", "archive.tar.gz"];
         let move_sources = move_files.iter().map(|name| make("move", name, b"move-data")).collect::<Vec<_>>();
         let result = receive_with_progress(&move_root, None, IncomingContent::Files(move_sources.iter().map(|path| path.to_string_lossy().into_owned()).collect()), "move", 0, false, |_| {}).unwrap();
-        assert_eq!((result.processed, result.had_move, result.failures.len()), (3, true, 0));
+        assert_eq!((result.processed, result.had_move, result.failures.len(), result.moved), (3, true, 0, 3));
+        assert!(result.moved_every_source(move_sources.len()));
         let manifest = manifest::load(&move_root).unwrap();
         for source in &move_sources
         {
@@ -473,7 +481,8 @@ mod tests
             let root = base.join(format!("big-{mode}"));
             let source = make(&format!("big-{mode}"), "大文件.pdf", &vec![1u8; 64]);
             let result = receive_with_progress(&root, None, IncomingContent::Files(vec![source.to_string_lossy().into_owned()]), mode, 8, false, |_| {}).unwrap();
-            assert_eq!((result.processed, result.failures.len(), result.had_move), (1, 0, false), "{mode} 超限");
+            assert_eq!((result.processed, result.failures.len(), result.had_move, result.moved), (1, 0, false, 0), "{mode} 超限");
+            assert!(!result.moved_every_source(1), "{mode} 超限实际只保存链接，不能声明已移动");
             assert!(source.is_file(), "{mode} 超限保留源文件");
             assert_eq!(list(&root).unwrap()[0].storage, CollectStorage::Mapping);
             let manifest = manifest::load(&root).unwrap();

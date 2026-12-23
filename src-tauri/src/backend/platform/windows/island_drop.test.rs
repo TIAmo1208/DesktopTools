@@ -1,39 +1,34 @@
 use super::*;
 
-/// 收集箱收入不能向源端报告移动，只接受源允许的复制效果。
+/// Enter 的事实、效果来自同一份最新协商；当前不允许时显示 reject，但不能关闭后续 Over/Drop 的接收资格。
 #[test]
-fn collect_effect_only_reports_copy()
+fn enter_reports_current_negotiated_effect_and_never_leaves_source_without_an_effect()
 {
-    assert_eq!(collect_effect(DROPEFFECT_COPY), DROPEFFECT_COPY);
-    assert_eq!(collect_effect(DROPEFFECT_COPY | DROPEFFECT_MOVE), DROPEFFECT_COPY);
-    assert_eq!(collect_effect(DROPEFFECT_MOVE), DROPEFFECT_NONE);
-    assert_eq!(collect_effect(DROPEFFECT_NONE), DROPEFFECT_NONE);
-}
-
-/// 不可接收的拖入也必须先拿到有效效果，页面才能收到 reject；可接收收集箱仍进入收入路径。
-#[test]
-fn enter_reports_typed_fact_and_never_returns_none()
-{
-    let collect = island_enter_decision(false, true, true, true, DROPEFFECT_COPY);
-    assert_eq!(collect.effect, DROPEFFECT_COPY);
-    assert_eq!(collect.fact, Some(IslandDropFact { active: true, kind: IslandDropKind::Collect }));
-
-    // 收集箱未启用、格式不含收集箱、源不允许复制都归入 reject，但 Enter 的效果必须非 NONE。
-    for (accepting, offer_has_collect, allowed) in [(false, true, DROPEFFECT_COPY), (true, false, DROPEFFECT_COPY), (true, true, DROPEFFECT_MOVE), (true, true, DROPEFFECT_NONE), (false, false, DROPEFFECT_MOVE | DROPEFFECT_LINK)]
+    for effect in [DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_LINK]
     {
-        let decision = island_enter_decision(false, accepting, offer_has_collect, true, allowed);
-        assert_ne!(decision.effect, DROPEFFECT_NONE, "Enter 必须返回有效效果：{allowed:?}");
+        let decision = island_enter_decision(false, true, true, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, Some(effect));
+        assert_eq!(decision.effect, effect);
+        assert_eq!(decision.fact, Some(IslandDropFact { active: true, kind: IslandDropKind::Collect }));
+    }
+    for choice in [None, Some(DROPEFFECT_NONE)]
+    {
+        let decision = island_enter_decision(false, true, true, DROPEFFECT_MOVE, choice);
+        assert_ne!(decision.effect, DROPEFFECT_NONE, "Enter 必须给 OS 有效效果以继续会话");
+        assert_eq!(decision.effect, DROPEFFECT_MOVE);
         assert_eq!(decision.fact, Some(IslandDropFact { active: true, kind: IslandDropKind::Reject }));
     }
+    let unsupported = island_enter_decision(false, false, true, DROPEFFECT_MOVE | DROPEFFECT_LINK, None);
+    assert_eq!(unsupported.effect, DROPEFFECT_LINK, "不可接收时沿用源允许效果");
+    assert_eq!(unsupported.fact, Some(IslandDropFact { active: true, kind: IslandDropKind::Reject }));
 }
 
 /// 显示区域之外（展开态透明列）不进入接收路径、不发事实，效果仍非 NONE 以维持 OS 会话。
 #[test]
 fn outside_display_never_starts_receiving()
 {
-    for (accepting, offer_has_collect, allowed) in [(true, true, DROPEFFECT_COPY), (true, false, DROPEFFECT_COPY), (false, true, DROPEFFECT_MOVE)]
+    for (collectable, allowed) in [(true, DROPEFFECT_COPY), (true, DROPEFFECT_MOVE), (false, DROPEFFECT_LINK)]
     {
-        let decision = island_enter_decision(false, accepting, offer_has_collect, false, allowed);
+        let decision = island_enter_decision(false, collectable, false, allowed, None);
         assert_ne!(decision.effect, DROPEFFECT_NONE, "透明列也要保持 OS 会话：{allowed:?}");
         assert_eq!(decision.fact, None, "透明列不发接收事实");
     }
@@ -53,35 +48,22 @@ fn reject_enter_effect_follows_source_allowed_effects()
 #[test]
 fn right_button_drag_is_rejected_without_fact()
 {
-    for (accepting, offer_has_collect, allowed) in [(true, true, DROPEFFECT_COPY), (false, true, DROPEFFECT_COPY), (true, false, DROPEFFECT_MOVE)]
+    for (collectable, effect) in [(true, DROPEFFECT_COPY), (true, DROPEFFECT_MOVE), (false, DROPEFFECT_LINK)]
     {
-        let decision = island_enter_decision(true, accepting, offer_has_collect, true, allowed);
+        let decision = island_enter_decision(true, collectable, true, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, Some(effect));
         assert_eq!(decision.effect, DROPEFFECT_NONE);
         assert_eq!(decision.fact, None);
     }
 }
 
-/// 只有收集箱会话在移动阶段报复制；reject 与未进入接收路径都立即报禁止。
+/// 拖动反馈必须与真实落盘方式一致，不能默认移动却显示复制。
 #[test]
-fn over_reports_copy_only_for_collect_sessions()
+fn collect_hint_matches_effect()
 {
-    assert_eq!(island_over_effect(Some(IslandDropKind::Collect), DROPEFFECT_COPY), DROPEFFECT_COPY);
-    assert_eq!(island_over_effect(Some(IslandDropKind::Collect), DROPEFFECT_COPY | DROPEFFECT_MOVE), DROPEFFECT_COPY);
-    assert_eq!(island_over_effect(Some(IslandDropKind::Collect), DROPEFFECT_MOVE), DROPEFFECT_NONE);
-    assert_eq!(island_over_effect(Some(IslandDropKind::Reject), DROPEFFECT_COPY), DROPEFFECT_NONE);
-    assert_eq!(island_over_effect(None, DROPEFFECT_COPY), DROPEFFECT_NONE);
-}
-
-/// reject 放下不进入收入路径；可接收会话缺少条件时同样只回退。
-#[test]
-fn reject_drop_never_collects()
-{
-    assert_eq!(island_drop_decision(Some(IslandDropKind::Reject), true, true, DROPEFFECT_COPY), IslandDropDecision::Ignore);
-    assert_eq!(island_drop_decision(None, true, true, DROPEFFECT_COPY), IslandDropDecision::Ignore);
-    assert_eq!(island_drop_decision(Some(IslandDropKind::Collect), false, true, DROPEFFECT_COPY), IslandDropDecision::Ignore);
-    assert_eq!(island_drop_decision(Some(IslandDropKind::Collect), true, false, DROPEFFECT_COPY), IslandDropDecision::Ignore);
-    assert_eq!(island_drop_decision(Some(IslandDropKind::Collect), true, true, DROPEFFECT_MOVE), IslandDropDecision::Ignore);
-    assert_eq!(island_drop_decision(Some(IslandDropKind::Collect), true, true, DROPEFFECT_COPY), IslandDropDecision::Income);
+    use windows::Win32::UI::Shell::{DROPIMAGE_COPY, DROPIMAGE_LINK, DROPIMAGE_MOVE};
+    assert_eq!(collect_hint(DROPEFFECT_COPY), (DROPIMAGE_COPY, "复制到收集箱"));
+    assert_eq!(collect_hint(DROPEFFECT_MOVE), (DROPIMAGE_MOVE, "移动到收集箱"));
+    assert_eq!(collect_hint(DROPEFFECT_LINK), (DROPIMAGE_LINK, "链接到收集箱"));
 }
 
 /// 离开与放下补发 inactive 并沿用进入类型；右键路径（未进入接收路径）不发事件。
@@ -132,6 +114,7 @@ fn collect_origin_is_rejected_by_real_island_target()
     impl IslandDropPort for Port
     {
         fn collect_accepting(&self) -> bool { true }
+        fn collect_default_mode(&self) -> String { "copy".into() }
         fn island_drop_fact(&self, _fact: IslandDropFact) { self.facts.fetch_add(1, Ordering::SeqCst); }
         fn receive_collect(&self, content: IncomingContent, mode: String, names: Option<Vec<String>>) -> Result<ReceiveResult, String>
         {

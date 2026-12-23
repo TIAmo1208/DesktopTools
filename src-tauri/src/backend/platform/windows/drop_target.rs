@@ -219,6 +219,62 @@ pub(crate) fn negotiated_effect(allowed: DROPEFFECT, keys: MODIFIERKEYS_FLAGS, p
     if (allowed & DROPEFFECT_COPY).0 != 0 { DROPEFFECT_COPY } else { allowed & DROPEFFECT_MOVE }
 }
 
+/// 收集箱拖入的实际文件操作：优先采用本次拖动显式按下的修饰键，未按时使用设置中的默认操作。
+///
+/// Windows 文件拖放约定为 Ctrl 复制、Shift 移动、Ctrl+Shift 生成链接；显式指定的效果若源端不允许则拒绝，
+/// 不静默改成另一种会动到用户文件的操作。未按修饰键时同样要求源端允许设置中的默认效果。
+pub(crate) fn collect_drop_choice(default_mode: &str, allowed: DROPEFFECT, keys: MODIFIERKEYS_FLAGS) -> Option<(DROPEFFECT, &'static str)>
+{
+    use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+    use windows::Win32::System::SystemServices::{MK_CONTROL, MK_RBUTTON, MK_SHIFT};
+    if keys.0 & MK_RBUTTON.0 != 0
+    {
+        return None;
+    }
+    let control = keys.0 & MK_CONTROL.0 != 0;
+    let shift = keys.0 & MK_SHIFT.0 != 0;
+    let explicit = match (control, shift)
+    {
+        (true, true) => Some((DROPEFFECT_LINK, "link")),
+        (true, false) => Some((DROPEFFECT_COPY, "copy")),
+        (false, true) => Some((DROPEFFECT_MOVE, "move")),
+        (false, false) => None,
+    };
+    if let Some((effect, mode)) = explicit
+    {
+        return ((allowed & effect).0 != 0).then_some((effect, mode));
+    }
+    let preferred = match default_mode
+    {
+        "move" => (DROPEFFECT_MOVE, "move"),
+        "link" => (DROPEFFECT_LINK, "link"),
+        _ => (DROPEFFECT_COPY, "copy"),
+    };
+    ((allowed & preferred.0).0 != 0).then_some(preferred) // 未按修饰键却无法执行默认操作时拒绝，不能静默改做另一种可能移动文件的操作。
+}
+
+/// OLE 实际协商效果对应的收集箱收入方式，回执与落盘必须走同一个选择。
+pub(crate) fn collect_mode_for_effect(effect: DROPEFFECT) -> Option<&'static str>
+{
+    use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+    if effect == DROPEFFECT_COPY
+    {
+        Some("copy")
+    }
+    else if effect == DROPEFFECT_MOVE
+    {
+        Some("move")
+    }
+    else if effect == DROPEFFECT_LINK
+    {
+        Some("link")
+    }
+    else
+    {
+        None
+    }
+}
+
 /// 提取完整顶层来源身份，结果关联不使用目录变化通知或文件名猜测。
 pub(crate) fn filesystem_drop_items(data: &IDataObject) -> Option<Vec<String>> { shell_drop_items(data, true) }
 

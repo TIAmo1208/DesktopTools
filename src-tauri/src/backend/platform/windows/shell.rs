@@ -1416,6 +1416,12 @@ pub(crate) fn build_prepared_drag_data(prepared: &crate::backend::platform::shel
     }
 }
 
+/// 收集箱只是内容的来源库：向外拖出只允许复制，不能让外部目标把库内底稿或链接原文件移走。
+fn drag_allowed_effects(collect_source: bool) -> DROPEFFECT
+{
+    if collect_source { DROPEFFECT_COPY } else { DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK }
+}
+
 /// 在同一线程创建 Shell 数据对象并启动跨 Desktop Tools、Explorer 和其他程序的 OLE 拖放。
 ///
 /// Shell 拖放数据对象不是敏捷对象：在别的 STA 创建、解析后再登记会被 RPC_E_WRONG_THREAD 拒绝，
@@ -1443,7 +1449,7 @@ pub fn start_desktop_item_drag(prepared: crate::backend::platform::shell::Prepar
     crate::log_info!("拖放：源数据对象准备完成，项目数量={}", references.len());
     let drop_started = Arc::new(AtomicBool::new(false)); // 目标已经开始 Drop 后不得取消真实文件操作。
     let drop_source: IDropSource = ShellDragSource { lifetime: lifetime.clone(), drop_started: Arc::clone(&drop_started) }.into(); // 使用系统默认光标的 OLE 拖动源。
-    let allowed = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK; // 所有文件来源共享 Windows 目标协商。
+    let allowed = drag_allowed_effects(collect_source); // 桌面/门户项目参与完整协商；收集条目始终复制出，源库保留。
     let mut effect = DROPEFFECT_NONE; // DoDragDrop 返回的最终系统效果。
     let session = super::drop_target::SourceDragGuard::register(&data_object, references, pointer_offset, portal_source, collect_names, source_positions).map_err(|error| {
         // 登记失败多半是跨了公寓：阶段、HRESULT 与来源数一起留下。
@@ -1979,7 +1985,8 @@ pub(crate) fn collect_data_object(references: &[String], text: &str) -> Result<I
         let words = text.encode_utf16().chain(std::iter::once(0)).flat_map(u16::to_le_bytes).collect::<Vec<_>>(); // 完整正文不做摘要截断。
         put_drag_bytes(&data,13, &words)?; // CF_UNICODETEXT，与文件表示并存。
     }
-    // 不指定首选操作，由目标按卷、修饰键和自身能力决定。
+    // 收集箱向外拖出声明复制：目标若不能复制应拒绝，不能把收集库底稿或外部链接的原文件移走。
+    set_drop_effect(&data, CFSTR_PREFERREDDROPEFFECT, DROPEFFECT_COPY)?;
     initialize_drag_image(&data, references, None);
     Ok(data)
 }
@@ -2207,6 +2214,24 @@ pub(crate) fn set_drop_effect(data_object: &IDataObject, format_name: PCWSTR, ef
         return Err(format!("写入 Shell 首选投放效果失败: {error}"));
     }
     Ok(())
+}
+
+/// 目标已真实移动整批来源时，向 OLE 源声明移动由目标负责，避免系统再次删除或移动原路径。
+/// 任一效果写入失败都返回 false，由调用方退回更保守的 COPY 回执，不能只凭选择过移动就宣称完成。
+pub(crate) fn confirm_target_performed_move(data_object: &IDataObject) -> bool
+{
+    use windows::Win32::UI::Shell::{CFSTR_LOGICALPERFORMEDDROPEFFECT, CFSTR_PERFORMEDDROPEFFECT};
+    if let Err(error) = set_drop_effect(data_object, CFSTR_PERFORMEDDROPEFFECT, DROPEFFECT_NONE)
+    {
+        crate::log_warn!("收集拖入：写入目标已处理效果失败，保留源文件：{error}");
+        return false;
+    }
+    if let Err(error) = set_drop_effect(data_object, CFSTR_LOGICALPERFORMEDDROPEFFECT, DROPEFFECT_MOVE)
+    {
+        crate::log_warn!("收集拖入：写入逻辑移动效果失败，保留源文件：{error}");
+        return false;
+    }
+    true
 }
 
 /// 从 Shell IDataObject 读取指定效果格式，并验证外部内存大小。

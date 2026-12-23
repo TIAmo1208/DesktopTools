@@ -9,7 +9,7 @@
 
 use super::{
     draw::Rect,
-    island::{IslandEdge, IslandGeometry, IslandState},
+    island::{CompactAnchor, IslandEdge, IslandGeometry, IslandState},
 };
 
 const FRAME_MS: u64 = 33; // 不超过 30fps。
@@ -96,7 +96,7 @@ pub(crate) fn union_box(a: Rect, b: Rect) -> Rect
 pub(crate) fn rebase(geometry: &IslandGeometry, window: Rect) -> IslandGeometry
 {
     let cards = geometry.cards.iter().map(|card| Rect::new(geometry.window.x + card.x - window.x, geometry.window.y + card.y - window.y, card.width, card.height)).collect();
-    IslandGeometry { state: geometry.state, window, cards, radius: geometry.radius, overhang: geometry.overhang }
+    IslandGeometry { state: geometry.state, window, cards, radius: geometry.radius, overhang: geometry.overhang, compact_anchor: geometry.compact_anchor }
 }
 
 /// 两套几何的内容是否一致（忽略窗口原点）：重定目标时用它判断要不要换帧链。
@@ -105,6 +105,7 @@ pub(crate) fn same_content(a: &IslandGeometry, b: &IslandGeometry) -> bool
     a.state == b.state
         && a.radius == b.radius
         && a.overhang == b.overhang
+        && a.compact_anchor == b.compact_anchor
         && a.cards.len() == b.cards.len()
         && a.cards.iter().zip(b.cards.iter()).all(|(left, right)| {
             let (left_x, left_y) = (a.window.x + left.x, a.window.y + left.y);
@@ -232,7 +233,7 @@ impl Transition
         {
             Vec::new()
         };
-        MotionFrame { geometry: IslandGeometry { state: to.state, window: union, cards, radius, overhang: lerp(from.overhang, to.overhang, progress) }, alphas }
+        MotionFrame { geometry: IslandGeometry { state: to.state, window: union, cards, radius, overhang: lerp(from.overhang, to.overhang, progress), compact_anchor: to.compact_anchor }, alphas }
     }
 }
 
@@ -253,14 +254,14 @@ pub(crate) fn transition(from: &IslandGeometry, to: &IslandGeometry, edge: Islan
 mod tests
 {
     use super::*;
-    fn g(state: IslandState, r: Rect) -> IslandGeometry { IslandGeometry { state, window: r, cards: vec![r], radius: 12., overhang: 0. } }
-    fn expanded(window: Rect, cards: Vec<Rect>) -> IslandGeometry { IslandGeometry { state: IslandState::Expanded, window, cards, radius: 12., overhang: 0. } }
+    fn g(state: IslandState, r: Rect) -> IslandGeometry { IslandGeometry { state, window: r, cards: vec![r], radius: 12., overhang: 0., compact_anchor: CompactAnchor::Top } }
+    fn expanded(window: Rect, cards: Vec<Rect>) -> IslandGeometry { IslandGeometry { state: IslandState::Expanded, window, cards, radius: 12., overhang: 0., compact_anchor: CompactAnchor::Top } }
 
     /// 贴左展开：竖向胶囊 `44` 宽长到展开列 `400`，宽度只向右长，越过目标再回弹就是「整体先右移再回位」。
     #[test]
     fn left_edge_expand_grows_right_without_overshoot()
     {
-        let from = IslandGeometry { state: IslandState::Collapsed, window: Rect::new(6., 400., 44., 240.), cards: vec![Rect::new(0., 0., 44., 240.)], radius: 22., overhang: 0. };
+        let from = IslandGeometry { state: IslandState::Collapsed, window: Rect::new(6., 400., 44., 240.), cards: vec![Rect::new(0., 0., 44., 240.)], radius: 22., overhang: 0., compact_anchor: CompactAnchor::Top };
         let to = expanded(Rect::new(0., 0., 1920., 1040.), vec![Rect::new(6., 387., 400., 70.), Rect::new(6., 465., 400., 90.)]);
         let frames = transition(&from, &to, IslandEdge::Left, true);
         let target_right = to.window.x + to.cards[0].right();
@@ -285,7 +286,7 @@ mod tests
     #[test]
     fn every_animation_frame_shares_the_union_window()
     {
-        let from = IslandGeometry { state: IslandState::Compact, window: Rect::new(764., 6., 392., 120.), cards: vec![Rect::new(0., 0., 392., 120.)], radius: 16., overhang: 0. };
+        let from = IslandGeometry { state: IslandState::Compact, window: Rect::new(764., 6., 392., 120.), cards: vec![Rect::new(0., 0., 392., 120.)], radius: 16., overhang: 0., compact_anchor: CompactAnchor::Top };
         let to = expanded(Rect::new(0., 0., 1920., 1040.), vec![Rect::new(760., 0., 400., 70.), Rect::new(760., 78., 400., 90.)]);
         let frames = transition(&from, &to, IslandEdge::Top, true);
         assert_eq!(frames.len(), 12, "首帧 + 340ms/33ms 的 11 帧");
@@ -301,7 +302,7 @@ mod tests
     #[test]
     fn two_phase_expand_keeps_later_cards_off_the_horizontal_path()
     {
-        let from = IslandGeometry { state: IslandState::Compact, window: Rect::new(764., 6., 392., 120.), cards: vec![Rect::new(0., 0., 392., 120.)], radius: 16., overhang: 0. };
+        let from = IslandGeometry { state: IslandState::Compact, window: Rect::new(764., 6., 392., 120.), cards: vec![Rect::new(0., 0., 392., 120.)], radius: 16., overhang: 0., compact_anchor: CompactAnchor::Top };
         let to = expanded(Rect::new(0., 0., 1920., 1040.), vec![Rect::new(760., 0., 400., 70.), Rect::new(760., 78., 400., 90.), Rect::new(760., 176., 400., 90.)]);
         let frames = transition(&from, &to, IslandEdge::Top, true);
         let anchor = Rect::new(760., 0., 400., 70.);
@@ -330,7 +331,7 @@ mod tests
     fn collapse_shrinks_width_without_undershoot()
     {
         let from = expanded(Rect::new(0., 0., 1920., 1040.), vec![Rect::new(6., 387., 400., 70.), Rect::new(6., 465., 400., 90.)]);
-        let to = IslandGeometry { state: IslandState::Collapsed, window: Rect::new(6., 400., 44., 240.), cards: vec![Rect::new(0., 0., 44., 240.)], radius: 22., overhang: 0. };
+        let to = IslandGeometry { state: IslandState::Collapsed, window: Rect::new(6., 400., 44., 240.), cards: vec![Rect::new(0., 0., 44., 240.)], radius: 22., overhang: 0., compact_anchor: CompactAnchor::Top };
         let frames = transition(&from, &to, IslandEdge::Left, true);
         let mut previous = from.cards[0].width;
         for (index, frame) in frames.iter().enumerate()
@@ -346,7 +347,7 @@ mod tests
     #[test]
     fn top_edge_keeps_the_same_center_on_every_frame()
     {
-        let from = IslandGeometry { state: IslandState::Collapsed, window: Rect::new(840., 6., 240., 44.), cards: vec![Rect::new(0., 0., 240., 44.)], radius: 22., overhang: 0. };
+        let from = IslandGeometry { state: IslandState::Collapsed, window: Rect::new(840., 6., 240., 44.), cards: vec![Rect::new(0., 0., 240., 44.)], radius: 22., overhang: 0., compact_anchor: CompactAnchor::Top };
         let to = expanded(Rect::new(0., 0., 1920., 1040.), vec![Rect::new(760., 0., 400., 70.), Rect::new(760., 78., 400., 90.)]);
         for frame in transition(&from, &to, IslandEdge::Top, true)
         {
@@ -360,7 +361,7 @@ mod tests
     #[test]
     fn window_size_stays_within_the_larger_endpoint()
     {
-        let from = IslandGeometry { state: IslandState::Compact, window: Rect::new(764., 6., 392., 120.), cards: vec![Rect::new(0., 0., 392., 120.)], radius: 16., overhang: 0. };
+        let from = IslandGeometry { state: IslandState::Compact, window: Rect::new(764., 6., 392., 120.), cards: vec![Rect::new(0., 0., 392., 120.)], radius: 16., overhang: 0., compact_anchor: CompactAnchor::Top };
         let to = expanded(Rect::new(0., 0., 1920., 1040.), vec![Rect::new(760., 0., 400., 70.), Rect::new(760., 78., 400., 90.)]);
         for frame in transition(&from, &to, IslandEdge::Top, true)
         {
@@ -380,7 +381,7 @@ mod tests
         let cases = [(IslandEdge::Top, Rect::new(0., 6., 240., 44.), vec![Rect::new(0., 0., 400., 70.), Rect::new(0., 78., 400., 90.)]), (IslandEdge::Bottom, Rect::new(0., 990., 240., 44.), vec![Rect::new(0., 866., 400., 70.), Rect::new(0., 944., 400., 90.)]), (IslandEdge::Left, Rect::new(6., 400., 44., 240.), vec![Rect::new(6., 387., 400., 70.), Rect::new(6., 465., 400., 90.)]), (IslandEdge::Right, Rect::new(1870., 400., 44., 240.), vec![Rect::new(1514., 387., 400., 70.), Rect::new(1514., 465., 400., 90.)])];
         for (edge, window, cards) in cases
         {
-            let collapsed = IslandGeometry { state: IslandState::Collapsed, window, cards: vec![Rect::new(0., 0., window.width, window.height)], radius: 22., overhang: 0. };
+            let collapsed = IslandGeometry { state: IslandState::Collapsed, window, cards: vec![Rect::new(0., 0., window.width, window.height)], radius: 22., overhang: 0., compact_anchor: CompactAnchor::Top };
             let expanded = expanded(work, cards);
             for (from, to) in [(&collapsed, &expanded), (&expanded, &collapsed)]
             {
@@ -402,7 +403,7 @@ mod tests
     fn reversing_mid_flight_continues_from_the_latest_frame()
     {
         let top = IslandEdge::Top;
-        let collapsed = IslandGeometry { state: IslandState::Collapsed, window: Rect::new(840., 6., 240., 44.), cards: vec![Rect::new(0., 0., 240., 44.)], radius: 22., overhang: 0. };
+        let collapsed = IslandGeometry { state: IslandState::Collapsed, window: Rect::new(840., 6., 240., 44.), cards: vec![Rect::new(0., 0., 240., 44.)], radius: 22., overhang: 0., compact_anchor: CompactAnchor::Top };
         let expanded = expanded(Rect::new(0., 0., 1920., 1040.), vec![Rect::new(760., 0., 400., 70.), Rect::new(760., 78., 400., 90.)]);
         let forward = transition(&collapsed, &expanded, top, true);
         let middle = forward[4].geometry.clone();
@@ -418,7 +419,7 @@ mod tests
     #[test]
     fn probe_left_edge_expand_frame_sequence()
     {
-        let from = IslandGeometry { state: IslandState::Collapsed, window: Rect::new(6., 400., 44., 240.), cards: vec![Rect::new(0., 0., 44., 240.)], radius: 22., overhang: 0. };
+        let from = IslandGeometry { state: IslandState::Collapsed, window: Rect::new(6., 400., 44., 240.), cards: vec![Rect::new(0., 0., 44., 240.)], radius: 22., overhang: 0., compact_anchor: CompactAnchor::Top };
         let to = expanded(Rect::new(0., 0., 1920., 1040.), vec![Rect::new(6., 387., 400., 70.), Rect::new(6., 465., 400., 90.)]);
         for (index, frame) in transition(&from, &to, IslandEdge::Left, true).iter().enumerate()
         {
@@ -432,7 +433,7 @@ mod tests
     #[test]
     fn probe_two_phase_card_trajectories()
     {
-        let from = IslandGeometry { state: IslandState::Compact, window: Rect::new(764., 6., 392., 120.), cards: vec![Rect::new(0., 0., 392., 120.)], radius: 16., overhang: 0. };
+        let from = IslandGeometry { state: IslandState::Compact, window: Rect::new(764., 6., 392., 120.), cards: vec![Rect::new(0., 0., 392., 120.)], radius: 16., overhang: 0., compact_anchor: CompactAnchor::Top };
         let to = expanded(Rect::new(0., 0., 1920., 1040.), vec![Rect::new(760., 0., 400., 70.), Rect::new(760., 78., 400., 90.), Rect::new(760., 176., 400., 90.)]);
         for (index, frame) in transition(&from, &to, IslandEdge::Top, true).iter().enumerate()
         {
@@ -467,7 +468,7 @@ mod tests
     #[test]
     fn later_cards_are_transparent_during_the_delay()
     {
-        let from = IslandGeometry { state: IslandState::Compact, window: Rect::new(440., 6., 320., 144.), cards: vec![Rect::new(0., 0., 320., 144.)], radius: 16., overhang: 0. };
+        let from = IslandGeometry { state: IslandState::Compact, window: Rect::new(440., 6., 320., 144.), cards: vec![Rect::new(0., 0., 320., 144.)], radius: 16., overhang: 0., compact_anchor: CompactAnchor::Top };
         let to = expanded(Rect::new(0., 0., 1200., 800.), vec![Rect::new(400., 0., 400., 86.), Rect::new(400., 94., 400., 86.)]);
         let frames = transition(&from, &to, IslandEdge::Top, true);
         for (index, frame) in frames.iter().enumerate().skip(1)

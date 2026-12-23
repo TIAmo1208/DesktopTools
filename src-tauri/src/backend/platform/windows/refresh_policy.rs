@@ -78,9 +78,15 @@ pub(crate) struct ForegroundSnapshot
     pub coverage: Option<Vec<Coverage>>,    // None 表示覆盖查询失败。
 }
 static SNAPSHOT: LazyLock<Mutex<ForegroundSnapshot>> = LazyLock::new(Default::default); // 全部消费者共用快照。
-static PAUSED_HOSTS: LazyLock<Mutex<std::collections::HashSet<String>>> = LazyLock::new(Default::default); // 被前台窗口完全覆盖、按策略暂停刷新的一屏。
-static PAUSED_ALL: AtomicBool = AtomicBool::new(false); // 外部应用在前台时全部桌面停刷。
+#[derive(Default)]
+struct PausedState
+{
+    all: bool,
+    hosts: std::collections::HashSet<String>,
+}
+static PAUSED: LazyLock<Mutex<PausedState>> = LazyLock::new(Default::default); // 策略派生的一份不可分割暂停集合；不能把全停和逐屏集合分开写。
 static POLICY: LazyLock<Mutex<PausePolicy>> = LazyLock::new(Default::default); // 用户开关，由偏好应用路径写入。
+static PAUSED_RECOMPUTE: LazyLock<Mutex<()>> = LazyLock::new(Default::default); // 策略写入与集合重算串行，旧快照/旧策略不能覆盖新结果。
 static EVENT_APP: OnceLock<tauri::AppHandle> = OnceLock::new(); // 发布出口。
 static EVENT_THREAD: AtomicU32 = AtomicU32::new(0); // 已建立消息队列的线程。
 static GENERATION: AtomicU64 = AtomicU64::new(0); // 新事件使在途采样失效。
@@ -114,32 +120,51 @@ fn paused_by_policy(snapshot: &ForegroundSnapshot, policy: PausePolicy) -> (bool
     (all, hosts)
 }
 
-/// 重算暂停状态；前台快照与策略任一处变化都只走这里。
-fn recompute_paused(snapshot: &ForegroundSnapshot)
+/// 串行事务内读取当前策略与快照并提交派生集合；调用方持有 PAUSED_RECOMPUTE。
+fn recompute_paused_locked()
 {
     let policy = *POLICY.lock().unwrap_or_else(|error| error.into_inner());
-    let (all, hosts) = paused_by_policy(snapshot, policy);
-    PAUSED_ALL.store(all, Ordering::Release);
-    *PAUSED_HOSTS.lock().unwrap_or_else(|error| error.into_inner()) = hosts;
+    let snapshot = SNAPSHOT.lock().unwrap_or_else(|error| error.into_inner()).clone();
+    let derived = paused_by_policy(&snapshot, policy);
+    *PAUSED.lock().unwrap_or_else(|error| error.into_inner()) = PausedState { all: derived.0, hosts: derived.1 };
+}
+
+/// 重算暂停状态；与保存策略串行，读到的当前策略和交付的暂停集合之间不会被另一条路径插入。
+fn recompute_paused()
+{
+    let _serial = PAUSED_RECOMPUTE.lock().unwrap_or_else(|error| error.into_inner());
+    recompute_paused_locked();
 }
 
 /// 偏好应用后更新开关并按当前快照立即生效；启动时也走这条。
 pub(crate) fn set_pause_policy(pause_on_fullscreen: bool, pause_on_focus: bool)
 {
+    let _serial = PAUSED_RECOMPUTE.lock().unwrap_or_else(|error| error.into_inner());
     *POLICY.lock().unwrap_or_else(|error| error.into_inner()) = PausePolicy { on_fullscreen: pause_on_fullscreen, on_focus: pause_on_focus };
-    recompute_paused(&foreground_snapshot());
+    recompute_paused_locked();
 }
 
 /// 锁屏、外部应用在前台或该屏被完全覆盖时，这一屏的视觉事件全部丢弃。
 pub(crate) fn is_paused(monitor: &str) -> bool
 {
-    SNAPSHOT.lock().unwrap_or_else(|error| error.into_inner()).locked == Some(true) || PAUSED_ALL.load(Ordering::Acquire) || PAUSED_HOSTS.lock().unwrap_or_else(|error| error.into_inner()).contains(monitor)
+    SNAPSHOT.lock().unwrap_or_else(|error| error.into_inner()).locked == Some(true) || { let paused = PAUSED.lock().unwrap_or_else(|error| error.into_inner()); paused.all || paused.hosts.contains(monitor) }
 }
 
-/// 锁屏、全部暂停或任一屏暂停时判定为全局暂停，供频谱等跨屏幕订阅复用同一刷新规则。
-pub(crate) fn is_refresh_paused() -> bool
+/// 共享频谱生产端只在锁屏或所有屏全局暂停时停发；仅个别屏暂停时其他屏的消费者仍需要新帧。
+pub(crate) fn spectrum_publishing_needed() -> bool
 {
-    SNAPSHOT.lock().unwrap_or_else(|error| error.into_inner()).locked == Some(true) || PAUSED_ALL.load(Ordering::Acquire) || !PAUSED_HOSTS.lock().unwrap_or_else(|error| error.into_inner()).is_empty()
+    let (locked, coverage) = {
+        let snapshot = SNAPSHOT.lock().unwrap_or_else(|error| error.into_inner());
+        (snapshot.locked, snapshot.coverage.clone())
+    };
+    spectrum_publishing_for(locked, coverage.as_deref(), &PAUSED.lock().unwrap_or_else(|error| error.into_inner()))
+}
+fn spectrum_publishing_for(locked: Option<bool>, coverage: Option<&[Coverage]>, paused: &PausedState) -> bool
+{
+    if locked == Some(true) || paused.all { return false; }
+    // 覆盖查询给出了完整屏幕集合且每屏都已暂停时，共享频谱没有消费者需要新帧；查询未知/空集合不能推断全停。
+    let all_covered = coverage.is_some_and(|screens| !screens.is_empty() && screens.iter().all(|screen| paused.hosts.contains(&screen.monitor_id)));
+    !all_covered
 }
 
 /// 返回同一份缓存，不按页面重新查询系统。
@@ -173,7 +198,7 @@ fn publish(mut next: ForegroundSnapshot, generation: u64)
     next.revision += 1;
     *current = next.clone();
     drop(current);
-    recompute_paused(&next); // 暂停集合与快照同一代次，消费者读到的永远是配套的一份。
+    recompute_paused(); // 从已提交的当前快照重算；并发保存策略不会留下旧快照的暂停集合。
     if let Some(app) = EVENT_APP.get()
     {
         let _ = app.emit("desktop-refresh-policy-changed", next);

@@ -89,18 +89,22 @@ pub(crate) fn install(hwnd: HWND, app: tauri::AppHandle, scene: DropSceneHandle,
     let port = factory(app.clone());
     let query=port.clone();let receive=port.clone();let local=port.clone();
     let preview_port = port.clone();
+    let collect_default_app = app.clone();
+    let collect_default = move || -> String {
+        collect_default_app.try_state::<crate::preferences::SettingsState>().and_then(|state| state.preferences().ok()).map(|preferences| preferences.collect_file_import_mode).unwrap_or_else(|| "copy".into())
+    }; // 每次 Enter/Over/Drop 读取权威偏好，设置刚改完的默认操作立即生效。
     let internal_scene = scene.clone();
     let external_scene = scene.clone();
     let handler=phase_handler(scene.clone(),move|region,monitor| {
         let snapshot=query.snapshot()?;
         if snapshot.folder_portals.iter().any(|p|p.id==region.id && p.monitor_id==monitor){return Ok(Target::Portal);}
         Ok(match query.content_target(&snapshot,region,monitor)?.as_deref(){Some(super::drop_content::COLLECT)=>Target::Collect,Some(super::drop_content::MEDIA)=>Target::Music,_=>Target::Reject})
-    },move|region,monitor,target_name,content,_names| {
+    },move|region,monitor,target_name,content,mode,_names| {
         // 先在 COM 回调内取得自有数据，再在后台收入；等待期间沿用 OLE 消息泵。
         let port = receive.clone();
         let (tx, rx) = std::sync::mpsc::channel();
-        tauri::async_runtime::spawn_blocking(move || { let _ = tx.send(port.receive_content(region,monitor,target_name,content,"copy".into(),_names)); });
-        wait_transfer(rx).map(|v|v.processed>0)
+        tauri::async_runtime::spawn_blocking(move || { let _ = tx.send(port.receive_content(region,monitor,target_name,content,mode,_names)); });
+        wait_transfer(rx)
     },move|input,session,free| {
         let snap=local.snapshot()?;
         let scroll=input.scrolls.first().cloned();
@@ -126,7 +130,7 @@ pub(crate) fn install(hwnd: HWND, app: tauri::AppHandle, scene: DropSceneHandle,
             let _=super::shell::set_drop_effect(data,CFSTR_LOGICALPERFORMEDDROPEFFECT,DROPEFFECT_MOVE);
         }
         Ok(effect)
-    });
+    },collect_default);
     // 模态 DoDragDrop 期间常驻外层泵不运行，必须在 Over 回调内投递独立视觉层。
     let session = std::cell::RefCell::new(None);
     let description = super::drop_target::DropHint::default();
@@ -211,13 +215,29 @@ pub(crate) fn install(hwnd: HWND, app: tauri::AppHandle, scene: DropSceneHandle,
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Target {Layout,Portal,Collect,Music,Reject}
 
+/// 收集箱只对真实完成整批移动的结果声明已处理；部分成功、超限回退或证明写入失败都退回 COPY 保留来源。
+pub(super) fn collect_receipt_effect(effect: DROPEFFECT, received: &crate::backend::features::collect::ReceiveResult, expected_sources: usize, confirm_move: impl FnOnce() -> bool) -> DROPEFFECT
+{
+    if received.processed == 0 { return DROPEFFECT_NONE; }
+    if effect != DROPEFFECT_MOVE { return effect; }
+    if received.moved_every_source(expected_sources) && confirm_move()
+    {
+        DROPEFFECT_MOVE
+    }
+    else
+    {
+        DROPEFFECT_COPY
+    }
+}
+
 /// Enter 时冻结来源格式，Over 只用几何和能力；Drop 复核真实来源、目标及授权再执行。
 pub(crate) fn phase_handler(
     scene:DropSceneHandle,
     query:impl Fn(&crate::contracts::HitRegion,&str)->Result<Target,String>+'static,
-    receive:impl Fn(crate::contracts::HitRegion,String,Option<String>,crate::backend::features::collect::IncomingContent,Option<Vec<String>>)->Result<bool,String>+'static,
+    receive:impl Fn(crate::contracts::HitRegion,String,Option<String>,crate::backend::features::collect::IncomingContent,String,Option<Vec<String>>)->Result<crate::backend::features::collect::ReceiveResult,String>+'static,
     commit:impl Fn(crate::backend::drop_bridge::DropInput,&super::drop_target::SourceDragSession,bool)->Result<bool,String>+'static,
     layout:impl Fn(&windows::Win32::System::Com::IDataObject,crate::backend::drop_bridge::DropInput,Vec<String>,MODIFIERKEYS_FLAGS,DROPEFFECT)->Result<DROPEFFECT,String>+'static,
+    collect_default:impl Fn()->String+'static,
 )->DropHandler {
     use std::cell::RefCell;
     // 每个 OLE 目标同一时刻只有一段 Enter/Over/Drop；Leave 即清理，跨目标重新查询。
@@ -242,7 +262,12 @@ pub(crate) fn phase_handler(
         // 收集项拖出只面向外部目标：本进程任一收集箱的 Enter/Over/Drop 都必须拒绝，不能进入内部复制或追加。
         if target==Target::Collect && collect_origin.get(){return Ok(DROPEFFECT_NONE);}
         let preferred=match target {Target::Layout|Target::Portal=>DROPEFFECT_MOVE,Target::Collect|Target::Music=>DROPEFFECT_COPY,Target::Reject=>return Ok(DROPEFFECT_NONE)};
-        let effect=super::drop_target::negotiated_effect(if matches!(target,Target::Layout|Target::Portal){allowed}else{allowed&DROPEFFECT_COPY},keys,preferred,internal.get() && target==Target::Layout && keys.0 & MK_CONTROL.0==0);
+        let effect=if target==Target::Collect {
+            let Some((choice,_))=super::drop_target::collect_drop_choice(&collect_default(),allowed,keys) else{return Ok(DROPEFFECT_NONE);};
+            choice
+        } else {
+            super::drop_target::negotiated_effect(if matches!(target,Target::Layout|Target::Portal){allowed}else{allowed&DROPEFFECT_COPY},keys,preferred,internal.get() && target==Target::Layout && keys.0 & MK_CONTROL.0==0)
+        }; // 收集箱支持默认操作与拖动时的显式修饰键，三种效果都真实反映到收入方式。
         if effect==DROPEFFECT_NONE{return Ok(effect);}
         let required=match target {Target::Music=>Some(super::drop_content::MEDIA),Target::Collect=>Some(super::drop_content::COLLECT),_=>None};
         if !offer.borrow().as_ref().is_some_and(|(files,targets)| required.map_or(*files, |r| targets.contains(&r))) {return Ok(DROPEFFECT_NONE);}
@@ -252,7 +277,13 @@ pub(crate) fn phase_handler(
             let current=super::drop_content::offer(data,&paths);
             if !current.targets.contains(&r){return Ok(DROPEFFECT_NONE);}
             // 拖入收入只接受外部内容；收集项来源已在目标判定处拒绝，不再把 collect_names 交给业务。
-            super::drop_content::extract(data,paths,&current).and_then(|content|receive(region,monitor,row.filter(|_| target==Target::Collect),content,None)).map(|ok|if ok{DROPEFFECT_COPY}else{DROPEFFECT_NONE})
+            let mode=if target==Target::Collect {super::drop_target::collect_mode_for_effect(effect).unwrap_or("copy")} else {"copy"}; // 音乐投放不写收集箱，沿用复制标记。
+            let expected_sources=paths.len();
+            super::drop_content::extract(data,paths,&current).and_then(|content|receive(region,monitor,row.filter(|_| target==Target::Collect),content,mode.to_string(),None)).map(|received| {
+                if target!=Target::Collect{return if received.processed==0{DROPEFFECT_NONE}else{DROPEFFECT_COPY};}
+                // 超限回退链接、跳过或部分失败时源文件仍需保留；不能把部分成功谎报为整批移动。
+                collect_receipt_effect(effect,&received,expected_sources,||super::shell::confirm_target_performed_move(data))
+            })
         } else {
             if paths.is_empty(){return Ok(DROPEFFECT_NONE);}
             let input=crate::backend::drop_bridge::DropInput{monitor_id:monitor,pointer:crate::contracts::WorkspacePoint{left:x,top:y},regions:regions.unwrap_or_default(),scrolls:scene.lock().ok().and_then(|g| g.fence_scroll.clone()).into_iter().collect()};
@@ -261,7 +292,10 @@ pub(crate) fn phase_handler(
                 commit(input,&s,keys.0 & windows::Win32::System::Ole::MK_ALT!=0).map(|ok|{if ok{s.layout_committed.store(true,std::sync::atomic::Ordering::Release);}DROPEFFECT_NONE}) // 只改布局，不通知来源删除文件。
             }else{layout(data,input,paths,keys,effect)}
         };
-        match result {Ok(e)=>Ok(e),Err(err)=>{crate::log_warn!("原生投放：释放拒绝：{err}");Ok(DROPEFFECT_NONE)}}
+        match result {
+            Ok(e)=>Ok(e),
+            Err(err)=>{crate::log_warn!("原生投放：释放拒绝：{err}");Ok(DROPEFFECT_NONE)}
+        }
     })
 }
 
@@ -416,11 +450,12 @@ mod tests
         let handler = phase_handler(scene.clone(), |_, _| Ok(Target::Collect), {
             let received = Rc::clone(&received);
             let path = path.clone();
-            move |_region: crate::contracts::HitRegion, _monitor: String, _row: Option<String>, content: IncomingContent, names: Option<Vec<String>>| {
+            move |_region: crate::contracts::HitRegion, _monitor: String, _row: Option<String>, content: IncomingContent, mode: String, names: Option<Vec<String>>| {
                 received.set(received.get() + 1);
+                assert_eq!(mode, "copy", "未按修饰键且默认复制时收入标记应为复制");
                 assert!(names.is_none(), "桌面收入不得收到收集项内部身份");
                 assert!(matches!(content, IncomingContent::Files(ref paths) if paths.as_slice() == [path.as_str()]), "外部真实文件应原样交给收入");
-                Ok(true)
+                Ok(crate::backend::features::collect::ReceiveResult { processed: 1, ..Default::default() })
             }
         }, {
             let committed = Rc::clone(&committed);
@@ -428,7 +463,7 @@ mod tests
         }, {
             let laid_out = Rc::clone(&laid_out);
             move |_data: &windows::Win32::System::Com::IDataObject, _input: DropInput, _paths: Vec<String>, _keys: MODIFIERKEYS_FLAGS, _effect: DROPEFFECT| { laid_out.set(laid_out.get() + 1); Ok(DROPEFFECT_COPY) }
-        });
+        }, || "copy".into());
         // 收集来源：真实登记 collect_names 后，桌面 Collect 目标在 Enter/Over/Drop 都返回 NONE，业务一次也不执行。
         {
             let _origin = super::super::drop_target::SourceDragGuard::register(&data, &["note.md".into()], crate::contracts::WorkspacePoint { left: 0., top: 0. }, false, Some(vec!["note.md".into()]), None).unwrap();
@@ -478,14 +513,14 @@ mod tests
         let point = POINTL { x: 50, y: 50 };
         let scene: DropSceneHandle = Arc::new(Mutex::new(DropScene { regions: vec![region("background", "workspace-background", 0.0, 0.0, 1)], ..Default::default() }));
         let laid_out = Rc::new(Cell::new(0usize));
-        let handler = phase_handler(scene.clone(), |_, _| Ok(Target::Layout), |_, _, _, _, _| Ok(false), |_, _, _| Ok(false), {
+        let handler = phase_handler(scene.clone(), |_, _| Ok(Target::Layout), |_, _, _, _, _, _| Ok(Default::default()), |_, _, _| Ok(false), {
             let laid_out = Rc::clone(&laid_out);
             move |_data: &windows::Win32::System::Com::IDataObject, _input: DropInput, paths: Vec<String>, _keys: MODIFIERKEYS_FLAGS, effect: DROPEFFECT| {
                 laid_out.set(laid_out.get() + 1);
                 assert_eq!(paths, vec![path.clone()], "桌面布局应拿到完整来源");
                 Ok(effect)
             }
-        });
+        }, || "copy".into());
         {
             let _origin = super::super::drop_target::SourceDragGuard::register(&data, &["note.md".into()], crate::contracts::WorkspacePoint { left: 0., top: 0. }, false, Some(vec!["note.md".into()]), None).unwrap();
             assert_eq!(handler(DropPhase::Enter(&data, keys, &point, allowed)).unwrap(), DROPEFFECT_MOVE, "收集项拖到空白桌面应被接受");
@@ -499,5 +534,30 @@ mod tests
         unsafe { OleUninitialize() };
         std::fs::remove_file(&note).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// 回归：只有整批真实移动且 OLE 回执写入成功才报 MOVE，超限回退/部分失败/证明失败均退回 COPY。
+    #[test]
+    fn collect_receipt_never_reports_unfinished_move()
+    {
+        use crate::backend::features::collect::{CollectFailure, ReceiveResult};
+        use windows::Win32::System::Ole::DROPEFFECT_LINK;
+        let complete = ReceiveResult { processed: 2, moved: 2, had_move: true, ..Default::default() };
+        assert_eq!(collect_receipt_effect(DROPEFFECT_MOVE, &complete, 2, || true), DROPEFFECT_MOVE);
+        assert_eq!(collect_receipt_effect(DROPEFFECT_MOVE, &complete, 2, || false), DROPEFFECT_COPY, "回执写入失败必须保守退回");
+        for incomplete in [
+            ReceiveResult { processed: 2, moved: 1, had_move: true, ..Default::default() },
+            ReceiveResult { processed: 1, moved: 0, had_move: false, ..Default::default() },
+            ReceiveResult { processed: 2, moved: 2, skipped: 1, had_move: true, ..Default::default() },
+            ReceiveResult { processed: 2, moved: 2, had_move: true, failures: vec![CollectFailure { name: "坏项".into(), error: "失败".into() }], ..Default::default() },
+        ]
+        {
+            let mut confirmed = false;
+            assert_eq!(collect_receipt_effect(DROPEFFECT_MOVE, &incomplete, 2, || { confirmed = true; true }), DROPEFFECT_COPY);
+            assert!(!confirmed, "没有真实完成整批移动时不得写入已处理 MOVE");
+        }
+        assert_eq!(collect_receipt_effect(DROPEFFECT_COPY, &complete, 2, || panic!("复制不得确认移动")), DROPEFFECT_COPY);
+        assert_eq!(collect_receipt_effect(DROPEFFECT_LINK, &ReceiveResult { processed: 2, moved: 0, ..Default::default() }, 2, || panic!("链接不得确认移动")), DROPEFFECT_LINK);
+        assert_eq!(collect_receipt_effect(DROPEFFECT_MOVE, &ReceiveResult::default(), 0, || panic!("没有处理结果不得确认移动")), DROPEFFECT_NONE);
     }
 }

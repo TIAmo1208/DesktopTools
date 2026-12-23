@@ -36,7 +36,7 @@ pub(crate) type HitTest = Rc<dyn Fn(i32, i32) -> bool>;
 pub(crate) fn register_with_hit_test(hwnd: HWND, port: Arc<dyn crate::backend::drop_bridge::IslandDropPort>, hit: HitTest) -> Result<IslandDropTargets, String>
 {
     let ole = initialize_ole()?; // 先确保当前 UI 线程可注册 OLE 目标。
-    use windows::Win32::UI::Shell::{DROPIMAGE_COPY,DROPIMAGE_NONE};
+    use windows::Win32::UI::Shell::DROPIMAGE_NONE;
     let description = drop_target::DropHint::default();
     let handler_session = RefCell::new(None::<IslandDropSession>); // 本次原生会话的进入事实。
     let handler_engaged = Cell::new(None::<IslandDropKind>); // 本次拖入是否进过接收路径及类型；右键保持 None。
@@ -63,9 +63,12 @@ pub(crate) fn register_with_hit_test(hwnd: HWND, port: Arc<dyn crate::backend::d
                 let paths = drop_content::collect_file_paths(data).unwrap_or_default(); // 保留失效路径，由收入规则逐项处理。
                 let offer = drop_content::offer(data, &paths); // 只探测格式，不读取正文。
                 let inside_display = hit(point.x, point.y); // 透明列不算显示区域。
-                let decision = island_enter_decision(right_button, port.collect_accepting(), offer.targets.contains(&drop_content::COLLECT), inside_display, allowed);
-                // 收入能力与光标位置分开记录：从透明列移进卡片时 Over 仍要能激活接收态。
-                let collectable_offer = !right_button && port.collect_accepting() && offer.targets.contains(&drop_content::COLLECT) && collect_effect(allowed) != DROPEFFECT_NONE;
+                let accepting = port.collect_accepting();
+                let has_collect_offer = offer.targets.contains(&drop_content::COLLECT);
+                // 收入能力只记录格式、端口与按钮资格；实际效果与光标位置每次 Enter/Over 重新协商，拖动中改变修饰键也能恢复。
+                let collectable_offer = !right_button && accepting && has_collect_offer;
+                let choice = if collectable_offer && inside_display { super::drop_target::collect_drop_choice(&port.collect_default_mode(), allowed, keys) } else { None };
+                let decision = island_enter_decision(right_button, collectable_offer, inside_display, allowed, choice.map(|(effect, _)| effect));
                 handler_collectable.set(collectable_offer);
                 if let Some(fact) = decision.fact
                 {
@@ -76,22 +79,25 @@ pub(crate) fn register_with_hit_test(hwnd: HWND, port: Arc<dyn crate::backend::d
                 {
                     *handler_session.borrow_mut() = Some(IslandDropSession { offer }); // 数据对象只在原生回调生命周期内有效。
                 }
-                if !right_button { description.enter(data); description.show(if decision.fact.is_some_and(|f| f.kind==IslandDropKind::Collect) { (DROPIMAGE_COPY,"收入到收集箱",String::new()) } else { (DROPIMAGE_NONE,"无法接收",String::new()) }); }
+                if !right_button {
+                    description.enter(data);
+                    let (image,text)=if decision.fact.is_some_and(|f| f.kind==IslandDropKind::Collect) { collect_hint(decision.effect) } else { (DROPIMAGE_NONE,"无法接收") };
+                    description.show((image,text,String::new()));
+                }
                 Ok(decision.effect)
             }
-            DropPhase::Over(_keys, point, allowed) =>
+            DropPhase::Over(keys, point, allowed) =>
             {
                 if handler_right_drag.get() || handler_collect_origin.get()
                 {
                     return Ok(DROPEFFECT_NONE); // 右键会话不显示接收态；收集来源整段会话拒绝。
                 }
                 // 同一窗口内从卡片移到透明列（或反向）必须同步接收态，不能只看进入时的位置。
-                let next = if hit(point.x, point.y)
-                {
-                    Some(if handler_collectable.get() { IslandDropKind::Collect } else { IslandDropKind::Reject })
-                }
-                else
-                {
+                let inside_display = hit(point.x, point.y);
+                let over_choice = if handler_collectable.get() && inside_display { super::drop_target::collect_drop_choice(&port.collect_default_mode(), allowed, keys) } else { None };
+                let next = if inside_display {
+                    Some(if over_choice.is_some() { IslandDropKind::Collect } else { IslandDropKind::Reject })
+                } else {
                     None
                 };
                 let current = handler_engaged.get();
@@ -106,16 +112,17 @@ pub(crate) fn register_with_hit_test(hwnd: HWND, port: Arc<dyn crate::backend::d
                     }
                     handler_engaged.set(next);
                 }
-                let effect = island_over_effect(next, allowed);
-                description.show(if next==Some(IslandDropKind::Collect) && effect==DROPEFFECT_COPY { (DROPIMAGE_COPY,"收入到收集箱",String::new()) } else { (DROPIMAGE_NONE,"无法接收",String::new()) });
+                let effect = if next==Some(IslandDropKind::Collect) { over_choice.map_or(DROPEFFECT_NONE, |(effect, _)| effect) } else { DROPEFFECT_NONE };
+                let (image,text)=if next==Some(IslandDropKind::Collect) && effect!=DROPEFFECT_NONE { collect_hint(effect) } else { (DROPIMAGE_NONE,"无法接收") };
+                description.show((image,text,String::new()));
                 Ok(effect)
             }
-            DropPhase::Drop(data, _keys, point, allowed) =>
+            DropPhase::Drop(data, keys, point, allowed) =>
             {
                 description.leave();
                 let engaged = handler_engaged.replace(None); // 放下即结束会话，随后 Leave 不再重复通知。
                 let session = handler_session.borrow_mut().take();
-                handler_collectable.set(false);
+                let collectable = handler_collectable.replace(false);
                 let right_drag = handler_right_drag.replace(false);
                 let collect_origin = handler_collect_origin.replace(false);
                 if let Some(fact) = island_leave_decision(engaged)
@@ -129,13 +136,20 @@ pub(crate) fn register_with_hit_test(hwnd: HWND, port: Arc<dyn crate::backend::d
                 // 释放点必须仍在显示区域内；快速移动可能没有最后一次 Over，因此按当前坐标与会话资格判定。
                 let inside_display = hit(point.x, point.y);
                 let has_collect = session.as_ref().is_some_and(|session| session.offer.targets.contains(&drop_content::COLLECT));
-                let decision = island_drop_decision(if inside_display && !right_drag { Some(IslandDropKind::Collect) } else { None }, session.is_some(), has_collect, allowed);
-                let (Some(session), IslandDropDecision::Income) = (session, decision)
+                // 不依赖最后一次 Over 是否已把 engaged 设为 Collect；Enter 落在透明列、快速移入后直接放下也按当前坐标与最新修饰键判定。
+                let choice = if collectable && session.is_some() && inside_display && !right_drag && has_collect {
+                    super::drop_target::collect_drop_choice(&port.collect_default_mode(), allowed, keys)
+                } else {
+                    None
+                };
+                let Some((chosen, mode)) = choice
                 else
                 {
                     return Ok(DROPEFFECT_NONE); // reject：不收入、不执行、回退原内容。
                 };
+                let Some(session) = session else { return Ok(DROPEFFECT_NONE) };
                 let paths = drop_content::collect_file_paths(data).unwrap_or_default();
+                let expected_sources=paths.len();
                 let content = match drop_content::extract(data, paths, &session.offer)
                 {
                     Ok(content) => content,
@@ -148,12 +162,12 @@ pub(crate) fn register_with_hit_test(hwnd: HWND, port: Arc<dyn crate::backend::d
                 let (sender, receiver) = std::sync::mpsc::channel(); // 后台收入完成后回到 OLE 消息泵。
                 let worker_port = port.clone();
                 tauri::async_runtime::spawn_blocking(move || {
-                    let _ = sender.send(worker_port.receive_collect(content, "copy".into(), None));
+                    let _ = sender.send(worker_port.receive_collect(content, mode.to_string(), None));
                 });
                 match drop_target::wait_transfer(receiver)
                 {
-                    Ok(received) if received.processed > 0 => Ok(DROPEFFECT_COPY),
-                    Ok(_) => Ok(DROPEFFECT_NONE),
+                    // 只有整批真实移动且 OLE 回执写入成功才报 MOVE；其余实际完成的结果保守报告 COPY/LINK。
+                    Ok(received) => Ok(super::native_drop::collect_receipt_effect(chosen,&received,expected_sources,||super::shell::confirm_target_performed_move(data))),
                     Err(error) =>
                     {
                         port.report_error(error);
@@ -187,8 +201,17 @@ pub(crate) fn register_with_hit_test(hwnd: HWND, port: Arc<dyn crate::backend::d
     Ok(IslandDropTargets { window: hwnd, target: Some(target), ole })
 }
 
-/// 收集箱收纳不删除源内容，只协商复制效果。
-fn collect_effect(allowed: DROPEFFECT) -> DROPEFFECT { if (allowed & DROPEFFECT_COPY).0 != 0 { DROPEFFECT_COPY } else { DROPEFFECT_NONE } }
+/// 当前实际收入方式对应的 Shell 拖动图标与中文提示，避免解释为复制却真实移动源文件。
+fn collect_hint(effect: DROPEFFECT) -> (windows::Win32::UI::Shell::DROPIMAGETYPE, &'static str)
+{
+    use windows::Win32::UI::Shell::{DROPIMAGE_COPY, DROPIMAGE_LINK, DROPIMAGE_MOVE};
+    match effect
+    {
+        DROPEFFECT_MOVE => (DROPIMAGE_MOVE, "移动到收集箱"),
+        DROPEFFECT_LINK => (DROPIMAGE_LINK, "链接到收集箱"),
+        _ => (DROPIMAGE_COPY, "复制到收集箱"),
+    }
+}
 
 /// 不可接收时回给源的有效效果：Enter 不能返回 NONE，否则 OS 不进入 Over/Drop/Leave，页面收不到事实。
 fn reject_effect(allowed: DROPEFFECT) -> DROPEFFECT
@@ -211,9 +234,9 @@ pub(crate) struct IslandEnterDecision
     pub fact: Option<IslandDropFact>, // 右键与透明列不广播事实。
 }
 
-/// 进入判定：右键一律拒绝；显示区域之外不广播事实；其余返回有效效果并广播 collect 或 reject 事实。
-/// 收入会话由调用方按格式能力单独记录，从透明列移进卡片时由 Over 重新激活接收态。
-pub(crate) fn island_enter_decision(right_button: bool, accepting: bool, offer_has_collect: bool, inside_display: bool, allowed: DROPEFFECT) -> IslandEnterDecision
+/// 进入判定：右键一律拒绝；显示区域之外不广播事实；显示区按最新协商效果广播 collect 或 reject。
+/// 收入能力由调用方单独记录，透明列或当前修饰键不允许时不关闭整段会话，后续 Over/Drop 仍能重新协商。
+pub(crate) fn island_enter_decision(right_button: bool, collectable: bool, inside_display: bool, allowed: DROPEFFECT, collect_effect: Option<DROPEFFECT>) -> IslandEnterDecision
 {
     if right_button
     {
@@ -224,40 +247,12 @@ pub(crate) fn island_enter_decision(right_button: bool, accepting: bool, offer_h
         // 透明列只保持 OS 拖放会话，页面不显示接收态，放下时也不会收入。
         return IslandEnterDecision { effect: reject_effect(allowed), fact: None };
     }
-    if accepting && offer_has_collect && collect_effect(allowed) != DROPEFFECT_NONE
+    if collectable && let Some(effect)=collect_effect.filter(|effect| *effect!=DROPEFFECT_NONE)
     {
-        return IslandEnterDecision { effect: DROPEFFECT_COPY, fact: Some(IslandDropFact { active: true, kind: IslandDropKind::Collect }) };
+        return IslandEnterDecision { effect, fact: Some(IslandDropFact { active: true, kind: IslandDropKind::Collect }) };
     }
     // 不可接收也要返回有效效果：进入先用源允许的效果，随后的 Over 立刻改报 NONE，光标表现为不可接收。
     IslandEnterDecision { effect: reject_effect(allowed), fact: Some(IslandDropFact { active: true, kind: IslandDropKind::Reject }) }
-}
-
-/// 移动判定：只有已进入收集箱接收路径才报复制效果；reject 立即报禁止。
-pub(crate) fn island_over_effect(engaged: Option<IslandDropKind>, allowed: DROPEFFECT) -> DROPEFFECT
-{
-    match engaged
-    {
-        Some(IslandDropKind::Collect) => collect_effect(allowed),
-        _ => DROPEFFECT_NONE,
-    }
-}
-
-/// 放下时的两种去向：走既有收入路径，或不收入并回退原内容。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum IslandDropDecision
-{
-    Income,
-    Ignore,
-}
-
-/// 放下判定：只有收集箱会话、格式仍含收集箱且源允许复制才收入；reject 只回退。
-pub(crate) fn island_drop_decision(engaged: Option<IslandDropKind>, has_session: bool, offer_has_collect: bool, allowed: DROPEFFECT) -> IslandDropDecision
-{
-    if engaged == Some(IslandDropKind::Collect) && has_session && offer_has_collect && collect_effect(allowed) != DROPEFFECT_NONE
-    {
-        return IslandDropDecision::Income;
-    }
-    IslandDropDecision::Ignore
 }
 
 /// 离开或放下时补发的 inactive 事实：类型沿用本次进入，未进入接收路径（右键）不发事件。

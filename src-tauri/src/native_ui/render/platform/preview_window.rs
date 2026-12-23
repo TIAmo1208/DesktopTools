@@ -4,7 +4,7 @@
 //! 不激活宿主、不抢焦点；内容盒最大 `520 × 420 DIP`（视觉规范的图片浮层尺寸），定位默认贴指针右下 `16 DIP`，
 //! 越界先翻到另一侧再钳回工作区。
 //!
-//! 降级（ADR-0054 式明确降级）：可用滚轮阅读、不可选择复制、链接不可点；GIF/WebP 只画首帧，逐帧播放留后续。
+//! 降级（ADR-0057）：可用滚轮阅读、不可选择复制、链接不可点；GIF/APNG/动态 WebP 先显示首帧，再由有界后台流逐帧替换。
 //! 诊断：`--native-surface-preview`（Markdown）与 `--native-surface-preview-image`（图片）。
 
 use std::sync::Arc;
@@ -12,11 +12,12 @@ use std::time::Instant;
 
 use crate::contracts::settings::ApplicationPreferences;
 
-use super::draw::{Color, DrawCommand, DrawList, Rect, TextAlign, fit_center};
+use super::draw::{Color, DrawCommand, DrawList, Rect, TextAlign, dirty_regions, fit_center};
 use super::geometry::{DpiScale, HostGeometry, PixelRect};
 use super::host::{ComApartment, Devices, SurfaceHost};
 use super::painter::Painter;
 use super::preview::{PreviewFrame, decode_preview_sized};
+use super::preview_animation::{AnimationFrame, AnimationStream};
 use super::preview_hover::HoverPreview;
 use super::preview_markdown::{PreviewBlock, blocks};
 use windows::{
@@ -329,6 +330,8 @@ pub(super) struct PreviewWindow
     /// 窗口物理像素矩形（虚拟桌面坐标）：输入穿透窗的覆盖区由宿主按这块矩形接管。
     physical: (i32, i32, i32, i32),
     scrolling: Option<(Card, f32, f32)>, // 仅长正文保留布局、偏移和滚动上限。
+    /// 最近一次成功提交的完整内容：动图换帧只提交与它不同的区域。
+    presented: Option<DrawList>,
 }
 
 impl PreviewWindow
@@ -357,7 +360,39 @@ impl PreviewWindow
         host.submit(geometry, painter, devices, &list, None)?;
         let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
         let limit = card.scroll_limit();
-        Ok(Self { hwnd, host, geometry, scrolling: (limit > 0.).then_some((card, 0., limit)), physical: (x_px, y_px, width_px, height_px) })
+        Ok(Self { hwnd, host, geometry, scrolling: (limit > 0.).then_some((card, 0., limit)), physical: (x_px, y_px, width_px, height_px), presented: Some(list) })
+    }
+
+    /// 内容盒的 DIP 视口；差异只在内容盒内计算，透明外框与窗口几何不变。
+    fn viewport(&self) -> Rect
+    {
+        let surface = self.geometry.surface;
+        let dpi = self.geometry.dpi;
+        Rect::new(0., 0., dpi.px_to_dip(surface.width()), dpi.px_to_dip(surface.height()))
+    }
+
+    /// 动图逐帧更新：始终提交完整绘制列表，但只让后端重画变化的图片区域。
+    /// 旧基线在新帧成功提交前保持存活，避免连续 Arc<ShellImage> 地址复用命中错误位图。
+    fn submit_incremental(&mut self, devices: &Devices, painter: &mut Painter, list: DrawList) -> std::result::Result<(), String>
+    {
+        let viewport = self.viewport();
+        let previous = self.presented.take();
+        let regions = previous.as_ref().map(|before| dirty_regions(before, &list, viewport));
+        if regions.as_ref().is_some_and(Vec::is_empty)
+        {
+            self.presented = Some(list);
+            return Ok(());
+        }
+        match self.host.submit_regions(self.geometry, painter, devices, &list, regions.as_deref())
+        {
+            Ok(_) =>
+            {
+                self.presented = Some(list);
+                Ok(())
+            }
+            // 出错不恢复基线：下一帧走全幅恢复，不把失败的区域作为增量起点。
+            Err(error) => Err(format!("{error:?}")),
+        }
     }
 
     /// 指针（虚拟桌面物理像素）是否落在预览的显示区域内。
@@ -399,6 +434,10 @@ impl PreviewWindow
 /// 诊断：在独立窗口里画一张预览卡（Markdown 或图片），约 6 秒后关闭。
 pub fn run_preview(image: bool) -> Result<serde_json::Value>
 {
+    if image && let Some(path) = std::env::var_os("DESKTOP_NATIVE_PREVIEW_ANIMATION")
+    {
+        return run_preview_animation_probe(std::path::Path::new(&path));
+    }
     let _apartment = ComApartment::enter()?;
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let monitor = crate::backend::platform::windows::enumerate_desktop_monitors().map_err(|message| Error::new(E_FAIL, message))?.into_iter().find(|monitor| monitor.primary).ok_or_else(|| Error::new(E_FAIL, "没有主屏"))?;
@@ -478,11 +517,151 @@ pub fn run_preview(image: bool) -> Result<serde_json::Value>
     Ok(report)
 }
 
+/// 诊断环境变量指定动图时，用正式预览状态机与真实表面验证首帧、换帧、减少动效与隐藏释放。
+/// 正式常驻入口不使用本函数；这里只代替鼠标悬停驱动同一个 `PreviewState`。
+fn run_preview_animation_probe(path: &std::path::Path) -> Result<serde_json::Value>
+{
+    let _apartment = ComApartment::enter()?;
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let monitor = crate::backend::platform::windows::enumerate_desktop_monitors().map_err(|message| Error::new(E_FAIL, message))?.into_iter().find(|monitor| monitor.primary).ok_or_else(|| Error::new(E_FAIL, "没有主屏"))?;
+    let dpi = DpiScale::new(monitor.dpi);
+    let work = Rect::new(0., 0., dpi.px_to_dip(monitor.work_width as i32), dpi.px_to_dip(monitor.work_height as i32));
+    let preferences = match super::workspace_scene::read_scene()
+    {
+        Ok((_, preferences)) => preferences,
+        Err(_) => crate::contracts::settings::ApplicationPreferences::default(),
+    };
+    let devices = Devices::new()?;
+    let mut painter = Painter::new()?;
+    let pointer = (work.width / 2., work.height / 2.);
+    let foreground_before = unsafe { GetForegroundWindow() };
+    let mut state = PreviewState::new(&preferences);
+    state.show_owned(None, &PreviewContent::Image(path.to_path_buf()), work, pointer, dpi, (monitor.work_x, monitor.work_y), &devices, &mut painter)?;
+    let _initial_hwnd = state.window.as_ref().map(|window| window.hwnd).ok_or_else(|| Error::new(E_FAIL, "动图预览未创建窗口"))?;
+    let style = state.window.as_ref().map(PreviewWindow::diagnostics).unwrap_or_default();
+    let deadline = Instant::now() + std::time::Duration::from_secs(8);
+    let mut submitted = 0u32;
+    let mut ended = false;
+    while Instant::now() < deadline
+    {
+        let now = Instant::now();
+        state.finish_decode(&devices, &mut painter, false);
+        state.advance_animation(now, &devices, &mut painter, true);
+        if let Some(playback) = &state.animation
+        {
+            submitted = submitted.max(playback.submitted);
+        }
+        else
+        {
+            ended = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+    if !ended || submitted < 2
+    {
+        state.hide();
+        return Err(Error::new(E_FAIL, format!("动图预览未在期限内顺序提交多帧：frames={submitted}, ended={ended}")));
+    }
+    let foreground_unchanged = foreground_before == unsafe { GetForegroundWindow() };
+    // 第二轮只验证减少动效立即丢流而不销毁窗口；之后用正式隐藏入口释放窗口并核对 HWND。
+    state.show_owned(None, &PreviewContent::Image(path.to_path_buf()), work, pointer, dpi, (monitor.work_x, monitor.work_y), &devices, &mut painter)?;
+    let hwnd = state.window.as_ref().map(|window| window.hwnd).ok_or_else(|| Error::new(E_FAIL, "减少动效验证未重建预览窗口"))?; // 核对隐藏释放的是第二个窗口，不是首轮已销毁的旧 HWND。
+    let reduced_deadline = Instant::now() + std::time::Duration::from_secs(3);
+    let mut first_submitted = false;
+    while Instant::now() < reduced_deadline && !first_submitted
+    {
+        let now = Instant::now();
+        state.finish_decode(&devices, &mut painter, false);
+        state.advance_animation(now, &devices, &mut painter, true);
+        first_submitted = state.animation.as_ref().is_some_and(|playback| playback.submitted >= 1);
+    }
+    let window_present = state.window.is_some();
+    state.advance_animation(Instant::now(), &devices, &mut painter, false);
+    let reduced_keeps_frame = first_submitted && state.animation.is_none() && state.window.is_some();
+    state.hide();
+    let released = state.window.is_none() && !unsafe { IsWindow(Some(hwnd)) }.as_bool();
+    let report = serde_json::json!({
+        "kind": "animation",
+        "path": path.to_string_lossy(),
+        "submitted": submitted,
+        "ended": ended,
+        "reduced_first_frame": first_submitted,
+        "reduced_drops_stream": reduced_keeps_frame,
+        "window_present_before_hide": window_present,
+        "hide_releases_window": released,
+        "foreground_unchanged": foreground_unchanged,
+        "style": style,
+    });
+    drop(devices);
+    if reduced_keeps_frame && released && foreground_unchanged { Ok(report) } else { Err(Error::new(E_FAIL, format!("动图预览诊断未满足窗口/减少动效/隐藏条件：{report}"))) }
+}
+
 /// 预览窗空闲存活上限：60 秒（issue #19 的 30–60 秒区间上限；可配尚未数据化）。
 pub(super) const PREVIEW_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// 空闲销毁判定：距显示时刻达到上限即过期（纯函数，便于单测边界）。
 pub(super) fn preview_idle_expired(shown_at: Instant, now: Instant) -> bool { now.duration_since(shown_at) >= PREVIEW_IDLE }
+
+/// 动图换帧就绪：首帧立即上屏；后续只在预取到下一帧且不早于该帧延迟到期时提交。
+fn animation_frame_ready(shown: bool, due: Option<Instant>, now: Instant) -> bool
+{
+    !shown || due.is_some_and(|due| now >= due)
+}
+
+/// 当前预览的一张动图流与单帧预取槽；解码器和完整源画布始终留在工作线程。
+struct AnimationPlayback
+{
+    /// 开始播放时的预览代次，旧代迟到结果不得提交。
+    generation: u64,
+    stream: AnimationStream,
+    /// 当前图片框所在工作区与 DPI：逐帧绘制沿用同一几何，不重置窗口位置。
+    work: Rect,
+    dpi: DpiScale,
+    /// 最多预取一帧；当前帧已在窗口中显示，因而总缓冲有界。
+    next: Option<AnimationFrame>,
+    /// 已显示帧到下一帧的最早到期时刻；尚未显示首帧时为 None。
+    due: Option<Instant>,
+    /// 是否已经用动图流提交过首帧。首帧不等待自己的延迟。
+    shown: bool,
+    /// 本预览已成功提交的动图帧数；仅用于时序观察和原生诊断，不参与播放判定。
+    submitted: u32,
+}
+
+/// 动图通道一次非阻塞取帧的四种结果；Error/End 只消费一次，由调用方立即结束本预览流。
+enum AnimationIntake
+{
+    Frame(AnimationFrame),
+    Empty,
+    End,
+    Error(String),
+}
+
+/// 从唯一动图流取至多一帧；错误与正常结束分开记录，不让有限循环最后几帧被误报为故障。
+fn intake_animation(playback: &AnimationPlayback) -> AnimationIntake
+{
+    match playback.stream.try_next()
+    {
+        Ok(Ok(frame)) => AnimationIntake::Frame(frame),
+        Ok(Err(error)) => AnimationIntake::Error(error),
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => AnimationIntake::End,
+        Err(std::sync::mpsc::TryRecvError::Empty) => AnimationIntake::Empty,
+    }
+}
+
+/// 停止动图流时区分已经显示首帧的错误与静态图探测的正常无流结果。
+fn log_animation_stop(error: &str, shown: bool)
+{
+    if shown
+    {
+        crate::log_warn!("动图预览停止：{error}");
+    }
+    else
+    {
+        // 静态图也会启动探测流；不是动图的正常结果不污染日志，损坏静态图由静态解码给出提示。
+        crate::log_debug!("预览：无可用动图流：{error}");
+    }
+}
 
 /// 预览窗口沿用桌面线程的设备和画笔，不为每次预览额外保留一套图形设备。
 pub(super) struct PreviewState
@@ -493,6 +672,8 @@ pub(super) struct PreviewState
     window: Option<PreviewWindow>,
     generation: u64,
     decoding: Option<(u64, std::sync::mpsc::Receiver<std::result::Result<PreviewFrame, String>>)>,
+    /// GIF/APNG/动态 WebP 的可取消帧流；隐藏、离开、减少动效或预览销毁时整体释放。
+    animation: Option<AnimationPlayback>,
     next_image: Option<std::path::PathBuf>,
     anchor: Option<(Rect,(f32,f32),DpiScale,(i32,i32))>,
     loading_caption: String, // 加载说明；只在文案或三点相位变化时重提交。
@@ -508,7 +689,7 @@ impl PreviewState
 {
     pub(super) fn new(preferences: &ApplicationPreferences) -> Self
     {
-        Self { palette: super::theme::resolve(preferences).palette, params: crate::native_ui::render::ui_params::UiParams::load(preferences), window: None, generation: 0, decoding: None, next_image: None, anchor: None, loading_caption: String::new(), loading_phase: 0, shown_at: Instant::now(), opened_at: None, decode_started: None, owner: None }
+        Self { palette: super::theme::resolve(preferences).palette, params: crate::native_ui::render::ui_params::UiParams::load(preferences), window: None, generation: 0, decoding: None, animation: None, next_image: None, anchor: None, loading_caption: String::new(), loading_phase: 0, shown_at: Instant::now(), opened_at: None, decode_started: None, owner: None }
     }
 
     pub(super) fn set_theme(&mut self, preferences: &ApplicationPreferences) { self.palette = super::theme::resolve(preferences).palette; self.params = crate::native_ui::render::ui_params::UiParams::load(preferences); }
@@ -533,6 +714,12 @@ impl PreviewState
             let (width, height, (target_w, target_h)) = preview_box(work, dpi);
             // [时序] 悬停到外框的可见延迟：窗口创建+首个提示帧，不含悬停停留这一段设计延时。
             crate::log_debug!("[时序] 预览：外框创建={}ms 尺寸={width}x{height} 解码目标={target_w}x{target_h}", opened.elapsed().as_millis());
+            // 静态首帧和动图探测并行：线程内识别不是动图时静默结束，静态解码仍是唯一呈现来源。
+            match AnimationStream::start(path.clone(), (target_w, target_h))
+            {
+                Ok(stream) => self.animation = Some(AnimationPlayback { generation: self.generation, stream, work, dpi, next: None, due: None, shown: false, submitted: 0 }),
+                Err(error) => crate::log_debug!("预览：不启动动图流：{error}"),
+            }
             self.next_image = Some(path.clone());
             self.anchor = Some((work,pointer,dpi,offset_px));
             self.finish_decode(devices,painter,false);
@@ -554,7 +741,12 @@ impl PreviewState
                         if phase != self.loading_phase {
                             self.loading_phase = phase;
                             let card = loading_card(work, dpi, &self.loading_caption, phase);
-                            if let Err(error) = window.host.submit(window.geometry, painter, devices, &draw_card_at(&card, 0., &self.palette), None) { crate::log_warn!("图片加载提示重绘失败：{error:?}"); }
+                            let list = draw_card_at(&card, 0., &self.palette);
+                            match window.host.submit(window.geometry, painter, devices, &list, None)
+                            {
+                                Ok(_) => window.presented = Some(list),
+                                Err(error) => crate::log_warn!("图片加载提示重绘失败：{error:?}"),
+                            }
                         }
                     }
                     return;
@@ -568,7 +760,12 @@ impl PreviewState
                         Err(error) => { crate::log_warn!("图片预览：{error}"); image_status_card(work, dpi, "图片不可用") }
                     };
                     // 在原窗口提交同尺寸内容，不闪窗、不重新交接指针归属。
-                    if let Err(error) = window.host.submit(window.geometry, painter, devices, &draw_card_at(&card, 0., &self.palette), None) { crate::log_warn!("图片预览重绘失败：{error:?}"); }
+                    let list = draw_card_at(&card, 0., &self.palette);
+                    match window.host.submit(window.geometry, painter, devices, &list, None)
+                    {
+                        Ok(_) => window.presented = Some(list),
+                        Err(error) => crate::log_warn!("图片预览重绘失败：{error:?}"),
+                    }
                     // [时序] 外框→最终图片：读取解码与最后一帧呈现各一段，区分冷热缓存看同一段读数。
                     if let Some(opened) = self.opened_at.take()
                     {
@@ -597,6 +794,114 @@ impl PreviewState
             }
         }
     }
+
+    /// 推进当前预览的动图：到期最多提交一次，提交后立即把容量 1 通道中的缓冲帧转入预取槽；
+    /// 这样 worker 不会被已到达的下一帧卡住而其唤醒又与当前批次合并丢失。减少动效时丢弃流并冻结当前帧；
+    /// 尚未显示首帧时仍由并行的静态首帧解码完成收尾。预览隐藏/销毁时流在 `hide` 中释放。
+    pub(super) fn advance_animation(&mut self, now: Instant, devices: &Devices, painter: &mut Painter, animated: bool)
+    {
+        let Some(playback) = self.animation.as_mut() else { return };
+        if playback.generation != self.generation
+        {
+            self.animation = None;
+            return;
+        }
+        if !animated
+        {
+            self.animation = None;
+            return;
+        }
+        if playback.next.is_none()
+        {
+            match intake_animation(playback)
+            {
+                AnimationIntake::Frame(frame) => playback.next = Some(frame),
+                AnimationIntake::Error(error) =>
+                {
+                    log_animation_stop(&error, playback.shown);
+                    self.animation = None;
+                    return;
+                },
+                AnimationIntake::End => { self.animation = None; return; },
+                AnimationIntake::Empty => {}
+            }
+        }
+        let ready = self.animation.as_ref().is_some_and(|playback| playback.next.is_some() && animation_frame_ready(playback.shown, playback.due, now));
+        if !ready
+        {
+            return;
+        }
+        let Some(playback) = self.animation.as_mut() else { return };
+        let next = playback.next.take().expect("已检查预取帧");
+        let work = playback.work;
+        let dpi = playback.dpi;
+        let mut refill_end = false;
+        let mut refill_error = None;
+        let Some(window) = self.window.as_mut() else
+        {
+            self.animation = None;
+            return;
+        };
+        let (width, height, _) = preview_box(work, dpi);
+        let card = Card { width, height, markdown: None, image: Some(Arc::new(shell_image(next.frame))) };
+        let list = draw_card_at(&card, 0., &self.palette);
+        let first = !playback.shown;
+        match window.submit_incremental(devices, painter, list)
+        {
+            Ok(()) =>
+            {
+                playback.shown = true;
+                playback.due = Some(now + std::time::Duration::from_millis(u64::from(next.delay_ms)));
+                playback.submitted = playback.submitted.saturating_add(1);
+                if first
+                {
+                    // 动图首帧已落地，静态并行的首帧不再覆盖它；大图只需保留展示中的目标帧。
+                    self.decoding = None;
+                    self.next_image = None;
+                    if let Some(opened) = self.opened_at.take()
+                    {
+                        crate::log_info!("[时序] 预览：外框→动图首帧={}ms（{}x{}，帧间隔 {}ms）", opened.elapsed().as_millis(), width, height, next.delay_ms);
+                    }
+                }
+                if playback.next.is_none()
+                {
+                    // 取出预取帧后立刻补取一帧：即使 worker 的唤醒与本轮合并，下一帧也已就绪，泵按动画期限精确等待。
+                    match intake_animation(playback)
+                    {
+                        AnimationIntake::Frame(frame) => playback.next = Some(frame),
+                        AnimationIntake::Error(error) => refill_error = Some(error),
+                        AnimationIntake::End => refill_end = true,
+                        AnimationIntake::Empty => {}
+                    }
+                }
+            }
+            Err(error) =>
+            {
+                self.animation = None;
+                crate::log_warn!("动图预览换帧失败：{error}");
+            }
+        }
+        if let Some(error) = refill_error
+        {
+            log_animation_stop(&error, true);
+            self.animation = None;
+        }
+        else if refill_end
+        {
+            self.animation = None;
+        }
+    }
+
+    /// 到下一动图换帧的等待上限；尚无已预取帧时返回 `None`，由 worker 完成事件唤醒。
+    pub(super) fn animation_wait_ms(&self, now: Instant) -> Option<u32>
+    {
+        let playback = self.animation.as_ref()?;
+        playback.next.as_ref()?;
+        let due = playback.due?;
+        let nanos = due.saturating_duration_since(now).as_nanos();
+        Some(((nanos.saturating_add(999_999)) / 1_000_000).min(u128::from(u32::MAX)) as u32)
+    }
+
     /// 宿主已确认滚轮位于覆盖区；到首尾仍消费，不改变键盘焦点。
     pub(super) fn wheel(&mut self, delta: i16, devices: &Devices, painter: &mut Painter) {
         self.shown_at = Instant::now();
@@ -604,8 +909,12 @@ impl PreviewState
         let Some((card, offset, limit)) = window.scrolling.as_mut() else { return };
         let next = (*offset - f32::from(delta) * (48. / 120.)).clamp(0., *limit);
         if next == *offset { return; }
-        match window.host.submit(window.geometry, painter, devices, &draw_card_at(card, next, &self.palette), None) {
-            Ok(_) => *offset = next,
+        let list = draw_card_at(card, next, &self.palette);
+        match window.host.submit(window.geometry, painter, devices, &list, None) {
+            Ok(_) => {
+                *offset = next;
+                window.presented = Some(list);
+            }
             Err(error) => crate::log_warn!("正文预览滚动失败：{error:?}"),
         }
     }
@@ -627,6 +936,7 @@ impl PreviewState
     pub(super) fn hide(&mut self)
     {
         self.generation = self.generation.wrapping_add(1); self.next_image = None; self.anchor = None; self.owner = None;
+        self.animation = None; self.decoding = None;
         self.opened_at = None; self.decode_started = None;
         if let Some(window) = self.window.take()
         {
@@ -696,6 +1006,37 @@ mod tests
         let shown = Instant::now();
         assert!(!preview_idle_expired(shown, shown + std::time::Duration::from_secs(59)));
         assert!(preview_idle_expired(shown, shown + std::time::Duration::from_secs(60)));
+    }
+
+    /// 动图首帧不等待延迟；后续到点才换帧，提前到期前不能重复提交。等待毫秒数向上取整，过期钳为 0。
+    #[test]
+    fn animation_deadlines_advance_at_due_time_and_wait_ms_rounds_up()
+    {
+        let now = Instant::now();
+        let later = now + std::time::Duration::from_micros(1_500_100);
+        assert!(animation_frame_ready(false, None, now), "首帧立即上屏");
+        assert!(!animation_frame_ready(true, Some(later), now), "后续帧必须等自己的延迟");
+        assert!(animation_frame_ready(true, Some(later), later), "到期即可换帧");
+        assert!(!animation_frame_ready(true, None, now), "尚未显示时不把无期限当成就绪");
+
+        let mut preview = PreviewState::new(&ApplicationPreferences::default());
+        let stream = AnimationStream::start(std::env::temp_dir().join(format!("desktop-tools-preview-wait-missing-{}.gif", std::process::id())), (16, 16)).expect("目标合法，后台探测错误走通道");
+        preview.animation = Some(AnimationPlayback {
+            generation: preview.generation,
+            stream,
+            work: Rect::new(0., 0., 100., 100.),
+            dpi: DpiScale::new(96),
+            next: Some(AnimationFrame { frame: PreviewFrame { width: 1, height: 1, bgra: vec![0; 4] }, delay_ms: 20 }),
+            due: Some(later),
+            shown: true,
+            submitted: 1,
+        });
+        assert_eq!(preview.animation_wait_ms(now), Some(1501), "1500.1ms 的剩余时间必须向上取整为 1501ms，不能向下舍成 1500ms");
+        assert_eq!(preview.animation_wait_ms(later + std::time::Duration::from_secs(1)), Some(0), "已过期只立即推进，不产生负数或忙等期限");
+        preview.animation.as_mut().unwrap().next = None;
+        assert_eq!(preview.animation_wait_ms(now), None, "等待 worker 预取时返回 None，由完成后唤醒泵");
+        preview.hide();
+        assert!(preview.animation.is_none() && preview.decoding.is_none(), "隐藏立即丢弃流与旧解码接收端，worker 随即退出");
     }
 
     /// 预览覆盖区按窗口物理矩形判定：左闭右开，兼容主屏左侧的负坐标显示器。

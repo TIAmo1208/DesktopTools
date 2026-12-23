@@ -111,6 +111,7 @@ pub(crate) enum IslandDropKind
 pub(crate) trait IslandDropPort: Send + Sync + 'static
 {
     fn collect_accepting(&self) -> bool;
+    fn collect_default_mode(&self) -> String; // 设置中的默认收入方式，浮岛与桌面拖入必须同源。
     fn island_drop_fact(&self, fact: IslandDropFact); // 进入/离开时把带类型的事实广播给页面。
     fn receive_collect(&self, content: crate::backend::features::collect::IncomingContent, mode: String, collect_names: Option<Vec<String>>) -> Result<crate::backend::features::collect::ReceiveResult, String>;
     fn report_error(&self, error: String);

@@ -501,8 +501,8 @@ fn run(app: tauri::AppHandle, host: cpal::Host, preferred: String, bars: usize, 
                 }
             }
         }
-        // 跟随桌面刷新规则：锁屏或全部暂停时不发布，前端保持最后一帧。
-        if !crate::backend::platform::windows::refresh_policy::is_refresh_paused()
+        // 只在锁屏或全部屏暂停时停发；个别屏暂停由该屏消费者丢弃动画，不能冻结其他屏的频谱。
+        if crate::backend::platform::windows::refresh_policy::spectrum_publishing_needed()
             && let Some(current) = capture.as_mut()
         {
             let samples = current.samples.lock().unwrap_or_else(|error| error.into_inner()); // 只读引用，避免每帧额外拷贝。

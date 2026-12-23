@@ -3,6 +3,7 @@ use serde::Serialize;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use crate::backend::features::image_formats;
 pub(crate) mod cleanup;
 mod drop;
 #[cfg(test)] mod drop_matrix;
@@ -70,34 +71,8 @@ pub fn read_image(config: &Path, name: &str, reference: &str) -> io::Result<Stri
     {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "图片超过 32 MiB"));
     }
-    let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-    {
-        "image/png"
-    }
-    else if bytes.starts_with(b"\xff\xd8\xff")
-    {
-        "image/jpeg"
-    }
-    else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")
-    {
-        "image/gif"
-    }
-    else if bytes.starts_with(b"BM")
-    {
-        "image/bmp"
-    }
-    else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP")
-    {
-        "image/webp"
-    }
-    else if bytes.starts_with(b"\0\0\x01\0")
-    {
-        "image/x-icon"
-    }
-    else
-    {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "不支持的图片格式"));
-    }; // 不将任意文件作为可执行页面返回。
+    // 只按文件签名返回浏览器安全位图的 MIME；SVG、TIFF、AVIF、HEIC 等不在 WebView 白名单内。
+    let mime = image_formats::web_data_mime(&bytes).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "不支持的图片格式"))?; // 不将任意文件作为可执行页面返回。
     Ok(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
 }
 

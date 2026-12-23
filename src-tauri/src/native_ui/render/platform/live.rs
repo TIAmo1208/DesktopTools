@@ -698,7 +698,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
                             let card = match content.collect_preview(index)
                             {
                                 Some(CollectSource::Markdown(text)) => Some(PreviewContent::Markdown(text.clone())),
-                                Some(CollectSource::Image(path)) => Some(PreviewContent::Image(path.clone())),
+                                Some(CollectSource::Image(path) | CollectSource::NativeVector(path)) => Some(PreviewContent::Image(path.clone())),
                                 None => None,
                             };
                             if let Some(card) = card

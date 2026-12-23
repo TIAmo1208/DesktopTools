@@ -1,5 +1,6 @@
 use super::manifest::{self, CollectSource, CollectSourceKind, ManifestItem};
 use super::CollectItem;
+use crate::backend::features::image_formats;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write};
@@ -270,7 +271,10 @@ pub(crate) fn clone_link(config: &Path, display_name: &str, kind: CollectKind, p
 }
 
 /// 扫描和收入共用当前图片文件白名单。
-pub(super) fn is_image_path(path: &Path) -> bool { matches!(path.extension().and_then(|value| value.to_str()).unwrap_or("").to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico") }
+pub(super) fn is_image_path(path: &Path) -> bool
+{
+    path.extension().and_then(|value| value.to_str()).is_some_and(|extension| image_formats::is_collect_image_extension(extension))
+}
 
 /// 可识别的音视频扩展名；与门户预览共用同一套格式。返回给界面显示的媒体标签。
 pub(crate) fn media_label(path: &Path) -> Option<&'static str>

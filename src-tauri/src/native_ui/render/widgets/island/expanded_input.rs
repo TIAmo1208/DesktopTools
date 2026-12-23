@@ -5,7 +5,7 @@ use super::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture, VK_ESCAPE};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Interaction
 {
     pub layout: Option<Expanded>,
@@ -23,6 +23,8 @@ pub(super) struct Interaction
     /// 拖排真正生效后才绘制标题预览。
     preview: Option<(String, (f32,f32))>,
     frozen: Option<super::super::host::StableLayer>,
+    /// 拖排开始折叠前，被拖卡的完整旧矩形；旧发布帧与折叠后的新布局不能混用坐标。
+    preview_source: Option<(String, Rect)>,
     pointer: (f32, f32),
     pub(super) focus: Option<accessibility::Focus>,
     blank_press: Option<(f32, f32)>,
@@ -67,11 +69,17 @@ impl Interaction
 {
     pub(super) fn update_preview(&mut self, cards: &mut [IslandCard], now: u64)
     {
+        self.update_preview_using(cards, now, None);
+    }
+    /// 正式路径在折叠前传入上一份完整几何；兼容原测试入口由包装方法不传旧几何。
+    pub(super) fn update_preview_using(&mut self, cards: &mut [IslandCard], now: u64, old_geometry: Option<&[Rect]>)
+    {
         let next = self.sort.as_ref().filter(|sort| sort.active(now) && cards.iter().any(|c| c.id == sort.id)).map(|sort| (sort.id.clone(), self.pointer));
         if next.is_some()
         {
             if self.sort_restore.is_none()
             {
+                self.preview_source = next.as_ref().and_then(|(id,_)| cards.iter().position(|card| &card.id == id)).and_then(|index| old_geometry?.get(index).copied()).map(|rect| (next.as_ref().unwrap().0.clone(), rect));
                 self.sort_restore = Some(cards.iter().map(|card| (card.id.clone(), card.folded)).collect());
                 for card in cards.iter_mut()
                 {
@@ -82,6 +90,7 @@ impl Interaction
         }
         else if let Some(restore) = self.sort_restore.take()
         {
+            self.preview_source = None;
             for card in cards.iter_mut()
             {
                 if let Some((_, original)) = restore.iter().find(|(id, _)| id == &card.id)
@@ -337,20 +346,30 @@ pub(super) fn drag_layers(rt: &mut IslandRuntime) -> Option<Vec<super::super::ho
     let from = rt.config.cards.iter().position(|card| &card.id == id)?;
     let (_, visible) = layout.visible_cards().find(|(i,_)| *i == from)?;
     let slot = drop_slot(layout, &rt.config.cards, from, pointer.1);
-    let source = rt.geometry.cards[from];
+    // 折叠前的完整源位置与折叠后的目标标题条高度分开：旧帧从旧坐标取，新槽只决定落点与显示高度。
+    let source = rt.expanded.preview_source.as_ref().filter(|(source_id,_)| source_id == id).map_or(rt.geometry.cards[from], |(_,rect)| *rect);
+    let preview_height = rt.config.cards[from].height.max(0.);
+    let preview_width = visible.width;
+    let local = Rect::new(0., 0., preview_width, preview_height);
     let accent = rt.theme.palette.resolve_name("--color-focus").unwrap_or(Color(0x589fffff));
-    if rt.expanded.frozen.is_none() {
-        let local = Rect::new(0.,0.,visible.width,visible.height);
-        let mut list = if let Some(flat) = rt.frames.last() { flat.patch(visible).translated(-visible.x,-visible.y) }
-            else { rt.host.last_layer(&format!("card:{id}"))?.list.translated(0.,source.y-visible.y) };
-        list.push(DrawCommand::StrokeRoundRect { rect: Rect::new(1.,1.,(local.width-2.).max(0.),(local.height-2.).max(0.)), radius: rt.geometry.radius, width: 2., color: accent });
-        rt.expanded.frozen = Some(StableLayer { id: format!("drag:{id}"), rect: visible, list, opacity: 0.84 });
-    }
-    let ghost = rt.expanded.frozen.as_ref()?;
-    let mut layers = Vec::new();
     let text = rt.theme.palette.resolve_name("--fence-text").unwrap_or(Color(0xffffffff));
     let border = rt.theme.palette.resolve_name("--fence-border").unwrap_or(text);
     let surface = rt.theme.palette.resolve_name("--fence-surface").unwrap_or(Color(0x1c2224ff)).with_alpha(IslandState::Expanded.surface_alpha());
+    if rt.expanded.frozen.is_none() {
+        let source_area = Rect::new(source.x, source.y, preview_width, preview_height);
+        let frame = if source_area.x >= 0. && source_area.y >= 0. && source_area.right() <= rt.geometry.window.width && source_area.bottom() <= rt.geometry.window.height { rt.frames.last() } else { None };
+        let mut list = if let Some(flat) = frame {
+            flat.patch(source_area).translated(-source_area.x, -source_area.y)
+        } else if let Some(layer) = rt.host.last_layer(&format!("card:{id}")) {
+            layer.list.clone() // 保留图层已是源卡本地坐标，滚动裁掉卡头时不能再按新可见切片平移。
+        } else {
+            super::card_layer(&rt.config.cards[from], local, rt.geometry.radius, surface, text, border, rt.dpi, None, true, None) // 旧帧不可取时重画当前折叠标题条，绝不拿错位的正文冒充。
+        };
+        list.push(DrawCommand::StrokeRoundRect { rect: Rect::new(1.,1.,(local.width-2.).max(0.),(local.height-2.).max(0.)), radius: rt.geometry.radius, width: 2., color: accent });
+        rt.expanded.frozen = Some(StableLayer { id: format!("drag:{id}"), rect: local, list, opacity: 0.84 });
+    }
+    let ghost = rt.expanded.frozen.as_ref()?;
+    let mut layers = Vec::new();
     // 其余卡按插入槽实时让位：预览与松手提交共用同一槽位。
     let (others, anchor) = preview_rects(layout, &rt.config.cards, from, slot);
     for (i, rect) in others {
@@ -367,13 +386,29 @@ pub(super) fn drag_layers(rt: &mut IslandRuntime) -> Option<Vec<super::super::ho
     }
     // 空隙已由其余卡让位让出：冻结帧落在槽位（不再跟随指针），预览与松手落位是同一处。
     let y = anchor.y.max(0.);
-    let height = visible.height.min((layout.column.height - y).max(0.));
+    let height = anchor.height.min((layout.column.height - y).max(0.));
     if height > 0. {
         let mut ghost = ghost.clone();
-        ghost.rect = Rect::new(anchor.x, y, visible.width, height);
+        ghost.rect = Rect::new(anchor.x, y, preview_width, height);
         layers.push(ghost);
     }
     Some(layers)
+}
+#[cfg(test)]
+#[test]
+fn drag_preview_freezes_the_source_rect_from_before_folding()
+{
+    let mut cards = fixture_cards();
+    let id = cards[1].id.clone();
+    let old_geometry: Vec<Rect> = (0..cards.len()).map(|index| Rect::new(24., index as f32 * 208., 364., 200. - index as f32 * 20.)).collect();
+    let expected = old_geometry[1];
+    let mut interaction = Interaction::default();
+    interaction.sort = Some(gestures::Sort::new(id, 40., 30., 100));
+    interaction.pointer = (40., 30.);
+    interaction.update_preview_using(&mut cards, 500, Some(&old_geometry));
+    assert_eq!(interaction.preview_source.as_ref().map(|(_, rect)| *rect), Some(expected), "非首卡折叠前旧矩形才是冻结取值来源");
+    assert_ne!(interaction.preview_source.as_ref().map(|(_, rect)| rect.y), Some(36.), "折叠后的新 y 不能拿来裁旧发布帧");
+    assert!(cards.iter().all(|card| card.folded), "拖排仍把所有卡折成标题条");
 }
 #[cfg(test)]
 #[test]
@@ -389,7 +424,7 @@ fn drag_uses_last_card_pixels_and_marks_committed_slot() {
     // 指针落在两卡之间的间隙带：槽位取「第二张之后」，下方卡实时上移让位。
     let pointer=(grip.0+10.,second.bottom()+2.);
     rt.expanded.sort=Some(gestures::Sort::new(rt.config.cards[0].id.clone(),grip.0,grip.1,100)); rt.expanded.pointer=pointer;
-    rt.expanded.update_preview(&mut rt.config.cards,500); rt.refresh_expanded().unwrap(); w.publish_frame().unwrap();
+    rt.expanded.update_preview_using(&mut rt.config.cards,500,Some(&rt.geometry.cards)); rt.refresh_expanded().unwrap(); w.publish_frame().unwrap();
     let rt=unsafe { &mut *w.runtime }; let layers=drag_layers(rt).unwrap();
     assert!(!layers.iter().any(|l| l.id=="card:music")); let ghost=layers.last().unwrap();
     // 拖拽键不再跟随指针：冻结帧落在让位后的空隙里，位置与松手槽位一致。

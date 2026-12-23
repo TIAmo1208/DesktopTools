@@ -139,3 +139,28 @@ fn drag_start_gate_requires_single_flight_pressed_button_and_sources()
     // 顺序固定：在途优先于松手优先于空来源，日志与取消原因稳定。
     assert_eq!(drag_start_gate(true, false, 0), Err(DragStartBlocker::InFlight));
 }
+
+/// 收集箱收入的默认操作与 Ctrl/Shift 覆盖必须唯一决定 OLE 效果及实际 copy/move/link。
+#[test]
+fn collect_drop_choice_matches_default_and_explicit_modifiers()
+{
+    use super::{collect_drop_choice, collect_mode_for_effect};
+    use windows::Win32::System::Ole::{DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE, MK_ALT};
+    use windows::Win32::System::SystemServices::{MK_CONTROL, MK_RBUTTON, MK_SHIFT};
+    let all = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+    let keys = |bits: u32| MODIFIERKEYS_FLAGS(bits);
+    assert_eq!(collect_drop_choice("copy", all, keys(0)), Some((DROPEFFECT_COPY, "copy")));
+    assert_eq!(collect_drop_choice("move", all, keys(0)), Some((DROPEFFECT_MOVE, "move")));
+    assert_eq!(collect_drop_choice("link", all, keys(0)), Some((DROPEFFECT_LINK, "link")), "链接也可作为默认操作");
+    assert_eq!(collect_drop_choice("move", all, keys(MK_CONTROL.0)), Some((DROPEFFECT_COPY, "copy")), "Ctrl 临时改复制");
+    assert_eq!(collect_drop_choice("link", all, keys(MK_SHIFT.0)), Some((DROPEFFECT_MOVE, "move")), "Shift 临时改移动");
+    assert_eq!(collect_drop_choice("copy", all, keys(MK_CONTROL.0 | MK_SHIFT.0)), Some((DROPEFFECT_LINK, "link")), "Ctrl+Shift 只保存链接");
+    assert_eq!(collect_drop_choice("copy", all, keys(MK_ALT)), Some((DROPEFFECT_COPY, "copy")), "Alt 不改变收入操作");
+    assert_eq!(collect_drop_choice("copy", DROPEFFECT_COPY | DROPEFFECT_MOVE, keys(MK_CONTROL.0 | MK_SHIFT.0)), None, "显式链接源端不允许时拒绝，不静默改做移动");
+    assert_eq!(collect_drop_choice("copy", all, keys(MK_RBUTTON.0)), None, "右键拖放仍拒绝");
+    assert_eq!(collect_drop_choice("link", DROPEFFECT_COPY | DROPEFFECT_MOVE, keys(0)), None, "默认链接源端不支持时拒绝，不静默改成会移动文件的显式操作");
+    assert_eq!(collect_mode_for_effect(DROPEFFECT_COPY), Some("copy"));
+    assert_eq!(collect_mode_for_effect(DROPEFFECT_MOVE), Some("move"));
+    assert_eq!(collect_mode_for_effect(DROPEFFECT_LINK), Some("link"));
+    assert_eq!(collect_mode_for_effect(DROPEFFECT_NONE), None);
+}

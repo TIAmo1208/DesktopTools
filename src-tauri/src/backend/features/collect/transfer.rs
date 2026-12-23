@@ -20,6 +20,41 @@ pub(crate) struct ReceiveResult
     pub skipped: usize,
     pub failures: Vec<CollectFailure>,
     pub had_move: bool,
+    pub moved: usize,
+}
+
+impl ReceiveResult
+{
+    /// 只有本次拖入的每个来源都真实移入目标，才能向 OLE 源声明移动已由目标完成。
+    pub(crate) fn moved_every_source(&self, expected: usize) -> bool
+    {
+        expected > 0 && self.moved == expected && self.processed == expected && self.skipped == 0 && self.failures.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests
+{
+    use super::*;
+
+    #[test]
+    fn move_receipt_requires_every_source_actually_moved()
+    {
+        let complete = ReceiveResult { processed: 2, moved: 2, had_move: true, ..Default::default() };
+        assert!(complete.moved_every_source(2));
+        // 超限回退、链接、跳过或只移动一部分都保留源文件，不能把部分成功写成整批移动完成。
+        for result in [
+            ReceiveResult { processed: 2, moved: 1, had_move: true, ..Default::default() },
+            ReceiveResult { processed: 2, moved: 0, had_move: false, ..Default::default() },
+            ReceiveResult { processed: 1, moved: 1, skipped: 1, had_move: true, ..Default::default() },
+            ReceiveResult { processed: 2, moved: 2, had_move: true, failures: vec![CollectFailure { name: "坏项".into(), error: "失败".into() }], ..Default::default() },
+        ]
+        {
+            assert!(!result.moved_every_source(2));
+        }
+        assert!(!complete.moved_every_source(3));
+        assert!(!ReceiveResult::default().moved_every_source(0));
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]

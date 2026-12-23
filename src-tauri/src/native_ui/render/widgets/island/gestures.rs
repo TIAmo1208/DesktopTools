@@ -51,6 +51,9 @@ impl IslandWindow
         rt.press = None;
         rt.hover.pending = None;
         rt.hover_margin_since = None;
+        // 长按可能在切态补间中开始；拖动接管原生窗口，旧帧链不得再回写位置。
+        rt.motion = None;
+        rt.ink = Default::default();
         let mut start = RECT::default();
         unsafe {
             GetWindowRect(self.hwnd, &mut start)?;
@@ -70,17 +73,8 @@ impl IslandWindow
             GetWindowRect(self.hwnd, &mut end)?;
             GetCursorPos(&mut cursor)?;
         }
-        let card = rt.geometry.cards[0];
-        let scale = rt.dpi.scale();
         let work = rt.work_px;
-        rt.config.offset = if rt.config.edge.horizontal()
-        {
-            (end.top - work.top) as f32 / scale + card.y + card.height / 2. - work.height() as f32 / (2. * scale)
-        }
-        else
-        {
-            (end.left - work.left) as f32 / scale + card.x + card.width / 2. - work.width() as f32 / (2. * scale)
-        };
+        let _ = apply_drag_landing(rt, end, work);
         let inside = cursor.x >= end.left && cursor.x < end.right && cursor.y >= end.top && cursor.y < end.bottom;
         let edge = match rt.config.edge
         {
@@ -91,8 +85,34 @@ impl IslandWindow
         };
         rt.actions.push(RuntimeAction::Landing { edge: edge.into(), offset: rt.config.offset as f64 });
         rt.events.push(format!("[drag] 松手位置：沿边偏移 {:.1} DIP，pointerInside={inside}，等待正式运行时写偏好", rt.config.offset));
-        self.switch(if inside { IslandState::Compact } else { IslandState::Collapsed }, "拖动释放，不重播单击")
+        // 首次落地直接提交目标态：并集放大补间会先把松手首帧画回拖动前的位置（浮岛.md §58）。
+        self.switch_with_motion(if inside { IslandState::Compact } else { IslandState::Collapsed }, "拖动释放，不重播单击", false)
     }
+}
+
+/// Windows 的模态移动循环已经改变了真实 HWND；先把几何缓存与落点偏移同步到松手矩形，
+/// 后续重算与动画禁用决策都以当前落点为起点，不能继续把拖动前的几何当起点。
+pub(super) fn apply_drag_landing(rt: &mut IslandRuntime, end: RECT, work: PixelRect) -> f32
+{
+    let card = rt.geometry.cards[0];
+    let scale = rt.dpi.scale();
+    let landed = Rect::new(
+        (end.left - work.left) as f32 / scale,
+        (end.top - work.top) as f32 / scale,
+        (end.right - end.left) as f32 / scale,
+        (end.bottom - end.top) as f32 / scale,
+    );
+    translate_local_pointer(&mut rt.last_pointer, rt.geometry.window, landed);
+    rt.geometry.window = landed;
+    rt.config.offset = if rt.config.edge.horizontal()
+    {
+        (end.top - work.top) as f32 / scale + card.y + card.height / 2. - work.height() as f32 / (2. * scale)
+    }
+    else
+    {
+        (end.left - work.left) as f32 / scale + card.x + card.width / 2. - work.width() as f32 / (2. * scale)
+    };
+    rt.config.offset
 }
 /// 用稳定卡 ID 记下按下项。提前离开阈值取消；持满 400ms 后只有释放才提交。
 #[derive(Clone, Debug)]

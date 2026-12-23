@@ -581,6 +581,37 @@ impl Selection
         changed
     }
 
+    /// 方向键移动焦点后的选择收束：无修饰单选目标，Ctrl 保持已有选择，Shift 从锚点扩选连续项目。
+    /// 焦点移动到围栏标题、组件或背景（不是桌面项目）时普通方向键清空选择，Ctrl+方向键仍保留。
+    pub(super) fn keyboard_focus(&mut self, scene: &HitScene, focused: Option<&str>, ctrl: bool, shift: bool) -> bool
+    {
+        if ctrl
+        {
+            return false;
+        }
+        let target = focused.and_then(|id| scene.entries().into_iter().find(|entry| entry.id == id && entry.kind == TargetKind::Item)).map(|entry| entry.id.clone());
+        if shift
+        {
+            let Some(target) = target else { return false; };
+            let Some(range) = self.anchor.as_deref().and_then(|anchor| Self::keyboard_range(scene, anchor, &target)) else { return false; };
+            let changed = self.items != range;
+            self.items = range;
+            return changed;
+        }
+        let Some(target) = target else { return self.clear(); };
+        self.click_identity(target, false, |_, _| None)
+    }
+
+    /// 未归类桌面项目在同一桌面容器内；围栏成员暂不是顶层键盘焦点，保持其现有容器规则。
+    fn keyboard_range(scene: &HitScene, anchor: &str, target: &str) -> Option<Vec<String>>
+    {
+        let items: Vec<String> = scene.focus_candidates().into_iter().filter(|entry| entry.kind == TargetKind::Item).map(|entry| entry.id.clone()).collect();
+        let from = items.iter().position(|id| id == anchor)?;
+        let to = items.iter().position(|id| id == target)?;
+        let (low, high) = if from <= to { (from, to) } else { (to, from) };
+        Some(items[low..=high].to_vec())
+    }
+
     /// 刷新或筛选后不复活已隐藏的身份。
     pub(super) fn retain_ids(&mut self, keep: impl Fn(&str) -> bool) {
         self.items.retain(|id| keep(id));
@@ -1149,6 +1180,53 @@ mod tests
         // 点背景：清空。
         selection.click(&scene, scene.hit(220., 300.).as_ref(), false, false);
         assert!(selection.is_empty());
+    }
+
+    /// 方向键移动焦点后的选择与 Windows 基线一致：普通箭头单选跟随，Ctrl+箭头保留，
+    /// Shift+箭头从锚点扩选；聚焦非桌面项目或容器时普通箭头清空而不猜一个仍被选中的项目。
+    #[test]
+    fn keyboard_focus_moves_selection_without_touching_ctrl_or_losing_anchor_on_shift()
+    {
+        let item = |id: &str, x: f32| clipped(id, Rect::new(x, 0., 60., 60.), Rect::new(x, 0., 60., 60.), TargetKind::Item, 70, 1, &[]);
+        let fence = entry("f", 500., 0., 200., 200., 28., 1000, &[("m1", Rect::new(510., 30., 40., 40.))]);
+        let component = clipped("plugin", Rect::new(0., 120., 100., 40.), Rect::new(0., 120., 100., 40.), TargetKind::Component, 60, 2, &[]);
+        let scene = HitScene::new(vec![item("a", 0.), item("b", 100.), item("c", 200.), item("d", 300.), fence, component], None);
+        assert_eq!(scene.focus_candidates().iter().filter(|entry| entry.kind == TargetKind::Item).map(|entry| entry.id.as_str()).collect::<Vec<_>>(), ["a", "b", "c", "d"], "未归类项目按阅读顺序扩选");
+        let mut selection = Selection::default();
+        assert!(selection.keyboard_focus(&scene, Some("b"), false, false));
+        assert_eq!(selection.ids(), ["b"]);
+        assert!(!selection.keyboard_focus(&scene, Some("b"), false, false), "已选且焦点仍在同一项不算变化");
+        assert!(!selection.keyboard_focus(&scene, Some("c"), true, false), "Ctrl+方向只移动焦点");
+        assert_eq!(selection.ids(), ["b"], "Ctrl+方向必须保留原选择");
+        assert!(selection.keyboard_focus(&scene, Some("c"), false, true));
+        assert_eq!(selection.ids(), ["b", "c"], "Shift+方向从锚点扩到目标");
+        assert!(selection.keyboard_focus(&scene, Some("a"), false, true));
+        assert_eq!(selection.ids(), ["a", "b"], "反向扩选取同一区间，不由加入顺序决定");
+        assert!(selection.keyboard_focus(&scene, Some("d"), false, false));
+        assert_eq!(selection.ids(), ["d"], "普通方向键把多选收束成新焦点项");
+        assert!(!selection.keyboard_focus(&scene, Some("d"), true, true), "Ctrl+Shift 也不改变已有选择");
+        assert_eq!(selection.ids(), ["d"]);
+        assert!(selection.keyboard_focus(&scene, Some("f"), false, false));
+        assert!(selection.is_empty(), "焦点到围栏标题时普通方向键清空旧选择，避免高亮与焦点错位");
+        assert!(!selection.keyboard_focus(&scene, Some("plugin"), false, false), "已空选择再聚焦组件无需重复清空");
+        assert!(selection.is_empty());
+        selection.click_identity("a".into(), false, |_, _| None);
+        assert!(!selection.keyboard_focus(&scene, Some("f"), true, false));
+        assert_eq!(selection.ids(), ["a"], "Ctrl+方向到容器仍保留原选择");
+        assert!(!selection.keyboard_focus(&scene, Some("f"), false, true));
+        assert_eq!(selection.ids(), ["a"], "Shift+方向到非项目不清空原选择");
+        // 锚点不是顶层桌面项目（例如此前保留选择的 Ctrl+方向落在容器上）时，Shift 扩选无区间可算，也不能降成单选清空。
+        selection.anchor = Some("f".into());
+        assert!(!selection.keyboard_focus(&scene, Some("b"), false, true));
+        assert_eq!(selection.ids(), ["a"], "锚点不在可扩选项目集合时保持原选择，焦点交给调用方移动");
+        assert!(!selection.keyboard_focus(&scene, None, true, false));
+        assert_eq!(selection.ids(), ["a"], "无候选时 Ctrl 仍不清空");
+        // Ctrl+Space：切换焦点项目的加入/移除，移除当前锚点后锚点回退到仍在选择中的最后一项。
+        assert!(selection.click_identity("c".into(), true, |_, _| None));
+        assert_eq!(selection.ids(), ["a", "c"]);
+        assert!(selection.click_identity("c".into(), true, |_, _| None));
+        assert_eq!(selection.ids(), ["a"]);
+        assert_eq!(selection.anchor.as_deref(), Some("a"));
     }
 
     /// 语义区域桥接：类型名与页面契约一致，围栏成员按项目身份单独发布。

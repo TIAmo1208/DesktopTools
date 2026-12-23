@@ -162,7 +162,7 @@ fn line_boxes(out: &mut DrawList, painter: &mut Painter, cmd: &DrawCommand) -> w
     let (r, text, size, weight, align, limit, caption, tabular) = match cmd
     {
         DrawCommand::Text { rect, text, size, weight, align, max_lines, .. } => (rect, text, size, weight, align, *max_lines, false, false),
-        DrawCommand::Caption { rect, text, size, weight, align, .. } => (rect, text, size, weight, align, 1, true, false),
+        DrawCommand::Caption { rect, text, size, weight, align, .. } | DrawCommand::CenteredCaption { rect, text, size, weight, align, .. } => (rect, text, size, weight, align, 1, true, false),
         DrawCommand::TabularCaption { rect, text, size, weight, align, .. } => (rect, text, size, weight, align, 1, true, true),
         _ => return Ok(()),
     };

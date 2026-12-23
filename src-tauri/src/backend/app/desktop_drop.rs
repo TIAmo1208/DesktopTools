@@ -262,7 +262,7 @@ pub(crate) fn receive_content(app: &AppHandle, region: HitRegion, monitor_id: St
             return Err("音乐控制仅接收单个媒体文件".into());
         }
         app.state::<crate::backend::platform::shell::DesktopItemState>().open_media_drop(paths.remove(0))?;
-        return Ok(crate::backend::features::collect::ReceiveResult { processed: 1, skipped: 0, failures: Vec::new(), had_move: false });
+        return Ok(crate::backend::features::collect::ReceiveResult { processed: 1, skipped: 0, failures: Vec::new(), had_move: false, moved: 0 });
     }
     receive_collect(app, target_name.as_deref(), content, &mode, collect_names)
 }
@@ -290,7 +290,10 @@ fn receive_collect(app: &AppHandle, target: Option<&str>, content: crate::backen
     let preferences = app.state::<crate::preferences::SettingsState>().preferences()?;
     let config = crate::preferences::resolve_config_directory(&preferences.config_directory)?;
     let external = names.is_none(); // 收集项内部复制不受偏好与大小限制影响；外部拖入按当前文件收入方式与大小限制执行。
-    let effective_mode = if external { preferences.collect_file_import_mode.clone() } else { mode.to_string() };
+    let effective_mode = if external {
+        // 原生拖入传入本次实际协商的收入方式（默认设置或拖动修饰键）；无效标记才退回权威默认值。
+        if matches!(mode, "copy" | "move" | "link") { mode.to_string() } else { preferences.collect_file_import_mode.clone() }
+    } else { mode.to_string() };
     let limit_bytes = if external { preferences.collect_file_copy_move_limit_bytes } else { 0 };
     // 外部文件用真实路径数，内部收集项复制和纯文本保留原反馈策略。
     let total = match &content { collect::IncomingContent::Files(paths) if external && (1..=512).contains(&paths.len()) => paths.len(), _ => 0 };
@@ -399,6 +402,7 @@ pub(crate) struct AppDesktopDrop
 impl crate::backend::drop_bridge::IslandDropPort for AppDesktopDrop
 {
     fn collect_accepting(&self) -> bool { island_collect_accepting(&self.app).unwrap_or(false) }
+    fn collect_default_mode(&self) -> String { self.app.try_state::<crate::preferences::SettingsState>().and_then(|state| state.preferences().ok()).map(|preferences| preferences.collect_file_import_mode).unwrap_or_else(|| "copy".into()) }
 
     fn island_drop_fact(&self, fact: crate::backend::drop_bridge::IslandDropFact)
     {

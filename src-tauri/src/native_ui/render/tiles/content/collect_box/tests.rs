@@ -2,6 +2,20 @@ use super::*;
 use crate::backend::features::collect::{CollectItem, CollectKind, CollectStorage};
 use crate::native_ui::render::draw::ImageRef;
 
+/// SVG 仍是普通文件项：不占图像槽、不进 WebView，但可用时仅给原生悬停提供静态矢量预览源。
+#[test]
+fn svg_file_row_exposes_only_native_vector_preview()
+{
+    let item = crate::backend::features::collect::CollectItem { name: "图.svg".into(), kind: CollectKind::File, storage: CollectStorage::Mapping, display_name: "图.SVG".into(), path: Some("C:/docs/图.SVG".into()), content: String::new(), created_unix_ms: 1, pinned: false, available: true };
+    let row = collect_row_with_thumb(&item, None);
+    assert!(matches!(row.source, Some(CollectSource::NativeVector(ref path)) if path.to_string_lossy().ends_with("图.SVG")));
+    assert!(row.image.is_none(), "矢量预览不给列表图像槽");
+    assert!(!has_image_slot(&row), "普通文件项不申请缩略图");
+    assert!(!crate::backend::features::image_formats::is_collect_image_extension("SVG"), "收集箱/编辑器安全位图分类不得包含 SVG");
+    let blocked = crate::backend::features::collect::CollectItem { available: false, ..item };
+    assert!(collect_row_with_thumb(&blocked, None).source.is_none(), "不可用 SVG 不创建预览");
+}
+
 /// 收起态标题与摘要取创建时间最新的一条（与置顶无关）：最新条目没有正文时摘要为空，不拿列表行的
 /// 占位文案（「源路径无法访问」）冒充第二行；文本给正文首行，图片与文件给类型名。
 #[test]

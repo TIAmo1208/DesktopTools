@@ -712,6 +712,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
             }
         }
+        // Shift+F10 由系统作为 WM_SYSKEYDOWN 送来；只将该组合规范成普通按键入队，Alt 组合不进入桌面焦点导航。
+        WM_SYSKEYDOWN if wp.0 as u16 == 0x79 =>
+        {
+            if let Some(normalized) = normalized_system_key_message(msg, wp.0 as u16, unsafe { GetKeyState(0x10) } < 0, unsafe { GetKeyState(0x12) } < 0)
+            {
+                enqueue_input(hwnd, normalized, wp.0, lp.0);
+                LRESULT(0)
+            }
+            else
+            {
+                unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            }
+        }
         WM_SETTINGCHANGE | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONUP | WM_KEYDOWN | WM_KILLFOCUS | WM_CAPTURECHANGED | WM_CANCELMODE | WM_DISPLAYCHANGE | WM_DPICHANGED =>
         {
             if msg == WM_MOUSEMOVE
@@ -2574,6 +2587,7 @@ impl Shared
         {
             CollectSource::Markdown(text) => Some(PreviewContent::Markdown(text.clone())),
             CollectSource::Image(path) => Some(PreviewContent::Image(path.clone())),
+            CollectSource::NativeVector(path) => Some(PreviewContent::Image(path.clone())),
         }
     }
 
@@ -4470,13 +4484,44 @@ fn capture_change_action(left_down: bool, tracked: bool, still_ours: bool) -> Ca
     if still_ours { CaptureAction::Keep } else { CaptureAction::Recapture }
 }
 
+/// 正式宿主扩展样式：隐藏创建、不进任务栏、不走重定向位图；不能带 `WS_EX_NOACTIVATE`，
+/// 否则系统不会把显式点击的键盘焦点交给该顶层窗口。
+fn resident_host_ex_style() -> windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE
+{
+    WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP
+}
+
+/// 显式点击/菜单操作时确认宿主同时是本线程焦点窗口与前台窗口；只把实际读数记作基线。
+fn ensure_host_keyboard_focus(hwnd: HWND) -> bool
+{
+    unsafe {
+        if GetForegroundWindow() != hwnd
+        {
+            let _ = SetForegroundWindow(hwnd);
+        }
+        if GetFocus() != hwnd && let Err(error) = SetFocus(Some(hwnd))
+        {
+            crate::log_warn!("原生常驻：显式操作请求键盘焦点失败：{error}");
+        }
+        let foreground = GetForegroundWindow();
+        let focused = GetFocus() == hwnd;
+        if foreground != hwnd || !focused
+        {
+            crate::log_warn!("原生常驻：宿主未取得键盘焦点：foreground_match={}，focus_match={focused}", foreground == hwnd);
+            false
+        }
+        else
+        {
+            true
+        }
+    }
+}
+
 /// 右键菜单不激活弹层，显式右键只把键盘交给对应宿主，并同步本轮前台基线。
 fn focus_context_menu_host(hwnd: HWND, last_foreground: &mut HWND)
 {
-    unsafe {
-        if GetFocus() != hwnd { let _ = SetFocus(Some(hwnd)); }
-        *last_foreground = GetForegroundWindow();
-    }
+    let _ = ensure_host_keyboard_focus(hwnd);
+    *last_foreground = unsafe { GetForegroundWindow() };
 }
 
 /// 只用菜单所属屏的真实失焦关闭会话；迟到消息可能已被新一次焦点交接覆盖。
@@ -4562,6 +4607,71 @@ fn announce_desktop(hwnd: HWND, text: &str)
 fn delete_request(key: u16, selection: &[String]) -> Option<Vec<String>>
 {
     (key == 0x2E && !selection.is_empty()).then(|| selection.to_vec())
+}
+
+/// 系统按键规范：只有不带 Alt 的 `Shift+F10` 从 `WM_SYSKEYDOWN` 转成与 `VK_APPS` 相同的 `WM_KEYDOWN`；
+/// 单按 F10 或 Alt 组合保持系统原路，不能顺手把它们解释成桌面焦点导航。
+fn normalized_system_key_message(msg: u32, key: u16, shift_down: bool, alt_down: bool) -> Option<u32>
+{
+    (msg == WM_SYSKEYDOWN && key == 0x79 && shift_down && !alt_down).then_some(WM_KEYDOWN)
+}
+
+/// 键盘语义菜单请求：`VK_APPS` 或 `Shift+F10` 只作用于当前高层焦点桌面项目。
+///
+/// 菜单锚在焦点项可见矩形的中心；焦点项若已在多选集合里保留整组选择，否则只指向该焦点项。
+/// 没有焦点、焦点是容器/组件或按住产生的自动重复都不凭空替别的项目开菜单。返回的目标和点是
+/// 后续 Shell 菜单线程的纯输入，可在不创建真实菜单的定向测试里核对。
+fn keyboard_context_menu_request(
+    key: u16,
+    lp: isize,
+    shift_down: bool,
+    hits: &HitScene,
+    focused: Option<&str>,
+    selection: &[String],
+) -> Option<(crate::contracts::WorkspaceContextMenuTarget, (f32, f32))>
+{
+    if lp & (1 << 30) != 0 || (key != 0x5D && !(key == 0x79 && shift_down))
+    {
+        return None;
+    }
+    let focused = focused?;
+    let entry = hits.entries().into_iter().find(|entry| entry.id == focused)?;
+    if entry.kind != TargetKind::Item
+    {
+        return None;
+    }
+    let rect = entry.visible()?;
+    let ids = if !selection.is_empty() && selection.iter().any(|id| id == focused)
+    {
+        selection.to_vec()
+    }
+    else
+    {
+        vec![focused.to_string()]
+    };
+    Some((crate::contracts::WorkspaceContextMenuTarget::Items { item_ids: ids }, (rect.x + rect.width / 2., rect.y + rect.height / 2.)))
+}
+
+/// 删除已选顶层项目后，焦点交给原阅读顺序里下一项仍存活的焦点目标（末尾回环）。
+/// 焦点在围栏等容器而删除的是其成员时，容器本身仍存活，保持焦点不动。
+fn next_focus_after_delete(scene: &HitScene, focused: Option<&str>, deleted: &[String]) -> Option<String>
+{
+    let focused = focused?;
+    if !deleted.iter().any(|id| id == focused)
+    {
+        return Some(focused.to_string());
+    }
+    let order = scene.focus_candidates();
+    let start = order.iter().position(|entry| entry.id == focused)?;
+    for step in 1..=order.len()
+    {
+        let entry = order[(start + step) % order.len()];
+        if !deleted.iter().any(|id| id == &entry.id)
+        {
+            return Some(entry.id.clone());
+        }
+    }
+    None
 }
 
 /// 焦点身份的读屏名称：围栏用标题、门户用根目录名、组件用组件编号，桌面项目用文件名。
@@ -4822,8 +4932,9 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         let dpi = DpiScale::new(m.dpi);
         let work = PixelRect::from_xywh(m.work_x, m.work_y, m.work_width as i32, m.work_height as i32);
         let desktop = HostGeometry::for_work_area(work, dpi);
-        // 隐藏创建、不激活、不进任务栏：附着前必须不可见。
-        let ex_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP;
+        // 隐藏创建、不进任务栏；不设 WS_EX_NOACTIVATE，用户显式点击桌面项时系统才会激活宿主并派发键盘。
+        // 初始显示仍用 SW_SHOWNOACTIVATE，启动、拓扑重建与壁纸刷新本身不抢前台焦点。
+        let ex_style = resident_host_ex_style();
         let hwnd = unsafe {
             CreateWindowExW(
                 ex_style,
@@ -5183,7 +5294,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     && let Some(monitor) = shared.rename_monitor.take()
                     && let Some(screen) = screens.iter().find(|screen| screen.monitor == monitor)
                 {
-                    let _ = unsafe { SetFocus(Some(screen.hwnd)) };
+                    let _ = ensure_host_keyboard_focus(screen.hwnd);
                 }
                 let cost = message_started.elapsed().as_millis();
                 if cost > diag_max_msg
@@ -5638,15 +5749,10 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 WM_LBUTTONDOWN =>
                 {
                     if let Some(content) = &mut shared.session.content && content.music_focus.take().is_some() { screens[index].dirty = true; }
-                    // 接管态窗口不抢激活：点击时按需把键盘焦点收到本窗口，键盘操作才可能到达。
-                    if unsafe { GetFocus() } != screens[index].hwnd
-                    {
-                        unsafe {
-                            let _ = SetFocus(Some(screens[index].hwnd));
-                            // 明确的桌面点击已经采纳本次前台交接；不要让滞后的轮询撤销其焦点。
-                            last_foreground = GetForegroundWindow();
-                        }
-                    }
+                    // 用户显式点击桌面才允许接管前台与键盘；悬停、自动展开和后台刷新都不调用这里。
+                    let _ = ensure_host_keyboard_focus(screens[index].hwnd);
+                    // 记录实际前台读数；若系统尚未交接，不能把旧前台误当成已经采纳本次聚焦。
+                    last_foreground = unsafe { GetForegroundWindow() };
                     // 菜单在自己的置顶窗口里：本窗口收到的点击一定是「菜单外点击」，
                     // 先收起菜单再按普通点击继续处理（旧基线：菜单外按下即取消）。
                     if shared.menu.is_some()
@@ -6312,13 +6418,86 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                         continue;
                     }
                     let screen = &mut screens[index];
+                    // 键盘消息按本线程队列状态读取修饰键；异步实时键态可能在批量消息处理前已松开，误把 Ctrl/Shift 组合降级。
+                    let ctrl = unsafe { GetKeyState(0x11) } < 0;
+                    let shift = unsafe { GetKeyState(0x10) } < 0;
+                    // 菜单键/Shift+F10：给键盘焦点桌面项目打开与右键同源的 Shell 菜单；不移动用户指针。
+                    // 焦点项不在原选择集合里时先把它单选为当前目标，已在多选里则保留整组。
+                    let selection = screen.session.selection.ids().to_vec();
+                    let focused = screen.session.focus.focused_id().map(str::to_string);
+                    if let Some((target, (menu_x, menu_y))) = keyboard_context_menu_request(
+                        wp as u16,
+                        lp,
+                        shift,
+                        &screen.hits,
+                        focused.as_deref(),
+                        &selection,
+                    )
+                    {
+                        if !selection.iter().any(|id| Some(id.as_str()) == focused.as_deref())
+                            && let Some(id) = focused.clone()
+                            && screen.session.selection.click_identity(id, false, |_, _| None)
+                        {
+                            shared.refresh_hits(screen);
+                            announce_desktop(screen.hwnd, &selection_summary(screen.session.selection.ids()));
+                        }
+                        screen.dirty = true;
+                        if let Some(app) = shared.app.clone()
+                        {
+                            let monitor_id = screen.monitor.clone();
+                            std::thread::spawn(move || {
+                                use tauri::Manager as _;
+                                let items = app.state::<crate::backend::platform::shell::DesktopItemState>();
+                                let workspace = app.state::<crate::backend::features::workspace::WorkspaceState>();
+                                let runtime = app.state::<std::sync::Arc<crate::backend::app::host::DesktopHostRuntime>>();
+                                match crate::backend::commands::desktop_item::execute_show_workspace_context_menu(
+                                    &app,
+                                    &items,
+                                    &workspace,
+                                    &runtime,
+                                    monitor_id,
+                                    target,
+                                    f64::from(menu_x),
+                                    f64::from(menu_y),
+                                )
+                                {
+                                    Ok(_) => request_repaint(),
+                                    Err(error) => crate::log_warn!("原生常驻：键盘打开原生右键菜单失败：{}", error.message),
+                                }
+                            });
+                        }
+                        else
+                        {
+                            crate::log_warn!("原生常驻：键盘菜单请求缺少正式应用上下文，未打开 Shell 菜单");
+                        }
+                        continue;
+                    }
+                    // Ctrl+空格：切换焦点桌面项目的选择状态；焦点在不可选择的容器/组件上时不拦原按键。
+                    if wp as u16 == 0x20 && ctrl && lp & (1 << 30) == 0
+                        && let Some(target) = screen.session.focus.focused_id().map(str::to_string)
+                        && screen.hits.entries().into_iter().any(|entry| entry.id == target && entry.kind == TargetKind::Item)
+                    {
+                        let changed = screen.session.selection.click_identity(target, true, |_, _| None);
+                        if changed
+                        {
+                            shared.refresh_hits(screen);
+                            screen.dirty = true;
+                            let text = selection_summary(screen.session.selection.ids());
+                            announce_desktop(screen.hwnd, &text);
+                        }
+                        continue;
+                    }
                     // Delete：把当前选择集合移入回收站（旧 WebView 的 Del 语义）。删除走 Shell
                     // IFileOperation，放后台线程，桌面消息循环不等文件操作；结果由 Shell 变化协调回传。
                     if let Some(ids) = delete_request(wp as u16, screen.session.selection.ids())
                     {
                         if let Some(app) = shared.app.clone()
                         {
+                            let next_focus = next_focus_after_delete(&screen.hits, screen.session.focus.focused_id(), &ids);
                             screen.session.selection.clear();
+                            // 焦点项也在删除集合里时立刻交给相邻存活项；不能把已删除对象留成 1px 焦点描边。
+                            screen.session.focus.set(next_focus);
+                            shared.refresh_hits(screen);
                             screen.dirty = true;
                             announce_desktop(screen.hwnd, &selection_summary(&[]));
                             std::thread::spawn(move || {
@@ -6363,7 +6542,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                             continue;
                         }
                     }
-                    if wp as u16 == 0x0D
+                    if wp as u16 == 0x0D && lp & (1 << 30) == 0
                     {
                         // 回车：焦点是桌面项目时打开它（焦点在围栏上不猜成员）。
                         if let Some(id) = screen.session.focus.focused_id().map(str::to_string)
@@ -6388,6 +6567,12 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     if let Some(action) = action
                         && screen.session.focus.apply(action, &screen.hits, None).is_some()
                     {
+                        // 方向键与 Windows 基线一致：移动焦点并把选择收束到目标；Ctrl/Shift 分别保留与扩选。
+                        if !matches!(action, FocusAction::Next | FocusAction::Previous)
+                        {
+                            let focused = screen.session.focus.focused_id().map(str::to_string);
+                            screen.session.selection.keyboard_focus(&screen.hits, focused.as_deref(), ctrl, reverse);
+                        }
                         shared.focus_changes += 1;
                         shared.refresh_hits(screen);
                         screen.dirty = true;
@@ -6848,7 +7033,12 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 }
             }
         }
-        if let Some(state) = &mut shared.preview { state.finish_decode(&devices,&mut painter, if shared.p.follow_system_reduced_motion { shared.system_animated } else { shared.p.interface_animations }); }
+        if let Some(state) = &mut shared.preview
+        {
+            let animated = if shared.p.follow_system_reduced_motion { shared.system_animated } else { shared.p.interface_animations };
+            state.finish_decode(&devices, &mut painter, animated);
+            state.advance_animation(Instant::now(), &devices, &mut painter, animated);
+        }
         if shared.preview.as_ref().is_some_and(PreviewState::idle_expired)
             && let Some(state) = shared.preview.as_mut()
         {
@@ -7048,6 +7238,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         show_desktop_layer.refresh(&layer_hwnds, takeover_guard.shell, foreground_hint);
         let mut wait_ms = if header_active { PUMP_MS } else { IDLE_PUMP_MS };
         if let Some(left) = shared.hover.remaining_ms(start.elapsed().as_millis() as u64) { wait_ms = wait_ms.min(left as u32); }
+        if let Some(remaining) = shared.preview.as_ref().and_then(|state| state.animation_wait_ms(now)) { wait_ms = wait_ms.min(remaining); }
         for screen in &screens {
             // 输入帧立刻唤醒；音乐期限不能被 120 ms 空闲等待吞掉。
             if screen.dirty { wait_ms = 0; break; }
@@ -7270,6 +7461,16 @@ mod tests
         assert!(is_topology_event(WM_DPICHANGED));
         assert!(!is_topology_event(WM_MOUSEMOVE));
         assert!(!is_topology_event(WM_KEYDOWN));
+    }
+
+    /// 正式宿主必须允许用户点击把它激活并接收键盘；它仍应是工具窗（不进任务栏）且不建立重定向表面。
+    #[test]
+    fn resident_host_is_activatable_by_explicit_user_click_without_taskbar_entry()
+    {
+        let style = resident_host_ex_style();
+        assert_eq!((style & WS_EX_NOACTIVATE).0, 0, "WS_EX_NOACTIVATE 会让系统在点击时不激活宿主，WM_KEYDOWN 永远不进消息泵");
+        assert_eq!((style & WS_EX_TOOLWINDOW).0, WS_EX_TOOLWINDOW.0);
+        assert_eq!((style & WS_EX_NOREDIRECTIONBITMAP).0, WS_EX_NOREDIRECTIONBITMAP.0);
     }
 
     /// 客户端坐标换算按 DPI 缩放到 DIP。
@@ -9235,6 +9436,60 @@ mod debug_release_tests
         assert_eq!(delete_request(0x2E, &selection), Some(selection.clone()), "Del 删除选择集合");
         assert_eq!(delete_request(0x2E, &[]), None, "没有选择不删");
         assert_eq!(delete_request(0x2D, &selection), None, "其它键不删除");
+    }
+
+    /// 菜单键与 Shift+F10 锚在焦点桌面项目；多选保留整组，单选焦点不拖上别的项，重复/容器不猜菜单。
+    #[test]
+    fn keyboard_context_menu_routes_only_focused_desktop_item_to_shell()
+    {
+        use crate::contracts::WorkspaceContextMenuTarget;
+        use crate::native_ui::render::input::HitEntry;
+        let item = |id: &str, x: f32| HitEntry::new(id, TargetKind::Item, Rect::new(x, 20., 80., 40.), 0., Vec::new(), 70, 1, None);
+        let scene = HitScene::new(vec![item("a", 0.), item("b", 100.)], Some("b"));
+        let selected = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let group = selected(&["a", "b"]);
+        let expected_group = (WorkspaceContextMenuTarget::Items { item_ids: group.clone() }, (140., 40.));
+        assert_eq!(keyboard_context_menu_request(0x5D, 0, false, &scene, Some("b"), &group), Some(expected_group.clone()), "菜单键保留包含焦点项的多选整组");
+        assert_eq!(keyboard_context_menu_request(0x79, 0, true, &scene, Some("b"), &group), Some(expected_group), "Shift+F10 与菜单键同义");
+        let only_focus = selected(&["b"]);
+        assert_eq!(
+            keyboard_context_menu_request(0x5D, 0, false, &scene, Some("b"), &selected(&["a"])),
+            Some((WorkspaceContextMenuTarget::Items { item_ids: only_focus.clone() }, (140., 40.))),
+            "焦点不在旧选择里时只以焦点项为菜单目标"
+        );
+        assert_eq!(keyboard_context_menu_request(0x5D, 0, false, &scene, Some("a"), &[]), Some((WorkspaceContextMenuTarget::Items { item_ids: selected(&["a"]) }, (40., 40.))), "未选择也可为焦点项开菜单");
+        assert_eq!(keyboard_context_menu_request(0x5D, 1 << 30, false, &scene, Some("b"), &group), None, "按住自动重复不能反复开菜单");
+        assert_eq!(keyboard_context_menu_request(0x79, 0, false, &scene, Some("b"), &group), None, "单按 F10 不冒充 Shift+F10");
+        assert_eq!(keyboard_context_menu_request(0x41, 0, false, &scene, Some("b"), &group), None, "无关按键不开菜单");
+        assert_eq!(keyboard_context_menu_request(0x5D, 0, false, &scene, None, &[]), None, "没有焦点不猜项目");
+        let containers = HitScene::new(vec![HitEntry::new("f", TargetKind::Fence, Rect::new(0., 0., 200., 200.), 28., Vec::new(), 50, 1, None)], Some("f"));
+        assert_eq!(keyboard_context_menu_request(0x5D, 0, false, &containers, Some("f"), &[]), None, "容器不误走桌面项目 Shell 菜单");
+        assert_eq!(normalized_system_key_message(WM_SYSKEYDOWN, 0x79, true, false), Some(WM_KEYDOWN), "Shift+F10 规范到同一按键处理路径");
+        assert_eq!(normalized_system_key_message(WM_SYSKEYDOWN, 0x79, false, false), None, "单按 F10 保留系统行为");
+        assert_eq!(normalized_system_key_message(WM_SYSKEYDOWN, 0x79, true, true), None, "Alt+Shift+F10 保持系统原路");
+        assert_eq!(normalized_system_key_message(WM_SYSKEYDOWN, 0x41, true, false), None, "非 F10 系统按键不冒充菜单键");
+    }
+
+    /// 删除把焦点项也删掉时立即把细焦点描边交给阅读顺序下一项；容器焦点或其成员删除不误换容器。
+    #[test]
+    fn deleting_focused_item_moves_focus_to_nearest_survivor_not_stale_outline()
+    {
+        use crate::native_ui::render::input::HitEntry;
+        let item = |id: &str, x: f32| HitEntry::new(id, TargetKind::Item, Rect::new(x, 0., 60., 60.), 0., Vec::new(), 70, 1, None);
+        let scene = HitScene::new(vec![item("a", 0.), item("b", 100.), item("c", 200.)], None);
+        assert_eq!(scene.focus_candidates().iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
+        let deleted = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        assert_eq!(next_focus_after_delete(&scene, Some("b"), &deleted(&["b"])), Some("c".into()), "中间项删除后向下交给原顺序下一项");
+        assert_eq!(next_focus_after_delete(&scene, Some("b"), &deleted(&["a", "b"])), Some("c".into()), "多选包含焦点时跳过所有已删除项");
+        assert_eq!(next_focus_after_delete(&scene, Some("c"), &deleted(&["c"])), Some("a".into()), "末尾项删除后回环到首个存活项");
+        assert_eq!(next_focus_after_delete(&scene, Some("a"), &deleted(&["b"])), Some("a".into()), "删除非焦点选项时焦点保持不动");
+        assert_eq!(next_focus_after_delete(&scene, Some("a"), &deleted(&["a", "b", "c"])), None, "最后一项删除后清空不能留下幽灵焦点");
+        assert_eq!(next_focus_after_delete(&scene, None, &deleted(&["a"])), None, "没有焦点不猜焦点");
+        let fence = HitEntry::new("f", TargetKind::Fence, Rect::new(0., 0., 200., 200.), 28., vec![("m".into(), Rect::new(10., 30., 40., 40.))], 50, 1000, None);
+        let component = HitEntry::new("plugin", TargetKind::Component, Rect::new(300., 0., 100., 100.), 0., Vec::new(), 60, 1000, None);
+        let containers = HitScene::new(vec![fence, component], None);
+        assert_eq!(next_focus_after_delete(&containers, Some("f"), &deleted(&["m"])), Some("f".into()), "删围栏成员后围栏焦点本身仍存活");
+        assert_eq!(next_focus_after_delete(&containers, Some("plugin"), &deleted(&["plugin"])), Some("f".into()), "组件删除后跳过组件候选，交给下一个存活焦点");
     }
 
     /// 读屏摘要：数量与前 5 个文件名；空选择报工作区。

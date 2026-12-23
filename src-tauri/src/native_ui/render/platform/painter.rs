@@ -57,7 +57,7 @@ pub struct Painter
     pub(super) layout_requests: u64,
     write: IDWriteFactory,                               // 文本工厂，跨帧复用。
     family: String,                                      // 解析后的界面字体族。
-    formats: HashMap<(FontGeneration, &'static str, u16, u32, u8), IDWriteTextFormat>, // (字体代次, 语言, 字重, 字号×10, 对齐与模式) → 文本格式。
+    formats: HashMap<(FontGeneration, &'static str, u16, u32, u8), IDWriteTextFormat>, // (字体代次, 语言, 字重, 字号×10, 对齐、模式与垂直对齐) → 文本格式。
     tabular: Option<IDWriteTypography>,                 // 表格数字排版特性（时钟用），懒创建。
     brushes: HashMap<u32, ID2D1SolidColorBrush>,         // 颜色 → 画刷（每帧清空）。
     bitmap_use: u64, // 最近命中顺序，超限只淘汰最久未使用的位图。
@@ -205,7 +205,7 @@ impl Painter
         {
             return self.cached_layout(text, size, weight, align, rect.width, rect.height, u16::MAX, true).map(|(layout, _)| layout);
         }
-        let format = self.format_mode(size, weight, align, caption)?;
+        let format = self.format_mode(size, weight, align, caption, false)?;
         let utf16: Vec<_> = text.encode_utf16().collect();
         unsafe { self.write.CreateTextLayout(&utf16, &format, rect.width, rect.height) }
     }
@@ -375,13 +375,39 @@ impl Painter
                     {
                         continue;
                     }
-                    let format = self.format_mode(*size, *weight, *align, true)?;
+                    let format = self.format_mode(*size, *weight, *align, true, false)?;
                     let brush = self.brush(target, *color)?;
                     let utf16: Vec<_> = text.encode_utf16().collect();
                     unsafe {
                         #[cfg(test)]
                         { self.layout_requests += 1; }
                         target.DrawText(&utf16, &format, &to_d2d(*rect), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                    }
+                }
+                DrawCommand::CenteredCaption { rect, text, size, weight, color, align } =>
+                {
+                    if rect.width <= 0. || rect.height <= 0.
+                    {
+                        continue;
+                    }
+                    // 段落居中只能对齐字体行盒；Arial 等拉丁字族回退到中文字形时，真实墨迹仍会偏低。
+                    // 用同一 DirectWrite 排版读出的 overhang（字形墨迹相对布局框的真实外扩量）求墨迹中心，
+                    // 再把布局原点竖直平移到整格中心；水平对齐、换行/省略号与缓存格式沿用顶对齐 Caption。
+                    let format = self.format_mode(*size, *weight, *align, true, true)?;
+                    let brush = self.brush(target, *color)?;
+                    let utf16: Vec<_> = text.encode_utf16().collect();
+                    let extent = (rect.width, (*size).max(rect.height) * 4.);
+                    let layout = unsafe { self.write.CreateTextLayout(&utf16, &format, extent.0, extent.1)? };
+                    let overhang = unsafe { layout.GetOverhangMetrics()? };
+                    let ink_center = (extent.1 + overhang.bottom - overhang.top) / 2.;
+                    let origin_y = rect.y + rect.height / 2. - ink_center;
+                    unsafe {
+                        #[cfg(test)]
+                        { self.layout_requests += 1; }
+                        let mut origin = D2D1_ELLIPSE::default().point;
+                        origin.X = rect.x;
+                        origin.Y = origin_y;
+                        target.DrawTextLayout(origin, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                     }
                 }
                 DrawCommand::TabularCaption { rect, text, size, weight, color, align } =>
@@ -537,7 +563,7 @@ impl Painter
         {
             return Ok((layout.clone(), *visible));
         }
-        let format = if tabular { self.format_mode(size, weight, align, true)? } else { self.format(size, weight, align)? };
+        let format = if tabular { self.format_mode(size, weight, align, true, false)? } else { self.format(size, weight, align)? };
         let utf16: Vec<u16> = text.encode_utf16().collect();
         let write = self.write.clone();
         #[cfg(test)]
@@ -560,8 +586,8 @@ impl Painter
         Ok((layout, visible))
     }
 
-    fn format(&mut self, size: f32, weight: u16, align: TextAlign) -> Result<IDWriteTextFormat> { self.format_mode(size, weight, align, false) }
-    fn format_mode(&mut self, size: f32, weight: u16, align: TextAlign, caption: bool) -> Result<IDWriteTextFormat>
+    fn format(&mut self, size: f32, weight: u16, align: TextAlign) -> Result<IDWriteTextFormat> { self.format_mode(size, weight, align, false, false) }
+    fn format_mode(&mut self, size: f32, weight: u16, align: TextAlign, caption: bool, centered: bool) -> Result<IDWriteTextFormat>
     {
         self.adopt_text_font();
         let size = round_tenth(size);
@@ -571,7 +597,7 @@ impl Painter
             TextAlign::Center => 1,
             TextAlign::End => 2,
         };
-        let key = (self.font_generation, TEXT_LANGUAGE, weight, (size * 10.0).round() as u32, alignment | (u8::from(caption) << 2));
+        let key = (self.font_generation, TEXT_LANGUAGE, weight, (size * 10.0).round() as u32, alignment | (u8::from(caption) << 2) | (u8::from(centered) << 3));
         if let Some(format) = self.formats.get(&key)
         {
             return Ok(format.clone());
@@ -599,6 +625,10 @@ impl Painter
                 TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
                 TextAlign::End => DWRITE_TEXT_ALIGNMENT_TRAILING,
             })?;
+            if centered
+            {
+                format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            }
         }
         self.formats.insert(key, format.clone());
         Ok(format)
@@ -784,6 +814,87 @@ mod text_tests
         assert_eq!(round_tenth(12.06), 12.1);
         assert_eq!(round_tenth(13.0), 13.0);
         assert_eq!(round_tenth(0.04), 0.0);
+    }
+
+    /// 同一矩形、字号与文本只改纵向排版模式：真实 DirectWrite 墨迹在居中模式必须围绕整格中心。
+    /// 这同时覆盖缓存键（旧顶对齐与居中不能共用格式）、长文省略后的居中与小字号。
+    #[test]
+    fn directwrite_centered_caption_uses_real_ink_center_not_estimated_line_height() -> Result<()>
+    {
+        let rect = Rect::new(20.0, 28.0, 220.0, 84.0);
+        let ink_center = |centered: bool, size: f32, align: TextAlign, text: &str| -> Result<(f32, f32)> {
+            let mut list = DrawList::new();
+            if centered
+            {
+                list.push(DrawCommand::CenteredCaption { rect, text: text.into(), size, weight: 400, color: Color(0xffffffff), align });
+            }
+            else
+            {
+                list.push(DrawCommand::Caption { rect, text: text.into(), size, weight: 400, color: Color(0xffffffff), align });
+            }
+            let (width, height, pixels) = crate::native_ui::render::geometry_dump::ui_fixture::fixture_raster::render_rgba(&list, DpiScale::new(96), 260.0, 140.0, true).map_err(|error| Error::new(E_FAIL, error))?;
+            let (mut left, mut top, mut right, mut bottom) = (u32::MAX, u32::MAX, 0u32, 0u32);
+            for y in 0..height
+            {
+                for x in 0..width
+                {
+                    if pixels[((y * width + x) * 4 + 3) as usize] > 24
+                    {
+                        left = left.min(x);
+                        top = top.min(y);
+                        right = right.max(x);
+                        bottom = bottom.max(y);
+                    }
+                }
+            }
+            assert!(right > left && bottom > top, "真实文字必须有可见墨迹（居中={centered} 字号={size}）");
+            Ok(((left + right) as f32 / 2.0, (top + bottom) as f32 / 2.0))
+        };
+        let target = (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
+        for (size, align, text) in [(13.0, TextAlign::Center, "10:52"), (18.0, TextAlign::Start, "正在播放音乐标题"), (22.0, TextAlign::Center, "99+"), (22.0, TextAlign::Center, "这是一条明显超过整格可用宽度、需要由 DirectWrite 省略号裁剪的通知正文")]
+        {
+            let old = ink_center(false, size, align, text)?;
+            let new = ink_center(true, size, align, text)?;
+            assert!((new.1 - target.1).abs() <= 2.5, "居中文字墨迹中心应贴合整格中心 {target:?}，字号 {size} 实际 {new:?}");
+            assert!(old.1 < target.1 - 12.0, "旧顶对齐只用于对照，不能偷偷换成居中：字号 {size} 旧墨迹 {old:?}");
+            assert!((new.0 - old.0).abs() <= 1.0, "纵向居中不能水平挪动文字：旧 {old:?} 新 {new:?}");
+        }
+        Ok(())
+    }
+
+    /// 实际偏好字族 Arial 显示中文回退字形时，28 DIP 胶囊行格仍须按可见墨迹居中；
+    /// 只对齐字体行盒会让字形在真实 surface 里偏低数像素，小格子比大矩形更容易暴露。
+    #[test]
+    fn centered_caption_uses_fallback_ink_center_inside_real_capsule_row() -> Result<()>
+    {
+        use crate::native_ui::render::host::{ComApartment, Devices};
+        let _apt = ComApartment::enter()?;
+        let devices = Devices::with_driver(windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP)?;
+        let mut painter = Painter::with_family(Some("Arial"))?;
+        assert!(painter.family().starts_with("Arial"), "选中真实 Arial 字族以覆盖中文回退：{}", painter.family());
+        let rect = Rect::new(36.0, 20.0, 180.0, 28.0);
+        for (size, text, align) in [(13.0, "为何不放 既是过往云烟", TextAlign::Start), (13.0, "10:52", TextAlign::Center), (13.0, "99+", TextAlign::Center)]
+        {
+            let mut list = DrawList::new();
+            list.push(DrawCommand::CenteredCaption { rect, text: text.into(), size, weight: 400, color: Color(0xffffffff), align });
+            let pixels = painter.read_bgra(&devices, &list, DpiScale::new(96), 240, 68)?;
+            let (mut top, mut bottom) = (u32::MAX, 0u32);
+            for y in 0..68
+            {
+                for x in 0..240
+                {
+                    if pixels[((y * 240 + x) * 4 + 3) as usize] > 24
+                    {
+                        top = top.min(y);
+                        bottom = bottom.max(y);
+                    }
+                }
+            }
+            let target = rect.y + rect.height / 2.;
+            let actual = (top + bottom) as f32 / 2.;
+            assert!(bottom > top && (actual - target).abs() <= 2.0, "Arial+中文回退/实际胶囊行格文字墨迹未居中：{text:?} top={top} bottom={bottom} 中心={actual} 目标={target}");
+        }
+        Ok(())
     }
 }
 

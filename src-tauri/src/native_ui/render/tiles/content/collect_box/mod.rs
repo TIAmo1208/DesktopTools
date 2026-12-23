@@ -221,6 +221,8 @@ pub(in crate::native_ui::render) enum CollectSource
 {
     Markdown(String),
     Image(std::path::PathBuf),
+    /// 普通文件项中的 SVG 只允许原生悬停栅格化，不给图像槽或 WebView。
+    NativeVector(std::path::PathBuf),
 }
 
 /// 收集箱列表缩略图统一请求 96 物理像素，与浮岛收集卡同尺寸，共享 Shell 图像 STA 与有界缓存。
@@ -614,6 +616,7 @@ pub(in crate::native_ui::render) fn collect_row_with_thumb(item: &crate::backend
         source: match (item.available, item.kind, item.path.as_deref())
         {
             (true, crate::backend::features::collect::CollectKind::Image, Some(path)) => Some(CollectSource::Image(path.into())),
+            (true, crate::backend::features::collect::CollectKind::File, Some(path)) if std::path::Path::new(path).extension().and_then(|value| value.to_str()).is_some_and(crate::backend::features::image_formats::is_native_vector_preview_extension) => Some(CollectSource::NativeVector(path.into())),
             (true, crate::backend::features::collect::CollectKind::Text, _) => Some(CollectSource::Markdown(item.content.clone())),
             _ => None,
         },

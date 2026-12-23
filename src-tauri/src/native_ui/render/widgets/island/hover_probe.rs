@@ -52,14 +52,15 @@ pub(in crate::native_ui::render::island) fn probe(window: &IslandWindow, dpi: Dp
     window.tick_compact_pointer(deadline)?;
     check(window.state() == IslandState::Compact, "180ms 未进入")?;
     let r = window.geometry().cards[0];
-    let anchor = unsafe { (&*window.runtime).config.hover_content.anchor_rect(r, 1) };
+    let compact_anchor = unsafe { (*window.runtime).geometry.compact_anchor };
+    let anchor = unsafe { (&*window.runtime).config.hover_content.anchor_rect_with(r, 1, compact_anchor) };
     send(WM_MOUSEMOVE, (anchor.x + 14., anchor.y + 14.));
     window.pump_for(10)?;
     let music_rect = window.geometry().cards[0];
     let h = unsafe { &(*window.runtime).config.hover_content };
     check(h.anchors.len() == 4 && h.selected == Some(1) && r.width == music_rect.width, "hover 锚点/切选宽度不符")?;
     let playing = h.input.music.playing;
-    let action = h.control(music_rect, 1, true);
+    let action = h.control_with(music_rect, 1, true, compact_anchor);
     send(WM_LBUTTONDOWN, (action.x + 14., action.y + 14.));
     send(WM_LBUTTONUP, (action.x + 14., action.y + 14.));
     window.pump_for(10)?;
