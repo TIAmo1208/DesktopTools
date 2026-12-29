@@ -12,7 +12,8 @@
 //! `--native-content-overflow-example`、`--native-surface-input`（命中与焦点）、
 //! `--native-surface-resident`（常驻原生桌面骨架，默认不自动退出）、
 //! `--native-geometry-dump`（原生几何导出，见 [`geometry_dump`]）、
-//! `--native-spec-diff`（规格表与几何导出对账，见 [`spec_diff`]）。
+//! `--native-spec-diff`（规格表与几何导出对账，见 [`spec_diff`]）、
+//! `--native-layer-trace-snapshot`（显式轨迹环境变量下的只读层级快照，见 [`layer_trace`]）。
 
 mod presentation;
 
@@ -35,6 +36,8 @@ pub mod input;
 mod live;
 #[path = "platform/resident.rs"]
 mod resident;
+#[path = "platform/layer_trace.rs"]
+mod layer_trace;
 #[path = "platform/menu_popup.rs"]
 mod menu_popup;
 #[path = "platform/rename_edit.rs"]
@@ -177,6 +180,13 @@ pub fn run_refresh_policy_probe(args: Vec<String>) -> Result<(), String>
         }
     }
     Ok(())
+}
+
+/// 原生层级只读快照诊断：要求显式设置 `DESKTOP_NATIVE_LAYER_TRACE=<jsonl路径>`，只记录当前前台、桌面根与顶层 Z 序，
+/// 不建窗、不发送输入、不改变窗口层级，跑完即退出；用于在真机上安全验证轨迹格式与当前状态。
+pub fn run_layer_trace_snapshot() -> Result<(), String>
+{
+    layer_trace::run_snapshot_diagnostic()
 }
 
 pub use island::run_island;

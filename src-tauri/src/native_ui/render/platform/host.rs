@@ -41,6 +41,7 @@ use windows::{
 use super::draw::{Color, DrawCommand, DrawList, Rect};
 use super::geometry::{DpiScale, HostGeometry, PixelRect, pixel_rect_to_dip};
 use super::painter::Painter;
+use crate::native_ui::render::layer_trace;
 
 #[path = "stable_layers.rs"]
 mod stable_layers;
@@ -330,6 +331,38 @@ impl SurfaceHost
         Ok(Self { hwnd, geometry, target, visual, layers: None, current: None, back: None, surface_size: None })
     }
 
+    /// 记录一次真正成功的 surface commit 帧；关闭轨迹时不读取窗口事实或序列化。
+    fn trace_commit(&self, mode: &str, outcome: &PaintOutcome)
+    {
+        if !layer_trace::enabled()
+        {
+            return;
+        }
+        layer_trace::record(
+            "surface_commit",
+            serde_json::json!({
+                "hwnd": format!("0x{:X}", self.hwnd.0 as usize),
+                "host": layer_trace::window_info(self.hwnd),
+                "mode": mode,
+                "commits": outcome.commits,
+                "full": outcome.full,
+                "rasters": outcome.rasters,
+                "raster_pixels": outcome.raster_pixels,
+                "update": [outcome.update.left, outcome.update.top, outcome.update.right, outcome.update.bottom],
+            }),
+        );
+    }
+
+    /// 记录一次失败的合成提交；只增加诊断事件，不改变原有回滚/保留旧帧路径。
+    fn trace_commit_failed(&self, mode: &str, error: &Error)
+    {
+        if !layer_trace::enabled()
+        {
+            return;
+        }
+        layer_trace::record("surface_commit_failed", serde_json::json!({ "hwnd": format!("0x{:X}", self.hwnd.0 as usize), "host": layer_trace::window_info(self.hwnd), "mode": mode, "error": error.to_string() }));
+    }
+
     /// OLE 模态循环内直接更新两个临时子层，不重画桌面，不创建窗口或消息泵。
     pub(super) fn fence_feedback(&self, devices: &Devices, dpi: DpiScale, accent: Color) -> impl Fn(Option<(crate::contracts::WorkspaceRect,Option<crate::contracts::WorkspaceRect>)>) -> Result<bool> + use<> {
         let root = self.visual.clone();
@@ -382,7 +415,14 @@ impl SurfaceHost
         if self.geometry!=geometry || self.current.is_none() {return self.submit(geometry,painter,devices,list,None);}
         let front=self.current.as_ref().unwrap(); let mut out=PaintOutcome::default();
         for &r in regions { if let Some(update)=patch_pixels(geometry,bounds,r) { let patch=paint_update(front,bounds,update,geometry.dpi,painter,devices,list)?; out.raster_pixels+=patch.raster_pixels; out.rasters+=patch.rasters; } }
-        if out.rasters>0 { measured_commit(devices)?; out.commits=1; }
+        if out.rasters>0 {
+            if let Err(error) = measured_commit(devices) {
+                self.trace_commit_failed("regions", &error);
+                return Err(error.into());
+            }
+            out.commits=1;
+            self.trace_commit("regions", &out);
+        }
         Ok(out)
     }
 
@@ -398,11 +438,17 @@ impl SurfaceHost
             && let Some(update) = dirty.and_then(|rect| patch_pixels(geometry, bounds, rect))
             && update != bounds
         {
-            let outcome = paint_update(&front, bounds, update, geometry.dpi, painter, devices, list)?;
+            let mut outcome = paint_update(&front, bounds, update, geometry.dpi, painter, devices, list)?;
             before_publish()?;
-            measured_commit(devices)?;
+            if let Err(error) = measured_commit(devices)
+            {
+                self.trace_commit_failed("incremental", &error);
+                return Err(error.into());
+            }
             self.geometry = geometry;
-            return Ok(PaintOutcome { commits: 1, ..outcome });
+            outcome.commits = 1;
+            self.trace_commit("incremental", &outcome);
+            return Ok(outcome);
         }
         // 尺寸变化或首次提交才建表面：之后前后台各一张，反复复用。
         let make_surface = || stage("CreateSurface", unsafe { devices.composition.CreateSurface(size.0, size.1, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED) });
@@ -415,9 +461,10 @@ impl SurfaceHost
             // 首次只分配一张。局部更新可一直原位提交，第二次全幅重画才需要备用表面。
             (make_surface()?, None)
         };
-        let outcome = paint_update(&back, bounds, bounds, geometry.dpi, painter, devices, list)?;
+        let mut outcome = paint_update(&back, bounds, bounds, geometry.dpi, painter, devices, list)?;
         before_publish()?;
         // 只发布完整绘制过的候选表面；提交失败回滚视觉内容，保留上一帧。
+        let publish_mode = if self.layers.is_some() { "full_layers" } else { "full" };
         if self.layers.is_some()
         {
             let visual = stage("CreateVisual(flat)", unsafe { devices.composition.CreateVisual() })?;
@@ -430,6 +477,7 @@ impl SurfaceHost
             stage("SetContent", unsafe { self.visual.SetContent(&back) })?;
             if let Err(error) = measured_commit(devices)
             {
+                self.trace_commit_failed("full", &error);
                 let restore = stage("恢复旧 SetContent", unsafe {
                     match &self.current { Some(previous) => self.visual.SetContent(previous), None => self.visual.SetContent(None) }
                 });
@@ -440,7 +488,9 @@ impl SurfaceHost
         self.back = spare;
         self.surface_size = Some(size);
         self.geometry = geometry;
-        Ok(PaintOutcome { commits: 1, ..outcome })
+        outcome.commits = 1;
+        self.trace_commit(publish_mode, &outcome);
+        Ok(outcome)
     }
 }
 

@@ -13,8 +13,11 @@ use windows::Win32::Foundation::{CloseHandle, ERROR_CLASS_ALREADY_EXISTS, GetLas
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
-use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_PARENTCHANGE, EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, GetClassNameW, MSG, MsgWaitForMultipleObjects, OBJID_WINDOW, PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassExW, TranslateMessage, WINEVENT_OUTOFCONTEXT, WM_QUIT, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP};
+use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_PARENTCHANGE, EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, GetClassNameW, GetForegroundWindow, MSG, MsgWaitForMultipleObjects, OBJID_WINDOW, PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassExW, TranslateMessage, WINEVENT_OUTOFCONTEXT, WM_QUIT, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP};
 use windows::core::{PCWSTR, w};
+use serde_json::json;
+
+use crate::native_ui::render::layer_trace;
 
 /// 隐藏拓扑监听窗口类名。
 const WATCHER_CLASS: PCWSTR = w!("DesktopToolsDesktopTopologyWatch");
@@ -53,6 +56,10 @@ unsafe extern "system" fn handle_shell_window_event(_: HWINEVENTHOOK, event: u32
     if event == EVENT_SYSTEM_FOREGROUND
     {
         // 前台切换是显示桌面迁移的早期信号：记下窗口并唤醒泵，由常驻线程按已采纳的桌面宿主做短暂预判。
+        if layer_trace::enabled()
+        {
+            layer_trace::record("foreground_winevent", json!({ "hint": layer_trace::window_info(window), "foreground": layer_trace::window_info(unsafe { GetForegroundWindow() }), "source": "winevent" }));
+        }
         FOREGROUND_HINT.store(window.0 as isize, Ordering::Release);
         super::wake_pump();
         return;

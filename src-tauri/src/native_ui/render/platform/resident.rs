@@ -36,6 +36,7 @@ use crate::contracts::settings::ApplicationPreferences;
 use crate::contracts::WorkspaceSnapshot;
 use crate::backend::platform::windows::{ShellDesktopState, anchor_layer_above_shell, desktop_items_setting_visible, desktop_items_visible, discover_shell_desktop, redraw_shell_desktop, set_desktop_items_visible};
 use crate::backend::app::recovery::GuardianProcess;
+use crate::native_ui::render::layer_trace;
 use windows::{
     Win32::{
         Foundation::{E_FAIL, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
@@ -725,6 +726,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
             }
         }
+        // 系统默认鼠标激活会把顶层宿主直接提到普通窗口上方，整块全屏透明层随后拦截前台窗口与任务栏。
+        // 保留鼠标消息，由常驻泵确认桌面内命中需要键盘时再显式交接焦点，并在同一轮恢复普通带位置。
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_SETTINGCHANGE | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONUP | WM_KEYDOWN | WM_KILLFOCUS | WM_CAPTURECHANGED | WM_CANCELMODE | WM_DISPLAYCHANGE | WM_DPICHANGED =>
         {
             if msg == WM_MOUSEMOVE
@@ -4491,23 +4495,85 @@ fn resident_host_ex_style() -> windows::Win32::UI::WindowsAndMessaging::WINDOW_E
     WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP
 }
 
-/// 显式点击/菜单操作时确认宿主同时是本线程焦点窗口与前台窗口；只把实际读数记作基线。
-fn ensure_host_keyboard_focus(hwnd: HWND) -> bool
+/// 当前前台是否属于本桌面宿主的显式键盘会话：真实宿主或仍存在的同线程代理都算，空句柄与外部窗口不算。
+fn foreground_belongs_to_host_activation(foreground: HWND, host: HWND, activation_proxy: HWND) -> bool
+{
+    !foreground.0.is_null() && (foreground == host || (!activation_proxy.0.is_null() && foreground == activation_proxy))
+}
+
+/// 显式交接优先把隐藏代理同时作为系统前台与键盘焦点；代理不可用时才回退真实宿主。
+fn keyboard_focus_target(hwnd: HWND, activation_proxy: HWND) -> HWND
+{
+    if activation_proxy.0.is_null() { hwnd } else { activation_proxy }
+}
+
+/// 显式点击/菜单操作时让隐藏代理同时持有系统前台与键盘焦点。
+///
+/// 直接 `SetForegroundWindow(host)` 会把透明宿主抬到普通窗口顶部；即使只对已在前台的代理调用 `SetFocus(host)`，
+/// 系统也会把真实宿主设为前台并再次抬层（真机轨迹 seq1638 到 seq1639）。因此代理同时承接键盘焦点，再将其窗口过程的键盘消息同步转给宿主，
+/// 绝不再激活宿主；代理失效时才回退旧宿主路径，并由调用方重锚或登记待重锚。
+fn ensure_host_keyboard_focus(hwnd: HWND, activation_proxy: HWND) -> bool
 {
     unsafe {
-        if GetForegroundWindow() != hwnd
+        let traced = layer_trace::enabled();
+        let foreground_before = GetForegroundWindow();
+        let proxy_usable = !activation_proxy.0.is_null() && IsWindow(Some(activation_proxy)).as_bool();
+        let usable_proxy = if proxy_usable { activation_proxy } else { HWND::default() };
+        let focus_target = keyboard_focus_target(hwnd, usable_proxy);
+        let belongs_to_our_activation = |value: HWND| foreground_belongs_to_host_activation(value, hwnd, usable_proxy);
+        if traced
         {
-            let _ = SetForegroundWindow(hwnd);
+            layer_trace::record("focus_request", serde_json::json!({ "host": layer_trace::window_info(hwnd), "activation_proxy": layer_trace::window_info(activation_proxy), "focus_target": layer_trace::window_info(focus_target), "foreground": layer_trace::window_info(foreground_before) }));
         }
-        if GetFocus() != hwnd && let Err(error) = SetFocus(Some(hwnd))
+        let mut set_foreground_attempted = false;
+        let mut foreground_allowed = None;
+        if foreground_before != focus_target
+        {
+            set_foreground_attempted = true;
+            if !SetForegroundWindow(focus_target).as_bool()
+            {
+                foreground_allowed = Some(false);
+                crate::log_warn!("原生常驻：显式操作请求前台未获系统立即允许，仍读取实际前台复核");
+            }
+            else
+            {
+                foreground_allowed = Some(true);
+            }
+        }
+        let set_focus_attempted = GetFocus() != focus_target;
+        if set_focus_attempted && let Err(error) = SetFocus(Some(focus_target))
         {
             crate::log_warn!("原生常驻：显式操作请求键盘焦点失败：{error}");
         }
         let foreground = GetForegroundWindow();
-        let focused = GetFocus() == hwnd;
-        if foreground != hwnd || !focused
+        let focused_window = GetFocus();
+        let focused = focused_window == focus_target;
+        let foreground_matches = foreground == focus_target;
+        let foreground_is_our_activation = belongs_to_our_activation(foreground);
+        if traced
         {
-            crate::log_warn!("原生常驻：宿主未取得键盘焦点：foreground_match={}，focus_match={focused}", foreground == hwnd);
+            layer_trace::record(
+                "focus_result",
+                serde_json::json!({
+                    "host": layer_trace::window_info(hwnd),
+                    "foreground": layer_trace::window_info(foreground),
+                    "activation_proxy": layer_trace::window_info(activation_proxy),
+                    "focus_target": layer_trace::window_info(focus_target),
+                    "focus_window": layer_trace::window_info(focused_window),
+                    "foreground_match": foreground_matches,
+                    "foreground_is_our_activation": foreground_is_our_activation,
+                    "foreground_is_proxy": foreground == activation_proxy,
+                    "foreground_is_host": foreground == hwnd,
+                    "focus_match": focused,
+                    "set_foreground_attempted": set_foreground_attempted,
+                    "foreground_allowed": foreground_allowed,
+                    "set_focus_attempted": set_focus_attempted,
+                }),
+            );
+        }
+        if !foreground_matches || !focused
+        {
+            crate::log_warn!("原生常驻：宿主未取得键盘焦点：foreground_match={foreground_matches}，focus_match={focused}");
             false
         }
         else
@@ -4517,10 +4583,50 @@ fn ensure_host_keyboard_focus(hwnd: HWND) -> bool
     }
 }
 
-/// 右键菜单不激活弹层，显式右键只把键盘交给对应宿主，并同步本轮前台基线。
-fn focus_context_menu_host(hwnd: HWND, last_foreground: &mut HWND)
+/// 显式指针交接后若宿主仍在普通带（例如代理不可用回退旧宿主，或其它系统操作改变了层级），重新锚到桌面壳上方、
+/// 全部普通工作窗口下方。代理可用时宿主原本就在普通带底部，锚定保持不动。显示桌面临时 Topmost 态或仍抬高的壳由层级管理器协调，
+/// 此处不拆组；若暂不锚定或移动后的邻居校验失败，把普通带标为待重锚，由下一轮整组协调纠正而不假定位置正确。
+fn focus_host_for_pointer(hwnd: HWND, shell: ShellDesktopState, show_desktop_layer: &mut ShowDesktopLayer) -> bool
 {
-    let _ = ensure_host_keyboard_focus(hwnd);
+    let activation_proxy = show_desktop_layer.prepare_focus_proxy(hwnd);
+    let focused = ensure_host_keyboard_focus(hwnd, activation_proxy);
+    let topmost = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
+    if topmost
+    {
+        show_desktop_layer.trace_snapshot("focus_layer_branch", &[hwnd], shell, serde_json::json!({ "branch": "topmost", "focused": focused }));
+        return focused;
+    }
+    let shell_root = unsafe { GetAncestor(HWND(shell.explorer_host as *mut _), GA_ROOT) };
+    let shell_raised = !shell_root.0.is_null() && unsafe { GetWindowLongPtrW(shell_root, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
+    if shell_raised
+    {
+        show_desktop_layer.request_normal_reanchor();
+        show_desktop_layer.trace_snapshot("reanchor_requested", &[hwnd], shell, serde_json::json!({ "source": "focus_host_for_pointer", "reason": "shell_raised", "focused": focused }));
+        return focused;
+    }
+    show_desktop_layer.trace_snapshot("reanchor_before", &[hwnd], shell, serde_json::json!({ "source": "focus_host_for_pointer", "focused": focused }));
+    let anchored = anchor_layer_above_shell(hwnd, shell);
+    if anchored.is_ok()
+    {
+        show_desktop_layer.trace_snapshot("reanchor_after", &[hwnd], shell, serde_json::json!({ "source": "focus_host_for_pointer", "focused": focused, "ok": true }));
+    }
+    match anchored
+    {
+        Ok(()) => focused,
+        Err(error) =>
+        {
+            show_desktop_layer.request_normal_reanchor();
+            show_desktop_layer.trace_snapshot("reanchor_failed", &[hwnd], shell, serde_json::json!({ "source": "focus_host_for_pointer", "focused": focused, "error": &error }));
+            crate::log_warn!("原生常驻：显式指针取得焦点后恢复普通窗口下方的桌面层级失败：{error}");
+            false
+        }
+    }
+}
+
+/// 右键菜单不激活弹层，显式右键先把键盘交给对应宿主并维持普通带，系统菜单随后仍由 Shell 取得自己的前台。
+fn focus_context_menu_host(hwnd: HWND, last_foreground: &mut HWND, shell: ShellDesktopState, show_desktop_layer: &mut ShowDesktopLayer)
+{
+    let _ = focus_host_for_pointer(hwnd, shell, show_desktop_layer);
     *last_foreground = unsafe { GetForegroundWindow() };
 }
 
@@ -5143,9 +5249,10 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             if foreground != last_foreground
             {
                 last_foreground = foreground;
-                // 点击子宿主交接键盘焦点时，系统可能报告 Explorer 根窗成为前台。
-                // 这仍在桌面内，不能清除刚取得焦点并置顶的格子。
-                if !screens.iter().any(|screen| screen.hwnd == foreground || foreground_matches_desktop_root(foreground, unsafe { GetAncestor(screen.hwnd, GA_ROOT) }))
+                // 点击桌面项目时，系统可能报告 Explorer 根窗成为前台；显式交接后前台与键盘焦点也可能是本进程的隐藏代理。
+                // 二者仍属于本桌面会话，不能清除刚取得的输入态；切到其它进程前台才清理。
+                let activation_proxy = show_desktop_layer.focus_proxy();
+                if !screens.iter().any(|screen| foreground_belongs_to_host_activation(foreground, screen.hwnd, activation_proxy) || foreground_matches_desktop_root(foreground, unsafe { GetAncestor(screen.hwnd, GA_ROOT) }))
                 {
                     for screen in screens.iter_mut()
                     {
@@ -5219,7 +5326,10 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 {
                     takeover_guard.shell = next;
                     // 先移动本进程自有层，再处理可能阻塞的跨进程列表隐藏；画面层级不再排在一次固定等待之后。
-                    if let Err(error) = show_desktop_layer.place_current(&layer_hwnds, next)
+                    show_desktop_layer.trace_snapshot("reanchor_before", &layer_hwnds, next, serde_json::json!({ "source": "topology_confirm" }));
+                    let placed = show_desktop_layer.place_current(&layer_hwnds, next);
+                    show_desktop_layer.trace_snapshot(if placed.is_ok() { "reanchor_after" } else { "reanchor_failed" }, &layer_hwnds, next, serde_json::json!({ "source": "topology_confirm", "ok": placed.is_ok(), "error": placed.as_ref().err() }));
+                    if let Err(error) = placed
                     {
                         crate::log_warn!("原生常驻：Explorer 桌面层拓扑确认后重新锚定独立应用层失败：{error}");
                     }
@@ -5231,7 +5341,10 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 {
                     // 先完成本进程自有宿主的置顶/降层；同一 Explorer 视图迁移时的跨进程列表校验可能等待数百毫秒，
                     // 不能把它放在层级切换之前，否则系统已抬高桌面壳或恢复普通窗口时自有层会短暂被遮挡或悬浮在前台之上。
-                    if let Err(error) = show_desktop_layer.place_current(&layer_hwnds, next)
+                    show_desktop_layer.trace_snapshot("reanchor_before", &layer_hwnds, next, serde_json::json!({ "source": "topology_reattach" }));
+                    let placed = show_desktop_layer.place_current(&layer_hwnds, next);
+                    show_desktop_layer.trace_snapshot(if placed.is_ok() { "reanchor_after" } else { "reanchor_failed" }, &layer_hwnds, next, serde_json::json!({ "source": "topology_reattach", "ok": placed.is_ok(), "error": placed.as_ref().err() }));
+                    if let Err(error) = placed
                     {
                         crate::log_warn!("原生常驻：Explorer 桌面层拓扑变化后重新锚定独立应用层失败，转整组重建：{error}");
                         exit = "shell-change";
@@ -5294,7 +5407,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     && let Some(monitor) = shared.rename_monitor.take()
                     && let Some(screen) = screens.iter().find(|screen| screen.monitor == monitor)
                 {
-                    let _ = ensure_host_keyboard_focus(screen.hwnd);
+                    let _ = focus_host_for_pointer(screen.hwnd, takeover_guard.shell, &mut show_desktop_layer);
                 }
                 let cost = message_started.elapsed().as_millis();
                 if cost > diag_max_msg
@@ -5750,7 +5863,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 {
                     if let Some(content) = &mut shared.session.content && content.music_focus.take().is_some() { screens[index].dirty = true; }
                     // 用户显式点击桌面才允许接管前台与键盘；悬停、自动展开和后台刷新都不调用这里。
-                    let _ = ensure_host_keyboard_focus(screens[index].hwnd);
+                    let _ = focus_host_for_pointer(screens[index].hwnd, takeover_guard.shell, &mut show_desktop_layer);
                     // 记录实际前台读数；若系统尚未交接，不能把旧前台误当成已经采纳本次聚焦。
                     last_foreground = unsafe { GetForegroundWindow() };
                     // 菜单在自己的置顶窗口里：本窗口收到的点击一定是「菜单外点击」，
@@ -6110,6 +6223,8 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     // 右键：命中项目/成员时在指针处打开覆盖层菜单；点空白或已在菜单外右键则关菜单。
                     let screen = &mut screens[index];
                     shared.dismiss_transients();
+                    // 系统默认激活已拒绝；所有右键先显式交接宿主键盘，覆盖层与 Shell 菜单都不再依赖默认激活。
+                    focus_context_menu_host(screen.hwnd, &mut last_foreground, takeover_guard.shell, &mut show_desktop_layer);
                     let hit = screen.hits.hit(x, y);
                     if let Some((portal, view, _, region)) = shared.portal_under(screen, (x, y))
                         && let Some((row, request)) = portal_row_menu(&portal, &view, region, &screen.monitor, (x, y))
@@ -6149,11 +6264,6 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     // 格子（组件/围栏本体）走自绘覆盖菜单。前者由 Shell 执行系统动词，
                     // 后者只有产品命令，用自绘才不会为了几个开关去弹一个系统菜单。
                     let shell_menu = menu_route(hit.as_ref().map(|hit| (&hit.kind, &hit.region))) == MenuRoute::Shell;
-                    if !shell_menu || shared.app.is_none()
-                    {
-                        // 这里只给自绘菜单交接焦点，系统菜单继续由 Shell 自己处理键盘。
-                        focus_context_menu_host(screen.hwnd, &mut last_foreground);
-                    }
                     // 格子（组件 / 门户）用自绘菜单：系统菜单没有这些产品动作。
                     if !shell_menu
                         && let Some(instance) = hit.as_ref().filter(|hit| matches!(hit.kind, TargetKind::Component | TargetKind::Portal)).map(|hit| hit.id.clone())
@@ -7471,6 +7581,38 @@ mod tests
         assert_eq!((style & WS_EX_NOACTIVATE).0, 0, "WS_EX_NOACTIVATE 会让系统在点击时不激活宿主，WM_KEYDOWN 永远不进消息泵");
         assert_eq!((style & WS_EX_TOOLWINDOW).0, WS_EX_TOOLWINDOW.0);
         assert_eq!((style & WS_EX_NOREDIRECTIONBITMAP).0, WS_EX_NOREDIRECTIONBITMAP.0);
+    }
+
+    /// 鼠标激活由常驻循环在确认键盘焦点后显式完成；系统默认激活会把全屏宿主抬到普通窗口上方，必须先拒绝再交接。
+    #[test]
+    fn resident_host_defers_mouse_activation_to_guarded_focus_handoff()
+    {
+        let result = unsafe { proc(HWND::default(), WM_MOUSEACTIVATE, WPARAM(0), LPARAM(0)) };
+        assert_eq!(result.0, MA_NOACTIVATE as isize, "默认 MA_ACTIVATE 会由系统直接把宿主升到普通窗口顶部；必须先返回 MA_NOACTIVATE，再在泵内确认焦点并恢复桌面层级");
+    }
+
+    /// 前台归属把同线程代理当作本应用激活，避免定时清理刚取得的键盘焦点；空句柄、异柄或已无代理时不能误判。
+    #[test]
+    fn foreground_belongs_to_host_activation_accepts_only_host_or_live_proxy()
+    {
+        let host = HWND(0x10 as *mut _);
+        let proxy = HWND(0x20 as *mut _);
+        let foreign = HWND(0x30 as *mut _);
+        assert!(foreground_belongs_to_host_activation(host, host, proxy), "真实宿主仍是本应用激活");
+        assert!(foreground_belongs_to_host_activation(proxy, host, proxy), "隐藏代理持有系统前台时仍属于本桌面会话");
+        assert!(!foreground_belongs_to_host_activation(proxy, host, HWND::default()), "代理不可用或已销毁时不能按代理匹配");
+        assert!(!foreground_belongs_to_host_activation(foreign, host, proxy), "外部应用前台不得被当作本应用激活");
+        assert!(!foreground_belongs_to_host_activation(HWND::default(), host, proxy), "空前台不得匹配语义");
+    }
+
+    /// 显式键盘交接在代理有效时绝不把焦点交给真实宿主，避免 SetFocus(host) 激活并抬升全屏层；代理失效才回退。
+    #[test]
+    fn keyboard_focus_target_prefers_proxy_and_falls_back_to_host()
+    {
+        let host = HWND(0x10 as *mut _);
+        let proxy = HWND(0x20 as *mut _);
+        assert_eq!(keyboard_focus_target(host, proxy), proxy, "有效代理同时承接前台与键盘焦点，真实宿主不再成为焦点窗口");
+        assert_eq!(keyboard_focus_target(host, HWND::default()), host, "代理不可用时回退真实宿主，不静默丢弃键盘焦点");
     }
 
     /// 客户端坐标换算按 DPI 缩放到 DIP。
