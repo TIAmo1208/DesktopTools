@@ -39,6 +39,8 @@ whenToUse: 在 E:\Project\WebView\DesktopTools 改代码、跑验证、同步事
 - 主题/插件改动后先 `npm run sync:plugin`；开发运行扫描 `build/target/debug/plugin`。
 - 跑开发版前先退出已安装实例：互斥体 `Local\DesktopTools.DesktopMenu.Instance` 被占用时，开发版会静默退出（exit 0，日志止于「初始化完成」）。
 - 断言页依赖 `npm run dev` 的 `127.0.0.1:1420`；被其他进程占用时运行器会打印 PID 并以退出码 2 结束，按环境问题处理。
+- 定位或修改大文件先 `npm run source:outline -- <路径> --query <符号>`，再按返回起止行有界读取，避免先整段反复读取；它是启发式词法大纲、不替代原文或类型检查，选项与限制见 `docs/agents/源码导航.md`。
+- 正式 release 验收先 `npm run native:candidate -- status` 核对构建和运行哈希，再用 `launch`（可带 `--trace`）；它只从普通用户暂存目录启动，不会结束旧实例，旧哈希运行会明确阻止。不要直接从带 Low 标签的构建目录启动或手工临时复制；命令与字段见 `docs/agents/构建运行.md`。
 - 长时间、执行完成会自动回复的任务启动后不要阻塞等待：可结束本轮等完成通知在下一轮续接，也可继续执行其他不争用同一构建目录或任务结果的工作；严禁使用延时等待（`sleep`/`Start-Sleep`）、`job_output wait` 或反复轮询；中间状态写 JSONL/日志落盘。
 
 ## 4. 停止与升级
@@ -55,6 +57,7 @@ whenToUse: 在 E:\Project\WebView\DesktopTools 改代码、跑验证、同步事
 - 只结束本轮启动的开发服务器、无头 Edge、开发版实例与后台任务；确认 1420 无监听。
 - 只暂存通过验收的改动；同一行为变更与受影响的事实文档放在同一提交。
 - 验收记录写 `build/validation/记录/`，写清构建、命令、退出码、证据类型与未验证项。
+- 清理 `.scratch` 前运行 `npm run scratch:check`。它只读报告孤立目录、失效索引链接与问题文档的非法/已闭环状态，不删除文件，也不判断工作是否真的验收完成；`字号缩放方案` 等暂停稿按保护范围保留。
 
 ## References
 

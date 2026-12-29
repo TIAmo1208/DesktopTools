@@ -1,14 +1,59 @@
 name: quality
 
-# 护栏：类型检查 + 项目全量门禁（含 cargo test）+ 真实组件断言页。
+# 门禁分层（触发矩阵，改动时保持条件可机械判定）：
+# - Refactor/** push：只跑 fast（现有 typecheck、test:scripts、docs:check），不跑已知不稳定的全量 Rust 套件与浏览器断言。
+# - main、Feature/** push 与所有 pull_request：跑 check（原类型检查 + npm test 全量门禁）与 browser（观察态）。
+# - workflow_dispatch：默认 fast；显式选 full 时跑 check 与 browser。
+# - 各作业按 ref 自行取消旧运行：fast 不会取消完整门禁，完整门禁也不会被 fast 取消。
 on:
   push:
-    branches: [main, "Feature/**"]
+    branches: [main, "Feature/**", "Refactor/**"]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      gate:
+        description: "门禁级别：fast 只跑快速可靠门禁；full 跑完整门禁（含 npm test）与浏览器断言"
+        type: choice
+        options: [fast, full]
+        default: fast
 
 jobs:
-  check:
+  fast:
+    # Refactor/** push，或手动派发且未选择 full 时运行；完整门禁已覆盖的 push/PR 不重复运行。
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref_name, 'Refactor/')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.gate != 'full')
     runs-on: windows-latest
+    concurrency:
+      group: quality-fast-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+        # 仓库未跟踪 package-lock.json，setup-node 的 npm 缓存无依赖文件可哈希，故不启用 cache。
+      - name: 安装依赖
+        # 仓库未跟踪 package-lock.json（见 .gitignore），因此用 npm install；
+        # 若以后要可复现构建，改为跟踪 lockfile 并使用 npm ci。
+        run: npm install --no-audit --no-fund
+      - name: 类型检查
+        run: npm run typecheck
+      - name: 脚本测试
+        run: npm run test:scripts
+      - name: 文档检查
+        run: npm run docs:check
+
+  check:
+    # 原完整门禁：main、Feature/** push，所有 pull_request，或手动派发选 full；不覆盖 Refactor/** push。
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' && (github.ref_name == 'main' || startsWith(github.ref_name, 'Feature/'))) ||
+      (github.event_name == 'workflow_dispatch' && inputs.gate == 'full')
+    runs-on: windows-latest
+    concurrency:
+      group: quality-check-${{ github.ref }}
+      cancel-in-progress: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -29,7 +74,14 @@ jobs:
   browser:
     runs-on: windows-latest
     timeout-minutes: 15
-    # 浏览器断言仍为观察项；稳定两周后再改为阻断。
+    # 与 check 共用触发条件；浏览器断言仍为观察项，稳定两周后再改为阻断。
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' && (github.ref_name == 'main' || startsWith(github.ref_name, 'Feature/'))) ||
+      (github.event_name == 'workflow_dispatch' && inputs.gate == 'full')
+    concurrency:
+      group: quality-browser-${{ github.ref }}
+      cancel-in-progress: true
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4

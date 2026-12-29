@@ -9,6 +9,7 @@ Desktop Tools 是 Windows 桌面内容工作区（Tauri + React）：前端负�
 - 使用者文档：根 `README.md` 说明产品定位、当前功能、构建运行与功能边界，不链接内部事实文档。
 - 代码结构：`src/README.md`、`src-tauri/README.md` 说明实际目录、模块职责、入口与依赖方向。
 - 领域事实：`CONTEXT.md` 记录领域语言（按三级标题分节，按小节定位、不整读）与运行不变量；已确认决策见 `docs/adr/`；视觉规范见 `docs/design/视觉规范.md`（设置界面行级细则见 `docs/design/设置界面规范.md`）；验收方法见 `docs/validation/验收流程.md`，本机验收记录写在本机 `build/validation/记录/`（不入库）。
+- 定位或修改大文件先用 `npm run source:outline -- <路径> --query <符号>`，再按起止行有界读取；入口、选项与启发式边界见[源码导航](docs/agents/源码导航.md)。
 
 按触发条件读取，不整份套用：
 
@@ -42,7 +43,7 @@ Desktop Tools 是 Windows 桌面内容工作区（Tauri + React）：前端负�
 
 - 测试分两层：功能测试是受影响范围的定向测试，修改时只执行受影响的功能测试；完成测试是全量 `npm test`，只在分支合并时的检查执行。类型检查、受影响功能测试、完成测试与提交前空白检查的命令见 `docs/agents/构建运行.md`「门禁命令」。
 - 运行前提：设置窗读 `build/frontend`（改前端先 `npm run build`）；改主题/插件后 `npm run sync:plugin`；跑开发版前退出已安装实例；Rust 命令走 npm script（已注入 TMP）。TMP、互斥体、1420、0xC0000142 与后台任务完成通知见 `docs/agents/环境前提.md`。
-- 提交前守卫：`npm run check:commit`（暂存空白检查 + `npm run typecheck`）；CI（`.github/workflows/quality.yml`）跑 `typecheck`、`npm test` 与浏览器断言（浏览器断言为观察态，暂不阻断）。本机 git 执行 shell 钩子会被沙箱拒绝，因此不安装 git hook。
+- 提交前守卫：`npm run check:commit`（暂存空白检查 + `npm run typecheck`）；CI（`.github/workflows/quality.yml`）在 `Refactor/**` 推送运行 `typecheck`、`test:scripts`、`docs:check` 快速门禁，在 PR、合入分支和手动完整派发运行 `typecheck`、`npm test` 与观察态浏览器断言（浏览器断言暂不阻断）。本机 git 执行 shell 钩子会被沙箱拒绝，因此不安装 git hook。
 
 ## 工具与环境事实
 
@@ -79,6 +80,7 @@ Desktop Tools 是 Windows 桌面内容工作区（Tauri + React）：前端负�
 
 - `.scratch/` 是本地临时工作区（已 gitignore），只放待查问题与修复过程中的中间文件；不得建在 `src/`、`src-tauri/` 下。按问题分目录，问题记录固定叫 `问题.md`，其余按用途命名（`probe-*.py`、`log-*.txt`、`证据快照/`）。问题记录不得散落在 `.scratch/` 根。
 - 问题修复且事实已同步到 `CONTEXT.md` 或 ADR 后删除该目录；执行中、待决策、待验收的保留。
+- 清理 `.scratch` 前运行 `npm run scratch:check`：只读核对顶层目录是否被未闭环索引引用、本地链接是否存在、问题记录是否声明未闭环状态；它只报结构漂移，不判断语义上的完成，结果需人工复核。
 - 暂存按文件路径显式指定，不用目录级 `git add <目录>`：目录级暂存会把刚生成的临时文件一并收入索引。
 
 ## Git

@@ -6,10 +6,12 @@
 
 ```bash
 node scripts/提示产物路径.mjs
+npm run native:candidate -- status
 netstat -ano | grep ':1420'
 tasklist /FI "IMAGENAME eq desktop-tools.exe" /NH
 ```
 
+- `native:candidate -- status` 报告构建哈希、实际运行 PID/路径/哈希与暂存副本是否一致；看到旧哈希 `hash mismatch` 时不要当作新候选的验收结果。正式候选一律用 `npm run native:candidate -- launch`，不要直接启动带 Low 标签的构建目录 exe；细节见 `docs/agents/构建运行.md` 与 `docs/agents/环境前提.md`。
 - 1420 有监听：确认是本仓库的 `npm run dev`，不是其他服务。
 - `desktop-tools.exe` 在运行：先正常退出，否则开发版会因互斥体静默退出。
 - 产物路径缺失：按下面的顺序补。
