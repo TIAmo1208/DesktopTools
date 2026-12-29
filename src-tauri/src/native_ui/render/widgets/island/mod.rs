@@ -903,6 +903,17 @@ static ISLAND_SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 static ISLAND_REPOSITIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// 并集边界移窗前与合成器收口的次数；探针与测试用来证明「先发布内容、再移窗」仍成立。
 static ISLAND_FLUSHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// 测试探针：按发生顺序记录几何事务的收口与移窗步骤，生产构建不包含。
+#[cfg(test)]
+static ISLAND_PRESENT_ORDER: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+/// 测试探针：追加一次几何事务步骤。
+#[cfg(test)]
+fn note_present_step(step: &'static str) { ISLAND_PRESENT_ORDER.lock().unwrap_or_else(|error| error.into_inner()).push(step); }
+
+/// 测试探针：取走并清空已记录的几何事务步骤。
+#[cfg(test)]
+fn take_present_steps() -> Vec<&'static str> { std::mem::take(&mut *ISLAND_PRESENT_ORDER.lock().unwrap_or_else(|error| error.into_inner())) }
 
 /// 轮询调用次数。
 pub fn poll_calls() -> usize { ISLAND_POLLS.load(std::sync::atomic::Ordering::SeqCst) }
@@ -1211,19 +1222,8 @@ impl IslandWindow
         }
         if (runtime.config.capsule.length - before).abs() > 0.01
         {
-            let work = rect_from_pixels(runtime.work_px, runtime.dpi);
-            let next = geometry(&runtime.config, IslandState::Collapsed, work).map_err(|reason| Error::new(E_FAIL, reason))?;
-            let target = window_pixels(&next, runtime.work_px, runtime.dpi);
-            if target != window_pixels(&runtime.geometry, runtime.work_px, runtime.dpi)
-            {
-                let (x, y, width, height) = target;
-                ISLAND_REPOSITIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                unsafe {
-                    SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, width, height, SWP_NOACTIVATE).map_err(|error| Error::new(E_FAIL, format!("SetWindowPos(capsule) 失败：{error}")))?;
-                }
-            }
-            translate_local_pointer(&mut runtime.last_pointer, runtime.geometry.window, next.window);
-            runtime.geometry = next;
+            // 长度变化改了可见窗口盒：与切态共用几何事务，先提交目标帧再移窗，不能先移窗后补帧。
+            return self.apply_geometry_and_paint();
         }
         self.publish_frame()
     }
@@ -1274,6 +1274,8 @@ impl IslandWindow
                 // 目标光栅就绪、即将发布时与当前合成帧收口，随后立即移窗，二者不能跨合成帧。
                 ISLAND_FLUSHES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let _ = unsafe { DwmFlush() };
+                #[cfg(test)]
+                note_present_step("flush");
                 Ok(())
             })
         });
@@ -1309,6 +1311,8 @@ impl IslandWindow
             let _ = self.publish_frame();
             return Err(Error::new(E_FAIL, format!("SetWindowPos(geom) 失败：{error}")));
         }
+        #[cfg(test)]
+        note_present_step("move");
         runtime.last_paint_area = outcome.raster_pixels;
         runtime.last_paint_full = outcome.full;
         ISLAND_PUBLISHED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1381,13 +1385,7 @@ impl IslandWindow
         }
         let (x, y, width, height) = target;
         ISLAND_REPOSITIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if runtime.hover.current != IslandState::Expanded
-        {
-            unsafe { SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, width, height, SWP_NOACTIVATE)?; }
-            runtime.geometry = start.clone();
-            return self.publish_frame();
-        }
-        // 旧表面一直保持可见。顺序必须是「先把并集坐标的首帧画进后台表面并提交，再移窗」：
+        // 所有切态起点（展开、收起、紧凑）都必须先把并集坐标的首帧画进后台表面并提交，再移窗；
         // 反了就会有一帧是「窗口已在新位置、视觉里还是旧表面」，表现为画面缩在左上角闪一下。
         let old = runtime.geometry.window;
         let list = runtime.frames.last().map(|list| list.translated(old.x-start.window.x, old.y-start.window.y)).unwrap_or_else(|| draw_with_draft(&runtime.config,start,&runtime.theme,runtime.dpi,live_input::draft(runtime),&runtime.ink,false));
@@ -1400,6 +1398,8 @@ impl IslandWindow
             // 并集窗口左上角会露出一帧旧表面（表现为画面缩到屏幕左上角闪一下）。
             ISLAND_FLUSHES.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
             let _ = unsafe { DwmFlush() };
+            #[cfg(test)]
+            note_present_step("flush");
             Ok(())
         }));
         if let Err(error) = submitted
@@ -1410,6 +1410,8 @@ impl IslandWindow
         }
         // 新内容已经提交到合成器，此时才把窗口盒挪到并集位置；旧位置不会出现半成品帧。
         unsafe { SetWindowPos(self.hwnd,Some(HWND_TOPMOST),x,y,width,height,SWP_NOACTIVATE | SWP_NOCOPYBITS)?; }
+        #[cfg(test)]
+        note_present_step("move");
         runtime.geometry = start.clone();
         Ok(())
     }
@@ -2521,8 +2523,10 @@ mod tests
         unsafe { (*window.runtime).sampler = CursorSampler::script(vec![inside]) };
 
         // 收起 → 紧凑：起点定位 1 次，动画期间窗口盒不变，终点精确。
+        let _ = take_present_steps();
         let moves = reposition_calls();
         window.switch(IslandState::Compact, "测试切态").expect("切紧凑");
+        assert_eq!(take_present_steps(), ["flush", "move"], "紧凑起点必须先提交并合成收口，再移窗");
         let mut samples = Vec::new();
         for _ in 0..3
         {
@@ -3731,7 +3735,10 @@ mod tests
         window.replace(new, theme).expect("换来源");
         assert!((window.geometry().window.width - start).abs() < 0.01, "首帧仍按旧正文宽落位");
         // 240ms 时旧正文已收完，窗口窄到只剩锚点行。
+        let _ = take_present_steps();
         window.pump_for(260).expect("泵到收回");
+        let steps = take_present_steps();
+        assert!(!steps.is_empty() && steps.chunks(2).all(|pair| pair == ["flush", "move"]), "胶囊逐帧收放必须每次都先提交并合成收口再移窗：{steps:?}");
         let shrunk = window.geometry().window.width;
         assert!(shrunk < start - 20., "旧正文收回后窗口必须变窄：{shrunk} vs {start}");
         assert!(shrunk < end, "收缩段应低于新内容终态宽：{shrunk} vs {end}");
