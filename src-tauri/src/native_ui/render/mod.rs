@@ -15,37 +15,38 @@
 //! `--native-spec-diff`（规格表与几何导出对账，见 [`spec_diff`]）、
 //! `--native-layer-trace-snapshot`（显式轨迹环境变量下的只读层级快照，见 [`layer_trace`]）。
 
+mod focus_bar;
 mod presentation;
 
 #[path = "scene/draw.rs"]
 pub mod draw;
 #[path = "scene/geometry.rs"]
 pub mod geometry;
-#[path = "scene/workspace_scene.rs"]
-mod workspace_scene;
 #[path = "typography.rs"]
 pub(crate) mod typography;
+#[path = "scene/workspace_scene.rs"]
+mod workspace_scene;
 
-#[path = "platform/painter.rs"]
-pub mod painter;
 #[path = "platform/host.rs"]
 pub mod host;
 #[path = "platform/input.rs"]
 pub mod input;
-#[path = "platform/live.rs"]
-mod live;
-#[path = "platform/resident.rs"]
-mod resident;
-#[path = "platform/layer_trace.rs"]
-mod layer_trace;
-#[path = "platform/menu_popup.rs"]
-mod menu_popup;
-#[path = "platform/rename_edit.rs"]
-mod rename_edit;
 #[path = "platform/island_runtime.rs"]
 pub(crate) mod island_runtime;
+#[path = "platform/layer_trace.rs"]
+mod layer_trace;
+#[path = "platform/live.rs"]
+mod live;
+#[path = "platform/menu_popup.rs"]
+mod menu_popup;
+#[path = "platform/painter.rs"]
+pub mod painter;
 #[path = "platform/preview_window.rs"]
 mod preview_window;
+#[path = "platform/rename_edit.rs"]
+mod rename_edit;
+#[path = "platform/resident.rs"]
+mod resident;
 
 #[path = "tiles/content/mod.rs"]
 mod content;
@@ -53,10 +54,10 @@ mod content;
 pub(crate) mod headers;
 #[path = "tiles/music/mod.rs"]
 pub mod music_tile;
-#[path = "tiles/portal/mod.rs"]
-pub mod portal_tile;
 #[path = "tiles/portal/session.rs"]
 mod portal_session;
+#[path = "tiles/portal/mod.rs"]
+pub mod portal_tile;
 
 #[path = "diag/geometry_dump.rs"]
 pub(crate) mod geometry_dump;
@@ -75,12 +76,12 @@ pub mod common;
 pub mod island;
 #[path = "widgets/island_content.rs"]
 pub mod island_content;
-#[path = "widgets/island_sources.rs"]
-mod island_sources;
 #[path = "widgets/island_messages.rs"]
 mod island_messages;
 #[path = "widgets/island_motion.rs"]
 pub(crate) mod island_motion;
+#[path = "widgets/island_sources.rs"]
+mod island_sources;
 #[path = "widgets/menu.rs"]
 pub mod menu;
 #[path = "widgets/preview.rs"]
@@ -90,20 +91,20 @@ mod preview_animation;
 #[path = "widgets/preview_hover.rs"]
 mod preview_hover;
 
-#[path = "widgets/toast/mod.rs"]
-pub(crate) mod toast;
 #[path = "widgets/preview_markdown.rs"]
 mod preview_markdown;
 #[path = "widgets/text_metrics.rs"]
 mod text_metrics;
 #[path = "widgets/theme.rs"]
 mod theme;
-/// UI 参数取值快照：主题 `ui` 段 + 本地覆盖，内置默认由调用处传入。
-pub(crate) mod ui_params;
+#[path = "widgets/toast/mod.rs"]
+pub(crate) mod toast;
 /// 开发期调参（`--tuning`）：覆盖、热重载、浮层与补丁导出；release 构建不编译这些代码。
 #[cfg(debug_assertions)]
 #[path = "tuning.rs"]
 pub(crate) mod tuning;
+/// UI 参数取值快照：主题 `ui` 段 + 本地覆盖，内置默认由调用处传入。
+pub(crate) mod ui_params;
 /// release 的空实现：调用点保持无条件，调参 UI 与覆盖层不进入 release 构建。
 #[cfg(not(debug_assertions))]
 pub(crate) mod tuning
@@ -142,18 +143,18 @@ pub(crate) mod tuning
 #[path = "widgets/thumbs.rs"]
 pub mod thumbs;
 
-pub use geometry_dump::{run_geometry_dump, run_ui_fixture};
+pub use content::run_content;
 #[cfg(feature = "ui-workbench")]
 pub use geometry_dump::workbench_frame;
-pub use spec_diff::run_spec_diff;
+pub use geometry_dump::{run_geometry_dump, run_ui_fixture};
+pub use input::{InputReport, run_input};
+pub use island_runtime::{NativeIslandRuntime, spawn_native_island};
 pub use live::run_live;
-pub use resident::{run_resident, spawn_native_desktop};
+pub use preview_window::run_preview;
 pub(crate) use resident::request_desktop_item_rename;
 pub(crate) use resident::{collect_saved, weather_forecast};
-pub use preview_window::run_preview;
-pub use island_runtime::{NativeIslandRuntime, spawn_native_island};
-pub use content::run_content;
-pub use input::{InputReport, run_input};
+pub use resident::{run_resident, spawn_native_desktop};
+pub use spec_diff::run_spec_diff;
 /// 菜单动作自检：无窗口、无桌面改动，只在进程内走菜单计划与动作解释。
 pub fn run_menu_selftest() -> serde_json::Value { crate::backend::commands::workspace_menu::selftest_report() }
 
@@ -184,15 +185,12 @@ pub fn run_refresh_policy_probe(args: Vec<String>) -> Result<(), String>
 
 /// 原生层级只读快照诊断：要求显式设置 `DESKTOP_NATIVE_LAYER_TRACE=<jsonl路径>`，只记录当前前台、桌面根与顶层 Z 序，
 /// 不建窗、不发送输入、不改变窗口层级，跑完即退出；用于在真机上安全验证轨迹格式与当前状态。
-pub fn run_layer_trace_snapshot() -> Result<(), String>
-{
-    layer_trace::run_snapshot_diagnostic()
-}
+pub fn run_layer_trace_snapshot() -> Result<(), String> { layer_trace::run_snapshot_diagnostic() }
 
 pub use island::run_island;
+pub use menu::run_menu;
 pub use music_tile::run_music;
 pub use portal_session::run_portal;
-pub use menu::run_menu;
 /// 诊断入口在装配前把偏好里的界面字体交给绘制器：主题只改数据，字体经偏好生效（ADR-0053 阶段 4）。
 pub fn preload_ui_font()
 {

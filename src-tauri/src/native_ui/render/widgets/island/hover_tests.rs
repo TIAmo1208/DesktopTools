@@ -76,7 +76,7 @@ fn saved_font_size_changes_capsule_measurement_and_hover_text()
     assert!(hover.refresh(false, measure).unwrap().length > before);
     let card = Rect::new(0., 0., hover.width, hover.height());
     let mut list = DrawList::new();
-    hover.paint(&mut list, card, Color(0xffffffff), Color(0x000000ff), 1.);
+    hover.paint(&mut list, card, Color(0xffffffff), Color(0x000000ff), Color(0xff7f00ff), 1.);
     assert!(list.commands().iter().any(|cmd| matches!(cmd, DrawCommand::Caption { text, size, .. } if text == "13:21" && *size == 18.)));
 }
 
@@ -89,15 +89,25 @@ fn notice_text_is_centered_in_the_close_button_rail()
     let card = Rect::new(0., 0., hover.width, hover.height());
     let rail = hover.control(card, 0, false);
     let mut list = DrawList::new();
-    hover.paint(&mut list, card, Color(0xffffffff), Color(0x000000ff), 1.);
-    let rect = list.commands().iter().find_map(|cmd| match cmd {
-        DrawCommand::Caption { rect, text, .. } if text.contains("正文") => Some(*rect),
-        _ => None,
-    }).unwrap();
-    let icon = list.commands().iter().find_map(|cmd| match cmd {
-        DrawCommand::Image { rect, .. } if rect.y >= rail.y && rect.x < rail.x => Some(*rect),
-        _ => None,
-    }).unwrap();
+    hover.paint(&mut list, card, Color(0xffffffff), Color(0x000000ff), Color(0xff7f00ff), 1.);
+    let rect = list
+        .commands()
+        .iter()
+        .find_map(|cmd| match cmd
+        {
+            DrawCommand::Caption { rect, text, .. } if text.contains("正文") => Some(*rect),
+            _ => None,
+        })
+        .unwrap();
+    let icon = list
+        .commands()
+        .iter()
+        .find_map(|cmd| match cmd
+        {
+            DrawCommand::Image { rect, .. } if rect.y >= rail.y && rect.x < rail.x => Some(*rect),
+            _ => None,
+        })
+        .unwrap();
     assert_eq!((icon.width, rect.x - icon.right()), (26., 8.));
     assert_eq!(icon.y + icon.height / 2., rail.y + rail.height / 2.);
     assert!(rect.y > rail.y && rect.bottom() < rail.bottom());
@@ -105,34 +115,44 @@ fn notice_text_is_centered_in_the_close_button_rail()
     hover.notice_glyphs.clear();
     hover.refresh(false, measure).unwrap();
     let mut plain = DrawList::new();
-    hover.paint(&mut plain, card, Color(0xffffffff), Color(0x000000ff), 1.);
-    let anchor = hover.anchor_rect(card,0);
+    hover.paint(&mut plain, card, Color(0xffffffff), Color(0x000000ff), Color(0xff7f00ff), 1.);
+    let anchor = hover.anchor_rect(card, 0);
     assert!(plain.commands().iter().any(|cmd| matches!(cmd, DrawCommand::StrokeRoundRect { rect:r,width,.. } if *width == 2. && r.x == anchor.x - 1. && r.width == anchor.width + 2.)));
     assert!(plain.commands().iter().any(|cmd| matches!(cmd, DrawCommand::Caption { rect:r,text,.. } if text.contains("正文") && r.x == icon.x)), "没有图标时不保留空列");
 }
 
 #[test]
-fn hovered_notice_scrolls_only_its_body_and_close_tracks_press() {
-    let input = CapsuleInput { messages: MessageInput { count:1, text:None }, ..Default::default() };
-    let mut h=Hover::new(input,vec![("来源".into(),"长".repeat(80),"10:01".into())],vec![],String::new(),String::new());
-    h.refresh(false,measure).unwrap();
-    let card=Rect::new(0.,0.,h.width,h.height()); let body=h.notice_body(card,0); let rail=h.control(card,0,false);
-    let over=Some((body.x+1.,body.y+1.)); let close=Some((rail.x+1.,rail.y+1.)); let ink=Color(0xffffffff);
-    let paint=|h:&Hover| {let mut l=DrawList::new();h.paint(&mut l,card,ink,Color(0),1.);l};
-    h.sample_pointer(card,over,None,0,true);
-    assert!(h.sample_pointer(card,over,None,500,true));
-    let l=paint(&h);
-    assert!(l.commands().iter().any(|c|matches!(c,DrawCommand::PushClip{rect} if *rect==body)));
-    assert!(l.commands().iter().any(|c|matches!(c,DrawCommand::Caption{rect,text,..} if text.contains('长') && rect.x<body.x)));
-    assert!(h.sample_pointer(card,over,None,501,false));
-    assert!(!h.sample_pointer(card,over,None,900,false));
-    for (down,alpha) in [(None,0.12),(Some(Hit::Dismiss(0)),0.18)] {
-        assert!(h.sample_pointer(card,close,down,901,true));
-        assert!(paint(&h).commands().iter().any(|c|matches!(c,DrawCommand::FillRoundRect{rect,color,..} if *rect==rail && *color==ink.with_alpha(alpha))));
-        assert!(!h.sample_pointer(card,close,down,950,true));
+fn hovered_notice_scrolls_only_its_body_and_close_tracks_press()
+{
+    let input = CapsuleInput { messages: MessageInput { count: 1, text: None }, ..Default::default() };
+    let mut h = Hover::new(input, vec![("来源".into(), "长".repeat(80), "10:01".into())], vec![], String::new(), String::new());
+    h.refresh(false, measure).unwrap();
+    let card = Rect::new(0., 0., h.width, h.height());
+    let body = h.notice_body(card, 0);
+    let rail = h.control(card, 0, false);
+    let over = Some((body.x + 1., body.y + 1.));
+    let close = Some((rail.x + 1., rail.y + 1.));
+    let ink = Color(0xffffffff);
+    let paint = |h: &Hover| {
+        let mut l = DrawList::new();
+        h.paint(&mut l, card, ink, Color(0), ink, 1.);
+        l
+    };
+    h.sample_pointer(card, over, None, 0, true);
+    assert!(h.sample_pointer(card, over, None, 500, true));
+    let l = paint(&h);
+    assert!(l.commands().iter().any(|c| matches!(c,DrawCommand::PushClip{rect} if *rect==body)));
+    assert!(l.commands().iter().any(|c| matches!(c,DrawCommand::Caption{rect,text,..} if text.contains('长') && rect.x<body.x)));
+    assert!(h.sample_pointer(card, over, None, 501, false));
+    assert!(!h.sample_pointer(card, over, None, 900, false));
+    for (down, alpha) in [(None, 0.12), (Some(Hit::Dismiss(0)), 0.18)]
+    {
+        assert!(h.sample_pointer(card, close, down, 901, true));
+        assert!(paint(&h).commands().iter().any(|c| matches!(c,DrawCommand::FillRoundRect{rect,color,..} if *rect==rail && *color==ink.with_alpha(alpha))));
+        assert!(!h.sample_pointer(card, close, down, 950, true));
     }
-    assert!(h.sample_pointer(card,None,None,960,true));
-    assert_eq!(h.hit(card,rail.x+1.,rail.y+1.), Hit::Dismiss(0));
+    assert!(h.sample_pointer(card, None, None, 960, true));
+    assert_eq!(h.hit(card, rail.x + 1., rail.y + 1.), Hit::Dismiss(0));
 }
 
 #[test]
@@ -145,11 +165,15 @@ fn hover_loading_row_changes_pixels_between_spin_steps()
     let mut images = |step| {
         hover.loading_step = step;
         let mut list = DrawList::new();
-        hover.paint(&mut list, card, Color(0xffffffff), Color(0x000000ff), 1.);
-        list.commands().iter().filter_map(|cmd| match cmd {
-            DrawCommand::Image { image, .. } => Some(image.pixels().to_vec()),
-            _ => None,
-        }).collect::<Vec<_>>()
+        hover.paint(&mut list, card, Color(0xffffffff), Color(0x000000ff), Color(0xff7f00ff), 1.);
+        list.commands()
+            .iter()
+            .filter_map(|cmd| match cmd
+            {
+                DrawCommand::Image { image, .. } => Some(image.pixels().to_vec()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
     };
     let first = images(0);
     let next = images(1);
@@ -188,16 +212,22 @@ fn larger_hover_uses_additive_role_line_boxes_and_capsule_roles()
     assert!((hover.height() - (detail_y + 60. + PAD)).abs() < 0.01, "音乐三行 21+20+19 超过原 48 封面最小高");
     let card = Rect::new(0., 0., hover.width, hover.height());
     let mut list = DrawList::new();
-    hover.paint(&mut list, card, Color(0xffffffff), Color(0x000000ff), 1.);
-    let rows: Vec<_> = list.commands().iter().filter_map(|cmd| match cmd {
-        DrawCommand::Caption { rect, text, size, .. } if text == "歌名" || text == "艺人" || text == "播放器" => Some((text.as_str(), *rect, *size)),
-        _ => None,
-    }).collect();
+    hover.paint(&mut list, card, Color(0xffffffff), Color(0x000000ff), Color(0xff7f00ff), 1.);
+    let rows: Vec<_> = list
+        .commands()
+        .iter()
+        .filter_map(|cmd| match cmd
+        {
+            DrawCommand::Caption { rect, text, size, .. } if text == "歌名" || text == "艺人" || text == "播放器" => Some((text.as_str(), *rect, *size)),
+            _ => None,
+        })
+        .collect();
     assert_eq!(rows.len(), 3, "曲名/艺人/来源三行：{rows:?}");
     let mut ordered = rows.clone();
     ordered.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
     assert_eq!(ordered.iter().map(|row| (row.0, row.2, row.1.height)).collect::<Vec<_>>(), [("歌名", 18., 21.), ("艺人", 17., 20.), ("播放器", 16., 19.)]);
-    for pair in ordered.windows(2) {
+    for pair in ordered.windows(2)
+    {
         assert!(pair[0].1.bottom() <= pair[1].1.y + 0.01, "三行盒不相交：{pair:?}");
     }
     // 消息选中：正文与时间分别用 18 / 16 角色，正文行盒 24 在 28 按钮轨内垂直居中。
@@ -212,9 +242,25 @@ fn larger_hover_uses_additive_role_line_boxes_and_capsule_roles()
     assert_eq!(body.height, 24.);
     assert!((body.y + body.height / 2. - (rail.y + rail.height / 2.)).abs() < 0.01);
     let mut list = DrawList::new();
-    hover.paint(&mut list, card, Color(0xffffffff), Color(0x000000ff), 1.);
-    let text = list.commands().iter().find_map(|cmd| match cmd { DrawCommand::Caption { text, size, rect, .. } if text.contains("正文") => Some((*size, *rect)), _ => None }).unwrap();
-    let time = list.commands().iter().find_map(|cmd| match cmd { DrawCommand::Caption { text, size, rect, .. } if text == "10:52" => Some((*size, *rect)), _ => None }).unwrap();
+    hover.paint(&mut list, card, Color(0xffffffff), Color(0x000000ff), Color(0xff7f00ff), 1.);
+    let text = list
+        .commands()
+        .iter()
+        .find_map(|cmd| match cmd
+        {
+            DrawCommand::Caption { text, size, rect, .. } if text.contains("正文") => Some((*size, *rect)),
+            _ => None,
+        })
+        .unwrap();
+    let time = list
+        .commands()
+        .iter()
+        .find_map(|cmd| match cmd
+        {
+            DrawCommand::Caption { text, size, rect, .. } if text == "10:52" => Some((*size, *rect)),
+            _ => None,
+        })
+        .unwrap();
     assert_eq!((text.0, text.1.height), (18., 24.));
     assert_eq!((time.0, time.1.height), (16., 24.));
     // 音乐胶囊正文走标准 −2 角色（18 → 16），不按倍率。
@@ -255,7 +301,7 @@ fn bottom_anchor_keeps_reading_order_and_aligns_paint_with_hit_controls()
     let music = hover.anchors.iter().position(|anchor| matches!(anchor, AnchorKind::Music)).unwrap();
     hover.selected = Some(messages);
     let mut list = DrawList::new();
-    hover.paint_with(&mut list, r, Color(0xffffffff), Color(0x000000ff), 1., CompactAnchor::Bottom);
+    hover.paint_with(&mut list, r, Color(0xffffffff), Color(0x000000ff), Color(0xff7f00ff), 1., CompactAnchor::Bottom);
     let selected = hover.anchor_rect_with(r, messages, CompactAnchor::Bottom);
     assert!(list.commands().iter().any(|cmd| matches!(cmd, DrawCommand::StrokeRoundRect { rect, radius, width, .. } if *radius == 15. && *width == 2. && rect.x == selected.x - 1. && rect.y == selected.y - 1. && rect.width == selected.width + 2.)), "高亮必须与底边锚点实际位置一致");
     let close = hover.control_with(r, 0, false, CompactAnchor::Bottom);
@@ -263,7 +309,15 @@ fn bottom_anchor_keeps_reading_order_and_aligns_paint_with_hit_controls()
     let detail = hover.detail_rect(r, CompactAnchor::Bottom);
     assert_eq!(detail.y, r.y + PAD, "详情从顶部内边距开始");
     assert!(detail.bottom() <= selected.y, "详情不得压住底部锚点行");
-    let body = list.commands().iter().find_map(|cmd| match cmd { DrawCommand::Caption { rect, text, .. } if text.contains("实际的正文") => Some(*rect), _ => None }).expect("消息正文");
+    let body = list
+        .commands()
+        .iter()
+        .find_map(|cmd| match cmd
+        {
+            DrawCommand::Caption { rect, text, .. } if text.contains("实际的正文") => Some(*rect),
+            _ => None,
+        })
+        .expect("消息正文");
     assert!(detail.contains(body.x + 0.5, body.y + 0.5), "正文指令必须落在 Bottom 的详情命中矩形内");
     assert!(hover.sample_pointer_with(r, Some((close.x + 1., close.y + 1.)), None, 0, true, CompactAnchor::Bottom));
     assert_eq!(hover.close_feedback, Some((0, false)), "关闭键反馈使用同一底边控件矩形");

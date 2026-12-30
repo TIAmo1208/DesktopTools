@@ -428,36 +428,6 @@
     color: var(--color-muted);
     cursor: default;
 }
-/* 供应商分段控件：轨道内边距 2、圆角 6。 */
-.weather-settings__segmented {
-    display: inline-flex;
-    gap: 2px;
-    padding: 2px;
-    border-radius: 6px;
-    background: var(--color-background);
-}
-/* 单个选项沿用分段控件的选中与悬浮取值。 */
-.weather-settings__segment {
-    height: 34px;
-    padding: 0 16px;
-    border: 0;
-    border-radius: 4px;
-    color: var(--color-muted);
-    background: transparent;
-    font: inherit;
-    cursor: pointer;
-}
-/* 未选中项悬浮时提升文字颜色。 */
-.weather-settings__segment:hover:not(:disabled, .is-active) {
-    color: var(--color-text);
-    background: var(--color-subtle);
-}
-/* 选中项使用表面色与轻微阴影，不描边。 */
-.weather-settings__segment.is-active {
-    color: var(--color-text);
-    background: var(--color-surface);
-    box-shadow: 0 1px 2px rgb(0 0 0 / 12%);
-}
 /* 能力验证结果逐项排列。 */
 .weather-settings__checks {
     display: flex;

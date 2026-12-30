@@ -148,9 +148,16 @@ test("appearance settings expose linked and separate scopes with unique accessib
         for (const id of ["desktop-theme", "island-theme", "interface-theme"]) assert.match(separate, new RegExp(`id="${id}"`));
         assert.match(separate, /浮岛：深浅模式/);
         assert.match(separate, /界面菜单：深浅模式/);
-        assert.match(separate, /分开设置桌面、浮岛与界面菜单外观/);
+        // 外观控制用同款分段切换，联动说明收进标签旁的 SettingsInfo，不再占行下段落。
+        assert.match(separate, /<div class="settings__segmented" role="tablist" aria-label="外观控制">/);
+        assert.match(separate, /<button type="button" role="tab" aria-selected="true" class="settings__segment is-active" data-button="primary">分开<\/button>/);
+        assert.match(separate, /<button type="button" role="tab" aria-selected="false" class="settings__segment" data-button="primary">联动<\/button>/);
+        assert.match(separate, /class="settings-info" type="button" aria-label="关于外观控制"/);
+        assert.doesNotMatch(separate, /appearance-settings__hint|分开设置桌面、浮岛与界面菜单外观/);
 
         const linked = render(parsePreferences({ ...base, appearanceMode: "linked" }));
+        assert.match(linked, /aria-selected="false" class="settings__segment" data-button="primary">分开<\/button>/);
+        assert.match(linked, /aria-selected="true" class="settings__segment is-active" data-button="primary">联动<\/button>/);
         assert.match(linked, /id="common-appearance-title"/);
         assert.match(linked, /id="common-theme"/);
         assert.doesNotMatch(linked, /id="desktop-theme"/);

@@ -28,12 +28,14 @@
 /* 装饰过渡仅在有效动画开关开启时生效，默认即时响应。 */
 :root[data-interface-animations="on"] {
     --interface-transition-duration: 120ms;
+    --switch-transition-duration: 180ms;
 }
 
 /* 选择跟随系统时，减少动态效果关闭过渡，不影响进度或实时拖动反馈。 */
 @media (prefers-reduced-motion: reduce) {
     :root[data-interface-animations] {
         --interface-transition-duration: 0ms;
+        --switch-transition-duration: 0ms;
     }
 }
 

@@ -5,6 +5,7 @@ import { PreferencesProvider } from "./app/preferences/PreferencesProvider";
 import { installPluginEventBridge } from "./bridge/runtime";
 import { SettingsPage } from "./features/settings/SettingsPage";
 import "./styles/global.css";
+import "./styles/themeDecoration.css";
 
 // 编辑器及其样式只在按需编辑窗加载，桌面宿主不承担其初始化成本。
 const CollectEditor = lazy(() => import("./features/tile-content/collect-box/CollectEditor").then((module) => ({ default: module.CollectEditor })));

@@ -69,7 +69,13 @@ const PHASE_LABELS: Record<TakeoverPhase, string> = {
 
 /** 设置窗口页面及真实配置操作，不装配桌面工作区交互。 */
 export const SettingsPage = () => {
-    const { preferences, failure: preferencesFailure, onPreferences, reducedMotion, animationsEnabled } = usePreferences(); // 当前窗口共用的偏好及系统动画限制。
+    const {
+        preferences: authoritativePreferences,
+        failure: preferencesFailure,
+        onPreferences,
+        reducedMotion,
+        animationsEnabled,
+    } = usePreferences(); // 当前窗口共用的权威偏好及系统动画限制。
     const [page, setPage] = useState<(typeof PAGES)[number]["id"]>("general"); // 当前设置导航页面。
     const [collapsed, setCollapsed] = useState(false); // 窄侧栏状态。
     const [gridDetail, setGridDetail] = useState<"desktopGrid" | "fenceGrid">(); // 外观下当前打开的网格二级菜单。
@@ -80,10 +86,33 @@ export const SettingsPage = () => {
     const [commandFailure, setCommandFailure] = useState<{ message: string; retry: () => void }>(); // 页面内错误与就地重试。
     const [directoryDraft, setDirectoryDraft] = useState<string>(); // 尚未保存的配置目录输入。
     const [resolvedDirectory, setResolvedDirectory] = useState<string>(); // 本次启动实际使用的配置目录。
+    const [optimistic, setOptimistic] = useState<ApplicationPreferences>(); // 乐观偏好层：控件先反馈用户意图，保存结果落地后清掉。
+    const preferences = optimistic ?? authoritativePreferences; // 页面渲染统一走乐观层，权威偏好只在保存收敛后接管。
     const pending = useRef(false); // 阻止同一事件循环中的重复命令。
     const leaveGuard = useRef<((action: () => void) => void) | undefined>(undefined); // 子页未保存草稿的导航保护。
     const requestRevision = useRef(0); // 防止较早的加载结果覆盖更新后的设置。
+    const authoritativeRef = useRef(authoritativePreferences); // 最近一次由上下文确认的权威偏好。
+    authoritativeRef.current = authoritativePreferences;
+    const lastSavedRef = useRef(authoritativePreferences); // 最近一次确认落盘的偏好，含被更新意图超越的中间结果。
+    const draftRef = useRef<ApplicationPreferences | undefined>(undefined); // 尚未落盘的最新偏好草稿。
+    const draftRevision = useRef(0); // 每次用户偏好意图递增，用来丢弃迟到的保存结果。
+    const savingRef = useRef(false); // 偏好串行保存是否正在进行。
+    const dirtyRef = useRef(false); // 是否还有比最近一次保存更新的草稿。
+    const idleWaitersRef = useRef<(() => void)[]>([]); // 等待偏好保存收敛的重命令。
     const title = PAGES.find((entry) => entry.id === page)!.label; // 当前页面可见标题。
+
+    // 偏好已与权威上下文对齐且没有待保存草稿时，记下最新的落盘结果。
+    useEffect(() => {
+        if (!savingRef.current && !dirtyRef.current && !draftRef.current) lastSavedRef.current = authoritativePreferences;
+    }, [authoritativePreferences]);
+
+    // 卸载时唤醒等待中的命令，避免悬空的 Promise 阻塞窗口销毁。
+    useEffect(
+        () => () => {
+            for (const resolve of idleWaitersRef.current.splice(0)) resolve();
+        },
+        [],
+    );
 
     /** 使用 WebView2 原生视图过渡切换设置分类，关闭动画时直接更新。 */
     const handlePageChange = (next: (typeof PAGES)[number]["id"]) => {
@@ -199,19 +228,98 @@ export const SettingsPage = () => {
         }
     };
 
-    /** 合并一项用户意图，并接收原子保存后的完整偏好。 */
-    const handlePreferences = (patch: Partial<ApplicationPreferences>) => {
-        if (!preferences) return;
-        void handleCommand(async () => {
-            onPreferences(await savePreferences({ ...preferences, ...patch }));
-        });
-    };
+    /** 等待偏好保存收敛；没有待保存草稿时立即完成。 */
+    const settlePreferences = useCallback(
+        () =>
+            new Promise<void>((resolve) => {
+                if (!savingRef.current && !dirtyRef.current) resolve();
+                else idleWaitersRef.current.push(resolve);
+            }),
+        [],
+    );
 
-    /** 主题选择沿用同一 busy、错误提示与权威偏好回写链。 */
+    /** 串行保存最新偏好草稿：保存期间继续收集用户意图，只采纳与最新草稿一致的权威结果。 */
+    const flushPreferences = useCallback(async () => {
+        if (savingRef.current) return;
+        savingRef.current = true;
+        requestRevision.current++; // 让更早的读取结果失效。
+        try {
+            while (dirtyRef.current) {
+                dirtyRef.current = false;
+                const revision = draftRevision.current; // 本次保存对应的草稿序号。
+                const candidate = draftRef.current; // 本次要保存的完整偏好。
+                const base = authoritativeRef.current; // 后端当前已知的权威偏好。
+                if (!candidate || !base) break;
+                try {
+                    const saved = await savePreferences(candidate);
+                    lastSavedRef.current = saved; // 即使被更新意图超越，后端也已经落盘这份结果。
+                    if (revision !== draftRevision.current) continue; // 保存期间又有新意图：丢弃迟到结果，继续保存最新草稿。
+                    requestRevision.current++;
+                    draftRef.current = undefined;
+                    setOptimistic(undefined);
+                    setCommandFailure(undefined);
+                    onPreferences(saved);
+                } catch (error: unknown) {
+                    requestRevision.current++;
+                    const message = settingsErrorMessage(error); // 同一原因同时进页面内错误与外层消息。
+                    const failed = candidate; // 失败草稿留给就地重试。
+                    draftRef.current = undefined;
+                    draftRevision.current++;
+                    dirtyRef.current = false;
+                    setOptimistic(undefined);
+                    const rollback = lastSavedRef.current ?? base; // 回滚到后端最近一次已知落盘结果。
+                    lastSavedRef.current = rollback;
+                    if (rollback && rollback !== authoritativeRef.current) onPreferences(rollback);
+                    setCommandFailure({
+                        message,
+                        retry: () => {
+                            draftRef.current = failed;
+                            draftRevision.current++;
+                            dirtyRef.current = true;
+                            setOptimistic(failed);
+                            setCommandFailure(undefined);
+                            requestRevision.current++;
+                            void flushPreferences();
+                        },
+                    });
+                    publishMessage({ type: "error", content: message, source: "settings-command" });
+                    return;
+                }
+            }
+        } finally {
+            savingRef.current = false;
+            if (!dirtyRef.current) {
+                for (const resolve of idleWaitersRef.current.splice(0)) resolve();
+            }
+        }
+    }, [onPreferences]);
+
+    /** 立即把单项修改放进乐观层，再串行保存完整偏好；普通偏好保存不占全局 busy。 */
+    const handlePreferences = useCallback(
+        (patch: Partial<ApplicationPreferences>) => {
+            const base = draftRef.current ?? lastSavedRef.current ?? authoritativeRef.current;
+            if (!base) return;
+            const next = { ...base, ...patch }; // 浅合并单控补丁，其余字段保持用户最新草稿。
+            draftRef.current = next;
+            draftRevision.current++;
+            dirtyRef.current = true;
+            setOptimistic(next);
+            setCommandFailure(undefined);
+            requestRevision.current++;
+            void flushPreferences();
+        },
+        [flushPreferences],
+    );
+
+    /** 主题选择沿用同一 busy、错误提示与权威偏好回写链；先等偏好保存收敛，避免并发写入互相覆盖。 */
     const handleThemeSelection = (manifest: ComponentManifest | null) => {
-        if (!preferences) return;
         void handleCommand(async () => {
-            onPreferences(await applyThemeSelection(preferences, manifest, savePreferences));
+            await settlePreferences();
+            const base = draftRef.current ?? lastSavedRef.current ?? authoritativeRef.current;
+            if (!base) return;
+            const saved = await applyThemeSelection(base, manifest, savePreferences);
+            lastSavedRef.current = saved;
+            onPreferences(saved);
         });
     };
 
@@ -438,7 +546,12 @@ export const SettingsPage = () => {
                                     event.preventDefault();
                                     if (!preferences || directoryDraft === undefined) return;
                                     void handleCommand(async () => {
-                                        onPreferences(await savePreferences({ ...preferences, configDirectory: directoryDraft.trim() }));
+                                        await settlePreferences();
+                                        const base = draftRef.current ?? lastSavedRef.current ?? authoritativeRef.current;
+                                        if (!base) return;
+                                        const saved = await savePreferences({ ...base, configDirectory: directoryDraft.trim() });
+                                        lastSavedRef.current = saved;
+                                        onPreferences(saved);
                                         setDirectoryDraft(undefined);
                                     });
                                 }}

@@ -31,18 +31,25 @@ pub struct NativeTheme
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NativeDecor
 {
-    pub fill: Option<Color>,                  // 表面填充色。
-    pub border: Option<Color>,                // 边框色。
-    pub title_rule: Option<Color>,            // 标题下细线。
+    pub fill: Option<Color>,                   // 表面填充色。
+    pub border: Option<Color>,                 // 边框色。
+    pub title_rule: Option<Color>,             // 标题下细线。
     pub gradient: Option<(Color, Color, f32)>, // 表面渐变（两色 + 角度）。
-    pub shadow: Option<(Color, f32)>,       // 投影（颜色、模糊）；垂直偏移由 ui 键 official.card.shadow.offsetY 提供。
-    pub texture: Option<(Color, f32)>,        // 扫描线（颜色含不透明度、行距）。
-    pub overlay: Option<(Color, bool)>,       // 覆盖层（颜色、是否扫描线）。
-    pub light: Option<(Color, f32)>,          // 冷光（颜色、强度 0–1）。
-    pub title_weight: Option<u16>,            // 标题字重覆盖。
-    pub motion_ms: Option<f32>,               // 装饰过渡时长。
-    pub bevel: Option<f32>,                   // 45° 切角尺寸。
-    pub blur: Option<f32>,                    // 表面模糊半径（暂只记录）。
+    pub shadow: Option<(Color, f32)>,          // 投影（颜色、模糊）；垂直偏移由 ui 键 official.card.shadow.offsetY 提供。
+    pub texture: Option<(Color, f32)>,         // 扫描线（颜色含不透明度、行距）。
+    pub overlay: Option<(Color, bool)>,        // 覆盖层（颜色、是否扫描线）。
+    pub light: Option<(Color, f32)>,           // 冷光（颜色、强度 0–1）。
+    pub title_weight: Option<u16>,             // 标题字重覆盖。
+    pub title_letter_spacing: Option<f32>,     // 标题字距（DIP）。
+    pub tabular_numbers: Option<bool>,         // 等宽数字开关。
+    pub motion_ms: Option<f32>,                // 装饰过渡时长。
+    pub bevel: Option<f32>,                    // 45° 切角尺寸。
+    pub blur: Option<f32>,                     // 表面模糊半径（暂只记录）。
+    pub focus_top: bool,                       // 行顶 2px 焦点条。
+    pub focus_duration_ms: Option<f32>,        // 焦点条展开时长（缺省 500ms）。
+    pub corner_ticks: bool,                    // 四角刻线。
+    pub selection_wash: bool,                  // 选中/悬停走中性提亮 + 发丝边。
+    pub plate_material: bool,                  // 内高光/内暗边 + 深浅两套投影。
 }
 
 /// 自绘菜单的一套颜色；主题只声明表面/边框/文字与悬停底色四项，其余沿用内置。
@@ -56,6 +63,11 @@ pub struct MenuColors
     pub danger: Color,
     pub hover: Option<Color>, // 主题声明的行悬停底色；缺省用强调色 18%。
     pub accent: Color,
+    pub focus: Color,       // 行顶焦点条色（`--color-focus`，浅色已压暗）。
+    pub focus_top: bool,    // 主题声明 focus.style=top：高亮行改画行顶 2px 焦点条。
+    pub corner_ticks: bool, // 主题声明 ticks.style=corners：菜单四角刻线。
+    pub animate: bool,      // 有效界面动效开关：高亮行焦点条从左展开；关闭时直接整条。
+    pub focus_duration_ms: f32, // 焦点条展开时长（主题 decoration.focus.durationMs，缺省 500ms）。
 }
 
 impl MenuColors
@@ -65,13 +77,38 @@ impl MenuColors
     {
         if dark
         {
-            Self { surface: Color::rgba(0x20, 0x26, 0x28, 0xF2), border: Color::rgba(0xD2, 0xE0, 0xE3, 0x3D), text: Color::rgba(0xE8, 0xEF, 0xF0, 0xFF), muted: Color::rgba(0xA8, 0xB4, 0xB6, 0xFF), danger: Color::rgba(0xF0, 0x8A, 0x80, 0xFF), hover: None, accent }
+            Self { surface: Color::rgba(0x20, 0x26, 0x28, 0xF2), border: Color::rgba(0xD2, 0xE0, 0xE3, 0x3D), text: Color::rgba(0xE8, 0xEF, 0xF0, 0xFF), muted: Color::rgba(0xA8, 0xB4, 0xB6, 0xFF), danger: Color::rgba(0xF0, 0x8A, 0x80, 0xFF), hover: None, accent, focus: accent, focus_top: false, corner_ticks: false, animate: false, focus_duration_ms: 500. }
         }
         else
         {
-            Self { surface: Color::rgba(0xB9, 0xB9, 0xB9, 0xF2), border: Color::rgba(0x37, 0x42, 0x45, 0x2E), text: Color::rgba(0x20, 0x25, 0x26, 0xFF), muted: Color::rgba(0x5C, 0x66, 0x68, 0xFF), danger: Color::rgba(0xA3, 0x21, 0x18, 0xFF), hover: None, accent }
+            Self { surface: Color::rgba(0xB9, 0xB9, 0xB9, 0xF2), border: Color::rgba(0x37, 0x42, 0x45, 0x2E), text: Color::rgba(0x20, 0x25, 0x26, 0xFF), muted: Color::rgba(0x5C, 0x66, 0x68, 0xFF), danger: Color::rgba(0xA3, 0x21, 0x18, 0xFF), hover: None, accent, focus: accent, focus_top: false, corner_ticks: false, animate: false, focus_duration_ms: 500. }
         }
     }
+}
+
+/// 列表行（门户、收集箱）的选中/悬停与行顶焦点条样式：由主题 `decoration.*` 与偏好动效开关解析。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowStyle
+{
+    pub focus: Color,     // 行顶 2px 焦点条色（`--fence-focus-border`，浅色已压暗）。
+    pub border: Color,    // 中性发丝边框（`--fence-border`）。
+    pub ink: Color,       // 中性行底用的文字墨色（`--fence-text`）。
+    pub focus_top: bool,  // 行顶焦点条。
+    pub wash: bool,       // 选中/悬停用中性提亮 + 发丝边。
+    pub animate: bool,    // 有效界面动效开关（偏好与系统动效合并后）。
+    pub duration_ms: f32, // 焦点条展开时长。
+}
+
+impl Default for RowStyle
+{
+    /// 内置默认：不带主题装饰，保留旧的行底与边框绘制。
+    fn default() -> Self { Self { focus: Color::TRANSPARENT, border: Color::TRANSPARENT, ink: Color::TRANSPARENT, focus_top: false, wash: false, animate: false, duration_ms: 500. } }
+}
+
+impl RowStyle
+{
+    /// 从已解析的桌面主题构造行样式；颜色缺省回落到内置围栏色。
+    pub(in crate::native_ui::render) fn from_theme(theme: &NativeTheme, p: &ApplicationPreferences) -> Self { Self { focus: theme.palette.resolve_name("--fence-focus-border").unwrap_or(FALLBACK_ACCENT), border: theme.palette.resolve_name("--fence-border").unwrap_or(Color::rgba(0xd2, 0xe0, 0xe3, 0x61)), ink: theme.palette.resolve_name("--fence-text").unwrap_or(Color::rgba(0xe8, 0xef, 0xf0, 0xff)), focus_top: theme.decor.focus_top, wash: theme.decor.selection_wash, animate: crate::native_ui::render::focus_bar::animations_enabled(p), duration_ms: theme.decor.focus_duration_ms.unwrap_or(500.) } }
 }
 
 /// 原生主题的作用域：桌面（含菜单/预览/重命名）与浮岛各自解析，互不借用缓存。
@@ -160,8 +197,7 @@ fn scope_appearance(p: &ApplicationPreferences, scope: ThemeScope) -> (Applicati
 /// 有效强调色：开启 Windows 主题色且系统色已缓存时用系统色，否则保留自定义色。
 fn effective_accent(use_windows_accent: bool, custom: &str) -> Color
 {
-    if use_windows_accent
-        && let Some([red, green, blue]) = crate::backend::platform::windows::system_theme::system_accent()
+    if use_windows_accent && let Some([red, green, blue]) = crate::backend::platform::windows::system_theme::system_accent()
     {
         return Color::rgba(red, green, blue, 0xff);
     }
@@ -200,10 +236,7 @@ fn mode_is_dark(mode: ApplicationTheme, system_dark: bool) -> bool
 
 /// 由偏好与主题令牌构造桌面作用域主题（不读盘，便于单测）。
 #[cfg(test)]
-fn theme_from(p: &ApplicationPreferences, tokens: Option<&crate::backend::features::component_runtime::ThemeTokenData>, system_dark: bool) -> NativeTheme
-{
-    theme_from_scope(p, ThemeScope::Desktop, tokens, system_dark)
-}
+fn theme_from(p: &ApplicationPreferences, tokens: Option<&crate::backend::features::component_runtime::ThemeTokenData>, system_dark: bool) -> NativeTheme { theme_from_scope(p, ThemeScope::Desktop, tokens, system_dark) }
 
 /// 由偏好与主题令牌构造指定作用域主题；深浅与强调色都来自该作用域。
 fn theme_from_scope(p: &ApplicationPreferences, scope: ThemeScope, tokens: Option<&crate::backend::features::component_runtime::ThemeTokenData>, system_dark: bool) -> NativeTheme
@@ -211,9 +244,18 @@ fn theme_from_scope(p: &ApplicationPreferences, scope: ThemeScope, tokens: Optio
     let (mode, custom_accent, use_windows_accent) = scope_appearance(p, scope);
     let dark = mode_is_dark(mode, system_dark);
     let mut palette = if dark { TokenPalette::dark() } else { TokenPalette::light() };
-    // 焦点边框跟随该作用域的有效强调色：契约要求它由 `--desktop-accent` 派生，不读主题里的 color-mix 形式。
     let accent = effective_accent(use_windows_accent, &custom_accent);
-    palette.set(&token("--fence-focus-border"), accent);
+    // 界面强调色：浮岛色表也接收顶层界面强调色（--color-focus / --color-accent），供浮岛内容与圆环使用；
+    // 浮岛自身强调色仍派生 --fence-focus-border。
+    let interface_accent = match scope
+    {
+        ThemeScope::Island => effective_accent(p.use_windows_accent_color, &p.accent_color),
+        _ => accent,
+    };
+    // 浅色把强调色压暗（旧 WebView 的 62% 强调色 + 38% 墨色），深色直接用强调色。
+    palette.set_name("--color-accent", interface_accent);
+    palette.set_name("--color-focus", focus_color(interface_accent, dark));
+    palette.set(&token("--fence-focus-border"), focus_color(accent, dark));
     let set = tokens.and_then(|tokens| if dark { tokens.fence.dark.as_ref() } else { tokens.fence.light.as_ref() });
     let mut item_text_shadow = dark; // 浅色内置值不带阴影，深色带。
     if let Some(set) = set
@@ -243,6 +285,13 @@ fn theme_from_scope(p: &ApplicationPreferences, scope: ThemeScope, tokens: Optio
         menu.hover = set.hover.as_deref().and_then(parse_rgba);
     }
     let decor = decor_from(tokens.and_then(|tokens| tokens.decoration.as_ref()));
+    // 菜单与桌面焦点语言同源：行顶焦点条取界面焦点色，刻线与焦点条样式跟随主题装饰声明。
+    menu.focus = palette.resolve_name("--color-focus").unwrap_or(accent);
+    menu.focus_top = decor.focus_top;
+    menu.corner_ticks = decor.corner_ticks;
+    // 菜单高亮行的行顶焦点条与桌面共用展开时长与动效开关（关闭动效/减少动效时直接整条）。
+    menu.animate = crate::native_ui::render::focus_bar::animations_enabled(p);
+    menu.focus_duration_ms = decor.focus_duration_ms.unwrap_or(500.);
     // 主题 UI 参数先只取数值：颜色/字体等字符串键由 WebView 与装饰解析消费，不在原生参数表里告警。
     let mut ui = std::collections::BTreeMap::new();
     if let Some(tokens) = tokens
@@ -252,7 +301,8 @@ fn theme_from_scope(p: &ApplicationPreferences, scope: ThemeScope, tokens: Optio
             match value.as_f64()
             {
                 Some(number) if number.is_finite() => _ = ui.insert(key.clone(), number as f32),
-                _ if key.starts_with("fence.color.") || key.starts_with("fence.itemTextShadow") || key.starts_with("menu.color.") || key.starts_with("decoration.") || key.starts_with("settings.") => {}
+                _ if key.starts_with("fence.color.") || key.starts_with("fence.itemTextShadow") || key.starts_with("menu.color.") || key.starts_with("decoration.") || key.starts_with("settings.") =>
+                {}
                 _ => crate::log_warn!("主题 ui：键 {key} 需要数值，当前值 {value} 已忽略"),
             }
         }
@@ -305,10 +355,30 @@ fn decor_from(decoration: Option<&crate::contracts::ThemeDecoration>) -> NativeD
         decor.overlay = Some((color.with_alpha(alpha), kind == "scanlines"));
     }
     decor.title_weight = decoration.typography.as_ref().and_then(|typography| typography.title_weight);
+    decor.title_letter_spacing = decoration.typography.as_ref().and_then(|typography| typography.title_letter_spacing).map(|spacing| spacing as f32);
+    decor.tabular_numbers = decoration.typography.as_ref().and_then(|typography| typography.tabular_numbers);
     decor.motion_ms = decoration.motion.as_ref().and_then(|motion| motion.duration_ms).map(|ms| ms as f32);
     decor.bevel = decoration.bevel.as_ref().filter(|bevel| bevel.style.as_deref() == Some("bevel")).and_then(|bevel| bevel.size).map(|size| size as f32);
     decor.blur = decoration.blur.as_ref().and_then(|blur| blur.radius).map(|radius| radius as f32);
+    decor.focus_top = decoration.focus.as_ref().is_some_and(|focus| focus.style.as_deref() == Some("top"));
+    decor.focus_duration_ms = decoration.focus.as_ref().and_then(|focus| focus.duration_ms).map(|ms| ms as f32);
+    decor.corner_ticks = decoration.ticks.as_ref().is_some_and(|ticks| ticks.style.as_deref() == Some("corners"));
+    decor.selection_wash = decoration.selection.as_ref().is_some_and(|selection| selection.style.as_deref() == Some("wash"));
+    decor.plate_material = decoration.material.as_ref().is_some_and(|material| material.style.as_deref() == Some("plate"));
     decor
+}
+
+/// 焦点色（`--fence-focus-border` / `--color-focus` 的浅色派生）：深色直接用强调色，
+/// 浅色按旧 WebView 的 `color-mix(in srgb, accent 62%, #16181b)` 压暗，保证纸面对比度。
+pub(in crate::native_ui::render) fn focus_color(accent: Color, dark: bool) -> Color
+{
+    if dark
+    {
+        return accent;
+    }
+    let [red, green, blue, alpha] = accent.to_unit();
+    let mix = |channel: f32, ink: f32| ((channel * 0.62 + ink * 0.38) * 255.).round().clamp(0., 255.) as u8;
+    Color::rgba(mix(red, 0x16 as f32 / 255.), mix(green, 0x18 as f32 / 255.), mix(blue, 0x1b as f32 / 255.), (alpha * 255.).round().clamp(0., 255.) as u8)
 }
 
 /// 把一套围栏令牌覆盖到颜色表上；颜色值已由主题注册校验过格式。
@@ -364,8 +434,8 @@ fn active_theme_tokens(p: &ApplicationPreferences) -> Option<(crate::backend::fe
 #[cfg(test)]
 mod tests
 {
-    use crate::contracts::ThemeFenceTokens;
     use super::*;
+    use crate::contracts::ThemeFenceTokens;
 
     /// 主题 `ui` 只收数值；颜色等其它类型留给后续阶段，当前忽略。
     #[test]
@@ -384,15 +454,14 @@ mod tests
     fn theme_tokens_override_builtin_palette()
     {
         let p = ApplicationPreferences { desktop_appearance: crate::contracts::settings::DesktopAppearance { theme: ApplicationTheme::Light, accent_color: "#ffb03a".to_string(), ..Default::default() }, ..Default::default() };
-        let tokens = ThemeFenceTokens {
-            light: Some(FenceTokens { border: Some("#1c1a14ff".to_string()), surface: Some("#fcfbf8db".to_string()), text: Some("#16181bff".to_string()), active: None, warning: None, error: None, muted: None, item_text_shadow: Some(FenceItemTextShadow::Default) }),
-            dark: None,
-        };
+        let tokens = ThemeFenceTokens { light: Some(FenceTokens { border: Some("#1c1a14ff".to_string()), surface: Some("#fcfbf8db".to_string()), text: Some("#16181bff".to_string()), active: None, warning: None, error: None, muted: None, item_text_shadow: Some(FenceItemTextShadow::Default) }), dark: None };
         let theme = theme_from(&p, Some(&crate::backend::features::component_runtime::ThemeTokenData { fence: tokens, menu: Default::default(), decoration: None, ui: Default::default() }), false);
         let surface = theme.palette.resolve_name("--fence-surface").expect("应有表面色");
         assert_eq!(surface, Color::rgba(0xfc, 0xfb, 0xf8, 0xdb), "主题表面色应覆盖内置值");
         assert_eq!(theme.palette.resolve_name("--fence-border").expect("应有边框色"), Color::rgba(0x1c, 0x1a, 0x14, 0xff));
-        assert_eq!(theme.palette.resolve_name("--fence-focus-border").expect("应有焦点色"), Color::rgba(0xff, 0xb0, 0x3a, 0xff), "焦点边框取桌面强调色");
+        assert_eq!(theme.palette.resolve_name("--fence-focus-border").expect("应有焦点色"), Color::rgba(0xa6, 0x76, 0x2e, 0xff), "浅色焦点边框把桌面强调色向墨色压暗");
+        assert_eq!(theme.palette.resolve_name("--color-accent"), Some(Color::rgba(0xff, 0xb0, 0x3a, 0xff)), "强调色原值写入色表");
+        assert_eq!(theme.palette.resolve_name("--color-focus"), Some(Color::rgba(0xa6, 0x76, 0x2e, 0xff)), "焦点色与围栏焦点同源");
         assert!(theme.item_text_shadow, "主题显式声明默认阴影");
     }
 
@@ -435,12 +504,7 @@ mod tests
     fn theme_menu_tokens_override_builtin_menu()
     {
         use crate::contracts::{MenuTokens, ThemeMenuTokens};
-        let tokens = crate::backend::features::component_runtime::ThemeTokenData {
-            fence: Default::default(),
-            menu: ThemeMenuTokens { light: None, dark: Some(MenuTokens { border: Some("#ff0000ff".to_string()), surface: Some("#00ff00ff".to_string()), text: None, hover: Some("#0000ff80".to_string()) }) },
-            decoration: None,
-            ui: Default::default(),
-        };
+        let tokens = crate::backend::features::component_runtime::ThemeTokenData { fence: Default::default(), menu: ThemeMenuTokens { light: None, dark: Some(MenuTokens { border: Some("#ff0000ff".to_string()), surface: Some("#00ff00ff".to_string()), text: None, hover: Some("#0000ff80".to_string()) }) }, decoration: None, ui: Default::default() };
         let themed = theme_from(&ApplicationPreferences::default(), Some(&tokens), true);
         assert_eq!(themed.menu.surface, Color::rgba(0x00, 0xff, 0x00, 0xff));
         assert_eq!(themed.menu.border, Color::rgba(0xff, 0x00, 0x00, 0xff));
@@ -454,16 +518,7 @@ mod tests
     fn decoration_resolves_into_native_decor()
     {
         use crate::contracts::{DecorationBevel, DecorationGradient, DecorationMotion, DecorationSurface, DecorationTexture, DecorationTypography, ThemeDecoration};
-        let decoration = ThemeDecoration {
-            surface: Some(DecorationSurface { fill: Some("#11223344".into()), border: Some("#556677".into()), title_rule: Some("#99aabb".into()) }),
-            texture: Some(DecorationTexture { kind: Some("scanlines".into()), color: Some("#000000".into()), opacity: Some(50), spacing: Some(4) }),
-            gradient: Some(DecorationGradient { from: Some("#ff0000".into()), to: Some("#0000ff".into()), angle: Some(90) }),
-            bevel: Some(DecorationBevel { style: Some("bevel".into()), size: Some(8) }),
-            light: Some(crate::contracts::DecorationLight { hover_glow: Some("#00f0ff".into()), intensity: Some(45) }),
-            motion: Some(DecorationMotion { duration_ms: Some(240), easing: Some("ease-out".into()) }),
-            typography: Some(DecorationTypography { title_weight: Some(700), title_letter_spacing: None, tabular_numbers: None }),
-            ..Default::default()
-        };
+        let decoration = ThemeDecoration { surface: Some(DecorationSurface { fill: Some("#11223344".into()), border: Some("#556677".into()), title_rule: Some("#99aabb".into()) }), texture: Some(DecorationTexture { kind: Some("scanlines".into()), color: Some("#000000".into()), opacity: Some(50), spacing: Some(4) }), gradient: Some(DecorationGradient { from: Some("#ff0000".into()), to: Some("#0000ff".into()), angle: Some(90) }), bevel: Some(DecorationBevel { style: Some("bevel".into()), size: Some(8) }), light: Some(crate::contracts::DecorationLight { hover_glow: Some("#00f0ff".into()), intensity: Some(45) }), motion: Some(DecorationMotion { duration_ms: Some(240), easing: Some("ease-out".into()) }), typography: Some(DecorationTypography { title_weight: Some(700), title_letter_spacing: None, tabular_numbers: None }), ..Default::default() };
         let tokens = crate::backend::features::component_runtime::ThemeTokenData { fence: Default::default(), menu: Default::default(), decoration: Some(decoration), ui: Default::default() };
         let theme = theme_from(&ApplicationPreferences::default(), Some(&tokens), true);
         assert_eq!(theme.decor.fill, Some(Color::rgba(0x11, 0x22, 0x33, 0x44)));
@@ -518,17 +573,12 @@ mod tests
     #[test]
     fn separate_island_uses_its_own_appearance_and_legacy_falls_back()
     {
-        let p = ApplicationPreferences {
-            appearance_mode: crate::contracts::settings::AppearanceMode::Separate,
-            desktop_appearance: crate::contracts::settings::DesktopAppearance { theme: ApplicationTheme::Dark, accent_color: "#111111".into(), use_windows_accent_color: false },
-            island_appearance: Some(crate::contracts::settings::IslandAppearance { theme: ApplicationTheme::Light, accent_color: "#abcdef".into(), use_windows_accent_color: false }),
-            ..Default::default()
-        };
+        let p = ApplicationPreferences { appearance_mode: crate::contracts::settings::AppearanceMode::Separate, desktop_appearance: crate::contracts::settings::DesktopAppearance { theme: ApplicationTheme::Dark, accent_color: "#111111".into(), use_windows_accent_color: false }, island_appearance: Some(crate::contracts::settings::IslandAppearance { theme: ApplicationTheme::Light, accent_color: "#abcdef".into(), use_windows_accent_color: false }), ..Default::default() };
         let desktop = theme_from_scope(&p, ThemeScope::Desktop, None, true);
         let island = theme_from_scope(&p, ThemeScope::Island, None, true);
         assert!(desktop.dark && !island.dark, "桌面与浮岛各取自己的深浅");
         assert_eq!(desktop.palette.resolve_name("--fence-focus-border"), Some(Color::rgba(0x11, 0x11, 0x11, 0xff)));
-        assert_eq!(island.palette.resolve_name("--fence-focus-border"), Some(Color::rgba(0xab, 0xcd, 0xef, 0xff)));
+        assert_eq!(island.palette.resolve_name("--fence-focus-border"), Some(Color::rgba(0x72, 0x88, 0x9e, 0xff)), "浮岛浅色焦点边框同样向墨色压暗");
         let legacy = ApplicationPreferences { desktop_appearance: p.desktop_appearance.clone(), ..Default::default() };
         let fallback = theme_from_scope(&legacy, ThemeScope::Island, None, true);
         assert!(fallback.dark, "旧配置岛外观缺失时回落桌面深色");
@@ -567,12 +617,7 @@ mod tests
     #[test]
     fn scoped_resolution_does_not_borrow_the_other_scope_cache()
     {
-        let p = ApplicationPreferences {
-            appearance_mode: crate::contracts::settings::AppearanceMode::Separate,
-            desktop_appearance: crate::contracts::settings::DesktopAppearance { theme: ApplicationTheme::Dark, accent_color: "#224466".into(), use_windows_accent_color: false },
-            island_appearance: Some(crate::contracts::settings::IslandAppearance { theme: ApplicationTheme::Light, accent_color: "#aa5500".into(), use_windows_accent_color: false }),
-            ..Default::default()
-        };
+        let p = ApplicationPreferences { appearance_mode: crate::contracts::settings::AppearanceMode::Separate, desktop_appearance: crate::contracts::settings::DesktopAppearance { theme: ApplicationTheme::Dark, accent_color: "#224466".into(), use_windows_accent_color: false }, island_appearance: Some(crate::contracts::settings::IslandAppearance { theme: ApplicationTheme::Light, accent_color: "#aa5500".into(), use_windows_accent_color: false }), ..Default::default() };
         let desktop = resolve_for(&p, ThemeScope::Desktop);
         let island = resolve_for(&p, ThemeScope::Island);
         let desktop_again = resolve_for(&p, ThemeScope::Desktop);

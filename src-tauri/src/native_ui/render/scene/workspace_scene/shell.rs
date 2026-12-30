@@ -59,10 +59,7 @@ pub(in crate::native_ui::render) fn weather_mode_size(mode: Option<&str>) -> (f6
 }
 
 /// 音乐组件像旧 MusicTile 一样在呈现层钳住最小尺寸，不覆盖持久布局。
-pub(super) fn component_bounds(c: &crate::contracts::ComponentInstanceSnapshot, a: Option<&TileAppearance>, p: &ApplicationPreferences) -> WorkspaceRect
-{
-    component_bounds_live(c, a, p, None)
-}
+pub(super) fn component_bounds(c: &crate::contracts::ComponentInstanceSnapshot, a: Option<&TileAppearance>, p: &ApplicationPreferences) -> WorkspaceRect { component_bounds_live(c, a, p, None) }
 
 /// 同上，但允许手势期用**临时边界**排版：按住拖边时内容按新尺寸重排，而不是只移动描边。
 /// 临时边界只影响这一帧的排版，不写回持久布局（持久化仍由释放时的提交负责）。
@@ -109,10 +106,18 @@ pub(in crate::native_ui::render) fn portal_content_box(s: &WorkspaceSnapshot, _p
 
 /// 折叠键旁的可选命令；外壳决定槽位，业务层只提供图标状态。
 #[derive(Clone, Copy)]
-pub(super) enum Companion { Detail(bool), View(crate::native_ui::render::portal_tile::PortalViewMode) }
+pub(super) enum Companion
+{
+    Detail(bool),
+    View(crate::native_ui::render::portal_tile::PortalViewMode),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::native_ui::render) enum HeaderCommand { Collapse, SwitchView }
+pub(in crate::native_ui::render) enum HeaderCommand
+{
+    Collapse,
+    SwitchView,
+}
 
 /// 门户命中由共享命令槽计算；只有可见标题工具列接管输入。
 pub(in crate::native_ui::render) fn portal_header_command_at(s: &WorkspaceSnapshot, g: HostGeometry, portal_id: &str, point: (f32, f32), opacity: f32) -> Option<HeaderCommand>
@@ -121,24 +126,23 @@ pub(in crate::native_ui::render) fn portal_header_command_at(s: &WorkspaceSnapsh
     let a = &portal.appearance;
     let (r, header) = shell_rects(portal.bounds, g, Some(a), a.collapsed, HEADER);
     let floating = header <= 0. && a.title_mode == crate::contracts::TileTitleMode::Hover;
-    if (header <= 0. && !floating) || header_commands_opacity(a, floating, opacity) <= 0. { return None; }
+    if (header <= 0. && !floating) || header_commands_opacity(a, floating, opacity) <= 0.
+    {
+        return None;
+    }
     let companion = (!a.collapsed).then_some(Companion::View(crate::native_ui::render::portal_tile::PortalViewMode::List));
     let (collapse, primary) = command_slots(r, companion);
-    [(HeaderCommand::Collapse, Some(collapse)), (HeaderCommand::SwitchView, primary)].into_iter()
-        .find_map(|(command, rect)| rect.filter(|rect| rect.contains(point.0, point.1)).map(|_| command))
+    [(HeaderCommand::Collapse, Some(collapse)), (HeaderCommand::SwitchView, primary)].into_iter().find_map(|(command, rect)| rect.filter(|rect| rect.contains(point.0, point.1)).map(|_| command))
 }
 
 /// 固定按钮直接显示；悬浮标题和悬停工具组都使用已有动画采样。
-pub(super) fn header_commands_opacity(appearance: &TileAppearance, floating: bool, opacity: f32) -> f32
-{
-    if !floating && appearance.button_mode != Default::default() { 1. } else { opacity }
-}
+pub(super) fn header_commands_opacity(appearance: &TileAppearance, floating: bool, opacity: f32) -> f32 { if !floating && appearance.button_mode != Default::default() { 1. } else { opacity } }
 
 /// 门户绘制颜色：表面文字与强调色都取主题令牌，深浅由桌面主题决定。
 pub(super) fn portal_style(p: &ApplicationPreferences) -> crate::native_ui::render::portal_tile::PortalStyle
 {
     let theme = crate::native_ui::render::theme::resolve(p);
-    crate::native_ui::render::portal_tile::PortalStyle { text: theme.palette.resolve_name("--fence-text").unwrap_or(Color(0xe8eff0ff)), accent: theme.palette.resolve_name("--fence-focus-border").unwrap_or(Color(0x2563ebff)), dark: theme.dark }
+    crate::native_ui::render::portal_tile::PortalStyle { text: theme.palette.resolve_name("--fence-text").unwrap_or(Color(0xe8eff0ff)), accent: theme.palette.resolve_name("--fence-focus-border").unwrap_or(Color(0x2563ebff)), dark: theme.dark, row: crate::native_ui::render::theme::RowStyle::from_theme(&theme, p) }
 }
 
 /// 音乐与天气视口在边框与外壳内边距之内再内缩 10；绘制、模式与命中共用此盒。
@@ -176,7 +180,8 @@ pub(super) fn header_buttons(r: Rect, has_details: bool) -> (Rect, Option<Rect>)
 fn command_slots(r: Rect, companion: Option<Companion>) -> (Rect, Option<Rect>)
 {
     let (first, last) = header_buttons(r, companion.is_some());
-    match (companion, last) {
+    match (companion, last)
+    {
         (Some(Companion::View(_)), Some(last)) => (last, Some(first)),
         _ => (first, last),
     }
@@ -299,10 +304,7 @@ pub(super) fn component_view(p: &ApplicationPreferences, component_id: &str) -> 
 }
 
 /// 外壳矩形与标题轨道高度：绘制与命中都用它，保证两边算的是同一个盒子。
-pub(super) fn shell_rects(bounds: WorkspaceRect, g: HostGeometry, appearance: Option<&TileAppearance>, collapsed: bool, closed_h: f32) -> (Rect, f32)
-{
-    shell_rects_sized(bounds, g, appearance, collapsed, closed_h, HEADER)
-}
+pub(super) fn shell_rects(bounds: WorkspaceRect, g: HostGeometry, appearance: Option<&TileAppearance>, collapsed: bool, closed_h: f32) -> (Rect, f32) { shell_rects_sized(bounds, g, appearance, collapsed, closed_h, HEADER) }
 
 /// 按角色轨道高计算外壳矩形；普通格子传 HEADER，收集箱传 Typography 派生的展开轨道高。
 fn shell_rects_sized(bounds: WorkspaceRect, g: HostGeometry, appearance: Option<&TileAppearance>, collapsed: bool, closed_h: f32, expanded_h: f32) -> (Rect, f32)
@@ -386,21 +388,9 @@ pub(super) fn shell_with_commands(p: &ApplicationPreferences, g: HostGeometry, b
     };
     let mut l = DrawList::new();
     // 投影不在这里画：格子投影统一由场景收尾先铺一层，避免压到相邻格子的标题与内容（见 `shadow_commands`）。
-    // 表面：声明切角时用多边形轮廓（圆角用折线近似），否则圆角矩形；渐变优先。
+    // 表面始终是圆角矩形（切角只给交互控件，格子外壳不参与）；渐变优先。
     // 这条指令就是清单里的 `frame`：矩形、底色与圆角都取它实际画的值。
-    if let Some(bevel) = decor.bevel
-    {
-        let outline = surface_outline(r, radius, bevel);
-        if let Some((from, to, angle)) = &decor.gradient
-        {
-            l.push_tagged(crate::native_ui::render::geometry_dump::keys::FRAME, DrawCommand::FillPolygonGradient { points: outline, from: lift(*from), to: lift(*to), angle: *angle });
-        }
-        else
-        {
-            l.push_tagged(crate::native_ui::render::geometry_dump::keys::FRAME, DrawCommand::FillPolygon { points: outline, color: surface });
-        }
-    }
-    else if let Some((from, to, angle)) = &decor.gradient
+    if let Some((from, to, angle)) = &decor.gradient
     {
         l.push_tagged(crate::native_ui::render::geometry_dump::keys::FRAME, DrawCommand::FillLinearGradient { rect: r, radius, from: lift(*from), to: lift(*to), angle: *angle });
     }
@@ -412,7 +402,7 @@ pub(super) fn shell_with_commands(p: &ApplicationPreferences, g: HostGeometry, b
     if let Some((color, spacing)) = &decor.texture
     {
         let step = spacing.max(1.);
-        let shape = surface_shape(r, radius, decor.bevel);
+        let shape = rounded_outline(r, radius);
         let mut y = r.y + step;
         let mut count = 0;
         while y < r.bottom() && count < 64
@@ -428,13 +418,41 @@ pub(super) fn shell_with_commands(p: &ApplicationPreferences, g: HostGeometry, b
     }
     let inner = Rect::new(r.x + 0.5, r.y + 0.5, (r.width - 1.).max(0.), (r.height - 1.).max(0.));
     let border = decor.border.unwrap_or(edge);
-    if let Some(bevel) = decor.bevel
+    // 材质（decoration.material=plate）：顶部 1px 内高光 + 底部 1px 内暗边，沿外壳圆角裁切，不改几何。
+    if decor.plate_material && r.width > 2. && r.height > 2.
     {
-        l.push(DrawCommand::StrokePolygon { points: surface_outline(inner, (radius - 0.5).max(0.), bevel), width: 1., color: border });
+        let (top, bottom) = if theme.dark
+        {
+            (Color::rgba(0xff, 0xff, 0xff, 0x1a), Color::rgba(0, 0, 0, 0x59))
+        }
+        else
+        {
+            (Color::rgba(0xff, 0xff, 0xff, 0xf2), Color::rgba(0x1c, 0x1a, 0x16, 0x0d))
+        };
+        let body = Rect::new(r.x + 1., r.y + 1., (r.width - 2.).max(0.), (r.height - 2.).max(0.));
+        let shape = rounded_outline(body, (radius - 1.).max(0.));
+        for (strip, color) in [(Rect::new(body.x, r.y + 1., body.width, 1.), top), (Rect::new(body.x, r.bottom() - 2., body.width, 1.), bottom)]
+        {
+            let points = clip_polygon(&shape, strip);
+            if points.len() >= 3
+            {
+                l.push(DrawCommand::FillPolygon { points, color });
+            }
+        }
     }
-    else
+    l.push(DrawCommand::StrokeRoundRect { rect: inner, radius: (radius - 0.5).max(0.), width: 1., color: border });
+    // 四角刻线（decoration.ticks=corners）：中性灰发丝，内缩 6、每角横竖各 18×1，只做装饰、不参与选中表达。
+    if decor.corner_ticks && r.width > 14. && r.height > 14.
     {
-        l.push(DrawCommand::StrokeRoundRect { rect: inner, radius: (radius - 0.5).max(0.), width: 1., color: border });
+        let left = r.x + 6.;
+        let right = r.right() - 6.;
+        let top = r.y + 6.;
+        let bottom = r.bottom() - 6.;
+        let long = 18f32.min(right - left).min(bottom - top);
+        for rect in [Rect::new(left, top, long, 1.), Rect::new(left, top, 1., long), Rect::new(right - long, top, long, 1.), Rect::new(right - 1., top, 1., long), Rect::new(left, bottom - 1., long, 1.), Rect::new(left, bottom - long, 1., long), Rect::new(right - long, bottom - 1., long, 1.), Rect::new(right - 1., bottom - long, 1., long)]
+        {
+            l.push(DrawCommand::FillRoundRect { rect, radius: 0., color: edge });
+        }
     }
     // 标题轨道与内容视口：页面 `.desktop-tile` 的网格轨道（在 border 1 + padding 1 之内，故内缩 2）。
     // 原生没有独立的轨道绘制指令，这里按轨道常量记成布局盒，导出侧直接用，不再算第二遍。
@@ -445,7 +463,18 @@ pub(super) fn shell_with_commands(p: &ApplicationPreferences, g: HostGeometry, b
     if header > 0.
     {
         // 收集箱/围栏标题取 Typography 角色最终字号；其余组件/天气/门户标题暂留旧绝对字号路径由阶段 4 迁移。
-        let size = if let Some(face) = &collect_face { face.header_title } else if let Some(face) = &fence_face { face.size } else { params.len_scoped(title_key, "title.fontSize", super::title_size_base(title_key, p), 6., 32.) };
+        let size = if let Some(face) = &collect_face
+        {
+            face.header_title
+        }
+        else if let Some(face) = &fence_face
+        {
+            face.size
+        }
+        else
+        {
+            params.len_scoped(title_key, "title.fontSize", super::title_size_base(title_key, p), 6., 32.)
+        };
         let label: String = appearance.and_then(|a| a.title.as_deref()).unwrap_or(title).into();
         // 标题内边距 4 DIP、字重 650（页面 `.desktop-tile-header` padding: 2px 4px、h2 font-weight: 650）。
         if let Some(rule) = decor.title_rule
@@ -545,18 +574,22 @@ pub(super) fn draw_component_header(l: &mut DrawList, r: Rect, track: f32, label
     let commands = Rect::new(left, button.y, right - left, button.height);
     l.push_tagged(crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_COMMANDS, DrawCommand::PushClip { rect: commands });
     let icon = |slot: Rect| Rect::new(slot.x + (slot.width - 16.) / 2., slot.y + (slot.height - 16.) / 2., 16., 16.);
-    match (companion, extra) {
-        (Some(Companion::Detail(enabled)), Some(slot)) => {
+    match (companion, extra)
+    {
+        (Some(Companion::Detail(enabled)), Some(slot)) =>
+        {
             let color = if enabled { text } else { text.with_alpha(0.5) };
             l.push(DrawCommand::Image { rect: icon(slot), image: crate::native_ui::render::music_tile::detail_icon(color, scale) });
         }
-        (Some(Companion::View(view)), Some(slot)) => {
+        (Some(Companion::View(view)), Some(slot)) =>
+        {
             // 与围栏工具栏共用同一份 16 DIP SVG 图标：程序化画格会顶满按钮、显得比围栏大一圈。
             l.note_box("portal.layout-toggle", slot);
             let list_layout = view == crate::native_ui::render::portal_tile::PortalViewMode::Tile;
             l.push(DrawCommand::Image { rect: icon(slot), image: crate::native_ui::render::music_tile::fence_layout_icon(list_layout, text, scale) });
         }
-        _ => {}
+        _ =>
+        {}
     }
     l.note_rounded_box(crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_COLLAPSE, button, 3.);
     l.push(DrawCommand::Image { rect: icon(button), image: crate::native_ui::render::music_tile::collapse_icon(collapsed, text, scale) });
@@ -589,11 +622,7 @@ pub(super) fn draw_collect_commands(l: &mut DrawList, r: Rect, track: f32, text:
     l.push(DrawCommand::PushOpacity { opacity });
     l.push_tagged(crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_COMMANDS, DrawCommand::PushClip { rect: commands });
     let keys = [crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_SORT, crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_NEW, crate::native_ui::render::geometry_dump::keys::FRAME_HEADER_COLLAPSE];
-    for (button, image, key) in [
-        (sort, crate::native_ui::render::music_tile::fence_sort_icon(text, scale), keys[0]),
-        (create, crate::native_ui::render::music_tile::collect_new_icon(text, scale), keys[1]),
-        (collapse, crate::native_ui::render::music_tile::collapse_icon(collapsed, text, scale), keys[2]),
-    ]
+    for (button, image, key) in [(sort, crate::native_ui::render::music_tile::fence_sort_icon(text, scale), keys[0]), (create, crate::native_ui::render::music_tile::collect_new_icon(text, scale), keys[1]), (collapse, crate::native_ui::render::music_tile::collapse_icon(collapsed, text, scale), keys[2])]
     {
         l.note_rounded_box(key, button, 3.);
         l.push(DrawCommand::Image { rect: Rect::new(button.x + 4., button.y + 4., 16., 16.), image });
@@ -645,26 +674,10 @@ pub(super) fn draw_fence_header(l: &mut DrawList, r: Rect, track: f32, label: St
     l.push(DrawCommand::PopOpacity);
 }
 
-/// 带切角的表面轮廓：左上与右下各削 45° 切角，另外两角用折线近似圆角（顺时针）。
-fn surface_outline(rect: Rect, radius: f32, bevel: f32) -> Vec<(f32, f32)>
-{
-    let (x0, y0, x1, y1) = (rect.x, rect.y, rect.right(), rect.bottom());
-    let r = radius.min(rect.width / 2.).min(rect.height / 2.).max(0.);
-    let b = bevel.min(rect.width / 2.).min(rect.height / 2.).max(0.);
-    let mut points = Vec::with_capacity(20);
-    points.push((x0, y0 + b));
-    points.push((x0 + b, y0));
-    push_arc(&mut points, x1 - r, y0 + r, r, -std::f32::consts::FRAC_PI_2, 0.);
-    points.push((x1, y1 - b));
-    points.push((x1 - b, y1));
-    push_arc(&mut points, x0 + r, y1 - r, r, std::f32::consts::FRAC_PI_2, std::f32::consts::PI);
-    points
-}
-
-/// 把一段圆弧拆成折线点（6 段足够贴合 4–8 DIP 圆角）。
+/// 把一段圆弧拆成折线点（每象限 12 段：半径 8 DIP 时弦高约 0.07 DIP，圆角外像素不被折线吃掉）。
 fn push_arc(points: &mut Vec<(f32, f32)>, cx: f32, cy: f32, radius: f32, from: f32, to: f32)
 {
-    const STEPS: usize = 6;
+    const STEPS: usize = 12;
     for step in 0..=STEPS
     {
         let angle = from + (to - from) * step as f32 / STEPS as f32;
@@ -686,11 +699,8 @@ fn rounded_outline(rect: Rect, radius: f32) -> Vec<(f32, f32)>
     points
 }
 
-/// 外壳的实际轮廓：声明切角时用多边形折线，否则用圆角矩形折线。
-fn surface_shape(rect: Rect, radius: f32, bevel: Option<f32>) -> Vec<(f32, f32)> { bevel.map_or_else(|| rounded_outline(rect, radius), |bevel| surface_outline(rect, radius, bevel)) }
-
-/// 悬浮标题覆盖带：把外壳轮廓裁进顶部标题带，圆角/切角外不铺矩形底色。
-pub(super) fn header_band(rect: Rect, header: f32, radius: f32, bevel: Option<f32>, color: Color) -> DrawList
+/// 悬浮标题覆盖带：把外壳圆角轮廓裁进顶部标题带，圆角外不铺矩形底色。
+pub(super) fn header_band(rect: Rect, header: f32, radius: f32, color: Color) -> DrawList
 {
     let mut list = DrawList::new();
     let band = Rect::new(rect.x + 2., rect.y + 2., (rect.width - 4.).max(0.), header.max(0.));
@@ -698,7 +708,7 @@ pub(super) fn header_band(rect: Rect, header: f32, radius: f32, bevel: Option<f3
     {
         return list;
     }
-    let points = clip_polygon(&surface_shape(rect, radius, bevel), band);
+    let points = clip_polygon(&rounded_outline(rect, radius), band);
     if points.len() >= 3
     {
         list.push(DrawCommand::FillPolygon { points, color });

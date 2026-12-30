@@ -23,8 +23,8 @@ mod geometry;
 mod paint;
 #[cfg(test)]
 mod tests;
-pub use geometry::{CrumbNode, RowLayout, PortalLayout, PortalHit, line_height, row_height, content_box, layout, layout_with, hit};
 pub use geometry::visible_name_rect;
+pub use geometry::{CrumbNode, PortalHit, PortalLayout, RowLayout, content_box, hit, layout, layout_with, line_height, row_height};
 pub use paint::draw;
 pub(in crate::native_ui::render) use paint::draw_with_folder_icon;
 
@@ -55,7 +55,7 @@ pub const CRUMB_BUTTON_PADDING: f32 = 2.0;
 /// 列表项图标与名称间距（`.folder-portal__items li { gap: 8px }`）。
 pub const ITEM_GAP: f32 = 8.0;
 /// 图标槽尺寸（`.folder-portal__icon { width: 16px; height: 16px }`）。
-    pub const ITEM_ICON: f32 = 16.0;
+pub const ITEM_ICON: f32 = 16.0;
 /// 文件夹图形高（`.folder-portal__icon--folder { height: 12px; margin-top: 3px }`）。
 pub const ITEM_FOLDER_HEIGHT: f32 = 12.0;
 pub const ITEM_FOLDER_TOP: f32 = 3.0;
@@ -178,6 +178,8 @@ pub struct PortalStyle
     pub text: Color,
     pub accent: Color,
     pub dark: bool,
+    /// 列表行的中性选中/发丝边与行顶焦点条（主题 `decoration.*`；默认不启用）。
+    pub row: crate::native_ui::render::theme::RowStyle,
 }
 
 impl PortalStyle

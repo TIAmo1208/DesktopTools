@@ -3,13 +3,11 @@ use super::*;
 use crate::native_ui::render::{draw::fit_center, thumbs::PortalIconProvider};
 
 /// 绘制：导航、滚动列表或状态行；所有会进几何契约的元素就地打清单键。
-pub fn draw(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle)
-{
-    draw_with_folder_icon(list, view, layout, style, None::<&crate::native_ui::render::draw::ImageRef>);
-}
+pub fn draw(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle) { draw_with_folder_icon(list, view, layout, style, None::<&crate::native_ui::render::draw::ImageRef>, ""); }
 
 /// 生产入口：图标提供者在列表与平铺共用同一个缓存；独立诊断和失败路径仍画内置图形。
-pub(in crate::native_ui::render) fn draw_with_folder_icon<P: PortalIconProvider + ?Sized>(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle, folder_icon: Option<&P>)
+/// `instance` 是门户实例 id，只用来隔离各门户的行顶焦点条动画槽位；独立诊断传空串共用默认槽位。
+pub(in crate::native_ui::render) fn draw_with_folder_icon<P: PortalIconProvider + ?Sized>(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle, folder_icon: Option<&P>, instance: &str)
 {
     if layout.content.width <= 0.0 || layout.content.height <= 0.0
     {
@@ -23,7 +21,7 @@ pub(in crate::native_ui::render) fn draw_with_folder_icon<P: PortalIconProvider 
     match view.state
     {
         PortalState::Loading | PortalState::Empty | PortalState::Error => draw_state(list, view, layout, style),
-        PortalState::Ready => draw_items(list, view, layout, style, folder_icon),
+        PortalState::Ready => draw_items(list, view, layout, style, folder_icon, instance),
     }
     list.push(DrawCommand::PopClip);
     // 只要有可滚动内容就画：顶部不画会让人以为这里没有更多内容。
@@ -65,7 +63,7 @@ fn draw_nav(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style
 }
 
 /// 列表：行底色（悬停 / 选中）、图标槽、名称；行盒与名称盒都按布局导出。
-fn draw_items<P: PortalIconProvider + ?Sized>(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle, icons: Option<&P>)
+fn draw_items<P: PortalIconProvider + ?Sized>(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle, icons: Option<&P>, instance: &str)
 {
     let Some(items) = layout.items
     else
@@ -73,20 +71,60 @@ fn draw_items<P: PortalIconProvider + ?Sized>(list: &mut DrawList, view: &Portal
         return;
     };
     list.note_box(crate::native_ui::render::geometry_dump::keys::PORTAL_ITEMS, items);
+    let rows = &style.row;
+    // 行顶焦点条槽位按门户实例隔离：多个门户同帧绘制时只清理各自的槽位，不互相重置动画。
+    let slot = if instance.is_empty() { "portal-row".to_string() } else { format!("portal-row:{instance}") };
+    // 选中的行常亮整条；只有悬停的非选中行才播一次展开动画。
+    let animating = view.hover.filter(|index| Some(*index) != view.selected);
+    if rows.focus_top
+    {
+        match animating.map(|index| index.to_string())
+        {
+            Some(key) => _ = crate::native_ui::render::focus_bar::row_bar_progress(&slot, Some(&key), rows.animate, rows.duration_ms),
+            None => _ = crate::native_ui::render::focus_bar::row_bar_progress(&slot, None, rows.animate, rows.duration_ms),
+        }
+    }
     for row in &layout.rows
     {
         list.note_rounded_box(crate::native_ui::render::geometry_dump::keys::PORTAL_ITEM, row.rect, ITEM_RADIUS);
         let selected = view.selected == Some(row.index);
         let hovered = view.hover == Some(row.index);
-        if selected
+        let hair = Rect::new(row.rect.x + 0.5, row.rect.y + 0.5, row.rect.width - 1.0, row.rect.height - 1.0);
+        if rows.wash
+        {
+            // 中性选中/悬停：行底用文字墨色低透明度提亮 + 1px 发丝边；橙色只出现在行顶条。
+            if selected || hovered
+            {
+                let alpha = if selected { if hovered { 0.14 } else { 0.10 } } else { 0.06 };
+                list.push(DrawCommand::FillRoundRect { rect: row.rect, radius: ITEM_RADIUS, color: rows.ink.with_alpha(alpha) });
+                list.push(DrawCommand::StrokeRoundRect { rect: hair, radius: ITEM_RADIUS, width: 1.0, color: rows.border });
+            }
+        }
+        else if selected
         {
             let border = mix(style.accent, Color::rgba(0xFF, 0xFF, 0xFF, 0xFF), 0.7);
             list.push(DrawCommand::FillRoundRect { rect: row.rect, radius: ITEM_RADIUS, color: style.accent.with_alpha(0.32) });
-            list.push(DrawCommand::StrokeRoundRect { rect: Rect::new(row.rect.x + 0.5, row.rect.y + 0.5, row.rect.width - 1.0, row.rect.height - 1.0), radius: ITEM_RADIUS, width: 1.0, color: border });
+            list.push(DrawCommand::StrokeRoundRect { rect: hair, radius: ITEM_RADIUS, width: 1.0, color: border });
         }
         else if hovered
         {
             list.push(DrawCommand::FillRoundRect { rect: row.rect, radius: ITEM_RADIUS, color: style.accent.with_alpha(0.18) });
+        }
+        if rows.focus_top && (selected || hovered)
+        {
+            let progress = if selected
+            {
+                (1., 1.)
+            }
+            else
+            {
+                let key = row.index.to_string();
+                crate::native_ui::render::focus_bar::row_bar_progress(&slot, Some(&key), rows.animate, rows.duration_ms)
+            };
+            if let Some(bar) = crate::native_ui::render::focus_bar::bar_command(row.rect, rows.focus, progress)
+            {
+                list.push(bar);
+            }
         }
         let item = &view.items[row.index];
         // 图标事实与条目同序：按图标槽边长取原生尺寸的系统图标（列表 16、平铺 48）。

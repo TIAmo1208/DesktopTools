@@ -201,7 +201,7 @@
                 button("+ 添加 API").click();
                 await settle();
                 assert(
-                    formDialog() && !document.querySelector(".weather-settings__segmented button[aria-selected='false']").disabled,
+                    formDialog() && !document.querySelector(".settings__segmented button[aria-selected='false']").disabled,
                     "添加模式必须显示供应商切换",
                 );
                 assert(button("选择城市") === undefined, "编辑弹窗不再提供独立的验证城市入口");
@@ -401,7 +401,7 @@
                 await openEditor();
                 assert(document.getElementById("weather-host").value === "example.qweatherapi.com", "编辑模式回填非敏感字段");
                 assert(document.getElementById("weather-privateKey").value === "", "编辑模式不回读已保存私钥");
-                assert(document.querySelector(".weather-settings__segmented") === null, "编辑模式不显示供应商切换");
+                assert(document.querySelector(".settings__segmented") === null, "编辑模式不显示供应商切换");
                 assert(formDialog().querySelector(".settings-city__main span").textContent === "东城", "编辑弹窗复用同一份城市项渲染");
                 fill(document.getElementById("weather-developerId"), "Q999999999");
                 button("取消").click();
@@ -463,9 +463,9 @@
                 // 第二个来源必须走完全相同的保存与编辑路径：切换页签、只填该来源的字段、保存后同样自检可用性。
                 button("+ 添加 API").click();
                 await waitFor(() => formDialog(), "添加弹窗未打开");
-                const sourceTabs = [...formDialog().querySelectorAll(".weather-settings__segmented button")].map((element) => element.textContent.trim());
+                const sourceTabs = [...formDialog().querySelectorAll(".settings__segmented button")].map((element) => element.textContent.trim());
                 assert(sourceTabs.join(",") === "和风天气,Foreca", `供应商切换按来源表顺序提供页签：${sourceTabs.join(">")}`);
-                formDialog().querySelectorAll(".weather-settings__segmented button")[1].click();
+                formDialog().querySelectorAll(".settings__segmented button")[1].click();
                 await settle();
                 const forecaKey = document.getElementById("weather-apiKey");
                 assert(forecaKey, "切换到该来源后只显示它自己的字段");

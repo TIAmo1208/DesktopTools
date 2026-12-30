@@ -1,0 +1,324 @@
+/* 主题装饰的数据驱动样式：字段来自 theme.json 的 decoration.*，由 appearanceProjection 投影到文档根属性与变量；
+   宿主只保留这一份固定规则，换主题只换数据，不恢复主题样式表。 */
+
+/* 行顶焦点条的展开/渐显时长：仅在有效动画开关开启时生效，关闭动效、减少动态效果或高对比度时直接落位。 */
+:root {
+    --focus-bar-duration: 0ms;
+}
+:root[data-interface-animations="on"] {
+    --focus-bar-duration: var(--decoration-focus-duration, 500ms);
+}
+@media (prefers-reduced-motion: reduce) {
+    :root[data-interface-animations] {
+        --focus-bar-duration: 0ms;
+    }
+}
+@media (forced-colors: active) {
+    :root[data-interface-animations] {
+        --focus-bar-duration: 0ms;
+    }
+}
+
+/* 等宽数字：主题声明 typography.tabularNumbers 时全页启用，读数不抖动。 */
+:root[data-decoration-tabular-numbers="1"] {
+    font-variant-numeric: tabular-nums;
+}
+
+/* 封锁橙焦点语言：橙色只标记「当前 / 可操作」；设置导航用行顶 2px 橙条，Tab 聚焦的开关用四角 L 角标加 0.5px 橙框。 */
+
+/* 页面标题拉出 HUD 的字距。 */
+:root[data-decoration-focus="top"] h1 {
+    letter-spacing: 0.08em;
+}
+
+/* 设置品牌名保持琥珀橙。 */
+:root[data-decoration-focus="top"] .settings__brand span {
+    color: var(--desktop-accent, #ffb03a);
+}
+
+/* 时钟读出与读数走本地技术字栈，缺字时回退到界面字体。 */
+:root[data-decoration-focus="top"] .local-clock {
+    font-family: "Bahnschrift", "Cascadia Mono", "Segoe UI Variable", sans-serif;
+}
+
+/* 状态标签与分组标签走紧凑技术排版：大写标签加字距，中文标签不加大写。 */
+:root[data-decoration-focus="top"] .appearance-settings__label,
+:root[data-decoration-focus="top"] .plugin-settings__label,
+:root[data-decoration-focus="top"] .settings__status,
+:root[data-decoration-focus="top"] .plugin-settings__status,
+:root[data-decoration-focus="top"] .weather-settings__status {
+    font-family: "Bahnschrift", "Segoe UI Variable", sans-serif;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+}
+:root[data-decoration-focus="top"] .settings__status,
+:root[data-decoration-focus="top"] .plugin-settings__status,
+:root[data-decoration-focus="top"] .weather-settings__status {
+    color: var(--color-muted);
+}
+
+/* 设置内容滚动区使用主题边框滑块。 */
+:root[data-decoration-focus="top"] .settings__content,
+:root[data-decoration-focus="top"] .plugin-settings,
+:root[data-decoration-focus="top"] .feature-settings {
+    scrollbar-color: var(--color-border) transparent;
+}
+
+/* 设置行与分组结构保持直角，只强化表面和边框；结构面不参与切角。 */
+:root[data-decoration-bevel="bevel"] .settings__row,
+:root[data-decoration-bevel="bevel"] .appearance-settings__row,
+:root[data-decoration-bevel="bevel"] .feature-settings__row,
+:root[data-decoration-bevel="bevel"] .plugin-settings__row,
+:root[data-decoration-bevel="bevel"] .weather-settings__row {
+    border-color: var(--color-border);
+    border-radius: 0;
+    background-color: color-mix(in srgb, var(--color-surface) 86%, transparent);
+}
+:root[data-decoration-selection="wash"] .settings__row--link:hover,
+:root[data-decoration-selection="wash"] .feature-settings__row--link:hover,
+:root[data-decoration-selection="wash"] .plugin-settings__row--link:hover {
+    border-color: color-mix(in srgb, var(--color-text) 28%, var(--color-border));
+    background-color: color-mix(in srgb, var(--color-text) 5%, var(--color-surface));
+}
+
+/* 设置导航：直角行；悬停、键盘焦点与当前页都用行顶 2px 橙条，从左侧展开，不再用左侧竖条或整圈橙框。 */
+:root[data-decoration-focus="top"] .settings__navigation-item {
+    border-radius: 0;
+    color: var(--color-text);
+}
+/* 行顶 2px 橙条：只动 transform 与 opacity，展开走主题焦点时长（缺省 500ms），渐显取时长的 60%。 */
+:root[data-decoration-focus="top"] .settings__navigation-item::after {
+    content: "";
+    position: absolute;
+    inset-inline: 0;
+    top: 0;
+    height: 2px;
+    pointer-events: none;
+    background: var(--color-focus);
+    opacity: 0;
+    transform: scaleX(0);
+    transform-origin: left center;
+    transition:
+        transform var(--focus-bar-duration) cubic-bezier(0.22, 0.88, 0.24, 1),
+        opacity calc(var(--focus-bar-duration) * 0.6) ease;
+}
+/* 悬停、键盘焦点与当前页共用这一根橙条；当前页切换时旧条收回、新条从左重新展开。 */
+:root[data-decoration-focus="top"] .settings__navigation-item:hover::after,
+:root[data-decoration-focus="top"] .settings__navigation-item:focus-visible::after,
+:root[data-decoration-focus="top"] .settings__navigation-item[aria-current="page"]::after {
+    opacity: 1;
+    transform: scaleX(1);
+}
+/* 悬停与当前页底色：中性提亮，橙色只出现在行顶橙条。 */
+:root[data-decoration-focus="top"] .settings__navigation-item:hover,
+:root[data-decoration-focus="top"] .settings__navigation-toggle:hover {
+    color: var(--color-text);
+    background-color: color-mix(in srgb, var(--color-text) 5%, transparent);
+}
+:root[data-decoration-focus="top"] .settings__navigation-item[aria-current="page"],
+:root[data-decoration-focus="top"] .settings__navigation-item:focus-visible {
+    color: var(--color-text);
+    background-color: color-mix(in srgb, var(--color-text) 8%, transparent);
+    outline: none;
+}
+/* 基础样式的当前页左侧竖条与 3px 竖线在主题下停用；橙条只由 ::after 一根画，切换当前页才能看到从左展开。 */
+:root[data-decoration-focus="top"] .settings__navigation-item::before {
+    content: none;
+}
+
+/* 设置下拉关闭态跟随界面令牌。 */
+:root[data-decoration-focus="top"] .settings__select {
+    border-color: var(--color-border);
+    color: var(--color-text);
+    background-color: var(--color-subtle);
+}
+
+/* 方形开关：轨道直角块、1px 中性边、表面底；滑块 16×18 只切左上角。 */
+:root[data-decoration-bevel="bevel"] .settings-switch__track {
+    padding: 0;
+    border: 1px solid var(--color-muted);
+    border-radius: 2px;
+    background: var(--color-surface);
+}
+:root[data-decoration-bevel="bevel"] .settings-switch__track::after {
+    inset-block-start: 1px;
+    inset-inline-start: 1px;
+    width: 16px;
+    height: 18px;
+    border-radius: 0;
+    clip-path: polygon(3px 0, 100% 0, 100% 100%, 0 100%, 0 3px);
+    background: color-mix(in oklch, var(--color-muted) 55%, transparent);
+}
+/* 开态只由已勾选决定轨道颜色，键盘焦点不参与状态几何与颜色。 */
+:root[data-decoration-bevel="bevel"] .settings-switch input:checked + .settings-switch__track {
+    border-color: var(--color-focus);
+    background: var(--color-surface);
+}
+/* 已选滑块走界面焦点色，不再用状态色填充。 */
+:root[data-decoration-bevel="bevel"] .settings-switch input:checked + .settings-switch__track::after {
+    inset-inline-start: 21px;
+    background: var(--color-focus);
+    filter: drop-shadow(0 0 5px color-mix(in oklch, var(--color-focus) 32%, transparent));
+}
+/* 键盘焦点只画 1px 橙框，不移动滑块、不改变开/关颜色。 */
+:root[data-decoration-bevel="bevel"] .settings-switch input:focus-visible + .settings-switch__track {
+    outline: none;
+}
+/* 键盘焦点外框：轨道外 1px 实线、外扩 3px、直角框。 */
+:root[data-decoration-bevel="bevel"] .settings-switch input:focus-visible + .settings-switch__track::before {
+    position: absolute;
+    inset: -3px;
+    border: 1px solid var(--color-focus);
+    border-radius: 2px;
+    pointer-events: none;
+    content: "";
+}
+:root[data-decoration-bevel="bevel"] .settings-switch input:disabled + .settings-switch__track {
+    border-color: var(--color-border);
+    background: var(--color-surface);
+}
+:root[data-decoration-bevel="bevel"] .settings-switch input:disabled + .settings-switch__track::after {
+    background: var(--color-border);
+    filter: none;
+}
+
+/* 45° 切角只作用于交互控件（左上、右下）；整行命中层与结构表面不参与。 */
+:root[data-decoration-bevel="bevel"] button:not([data-button="row-hit"]),
+:root[data-decoration-bevel="bevel"] input:not([type="checkbox"]):not([type="radio"]),
+:root[data-decoration-bevel="bevel"] select,
+:root[data-decoration-bevel="bevel"] textarea {
+    border-start-start-radius: var(--bevel-size, 8px);
+    border-start-end-radius: 0;
+    border-end-start-radius: 0;
+    border-end-end-radius: var(--bevel-size, 8px);
+    corner-top-left-shape: bevel;
+    corner-top-right-shape: round;
+    corner-bottom-left-shape: round;
+    corner-bottom-right-shape: bevel;
+}
+
+/* 自绘菜单命令保持 2px 圆角：行高只有 28px，主题切角会吃掉文字两侧留白。 */
+:root[data-decoration-bevel="bevel"] .desktop-tile-menu button,
+:root[data-decoration-bevel="bevel"] .folder-portal__breadcrumb-menu button {
+    border-radius: 2px;
+    corner-shape: round;
+}
+
+/* 文本输入、下拉与多行输入：光标与字体取界面焦点色与界面字体，不改变复选与开关几何。 */
+:root[data-decoration-focus="top"] input:not([type="checkbox"]):not([type="radio"]),
+:root[data-decoration-focus="top"] select,
+:root[data-decoration-focus="top"] textarea {
+    caret-color: var(--color-focus);
+    font-family: var(--interface-font);
+}
+/* 文本字段悬停先给强调色描边，复选与开关仍被排除。 */
+@media (hover: hover) and (pointer: fine) {
+    :root[data-decoration-focus="top"] input:not([type="checkbox"]):not([type="radio"]):hover:not(:disabled),
+    :root[data-decoration-focus="top"] select:hover:not(:disabled),
+    :root[data-decoration-focus="top"] textarea:hover:not(:disabled) {
+        border-color: color-mix(in srgb, var(--color-focus) 55%, var(--color-border));
+    }
+}
+/* 输入卡聚焦：0.5px 焦点色描边加 20px 淡光，不覆盖开关与复选焦点。 */
+:root[data-decoration-focus="top"] input:not([type="checkbox"]):not([type="radio"]):focus-visible,
+:root[data-decoration-focus="top"] select:focus-visible,
+:root[data-decoration-focus="top"] textarea:focus-visible {
+    outline: none;
+    border-color: var(--color-focus);
+    box-shadow:
+        0 0 0 0.5px var(--color-focus),
+        0 0 20px color-mix(in srgb, var(--color-focus) 14%, transparent);
+}
+/* 原生勾选类控件仍跟随界面焦点色，不接管外观几何。 */
+:root[data-decoration-focus="top"] input[type="checkbox"],
+:root[data-decoration-focus="top"] input[type="radio"] {
+    accent-color: var(--color-focus);
+}
+
+/* 按钮状态：颜色过渡加按下时的亮度反馈，切角由 corner-shape 负责；整行命中层不参与。 */
+:root[data-decoration-focus="top"] button:not([data-button="row-hit"]) {
+    transition:
+        background-color var(--interface-transition-duration, 0ms) ease-out,
+        border-color var(--interface-transition-duration, 0ms) ease-out,
+        color var(--interface-transition-duration, 0ms) ease-out;
+}
+:root[data-decoration-focus="top"] button:not([data-button="row-hit"]):active:not(:disabled) {
+    filter: brightness(0.94);
+}
+
+/* 键盘焦点统一收成细框：设置内按钮与危险按钮在主题下只用 1px 橙框，不叠 2px 粗 outline。 */
+:root[data-decoration-focus="top"] .settings button:not(.settings__navigation-item):focus-visible,
+:root[data-decoration-focus="top"] button[data-button="danger"]:focus-visible {
+    outline: 1px solid var(--color-focus);
+    outline-offset: 2px;
+}
+/* 窗口控制按钮的橙框贴住按钮内缘，覆盖上一条的偏移。 */
+:root[data-decoration-focus="top"] .settings .settings__window-controls button:focus-visible {
+    outline: 1px solid var(--color-focus);
+    outline-offset: -3px;
+}
+/* 主题下胶囊开关的键盘焦点不撑出整圈 outline，焦点标记统一由轨道 ::before 画角标与细框。 */
+:root[data-decoration-focus="top"] .settings-switch input:focus-visible + .settings-switch__track {
+    outline: none;
+}
+/* Tab 聚焦的开关：四角短 L 角标加 0.5px 橙框，画在轨道 ::before 上（::after 是滑块），只画标记，不改变开/关几何与颜色。
+   方形开关同时命中上方切角主题的 1px 框规则，这条更具体且靠后，统一改成 L 角标加 0.5px 细框。 */
+:root[data-decoration-focus="top"] .settings-switch input:focus-visible + .settings-switch__track::before,
+:root[data-decoration-focus="top"][data-decoration-bevel="bevel"] .settings-switch input:focus-visible + .settings-switch__track::before {
+    --switch-focus-corner: 6px;
+    --switch-focus-weight: 2px;
+    position: absolute;
+    inset: -3px;
+    border: 0;
+    border-radius: 2px;
+    pointer-events: none;
+    content: "";
+    box-shadow: inset 0 0 0 0.5px var(--color-focus);
+    background:
+        linear-gradient(var(--color-focus), var(--color-focus)) left top / var(--switch-focus-corner) var(--switch-focus-weight) no-repeat,
+        linear-gradient(var(--color-focus), var(--color-focus)) left top / var(--switch-focus-weight) var(--switch-focus-corner) no-repeat,
+        linear-gradient(var(--color-focus), var(--color-focus)) right top / var(--switch-focus-corner) var(--switch-focus-weight) no-repeat,
+        linear-gradient(var(--color-focus), var(--color-focus)) right top / var(--switch-focus-weight) var(--switch-focus-corner) no-repeat,
+        linear-gradient(var(--color-focus), var(--color-focus)) left bottom / var(--switch-focus-corner) var(--switch-focus-weight) no-repeat,
+        linear-gradient(var(--color-focus), var(--color-focus)) left bottom / var(--switch-focus-weight) var(--switch-focus-corner) no-repeat,
+        linear-gradient(var(--color-focus), var(--color-focus)) right bottom / var(--switch-focus-corner) var(--switch-focus-weight) no-repeat,
+        linear-gradient(var(--color-focus), var(--color-focus)) right bottom / var(--switch-focus-weight) var(--switch-focus-corner) no-repeat;
+}
+
+/* 高对比度：主题开关跟随系统可访问色，焦点框不参与状态染色。 */
+@media (forced-colors: active) {
+    /* 主题开关焦点保留 1px 系统高亮框；高对比度下不画主题角标与细框。 */
+    :root[data-decoration-focus="top"] .settings-switch input:focus-visible + .settings-switch__track {
+        outline: 1px solid Highlight;
+        outline-offset: 2px;
+    }
+    :root[data-decoration-focus="top"] .settings-switch input:focus-visible + .settings-switch__track::before,
+    :root[data-decoration-focus="top"][data-decoration-bevel="bevel"] .settings-switch input:focus-visible + .settings-switch__track::before {
+        content: none;
+    }
+    /* 方形开关轨道与滑块按系统色区分开态、关态与禁用态。 */
+    :root[data-decoration-bevel="bevel"] .settings-switch__track {
+        border-color: ButtonText;
+        background: Canvas;
+    }
+    :root[data-decoration-bevel="bevel"] .settings-switch input:checked + .settings-switch__track {
+        border-color: Highlight;
+        background: Canvas;
+    }
+    :root[data-decoration-bevel="bevel"] .settings-switch__track::after {
+        background: ButtonText;
+    }
+    :root[data-decoration-bevel="bevel"] .settings-switch input:checked + .settings-switch__track::after {
+        background: Highlight;
+        filter: none;
+    }
+    :root[data-decoration-bevel="bevel"] .settings-switch input:disabled + .settings-switch__track {
+        border-color: GrayText;
+    }
+    :root[data-decoration-bevel="bevel"] .settings-switch input:disabled + .settings-switch__track::after {
+        background: GrayText;
+    }
+    :root[data-decoration-bevel="bevel"] .settings-switch input:focus-visible + .settings-switch__track::before {
+        border-color: Highlight;
+    }
+}

@@ -61,7 +61,7 @@ export const AppearanceSettings = ({ preferences, disabled, onPreferences, onThe
     useEffect(() => {
         setRadius(String(preferences?.cornerRadius ?? 6));
         setFontSize(String(preferences?.fontSize ?? 13));
-    }, [preferences, disabled]);
+    }, [preferences?.cornerRadius, preferences?.fontSize, disabled]);
     const unavailable = disabled || !preferences; // 加载或保存期间阻止新提交。
     const themeActive = Boolean(preferences?.themePluginId); // 主题生效时这几项外观由主题写入。
     const fromTheme = themeActive ? <span className="appearance-settings__from-theme">由主题设置</span> : null; // 行标签上的来源提示。
@@ -116,15 +116,35 @@ export const AppearanceSettings = ({ preferences, disabled, onPreferences, onThe
                     </select>
                 </div>
                 <div className="appearance-settings__row">
-                    <span className="appearance-settings__label">外观控制</span>
-                    <SettingsSwitch
-                        label="分开设置桌面、浮岛与界面菜单外观"
-                        checked={appearanceMode === "separate"}
-                        disabled={unavailable}
-                        onChange={(checked) => onPreferences({ appearanceMode: checked ? "separate" : "linked" })}
-                    />
+                    <span className="appearance-settings__label appearance-settings__label--inline">
+                        <span>外观控制</span>
+                        <SettingsInfo
+                            label="外观控制"
+                            description="联动时三组共用一套“通用外观”，以界面与菜单的深浅、Windows 主题色和强调色为准；分开时各组独立保存。"
+                        />
+                    </span>
+                    <div className="settings__segmented" role="tablist" aria-label="外观控制">
+                        {(
+                            [
+                                ["separate", "分开"],
+                                ["linked", "联动"],
+                            ] as const
+                        ).map(([value, label]) => (
+                            <button
+                                key={value}
+                                type="button"
+                                role="tab"
+                                aria-selected={appearanceMode === value}
+                                className={`settings__segment${appearanceMode === value ? " is-active" : ""}`}
+                                disabled={unavailable}
+                                onClick={() => onPreferences({ appearanceMode: value })}
+                                data-button="primary"
+                            >
+                                {label}
+                            </button>
+                        ))}
+                    </div>
                 </div>
-                <p className="appearance-settings__hint">联动时三组共用一套“通用外观”，以界面与菜单的深浅、Windows 主题色和强调色为准；分开时各组独立保存。</p>
                 </div>
             {scopeGroups.map(({ scope, title, short, values }) => {
                 const appearance = values; // 链接模式读顶层；分开模式读对应组或旧配置回落值。

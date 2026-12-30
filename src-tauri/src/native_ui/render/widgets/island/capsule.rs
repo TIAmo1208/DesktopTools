@@ -14,7 +14,181 @@ const PAD: f32 = 8.0;
 const DOT: f32 = 28.0;
 const GAP: f32 = 12.0;
 const ICON: f32 = 20.0;
-pub(super) const CLOCK: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><path fill="none" stroke="currentColor" stroke-width="1.75" d="M10 3a7 7 0 1 0 0 14 7 7 0 0 0 0-14Zm0 3.4V10l2.6 1.6"/></svg>"#;
+/// 空态信号环：20×20 画布里外径 18 DIP、2 DIP 实色线宽（圆心 10、中线半径 8，外缘 1..19）。
+pub(super) const SIGNAL_RING: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8" fill="none" stroke="currentColor" stroke-width="2"/></svg>"#;
+/// 空态信号环的柔和外发光底图：28×28 DIP（与环同心，外扩 4 DIP 仍落在 28×28 锚点格内），
+/// 只有静态径向渐变；呼吸只改 `PushOpacity`，位图按颜色与像素尺寸缓存一次，不每帧重算几何。
+pub(super) const SIGNAL_GLOW: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 28 28"><defs><radialGradient id="g" cx="0.5" cy="0.5" r="0.5"><stop offset="0.60" stop-color="currentColor" stop-opacity="0"/><stop offset="0.66" stop-color="currentColor" stop-opacity="0.28"/><stop offset="0.76" stop-color="currentColor" stop-opacity="0.14"/><stop offset="0.88" stop-color="currentColor" stop-opacity="0.04"/><stop offset="1" stop-color="currentColor" stop-opacity="0"/></radialGradient></defs><circle cx="14" cy="14" r="14" fill="url(#g)"/></svg>"#;
+/// 空态信号环出现时一次画完的时长（240ms）；画完后进入呼吸。
+const RING_MS: u64 = 240;
+/// 空态信号环的呼吸周期（2.4s 一呼一吸）与取样步长（50ms 一档 ≈ 20fps，只在档位变化时重绘）。
+pub(super) const BREATH_PERIOD_MS: u64 = 2400;
+pub(super) const BREATH_STEP_MS: u64 = 50;
+/// 呼吸最暗时的描边不透明度：描边在 70%–100% 间来回，环外光晕同步呼吸。
+pub(super) const BREATH_MIN: f32 = 0.70;
+/// 空态信号环光晕/整环底图的边长（DIP）：28×28 锚点格，相对 20×20 环安全区每边外扩 4。
+pub(super) const GLOW_DIP: f32 = 28.0;
+/// 空态信号环的出现状态：进入空态先 240ms 画环，随后呼吸；关闭动效/减少动效时 Done 静止整环。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum RingState
+{
+    #[default]
+    Idle,
+    Running(u64),
+    /// 呼吸态：记录画环起点与上一次落盘的 50ms 档位，档位不变就不要求重绘。
+    Breathing { since: u64, step: u64 },
+    Done,
+}
+/// 空态信号环当前帧：`progress` 是画环进度 0..=1；`breath` 为 `Some(0.70..=1.0)` 表示整环后的
+/// 呼吸不透明度并叠柔和光晕，`None` 表示静止整环（首 240ms 画环中，或关闭/减少动效）。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct RingFrame
+{
+    pub progress: f32,
+    pub breath: Option<f32>,
+}
+/// 呼吸波形（按档位量化）：0 档是峰值 100%，半周期（1.2s）落到 70%，2.4s 回到 100%。
+pub(super) fn breath_at(step: u64) -> f32
+{
+    let phase = ((step * BREATH_STEP_MS) % BREATH_PERIOD_MS) as f32 / BREATH_PERIOD_MS as f32;
+    let wave = 0.5 + 0.5 * (std::f32::consts::TAU * phase).cos();
+    BREATH_MIN + (1.0 - BREATH_MIN) * wave
+}
+/// 推进信号环：返回（本帧是否需要重绘，当前帧）；有锚点时由调用方先判空。
+pub(super) fn ring_tick(state: &mut RingState, empty: bool, enabled: bool, now: u64) -> (bool, RingFrame)
+{
+    let full = RingFrame { progress: 1., breath: None };
+    let blank = RingFrame::default();
+    match *state
+    {
+        RingState::Running(since) if empty && enabled =>
+        {
+            let phase = ease_out(now.saturating_sub(since) as f32 / RING_MS as f32);
+            if phase >= 1.
+            {
+                // 画完进入呼吸：从完成时刻、峰值 100% 开始按 50ms 档位取样，只在档位变化时要求重绘。
+                *state = RingState::Breathing { since: now, step: 0 };
+                (true, RingFrame { progress: 1., breath: Some(breath_at(0)) })
+            }
+            else
+            {
+                (true, RingFrame { progress: phase, breath: None })
+            }
+        }
+        RingState::Running(_) =>
+        {
+            *state = if empty { RingState::Done } else { RingState::Idle };
+            if empty
+            {
+                (true, full)
+            }
+            else
+            {
+                (false, blank)
+            }
+        }
+        RingState::Breathing { since, step } if empty && enabled =>
+        {
+            let next = now.saturating_sub(since) / BREATH_STEP_MS;
+            if next != step
+            {
+                *state = RingState::Breathing { since, step: next };
+                (true, RingFrame { progress: 1., breath: Some(breath_at(next)) })
+            }
+            else
+            {
+                (false, RingFrame { progress: 1., breath: Some(breath_at(step)) })
+            }
+        }
+        RingState::Breathing { .. } =>
+        {
+            // 离开空态回 Idle；关闭动效则停到 Done 并立刻画静止整环。
+            *state = if empty { RingState::Done } else { RingState::Idle };
+            if empty
+            {
+                (true, full)
+            }
+            else
+            {
+                (false, blank)
+            }
+        }
+        RingState::Idle if empty =>
+        {
+            if enabled
+            {
+                *state = RingState::Running(now);
+                (true, blank)
+            }
+            else
+            {
+                *state = RingState::Done;
+                (true, full)
+            }
+        }
+        RingState::Idle => (false, blank),
+        RingState::Done if !empty =>
+        {
+            *state = RingState::Idle;
+            (false, blank)
+        }
+        // 关闭动效停在 Done 的静止整环；重新开启动效后在空态从峰值 100% 接着呼吸。
+        // 不能继续返回静止帧：采样不标脏就不会再重绘，空态橙环会停在静止整环不再呼吸。
+        RingState::Done if empty && enabled =>
+        {
+            *state = RingState::Breathing { since: now, step: 0 };
+            (true, RingFrame { progress: 1., breath: Some(breath_at(0)) })
+        }
+        RingState::Done => (false, full),
+    }
+}
+/// 画空态信号环：进度不足一整圈时用环形扇区多边形从顶端顺时针画出（指令集没有弧线），
+/// 整环用染色 SVG 位图保持边缘锐利。`frame.breath` 有值时整环与 28×28 柔和光晕一起用
+/// `PushOpacity` 调透明度（位图缓存不随呼吸帧重生成），`None` 表示静止整环、无光晕。
+/// `rect` 是 20×20 安全区，颜色取界面焦点色。
+pub(super) fn signal_ring(list: &mut DrawList, rect: Rect, scale: f32, color: Color, frame: RingFrame)
+{
+    let RingFrame { progress, breath } = frame;
+    if progress >= 0.999
+    {
+        let ring = icon(SIGNAL_RING, color, scale * rect.width / 20.);
+        if let Some(breath) = breath
+        {
+            // 光晕与整环共用一次透明度：70%–100% 同步呼吸，外扩 4 DIP 刚好落在 28×28 锚点格内。
+            let glow = Rect::new(rect.x - (GLOW_DIP - rect.width) / 2., rect.y - (GLOW_DIP - rect.height) / 2., GLOW_DIP, GLOW_DIP);
+            list.push(DrawCommand::PushOpacity { opacity: breath.clamp(0., 1.) });
+            list.push(DrawCommand::Image { rect: glow, image: signal_glow(color, scale) });
+            list.push(DrawCommand::Image { rect, image: ring });
+            list.push(DrawCommand::PopOpacity);
+        }
+        else
+        {
+            list.push(DrawCommand::Image { rect, image: ring });
+        }
+        return;
+    }
+    if progress <= 0.001
+    {
+        return;
+    }
+    let unit = rect.width / 20.;
+    let (cx, cy) = (rect.x + rect.width / 2., rect.y + rect.height / 2.);
+    let (outer, inner) = (9. * unit, 7. * unit);
+    let sweep = std::f32::consts::TAU * progress.clamp(0., 1.);
+    let segments = ((progress.clamp(0., 1.)) * 72.).ceil().max(4.) as usize;
+    let mut points = Vec::with_capacity(segments * 2 + 2);
+    for step in 0..=segments
+    {
+        let angle = -std::f32::consts::FRAC_PI_2 + sweep * step as f32 / segments as f32;
+        points.push((cx + outer * angle.cos(), cy + outer * angle.sin()));
+    }
+    for step in (0..=segments).rev()
+    {
+        let angle = -std::f32::consts::FRAC_PI_2 + sweep * step as f32 / segments as f32;
+        points.push((cx + inner * angle.cos(), cy + inner * angle.sin()));
+    }
+    list.push(DrawCommand::FillPolygon { points, color });
+}
 /// 新锚点插入动画时长（视觉规范「生长 280–320ms」）与自下渐入位移（旧实现 `translateY(6px)`）。
 const INSERT_MS: u64 = 300;
 const INSERT_DY: f32 = 6.0;
@@ -92,6 +266,9 @@ pub struct Capsule
     pub(crate) advancing: bool,
     pub(crate) sampled_at: u64,
     pub(crate) timeline: Option<(u64, Option<(u64, u64)>)>,
+    /// 空态信号环出现状态与当前帧（画环进度、呼吸不透明度）。
+    ring: RingState,
+    ring_frame: RingFrame,
 }
 impl Capsule
 {
@@ -99,10 +276,7 @@ impl Capsule
     #[cfg(test)]
     pub(super) fn role_sizes(&self) -> (f32, f32) { (self.size, self.count_size) }
 
-    pub fn new(content: CapsuleContent, vertical: bool, measure: impl FnMut(&str, f32) -> Result<f32>) -> Result<Self>
-    {
-        Self::with_font(content, vertical, 13., measure)
-    }
+    pub fn new(content: CapsuleContent, vertical: bool, measure: impl FnMut(&str, f32) -> Result<f32>) -> Result<Self> { Self::with_font(content, vertical, 13., measure) }
 
     /// 正文字号影响同一条胶囊文本的排版与绘制，不改变锚点尺寸。
     pub(super) fn with_font(content: CapsuleContent, vertical: bool, font: f32, mut measure: impl FnMut(&str, f32) -> Result<f32>) -> Result<Self>
@@ -124,7 +298,14 @@ impl Capsule
         };
         let count = owner.and_then(|i| content.anchors.get(i)).and_then(|a| a.count).filter(|_| !label.is_empty()).map(|n| if n > 99 { "99+".into() } else { n.to_string() });
         let typography = Typography::new(font);
-        let size = if content.main.source == MainLineSource::Music { typography.size(Role::IslandCapsuleTime) } else { typography.size(Role::Standard) };
+        let size = if content.main.source == MainLineSource::Music
+        {
+            typography.size(Role::IslandCapsuleTime)
+        }
+        else
+        {
+            typography.size(Role::Standard)
+        };
         let count_size = typography.size(Role::IslandCapsuleCount);
         let count_extent = match &count
         {
@@ -150,8 +331,19 @@ impl Capsule
         {
             measure(&label, size)?.ceil().min(260.0)
         };
-        let natural = if content.main.source != MainLineSource::Music { text_extent } else if vertical { label.chars().count() as f32 * size } else { measure(&label, size)?.ceil() };
-        let mut capsule = Self { content, artwork: None, notice_glyph: NoticeGlyph::Bell, owner, label, count, size, count_size, vertical, text_extent, count_extent, length: 0., natural, offset: 0., sampled_at: 0, advancing: false, timeline: None, outgoing: None, phase: 1., insert: None, relay: None, old_text: None, new_text: None };
+        let natural = if content.main.source != MainLineSource::Music
+        {
+            text_extent
+        }
+        else if vertical
+        {
+            label.chars().count() as f32 * size
+        }
+        else
+        {
+            measure(&label, size)?.ceil()
+        };
+        let mut capsule = Self { content, artwork: None, notice_glyph: NoticeGlyph::Bell, owner, label, count, size, count_size, vertical, text_extent, count_extent, length: 0., natural, offset: 0., sampled_at: 0, advancing: false, timeline: None, outgoing: None, phase: 1., insert: None, relay: None, old_text: None, new_text: None, ring: RingState::Idle, ring_frame: RingFrame::default() };
         capsule.refresh_length();
         Ok(capsule)
     }
@@ -224,7 +416,18 @@ impl Capsule
         {
             (0., ease_out(elapsed as f32 / GROW_MS as f32))
         };
-        let done = if relay.to.is_none() { elapsed >= SHRINK_MS } else if relay.from.is_some() { elapsed >= SHRINK_MS + GROW_MS } else { elapsed >= GROW_MS };
+        let done = if relay.to.is_none()
+        {
+            elapsed >= SHRINK_MS
+        }
+        else if relay.from.is_some()
+        {
+            elapsed >= SHRINK_MS + GROW_MS
+        }
+        else
+        {
+            elapsed >= GROW_MS
+        };
         self.old_text = relay.from.as_ref().filter(|_| from_scale > 0.).map(|(index, width, _)| (*index, width * from_scale, from_scale));
         self.new_text = relay.to.filter(|_| to_scale > 0.).map(|(index, width)| (index, width * to_scale, to_scale));
         if done
@@ -239,7 +442,16 @@ impl Capsule
     /// 接手上一帧：新锚点做插入，换来源走两段接力，同来源换文走上下交接。
     pub(super) fn resume(&mut self, old: &Self, now: u64, enabled: bool)
     {
-        if self.timeline == old.timeline && self.advancing == old.advancing { self.sampled_at = old.sampled_at; }
+        if self.timeline == old.timeline && self.advancing == old.advancing
+        {
+            self.sampled_at = old.sampled_at;
+        }
+        // 空态信号环：换源重建时承接已在跑或已播完的环，只有真正进入空态才重新画一次。
+        if self.content.anchors.is_empty() && old.content.anchors.is_empty()
+        {
+            self.ring = old.ring;
+            self.ring_frame = old.ring_frame;
+        }
         if !enabled
         {
             self.relay = None;
@@ -285,10 +497,14 @@ impl Capsule
         else
         {
             // 换来源：旧正文先 240ms 收回旧锚点，新正文再从新锚点 300ms 展开。
-            let from = old.owner.filter(|_| !old.label.is_empty()).and_then(|index| {
-                let kind = &old.content.anchors.get(index)?.kind;
-                self.content.anchors.iter().position(|anchor| &anchor.kind == kind)
-            }).map(|index| (index, old.text_extent + old.count_width(), old.label.clone()));
+            let from = old
+                .owner
+                .filter(|_| !old.label.is_empty())
+                .and_then(|index| {
+                    let kind = &old.content.anchors.get(index)?.kind;
+                    self.content.anchors.iter().position(|anchor| &anchor.kind == kind)
+                })
+                .map(|index| (index, old.text_extent + old.count_width(), old.label.clone()));
             let to = self.owner.filter(|_| !self.label.is_empty()).map(|index| (index, self.text_extent + self.count_width()));
             self.outgoing = None;
             self.phase = 1.;
@@ -303,27 +519,37 @@ impl Capsule
 
     pub(super) fn sample(&mut self, now: u64, enabled: bool) -> bool
     {
-        let previous = (self.phase, self.offset, self.insert.map(|(index, at, _)| (index, at)), self.old_text, self.new_text, self.length);
+        let previous = (self.phase, self.offset, self.insert.map(|(index, at, _)| (index, at)), self.old_text, self.new_text, self.length, self.ring_frame);
+        let (ring_changed, ring_frame) = ring_tick(&mut self.ring, self.content.anchors.is_empty(), enabled, now);
+        self.ring_frame = ring_frame;
         self.phase = self.outgoing.as_ref().filter(|_| enabled).map_or(1., |(_, start)| ease_out(now.saturating_sub(*start) as f32 / GROW_MS as f32));
-        if self.phase >= 1. { self.outgoing = None; }
+        if self.phase >= 1.
+        {
+            self.outgoing = None;
+        }
         // 插入动画按同一帧时钟推进，曲线沿用旧实现的 ease-out；关闭动效时直接落到终态。
         self.insert = self.insert.and_then(|(index, at, _)| {
             let phase = ease_out(now.saturating_sub(at) as f32 / INSERT_MS as f32);
             enabled.then_some((index, at, phase)).filter(|(_, _, phase)| *phase < 1.)
         });
         let excess = (self.natural - self.text_extent).max(0.);
-        self.offset = match self.timeline.filter(|_| enabled && excess > 0.).map(|(pos, span)| (pos.saturating_add(if self.advancing { now.saturating_sub(self.sampled_at) } else { 0 }), span)) {
+        self.offset = match self.timeline.filter(|_| enabled && excess > 0.).map(|(pos, span)| (pos.saturating_add(if self.advancing { now.saturating_sub(self.sampled_at) } else { 0 }), span))
+        {
             Some((pos, Some((start, end)))) if end > start => excess * (pos.saturating_sub(start) as f32 / (end - start) as f32).min(1.),
             Some((_, Some(_))) => excess,
-            Some((pos, None)) => { let t = (pos as f32 * 0.02) % (excess * 2.); t.min(2. * excess - t) },
+            Some((pos, None)) =>
+            {
+                let t = (pos as f32 * 0.02) % (excess * 2.);
+                t.min(2. * excess - t)
+            }
             _ => 0.,
         };
         self.resolve(now, enabled);
         // 插入动画每帧都要重绘；接力期间长度每帧变化，同样由本返回值驱动。
-        self.insert.is_some() || previous != (self.phase, self.offset, self.insert.map(|(index, at, _)| (index, at)), self.old_text, self.new_text, self.length)
+        self.insert.is_some() || ring_changed || previous != (self.phase, self.offset, self.insert.map(|(index, at, _)| (index, at)), self.old_text, self.new_text, self.length, self.ring_frame)
     }
     /// 沿贴边轴布置锚点；正文紧接它自己的锚点，其余锚点不挤进正文盒。
-    pub fn paint(&self, list: &mut DrawList, card: Rect, vertical: bool, text: Color, border: Color, scale: f32)
+    pub fn paint(&self, list: &mut DrawList, card: Rect, vertical: bool, text: Color, border: Color, accent: Color, scale: f32)
     {
         let cell = |start: f32, length: f32| {
             if vertical
@@ -377,7 +603,7 @@ impl Capsule
                         NoticeGlyph::Bell => notice_glyph::BELL,
                     },
                     Some(AnchorKind::Plugin(_)) => include_str!("../../../../../../resources/settings-plugin.svg"),
-                    None => CLOCK,
+                    None => SIGNAL_RING,
                 };
                 if let Some(image) = logo
                 {
@@ -391,9 +617,25 @@ impl Capsule
                 }
                 else if !svg.is_empty()
                 {
-                    // 加载图形跟着 16ms 泵转起来；其余类型图形保持静态。
-                    let image = if svg == notice_glyph::LOADING { icon_rotated(svg, text, scale, notice_glyph::loading_degrees()) } else { icon(svg, text, scale) };
-                    list.push(DrawCommand::Image { rect: Rect::new(r.x + 4.0, r.y + 4.0, ICON, ICON), image });
+                    let rect = Rect::new(r.x + 4.0, r.y + 4.0, ICON, ICON);
+                    if svg == SIGNAL_RING
+                    {
+                        // 空态信号环：界面焦点色，出现时先按进度画环再呼吸；关闭动效时直接静止整环。
+                        signal_ring(list, rect, scale, accent, self.ring_frame);
+                    }
+                    else
+                    {
+                        // 加载图形跟着 16ms 泵转起来；其余类型图形保持静态。
+                        let image = if svg == notice_glyph::LOADING
+                        {
+                            icon_rotated(svg, text, scale, notice_glyph::loading_degrees())
+                        }
+                        else
+                        {
+                            icon(svg, text, scale)
+                        };
+                        list.push(DrawCommand::Image { rect, image });
+                    }
                 }
                 list.push(DrawCommand::PopOpacity);
             }
@@ -414,7 +656,22 @@ impl Capsule
                     let count = (Some(i) == self.owner).then_some(self.count.as_deref()).flatten();
                     let extra = if count.is_some() { 4. + self.count_extent } else { 0. };
                     let boxed = cell(start + PAD, width);
-                    run(list, if vertical { Rect::new(boxed.x, boxed.y, boxed.width, (width - extra).max(0.)) } else { Rect::new(boxed.x, boxed.y, (width - extra).max(0.), boxed.height) }, vertical, &self.label, self.size, alpha, text);
+                    run(
+                        list,
+                        if vertical
+                        {
+                            Rect::new(boxed.x, boxed.y, boxed.width, (width - extra).max(0.))
+                        }
+                        else
+                        {
+                            Rect::new(boxed.x, boxed.y, (width - extra).max(0.), boxed.height)
+                        },
+                        vertical,
+                        &self.label,
+                        self.size,
+                        alpha,
+                        text,
+                    );
                     if let Some(s) = count
                     {
                         centered_caption(list, cell(start + PAD + width - self.count_extent, self.count_extent), s.to_string(), self.count_size, text, TextAlign::Center);
@@ -431,7 +688,10 @@ impl Capsule
                 let music = self.content.main.source == MainLineSource::Music;
                 let limit = (r.height / self.size) as usize;
                 let mut line = |label: &str, dy: f32, opacity: f32, offset: f32| {
-                    if opacity <= 0. { return; }
+                    if opacity <= 0.
+                    {
+                        return;
+                    }
                     list.push(DrawCommand::PushOpacity { opacity });
                     if vertical
                     {
@@ -439,9 +699,15 @@ impl Capsule
                         let clipped = !music && label.chars().count() > limit;
                         for (j, ch) in label.chars().enumerate()
                         {
-                            if !music && j >= limit { break; }
+                            if !music && j >= limit
+                            {
+                                break;
+                            }
                             let y = r.y + j as f32 * self.size - offset + dy;
-                            if y + self.size <= r.y || y >= r.bottom() { continue; }
+                            if y + self.size <= r.y || y >= r.bottom()
+                            {
+                                continue;
+                            }
                             centered_caption(list, Rect::new(r.x, y, r.width, self.size.min(r.bottom() - y)), if clipped && j + 1 == limit { '…' } else { ch }.to_string(), self.size, text, TextAlign::Center);
                         }
                     }
@@ -451,7 +717,10 @@ impl Capsule
                     }
                     list.push(DrawCommand::PopOpacity);
                 };
-                if let Some((old, _)) = &self.outgoing { line(old, -self.phase * roll(old), 1. - self.phase, 0.); }
+                if let Some((old, _)) = &self.outgoing
+                {
+                    line(old, -self.phase * roll(old), 1. - self.phase, 0.);
+                }
                 line(&self.label, (1. - self.phase) * roll(&self.label), self.phase, self.offset);
                 list.push(DrawCommand::PopClip);
                 start += self.text_extent;
@@ -473,7 +742,10 @@ impl Capsule
 /// 接力中的一段正文：按当前宽度裁剪并淡入/淡出，不参与滚动交接。
 fn run(list: &mut DrawList, rect: Rect, vertical: bool, label: &str, size: f32, alpha: f32, text: Color)
 {
-    if alpha <= 0.004 || rect.width <= 0. || rect.height <= 0. { return; }
+    if alpha <= 0.004 || rect.width <= 0. || rect.height <= 0.
+    {
+        return;
+    }
     list.push(DrawCommand::PushClip { rect });
     list.push(DrawCommand::PushOpacity { opacity: alpha });
     if vertical
@@ -482,7 +754,10 @@ fn run(list: &mut DrawList, rect: Rect, vertical: bool, label: &str, size: f32, 
         let limit = (rect.height / size).max(0.) as usize;
         for (j, ch) in label.chars().enumerate()
         {
-            if j >= limit { break; }
+            if j >= limit
+            {
+                break;
+            }
             let y = rect.y + j as f32 * size;
             centered_caption(list, Rect::new(rect.x, y, rect.width, size.min(rect.bottom() - y)), ch.to_string(), size, text, TextAlign::Center);
         }
@@ -574,6 +849,41 @@ pub(super) fn icon(svg: &'static str, color: Color, scale: f32) -> ImageRef
     })
 }
 
+/// 空态信号环的柔和外发光位图：28×28 DIP、与环同心，按（颜色, 像素尺寸）缓存；
+/// 呼吸只在外层用 `PushOpacity` 调透明度，不按呼吸帧重新栅格化。
+fn signal_glow(color: Color, scale: f32) -> ImageRef
+{
+    let size = (GLOW_DIP * scale).round().clamp(1.0, 256.0) as u32;
+    thread_local! {static CACHE:std::cell::RefCell<Vec<((Color,u32),ImageRef)>>=const{std::cell::RefCell::new(Vec::new())};}
+    CACHE.with_borrow_mut(|cache| {
+        let key = (color, size);
+        if let Some((_, image)) = cache.iter().find(|(k, _)| *k == key)
+        {
+            return image.clone();
+        }
+        let xml = SIGNAL_GLOW.replace("currentColor", &format!("#{:06x}", color.0 >> 8));
+        let tree = resvg::usvg::Tree::from_data(xml.as_bytes(), &Default::default()).expect("内置浮岛 SVG");
+        let mut pixels = resvg::tiny_skia::Pixmap::new(size, size).expect("有界图标尺寸");
+        resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(size as f32 / tree.size().width(), size as f32 / tree.size().height()), &mut pixels.as_mut());
+        let mut bgra = pixels.take();
+        for pixel in bgra.chunks_exact_mut(4)
+        {
+            pixel.swap(0, 2);
+            for ch in pixel
+            {
+                *ch = ((u16::from(*ch) * (color.0 & 255) as u16 + 127) / 255) as u8;
+            }
+        }
+        let image = ImageRef::new(Arc::new(ShellImage { width: size as i32, height: size as i32, bgra, data_url: String::new() }));
+        if cache.len() >= 8
+        {
+            cache.remove(0);
+        }
+        cache.push((key, image.clone()));
+        image
+    })
+}
+
 #[cfg(test)]
 mod tests
 {
@@ -582,7 +892,7 @@ mod tests
     fn frame(c: &Capsule, vertical: bool) -> DrawList
     {
         let mut list = DrawList::new();
-        c.paint(&mut list, if vertical { Rect::new(0., 0., 44., c.length) } else { Rect::new(0., 0., c.length, 44.) }, vertical, Color(0x123456ff), Color(0x334455ff), 1.5);
+        c.paint(&mut list, if vertical { Rect::new(0., 0., 44., c.length) } else { Rect::new(0., 0., c.length, 44.) }, vertical, Color(0x123456ff), Color(0x334455ff), Color(0xff7f00ff), 1.5);
         list
     }
     #[test]
@@ -591,7 +901,15 @@ mod tests
         let input = CapsuleInput { messages: MessageInput { count: 120, text: Some("最新\n消息".into()) }, music: MusicInput { session: true, ..Default::default() }, plugins: vec!["一".into(), "二".into()], ..Default::default() };
         let c = prepare(input, false);
         let list = frame(&c, false);
-        let labels: Vec<_> = list.commands().iter().filter_map(|op| match op { DrawCommand::CenteredCaption { text, rect, .. } => Some((text.as_str(), *rect)), _ => None }).collect();
+        let labels: Vec<_> = list
+            .commands()
+            .iter()
+            .filter_map(|op| match op
+            {
+                DrawCommand::CenteredCaption { text, rect, .. } => Some((text.as_str(), *rect)),
+                _ => None,
+            })
+            .collect();
         assert_eq!(labels.iter().map(|l| l.0).collect::<Vec<_>>(), ["最新 消息", "99+", "+1"]);
         let images: Vec<_> = list.commands().iter().filter_map(|op| if let DrawCommand::Image { image, rect } = op { Some((image, *rect)) } else { None }).collect();
         assert_eq!(images.len(), 3);
@@ -759,11 +1077,7 @@ mod tests
     #[test]
     fn every_capsule_text_role_uses_centered_caption_commands()
     {
-        let cases = [
-            ("时钟", CapsuleInput { clock: "10:52".into(), ..Default::default() }),
-            ("消息计数与溢出", CapsuleInput { clock: "10:52".into(), messages: MessageInput { count: 120, text: Some("最新消息".into()) }, plugins: vec!["一".into(), "二".into(), "三".into(), "四".into()], ..Default::default() }),
-            ("音乐歌词", CapsuleInput { clock: "10:52".into(), music: MusicInput { playing: true, session: true, title: Some("晴天".into()), lyric: Some("乘着风唱歌的声音".into()), ..Default::default() }, ..Default::default() }),
-        ];
+        let cases = [("时钟", CapsuleInput { clock: "10:52".into(), ..Default::default() }), ("消息计数与溢出", CapsuleInput { clock: "10:52".into(), messages: MessageInput { count: 120, text: Some("最新消息".into()) }, plugins: vec!["一".into(), "二".into(), "三".into(), "四".into()], ..Default::default() }), ("音乐歌词", CapsuleInput { clock: "10:52".into(), music: MusicInput { playing: true, session: true, title: Some("晴天".into()), lyric: Some("乘着风唱歌的声音".into()), ..Default::default() }, ..Default::default() })];
         for vertical in [false, true]
         {
             for (role, input) in &cases
@@ -794,13 +1108,26 @@ mod tests
         assert!(ease_out(0.25) < ease_out(0.5) && ease_out(0.5) < ease_out(0.75), "单调递增");
     }
     #[test]
-    fn long_lyric_moves_between_timeline_samples_and_freezes_on_pause() {
-        let mut c = prepare(CapsuleInput { music: MusicInput {session:true,playing:true,lyric:Some("同一行长句".repeat(24)),..Default::default()}, ..Default::default()},false);
-        c.timeline=Some((1000,Some((1000,3000)))); c.sampled_at=500; c.advancing=true;
-        c.sample(500,true); let start=c.offset; c.sample(550,true); let mid=c.offset;
-        c.sample(600,true); assert!(start < mid && mid < c.offset);
-        c.advancing=false; c.timeline=Some((1100,Some((1000,3000)))); c.sample(700,true); let frozen=c.offset;
-        assert!(!c.sample(1700,true)); assert_eq!(c.offset,frozen); c.sample(1800,false); assert_eq!(c.offset,0.);
+    fn long_lyric_moves_between_timeline_samples_and_freezes_on_pause()
+    {
+        let mut c = prepare(CapsuleInput { music: MusicInput { session: true, playing: true, lyric: Some("同一行长句".repeat(24)), ..Default::default() }, ..Default::default() }, false);
+        c.timeline = Some((1000, Some((1000, 3000))));
+        c.sampled_at = 500;
+        c.advancing = true;
+        c.sample(500, true);
+        let start = c.offset;
+        c.sample(550, true);
+        let mid = c.offset;
+        c.sample(600, true);
+        assert!(start < mid && mid < c.offset);
+        c.advancing = false;
+        c.timeline = Some((1100, Some((1000, 3000))));
+        c.sample(700, true);
+        let frozen = c.offset;
+        assert!(!c.sample(1700, true));
+        assert_eq!(c.offset, frozen);
+        c.sample(1800, false);
+        assert_eq!(c.offset, 0.);
     }
     #[test]
     fn empty_and_retained_anchor_have_distinct_clock_behavior()
@@ -810,5 +1137,136 @@ mod tests
         let retained = prepare(CapsuleInput { clock: "10:52".into(), messages: MessageInput { count: 1, text: None }, ..Default::default() }, false);
         assert_eq!(retained.length, 44.);
         assert!(!frame(&retained, false).commands().iter().any(|op| matches!(op, DrawCommand::CenteredCaption { .. })));
+    }
+    #[test]
+    fn signal_ring_draws_then_breathes_at_low_frame_rate()
+    {
+        let mut state = RingState::Idle;
+        let (redraw, blank) = ring_tick(&mut state, true, true, 1000);
+        assert!(redraw && blank == RingFrame::default(), "进入空态从 0 开始画环：{blank:?}");
+        assert_eq!(state, RingState::Running(1000));
+        let (redraw, mid) = ring_tick(&mut state, true, true, 1120);
+        assert!(redraw && mid.progress > 0. && mid.progress < 1. && mid.breath.is_none(), "240ms 中途只画部分圆环：{mid:?}");
+        // 240ms 画完整环并切入呼吸：从完成时刻的峰值 100% 开始，带光晕。
+        let (redraw, done) = ring_tick(&mut state, true, true, 1240);
+        assert!(redraw && done.progress == 1., "到点画完整环");
+        let peak = done.breath.expect("画完后进入呼吸并叠光晕");
+        assert!((peak - 1.0).abs() < 1e-3, "呼吸从峰值 100% 开始：{peak}");
+        assert_eq!(state, RingState::Breathing { since: 1240, step: 0 });
+        // 约 20fps：同一 50ms 档位内不要求重绘，跨档才重绘。
+        let (redraw, same) = ring_tick(&mut state, true, true, 1270);
+        assert!(!redraw && same == done, "档位未变不重绘：{same:?}");
+        let (redraw, moved) = ring_tick(&mut state, true, true, 1290);
+        assert!(redraw && moved.progress == 1. && moved.breath != Some(peak), "跨档后重绘并更新透明度：{moved:?}");
+        // 一呼一吸：半周期（1.2s）最暗 70%，整周期（2.4s）回到峰值。
+        let trough = ring_tick(&mut state, true, true, 1240 + 1200).1.breath.expect("呼吸中");
+        assert!((trough - BREATH_MIN).abs() < 0.02, "半周期落到最暗 70%：{trough}");
+        let back = ring_tick(&mut state, true, true, 1240 + 2400).1.breath.expect("呼吸中");
+        assert!((back - peak).abs() < 1e-3, "整周期回到峰值：{back}");
+        // 一周期内按 50ms 档位重绘（约 20fps），且透明度始终落在 70%–100%。
+        let mut redraws = 0;
+        for t in (1240 + 2400..1240 + 4800).step_by(16)
+        {
+            let (changed, frame) = ring_tick(&mut state, true, true, t);
+            redraws += u32::from(changed);
+            let breath = frame.breath.expect("仍在呼吸");
+            assert!((BREATH_MIN - 1e-3..=1.0 + 1e-3).contains(&breath), "呼吸透明度应在 70%–100%：{breath}");
+        }
+        assert!((44..=48).contains(&redraws), "一周期内按 50ms 档位重绘（约 20fps）：{redraws}");
+        // 出现锚点立即离开空态，回到 Idle；再次空态重新画环。
+        assert_eq!(ring_tick(&mut state, false, true, 8000).1, RingFrame::default(), "出现锚点后不再画环");
+        assert_eq!(state, RingState::Idle);
+        assert!(ring_tick(&mut state, true, true, 8200).0, "再次回到空态重新画环");
+        // 关闭/减少动效：任意时刻直接静止整环，无呼吸、无光晕、不再循环重绘。
+        let mut reduced = RingState::Idle;
+        assert_eq!(ring_tick(&mut reduced, true, false, 4000), (true, RingFrame { progress: 1., breath: None }), "关闭动效直接整环");
+        assert_eq!(reduced, RingState::Done);
+        let mut stopped = RingState::Breathing { since: 1000, step: 24 };
+        assert_eq!(ring_tick(&mut stopped, true, false, 2200), (true, RingFrame { progress: 1., breath: None }), "呼吸中途关闭动效立即停成静止整环");
+        assert_eq!(stopped, RingState::Done);
+        assert!(!ring_tick(&mut stopped, true, false, 9000).0, "静止整环不循环重绘");
+    }
+    /// 空态橙环关闭动效后再开启动效：不能停在 Done 的静止整环，应从峰值恢复呼吸并继续按档位重绘。
+    #[test]
+    fn signal_ring_resumes_breathing_after_motion_toggled_back_on()
+    {
+        let mut state = RingState::Idle;
+        let (redraw, _) = ring_tick(&mut state, true, true, 1000);
+        assert!(redraw && state == RingState::Running(1000));
+        let (redraw, mid) = ring_tick(&mut state, true, true, 1120);
+        assert!(redraw && mid.progress > 0. && mid.progress < 1., "画环中途：{mid:?}");
+        // 画环中途关闭动效：立即静止整环并停成 Done，关闭期间不循环重绘。
+        let (redraw, frozen) = ring_tick(&mut state, true, false, 1150);
+        assert_eq!((redraw, frozen), (true, RingFrame { progress: 1., breath: None }), "关闭动效立即静止整环");
+        assert_eq!(state, RingState::Done);
+        assert!(!ring_tick(&mut state, true, false, 1200).0, "关闭动效期间不循环重绘");
+        // 重新开启动效：同一采样点必须要求重绘，并从峰值 100% 恢复呼吸。
+        let (redraw, resumed) = ring_tick(&mut state, true, true, 1300);
+        assert!(redraw, "重新开启动效必须要求重绘，否则采样不标脏、橙环停更");
+        assert_eq!(resumed, RingFrame { progress: 1., breath: Some(breath_at(0)) }, "从峰值 100% 恢复呼吸");
+        assert_eq!(state, RingState::Breathing { since: 1300, step: 0 });
+        // 恢复后继续采样：同一 50ms 档位不重绘，跨档后进入下一档并更新透明度。
+        let (redraw, same) = ring_tick(&mut state, true, true, 1330);
+        assert!(!redraw && same == resumed, "同一档位不重复重绘：{same:?}");
+        let (redraw, next) = ring_tick(&mut state, true, true, 1350);
+        assert!(redraw, "跨档后要求重绘");
+        assert_eq!(next.breath, Some(breath_at(1)), "进入下一档呼吸");
+        assert_ne!(next.breath, resumed.breath, "呼吸透明度开始变化");
+        // 呼吸中途关闭再开启同样恢复呼吸，而不是停在静止整环。
+        let (redraw, frozen) = ring_tick(&mut state, true, false, 1400);
+        assert_eq!((redraw, frozen), (true, RingFrame { progress: 1., breath: None }), "呼吸中途关闭动效停成静止整环");
+        assert_eq!(state, RingState::Done);
+        let (redraw, resumed) = ring_tick(&mut state, true, true, 2000);
+        assert!(redraw && resumed == RingFrame { progress: 1., breath: Some(breath_at(0)) }, "呼吸中关闭再开也从峰值恢复：{resumed:?}");
+        assert_eq!(state, RingState::Breathing { since: 2000, step: 0 });
+        // 静止整环时出现锚点（非空态）：仍回 Idle、不再画环，也不会误启动呼吸；离开空态后再次空态重新画环。
+        let mut left = RingState::Done;
+        assert_eq!(ring_tick(&mut left, false, true, 3000), (false, RingFrame::default()), "非空态不启动呼吸");
+        assert_eq!(left, RingState::Idle);
+        let (redraw, blank) = ring_tick(&mut left, true, true, 3100);
+        assert!(redraw && blank == RingFrame::default() && left == RingState::Running(3100), "再次进入空态仍先画环");
+        let _ = ring_tick(&mut state, false, true, 3000);
+    }
+    #[test]
+    fn signal_ring_uses_focus_color_and_stays_in_safe_area()
+    {
+        let accent = Color::rgba(0xff, 0x7f, 0x00, 0xff);
+        let rect = Rect::new(12., 12., 20., 20.);
+        // 关闭动效/静止整环：只有 20×20 染色位图，无光晕、无呼吸透明度包层。
+        let mut full = DrawList::new();
+        signal_ring(&mut full, rect, 1., accent, RingFrame { progress: 1., breath: None });
+        assert!(matches!(full.commands(), [DrawCommand::Image { rect: r, image }] if *r == rect && image.width() > 0), "静止整环用染色位图保持锐利：{:?}", full.commands());
+        // 呼吸帧：先 28×28 光晕（外扩 4 DIP 仍落在锚点格内），再 20×20 整环，共用一次 PushOpacity。
+        let mut breathing = DrawList::new();
+        signal_ring(&mut breathing, rect, 1., accent, RingFrame { progress: 1., breath: Some(0.85) });
+        match breathing.commands()
+        {
+            [DrawCommand::PushOpacity { opacity }, DrawCommand::Image { rect: glow, image: glow_image }, DrawCommand::Image { rect: ring, image: ring_image }, DrawCommand::PopOpacity] =>
+            {
+                assert!((*opacity - 0.85).abs() < f32::EPSILON, "呼吸只改外层透明度：{opacity}");
+                assert_eq!(*glow, Rect::new(8., 8., 28., 28.), "光晕外扩 4 DIP，正好落在 28×28 锚点格");
+                assert_eq!(*ring, rect, "18 DIP 橙环几何不变");
+                assert!(glow_image.width() > 0 && ring_image.width() > 0);
+            }
+            other => panic!("呼吸帧应画「光晕 + 整环」并共用透明度：{other:?}"),
+        }
+        // 半程画环：环形扇区仍在 20×20 安全区内。
+        let mut partial = DrawList::new();
+        signal_ring(&mut partial, rect, 1., accent, RingFrame { progress: 0.5, breath: None });
+        match partial.commands()
+        {
+            [DrawCommand::FillPolygon { points, color }] =>
+            {
+                assert_eq!(*color, accent, "半环沿用界面焦点色");
+                assert!(points.len() >= 10, "弧段用折线近似");
+                assert!(points.iter().all(|(x, y)| (rect.x..=rect.right()).contains(x) && (rect.y..=rect.bottom()).contains(y)), "圆环外径 18 DIP，落在 20×20 安全区内");
+            }
+            other => panic!("半程应画环形扇区：{other:?}"),
+        }
+        let mut empty = DrawList::new();
+        signal_ring(&mut empty, rect, 1., accent, RingFrame { progress: 0., breath: None });
+        assert!(empty.commands().is_empty(), "进度 0 不画任何图形");
+        // 光晕位图按颜色与尺寸缓存：同一呼吸多帧共用同一张，不随呼吸帧重新栅格化。
+        assert_eq!(signal_glow(accent, 1.).identity(), signal_glow(accent, 1.).identity(), "光晕位图缓存命中");
     }
 }

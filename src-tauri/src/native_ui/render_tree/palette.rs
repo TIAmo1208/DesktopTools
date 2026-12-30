@@ -61,6 +61,13 @@ impl TokenPalette
         self
     }
 
+    /// 宿主内部使用、不进渲染树令牌白名单的颜色（如界面强调色 `--color-focus`）。
+    pub fn set_name(&mut self, name: &str, color: Color) -> &mut Self
+    {
+        self.colors.insert(name.to_string(), color);
+        self
+    }
+
     /// 链式覆盖一个令牌的颜色。
     pub fn with(mut self, token: &ThemeToken, color: Color) -> Self
     {

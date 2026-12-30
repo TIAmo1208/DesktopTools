@@ -22,11 +22,9 @@ fn svg_file_row_exposes_only_native_vector_preview()
 fn latest_peek_follows_newest_item_content()
 {
     let item = |name: &str, created_unix_ms: i64, content: &str, kind: CollectKind, available: bool| crate::backend::features::collect::CollectItem { name: name.into(), kind, storage: if kind == CollectKind::Text { CollectStorage::Markdown } else { CollectStorage::Mapping }, display_name: name.trim_end_matches(".md").into(), path: None, content: content.into(), created_unix_ms, pinned: false, available };
-    let items = vec![
-        item("旧条目.md", 10, "# 旧标题\n\n旧摘要首行", CollectKind::Text, true),
-        item("不可用条目.md", 20, "", CollectKind::Text, false),
-    ];
-    for candidate in [&items[1], &item("映射", 0, "", CollectKind::File, true)] {
+    let items = vec![item("旧条目.md", 10, "# 旧标题\n\n旧摘要首行", CollectKind::Text, true), item("不可用条目.md", 20, "", CollectKind::Text, false)];
+    for candidate in [&items[1], &item("映射", 0, "", CollectKind::File, true)]
+    {
         let content = Content { collect: vec![collect_row(candidate)], ..Default::default() };
         assert!(content.collect_preview(0).is_none(), "不可用或非文本/图片行不创建悬停预览");
     }
@@ -43,27 +41,34 @@ fn latest_peek_follows_newest_item_content()
 #[test]
 fn collect_box_draws_rows_and_separates_failure_from_empty()
 {
-    let rows = vec![
-        CollectRow { title: "第一条".into(), summary: compact_summary("第一行\n\n第二行"), source: Some(CollectSource::Markdown("第一行正文".into())), image: None },
-        CollectRow { title: "第二条".into(), summary: "只在够高时出现".into(), source: Some(CollectSource::Markdown("第二段".into())), image: None },
-    ];
+    let rows = vec![CollectRow { title: "第一条".into(), summary: compact_summary("第一行\n\n第二行"), source: Some(CollectSource::Markdown("第一行正文".into())), image: None }, CollectRow { title: "第二条".into(), summary: "只在够高时出现".into(), source: Some(CollectSource::Markdown("第二段".into())), image: None }];
     let content = Content { clock: String::new().into(), weather: HashMap::new(), collect: rows, collect_meta: Vec::new(), collect_note: None, collect_image_width: 78., ..Default::default() };
     // 条目盒按旧 CSS：标题 20 + 摘要 13×1.5×行数 + 内距 12 + 边框 2，行距 6；两条都要完整放下。
     let r = Rect::new(0., 0., 320., 240.);
     let mut list = DrawList::new();
     content.draw(&mut list, "official.collect-box", "id", r, 28., Color::TRANSPARENT);
-    let texts: Vec<&str> = list.commands().iter().filter_map(|command| match command {
-        DrawCommand::Caption { text, .. } | DrawCommand::Text { text, .. } => Some(text.as_str()),
-        _ => None,
-    }).collect();
+    let texts: Vec<&str> = list
+        .commands()
+        .iter()
+        .filter_map(|command| match command
+        {
+            DrawCommand::Caption { text, .. } | DrawCommand::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
     assert_eq!(texts, vec!["第一条", "第一行", "第二行", "第二条", "只在够高时出现", "2 项"], "顺序与摘要压缩按行模型，底部是状态栏");
     // 高度不足时只画放得下的行：标题最小高 20，摘要放不下就不画。
     let mut short = DrawList::new();
     content.draw(&mut short, "official.collect-box", "id", Rect::new(0., 0., 320., 28. + 12. + 14.), 28., Color::TRANSPARENT);
-    let short_texts: Vec<&str> = short.commands().iter().filter_map(|command| match command {
-        DrawCommand::Caption { text, .. } | DrawCommand::Text { text, .. } => Some(text.as_str()),
-        _ => None,
-    }).collect();
+    let short_texts: Vec<&str> = short
+        .commands()
+        .iter()
+        .filter_map(|command| match command
+        {
+            DrawCommand::Caption { text, .. } | DrawCommand::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
     assert_eq!(short_texts, vec!["第一条"], "放不下的条目与摘要不画：{short_texts:?}");
     // 列表失败不伪装成空列表；空列表给「暂无收集项」。
     let failed = Content { clock: String::new().into(), weather: HashMap::new(), collect: Vec::new(), collect_meta: Vec::new(), collect_note: Some("收集项暂不可用".into()), collect_image_width: 78., ..Default::default() };
@@ -101,10 +106,14 @@ fn collect_scrollbar_appears_only_when_content_overflows()
     let bars = |content: &Content| {
         let mut list = DrawList::new();
         content.draw(&mut list, "official.collect-box", "c1", outer, 28., Color::TRANSPARENT);
-        list.commands().iter().filter_map(|command| match command {
-            DrawCommand::FillRoundRect { rect, radius, .. } if (*radius - 2.).abs() < 0.01 => Some(*rect),
-            _ => None,
-        }).collect::<Vec<_>>()
+        list.commands()
+            .iter()
+            .filter_map(|command| match command
+            {
+                DrawCommand::FillRoundRect { rect, radius, .. } if (*radius - 2.).abs() < 0.01 => Some(*rect),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
     };
     let top = bars(&content);
     assert_eq!(top.len(), 1, "可滚动时有一条滑块");
@@ -156,7 +165,8 @@ fn collect_scroll_moves_rows_and_clamps()
 fn collect_name_sort_stays_consistent_across_locales()
 {
     // 判据一：全序自洽。反向比较必须得到相反的序，相等时两边都相等。
-    for (left, right) in [("阿.md", "白.md"), ("apple.md", "banana.md"), ("same.md", "same.md")] {
+    for (left, right) in [("阿.md", "白.md"), ("apple.md", "banana.md"), ("same.md", "same.md")]
+    {
         let forward = compare_collect_names(left, right);
         assert_eq!(forward, compare_collect_names(right, left).reverse(), "反向比较应相反：{left} vs {right}");
     }
@@ -168,15 +178,7 @@ fn collect_name_sort_stays_consistent_across_locales()
     // 置顶仍优先、并列保持来源顺序（稳定排序）；这里只验证这两条与码点无关的规则。
     let row = |title: &str| CollectRow { title: title.into(), summary: String::new(), source: Some(CollectSource::Markdown(String::new())), image: None };
     let meta = |name: &str, pinned: bool| CollectMeta { available: true, name: name.into(), pinned, kind: CollectKind::Text };
-    let mut content = Content {
-        clock: String::new().into(),
-        weather: HashMap::new(),
-        collect: vec![row("b"), row("a"), row("same1"), row("same2")],
-        collect_meta: vec![meta("b.md", false), meta("a.md", false), meta("same.md", false), meta("same.md", false)],
-        collect_note: None,
-        collect_image_width: 78.,
-        ..Default::default()
-    };
+    let mut content = Content { clock: String::new().into(), weather: HashMap::new(), collect: vec![row("b"), row("a"), row("same1"), row("same2")], collect_meta: vec![meta("b.md", false), meta("a.md", false), meta("same.md", false), meta("same.md", false)], collect_note: None, collect_image_width: 78., ..Default::default() };
     content.set_collect_view("c1", CollectView { sort: CollectSort::Name, ..CollectView::default() });
     let area = Rect::new(0., 0., 300., 400.);
     let order = |content: &Content| content.collect_layout_for(area, "c1").iter().map(|(index, _)| *index).collect::<Vec<_>>();
@@ -194,23 +196,15 @@ fn collect_view_filters_and_orders_per_instance()
 {
     let row = |title: &str| CollectRow { title: title.into(), summary: String::new(), source: Some(CollectSource::Markdown(String::new())), image: None };
     let meta = |name: &str, pinned: bool, kind: CollectKind| CollectMeta { available: true, name: name.into(), pinned, kind };
-    let mut content = Content {
-        clock: String::new().into(),
-        weather: HashMap::new(),
-        collect: vec![row("乙图"), row("甲文"), row("丙文")],
-        collect_meta: vec![meta("b.png", false, CollectKind::Image), meta("a.md", false, CollectKind::Text), meta("c.md", true, CollectKind::Text)],
-        collect_note: None,
-        collect_image_width: 78.,
-        ..Default::default()
-    };
+    let mut content = Content { clock: String::new().into(), weather: HashMap::new(), collect: vec![row("乙图"), row("甲文"), row("丙文")], collect_meta: vec![meta("b.png", false, CollectKind::Image), meta("a.md", false, CollectKind::Text), meta("c.md", true, CollectKind::Text)], collect_note: None, collect_image_width: 78., ..Default::default() };
     let area = Rect::new(0., 0., 300., 400.);
     let order = |content: &Content, instance: &str| content.collect_layout_for(area, instance).iter().map(|(index, _)| *index).collect::<Vec<_>>();
     content.set_collect_view("c1", CollectView::default());
-    assert_eq!(content.select_collect("c1", 2,false,false,true), ["c.md"]);
-    assert_eq!(content.select_collect("c1", 0,true,false,true), ["b.png","c.md"], "导出按画面顺序");
-    assert_eq!(content.select_collect("c1", 2,false,false,true), ["b.png","c.md"], "按住已选行保留多选");
-    assert_eq!(content.select_collect("c2", 1,false,false,true), ["a.md"]);
-    assert_eq!(content.select_collect("c1", 2,false,true,true), ["b.png","a.md","c.md"]);
+    assert_eq!(content.select_collect("c1", 2, false, false, true), ["c.md"]);
+    assert_eq!(content.select_collect("c1", 0, true, false, true), ["b.png", "c.md"], "导出按画面顺序");
+    assert_eq!(content.select_collect("c1", 2, false, false, true), ["b.png", "c.md"], "按住已选行保留多选");
+    assert_eq!(content.select_collect("c2", 1, false, false, true), ["a.md"]);
+    assert_eq!(content.select_collect("c1", 2, false, true, true), ["b.png", "a.md", "c.md"]);
     // 默认：混排、全部显示、沿用后端顺序（时间倒序）。
     assert_eq!(order(&content, "c1"), vec![0, 1, 2]);
     // 隐藏图片类型只作用于该实例。
@@ -220,7 +214,7 @@ fn collect_view_filters_and_orders_per_instance()
     assert_eq!(content.collect_visible("c1"), 2);
     assert!(!content.collect_drag_matches("c1", &["b.png".into(), "a.md".into(), "c.md".into()]), "刷新隐藏参与项则取消旧手势");
     assert!(content.collect_drag_matches("c1", &["a.md".into(), "c.md".into()]));
-    assert_eq!(content.select_collect("c1", 1,false,false,true), ["a.md","c.md"], "隐藏项不拖出");
+    assert_eq!(content.select_collect("c1", 1, false, false, true), ["a.md", "c.md"], "隐藏项不拖出");
     assert!(content.select_all_collect("c1"));
     assert_eq!(content.collect_selections["c1"].ids(), &["a.md", "c.md"]);
     // 名称排序：置顶优先，再按不区分大小写的文件名。
@@ -235,10 +229,7 @@ fn collect_view_filters_and_orders_per_instance()
 #[test]
 fn collect_row_hit_matches_drawn_rows()
 {
-    let rows = vec![
-        CollectRow { title: "第一条".into(), summary: "摘要一".into(), source: Some(CollectSource::Markdown("正文一".into())), image: None },
-        CollectRow { title: "第二条".into(), summary: "摘要二".into(), source: Some(CollectSource::Image(std::path::PathBuf::from("C:/tmp/pic.png"))), image: None },
-    ];
+    let rows = vec![CollectRow { title: "第一条".into(), summary: "摘要一".into(), source: Some(CollectSource::Markdown("正文一".into())), image: None }, CollectRow { title: "第二条".into(), summary: "摘要二".into(), source: Some(CollectSource::Image(std::path::PathBuf::from("C:/tmp/pic.png"))), image: None }];
     let content = Content { clock: String::new().into(), weather: HashMap::new(), collect: rows, collect_meta: Vec::new(), collect_note: None, collect_image_width: 78., ..Default::default() };
     let area = Rect::new(10., 40., 300., 200.);
     let layout = content.collect_layout_for(area, "id");
@@ -272,17 +263,26 @@ fn image_collect_row_draws_thumbnail_in_slot()
     let content = Content::read(&dir, &scene, &p);
     assert_eq!(content.collect.len(), 1);
     assert!(content.collect[0].image.is_some(), "图片条目应解码出缩略图");
-    let stored = match content.collect[0].source.as_ref().expect("图片预览源") { CollectSource::Image(path) => path.clone(), _ => panic!("应为图片源") };
+    let stored = match content.collect[0].source.as_ref().expect("图片预览源")
+    {
+        CollectSource::Image(path) => path.clone(),
+        _ => panic!("应为图片源"),
+    };
     let outer = Rect::new(0., 0., 360., 280.);
     let area = Rect::new(10., 34., 340., 234.); // 内容盒（不含底部两条带）。
     let list_area = collect_bands(area).0;
     assert_eq!(content.collect_total_height("c1"), 52. + 12. + 2. + 6., "图片行高 = 图像槽 52 + 内距 12 + 边框 2，加间距 6");
     let mut list = DrawList::new();
     content.draw(&mut list, "official.collect-box", "c1", outer, 28., Color::TRANSPARENT);
-    let image = list.commands().iter().find_map(|command| match command {
-        DrawCommand::Image { rect, .. } => Some(*rect),
-        _ => None,
-    }).expect("应画缩略图");
+    let image = list
+        .commands()
+        .iter()
+        .find_map(|command| match command
+        {
+            DrawCommand::Image { rect, .. } => Some(*rect),
+            _ => None,
+        })
+        .expect("应画缩略图");
     assert!((image.width - 78.).abs() < 0.01 && (image.height - 32.5).abs() < 0.01, "96×40 等比 78×32.5：{image:?}");
     assert!((image.y - (list_area.y + 1. + (66. - 52.) / 2. + (52. - 32.5) / 2.)).abs() < 0.01, "缩略图在图像槽内竖向居中：{image:?}");
     std::fs::write(&stored, b"broken png").unwrap();
@@ -291,7 +291,15 @@ fn image_collect_row_draws_thumbnail_in_slot()
     assert_eq!(failed.collect_total_height("c1"), content.collect_total_height("c1"), "失败后不能塌掉图像槽");
     let mut failed_list = DrawList::new();
     failed.draw(&mut failed_list, "official.collect-box", "c1", outer, 28., Color::TRANSPARENT);
-    let failed_texts: Vec<&str> = failed_list.commands().iter().filter_map(|cmd| match cmd { DrawCommand::Caption { text, .. } => Some(text.as_str()), _ => None }).collect();
+    let failed_texts: Vec<&str> = failed_list
+        .commands()
+        .iter()
+        .filter_map(|cmd| match cmd
+        {
+            DrawCommand::Caption { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
     assert!(!failed_texts.contains(&"图片不可用"), "可用但解码失败的图片不能冒充不可用：{failed_texts:?}");
     assert!(failed_texts.contains(&"加载中"), "可用图片未就绪时显示中性加载占位：{failed_texts:?}");
     std::fs::remove_dir_all(&dir).unwrap();
@@ -343,8 +351,13 @@ fn long_collect_summary_uses_one_caption_per_reserved_line()
     let rows = list.commands().iter().enumerate().filter_map(|(i, command)| (list.tag_at(i) == Some(keys::COLLECT_ITEM_SUMMARY)).then_some(command)).collect::<Vec<_>>();
     assert_eq!(rows.len(), 3);
     let mut bottom = 0.;
-    for (command, expected) in rows.into_iter().zip([long.as_str(), "第二行", "第三行"]) {
-        let DrawCommand::Caption { rect, text, .. } = command else { panic!("摘要应由原生单行省略") };
+    for (command, expected) in rows.into_iter().zip([long.as_str(), "第二行", "第三行"])
+    {
+        let DrawCommand::Caption { rect, text, .. } = command
+        else
+        {
+            panic!("摘要应由原生单行省略")
+        };
         assert_eq!(text, expected);
         assert!(rect.y >= bottom && rect.right() <= 200.);
         bottom = rect.bottom();
@@ -391,23 +404,23 @@ fn saved_collect_body_reaches_the_drawn_row()
     let before_texts = drawn(&before);
     assert!(before_texts.iter().any(|text| text.contains("第一版正文")), "首次读取应画旧正文：{before_texts:?}");
     // 暂停在「旧读结果尚未合并」的位置：不人为睡眠，不把软件投影冒充桌面帧。
-    let kind=crate::native_ui::render::content::RELOAD_COLLECT;
-    let mut old_read=Content::read_kinds(&root,&scene,&preferences,kind);
-    let started=std::time::Instant::now();
+    let kind = crate::native_ui::render::content::RELOAD_COLLECT;
+    let mut old_read = Content::read_kinds(&root, &scene, &preferences, kind);
+    let started = std::time::Instant::now();
     crate::backend::features::collect::save(&root, &first.name, "第二版正文，保存后应刷新").expect("保存收集项");
-    let saved=started.elapsed().as_micros();
-    assert!(before.apply_collect_saved(&first.name,"第二版正文，保存后应刷新"));
-    assert!(drawn(&before).iter().any(|text|text.contains("第二版正文")));
-    let direct=started.elapsed().as_micros();
-    before.merge_kinds(&mut old_read,kind);
-    assert!(before.apply_collect_saved(&first.name,"第二版正文，保存后应刷新")); // 在途旧结果与保存消息按宿主顺序合并。
-    let worker_start=started.elapsed().as_micros();
-    let mut fresh=Content::read_kinds(&root,&scene,&preferences,kind);
-    let read=started.elapsed().as_micros();
-    before.merge_kinds(&mut fresh,kind);
-    let adopted=started.elapsed().as_micros();
+    let saved = started.elapsed().as_micros();
+    assert!(before.apply_collect_saved(&first.name, "第二版正文，保存后应刷新"));
+    assert!(drawn(&before).iter().any(|text| text.contains("第二版正文")));
+    let direct = started.elapsed().as_micros();
+    before.merge_kinds(&mut old_read, kind);
+    assert!(before.apply_collect_saved(&first.name, "第二版正文，保存后应刷新")); // 在途旧结果与保存消息按宿主顺序合并。
+    let worker_start = started.elapsed().as_micros();
+    let mut fresh = Content::read_kinds(&root, &scene, &preferences, kind);
+    let read = started.elapsed().as_micros();
+    before.merge_kinds(&mut fresh, kind);
+    let adopted = started.elapsed().as_micros();
     let after_texts = drawn(&before);
-    eprintln!("collect_fixture_us save={saved} direct_draw={direct} worker_start={worker_start} read_done={read} adopted={adopted} first_draw_list={} (software, no Tauri event or DWM)",started.elapsed().as_micros());
+    eprintln!("collect_fixture_us save={saved} direct_draw={direct} worker_start={worker_start} read_done={read} adopted={adopted} first_draw_list={} (software, no Tauri event or DWM)", started.elapsed().as_micros());
     assert!(after_texts.iter().any(|text| text.contains("第二版正文")), "保存后重读应画新正文：{after_texts:?}");
     assert!(!after_texts.iter().any(|text| text.contains("第一版正文")), "旧正文不应留在同一行：{after_texts:?}");
     std::fs::remove_dir_all(root).ok();
@@ -429,13 +442,13 @@ fn scoped_reload_preserves_other_content()
     let mut weather_only = Content::read_kinds(&root, &scene, &preferences, RELOAD_WEATHER);
     content.merge_kinds(&mut weather_only, RELOAD_WEATHER);
     assert!(content.collect_name(0).is_some(), "天气刷新不动收集列表");
-    content.set_collect_hover("c1",Some(0));
+    content.set_collect_hover("c1", Some(0));
     // 删除后再只重读收集：收集列表跟着变空，其它块不受影响。
     crate::backend::features::collect::delete(&root, &item.name).expect("删除临时收集项");
     let mut collect_only = Content::read_kinds(&root, &scene, &preferences, RELOAD_COLLECT);
     content.merge_kinds(&mut collect_only, RELOAD_COLLECT);
     assert!(content.collect_name(0).is_none(), "收集事件只换收集行");
-    assert_eq!(content.collect_hover("c1"),None,"删除/重排不能留下旧行号的悬停");
+    assert_eq!(content.collect_hover("c1"), None, "删除/重排不能留下旧行号的悬停");
     std::fs::remove_dir_all(root).ok();
 }
 
@@ -444,7 +457,8 @@ fn scoped_reload_preserves_other_content()
 fn collect_key_tracks_hover_and_scroll()
 {
     let content = Content::default();
-    for row in [Some(0), Some(1), None] {
+    for row in [Some(0), Some(1), None]
+    {
         let before = content.collect_key("hover");
         content.set_collect_hover("hover", row);
         assert_ne!(before, content.collect_key("hover"), "换到 {row:?} 必须重建这一行的所在块");
@@ -456,7 +470,8 @@ fn collect_key_tracks_hover_and_scroll()
     let scene: crate::contracts::WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
         "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [],
         "components": [{ "instanceId": "c1", "componentId": "official.collect-box", "monitorId": "A", "bounds": { "left": 0, "top": 0, "width": 360, "height": 280 }, "stateVersion": 1, "state": {} }],
-    })).expect("收集箱场景");
+    }))
+    .expect("收集箱场景");
     let preferences = crate::contracts::settings::ApplicationPreferences::default();
     let mut content = Content::read(&root, &scene, &preferences);
     let idle = content.collect_key("c1");
@@ -554,7 +569,11 @@ fn collect_read_with_shell_images_handles_wide_image_rejected_by_fallback()
     let first = Content::read_with_images(&dir, &scene, &p, Some(&runtime));
     assert_eq!(first.collect.len(), 1);
     assert_eq!(first.collect[0].summary, "JPG", "等待 Shell 时摘要仍是实际格式");
-    let path = match first.collect[0].source.as_ref().expect("可用图片保留图像槽") { CollectSource::Image(path) => path.clone(), _ => panic!("应为图片源") };
+    let path = match first.collect[0].source.as_ref().expect("可用图片保留图像槽")
+    {
+        CollectSource::Image(path) => path.clone(),
+        _ => panic!("应为图片源"),
+    };
     let loaded = collect_thumbnail(&runtime, path.to_str().unwrap(), std::time::Instant::now() + std::time::Duration::from_secs(5));
     assert!(loaded.is_some(), "后台 Shell 提取完成后应得到宽图缩略图");
     let content = Content::read_with_images(&dir, &scene, &p, Some(&runtime));
@@ -574,15 +593,7 @@ fn collect_view_filters_cover_media_and_file()
     assert_eq!((old_state.separated, old_state.filters), (false, [true, false, true, false]), "缺少 media 时按默认显示");
     let row = |title: &str| CollectRow { title: title.into(), summary: String::new(), source: None, image: None };
     let meta = |name: &str, kind: CollectKind| CollectMeta { available: true, name: name.into(), pinned: false, kind };
-    let mut content = Content {
-        clock: String::new().into(),
-        weather: HashMap::new(),
-        collect: vec![row("文件"), row("音频"), row("图片"), row("文本")],
-        collect_meta: vec![meta("d.pdf", CollectKind::File), meta("c.mp3", CollectKind::Media), meta("b.png", CollectKind::Image), meta("a.md", CollectKind::Text)],
-        collect_note: None,
-        collect_image_width: 78.,
-        ..Default::default()
-    };
+    let mut content = Content { clock: String::new().into(), weather: HashMap::new(), collect: vec![row("文件"), row("音频"), row("图片"), row("文本")], collect_meta: vec![meta("d.pdf", CollectKind::File), meta("c.mp3", CollectKind::Media), meta("b.png", CollectKind::Image), meta("a.md", CollectKind::Text)], collect_note: None, collect_image_width: 78., ..Default::default() };
     let area = Rect::new(0., 0., 300., 400.);
     let order = |content: &Content| content.collect_layout_for(area, "c1").iter().map(|(index, _)| *index).collect::<Vec<_>>();
     assert_eq!(order(&content), vec![0, 1, 2, 3], "默认混排沿用后端顺序");
@@ -615,7 +626,15 @@ fn available_image_placeholder_and_format_are_storage_independent()
     content.collect_meta[0].available = true;
     let mut list = DrawList::new();
     content.draw(&mut list, "official.collect-box", "id", Rect::new(0., 0., 360., 240.), 28., Color::TRANSPARENT);
-    let texts: Vec<&str> = list.commands().iter().filter_map(|command| match command { DrawCommand::Caption { text, .. } => Some(text.as_str()), _ => None }).collect();
+    let texts: Vec<&str> = list
+        .commands()
+        .iter()
+        .filter_map(|command| match command
+        {
+            DrawCommand::Caption { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
     assert!(texts.contains(&"加载中"), "未就绪给中性加载占位：{texts:?}");
     assert!(!texts.iter().any(|text| text.contains("不可用")), "可用图片不得出现不可用字样：{texts:?}");
     assert!(texts.contains(&"PNG"), "行摘要显示实际格式");
@@ -634,7 +653,15 @@ fn missing_image_row_shows_path_and_reason_without_placeholder_slot()
     let content = Content { collect: vec![row], collect_meta: vec![CollectMeta { name: "missing-item".into(), available: false, pinned: false, kind: CollectKind::Image }], collect_image_width: 78., ..Default::default() };
     let mut list = DrawList::new();
     content.draw(&mut list, "official.collect-box", "id", Rect::new(0., 0., 360., 240.), 28., Color::TRANSPARENT);
-    let texts: Vec<&str> = list.commands().iter().filter_map(|command| match command { DrawCommand::Caption { text, .. } => Some(text.as_str()), _ => None }).collect();
+    let texts: Vec<&str> = list
+        .commands()
+        .iter()
+        .filter_map(|command| match command
+        {
+            DrawCommand::Caption { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
     assert!(texts.iter().any(|text| text.contains("丢失的截图.jpg")), "保留名称：{texts:?}");
     assert!(texts.iter().any(|text| text.contains(r"D:\外部\丢失的截图.jpg")), "显示 item.path：{texts:?}");
     assert!(texts.iter().any(|text| text == &"源路径无法访问"), "显示不可用原因：{texts:?}");
@@ -662,7 +689,11 @@ fn asynchronous_thumbnail_completion_refreshes_collect_row()
     assert_eq!((row.title.as_str(), row.summary.as_str()), ("async.png", "PNG"));
     assert!(matches!(row.source, Some(CollectSource::Image(ref source)) if source.ends_with("async.png")));
     assert!(row.image.is_none(), "读取入口只排队，首行是可用的中性加载占位");
-    let stored = match row.source.as_ref().unwrap() { CollectSource::Image(path) => path.clone(), _ => panic!("应为图片源") };
+    let stored = match row.source.as_ref().unwrap()
+    {
+        CollectSource::Image(path) => path.clone(),
+        _ => panic!("应为图片源"),
+    };
     let loaded = collect_thumbnail(&runtime, stored.to_str().unwrap(), std::time::Instant::now() + std::time::Duration::from_secs(5));
     assert!(loaded.is_some(), "后台结果应进入统一完成表");
     let second = Content::read_with_images(&root, &scene, &preferences, Some(&runtime));
@@ -671,6 +702,42 @@ fn asynchronous_thumbnail_completion_refreshes_collect_row()
     assert_eq!(second.collect[0].title, "async.png");
     runtime.shutdown();
     std::fs::remove_dir_all(&root).ok();
+}
+
+/// 封锁橙行语言：收集箱行的选中/悬停走中性墨色行底 + 1px 发丝边，橙色只画在行顶 2px 焦点条上。
+#[test]
+fn wash_rows_use_neutral_fills_and_top_focus_bar()
+{
+    let row = |title: &str| CollectRow { title: title.into(), summary: "摘要".into(), source: Some(CollectSource::Markdown("正文".into())), image: None };
+    let meta = |name: &str| CollectMeta { available: true, name: name.into(), pinned: false, kind: CollectKind::Text };
+    let mut content = Content { clock: String::new().into(), weather: HashMap::new(), collect: vec![row("第一条"), row("第二条")], collect_meta: vec![meta("a.md"), meta("b.md")], collect_note: None, collect_image_width: 78., ..Default::default() };
+    content.set_collect_view("c1", CollectView::default());
+    assert_eq!(content.select_collect("c1", 0, false, false, true), ["a.md"]);
+    content.set_collect_hover("c1", Some(1));
+    let r = Rect::new(0., 0., 360., 280.);
+    let header = 28.;
+    let ink = Color::rgba(0xf2, 0xf4, 0xf7, 0xff);
+    let focus = Color::rgba(0xa6, 0x76, 0x2e, 0xff);
+    let border = Color::rgba(0x1c, 0x1a, 0x16, 0x33);
+    // animate=false：关闭动效直接画整条，不启动重绘线程，测试不依赖时钟。
+    let style = crate::native_ui::render::theme::RowStyle { focus, border, ink, focus_top: true, wash: true, animate: false, duration_ms: 500. };
+    let mut list = DrawList::new();
+    content.draw_with_params(&mut list, "official.collect-box", "c1", r, header, ink, &crate::native_ui::render::ui_params::UiParams::baseline(), &style);
+    let area = Rect::new(r.x + 10., r.y + header + 6., (r.width - 20.).max(0.), (r.height - header - 12.).max(0.));
+    let (list_area, _, _) = content.collect_bands(area);
+    let rows = content.collect_rows_in(list_area, "c1");
+    let selected_rect = rows.iter().find(|(index, _, _)| *index == 0).expect("选中行可见").1;
+    let hovered_rect = rows.iter().find(|(index, _, _)| *index == 1).expect("悬停行可见").1;
+    let boxed = |rect: Rect| Rect::new(rect.x + 0.5, rect.y + 0.5, (rect.width - 1.).max(0.), (rect.height - 1.).max(0.));
+    let commands = list.commands();
+    assert!(commands.iter().any(|command| matches!(command, DrawCommand::FillRoundRect { rect, color, .. } if *rect == boxed(selected_rect) && *color == ink.with_alpha(0.10))), "选中行底为中性墨色 10%：{commands:?}");
+    assert!(commands.iter().any(|command| matches!(command, DrawCommand::FillRoundRect { rect, color, .. } if *rect == boxed(hovered_rect) && *color == ink.with_alpha(0.06))), "悬停行底为中性墨色 6%");
+    assert!(commands.iter().any(|command| matches!(command, DrawCommand::StrokeRoundRect { rect, color, width, .. } if *rect == boxed(selected_rect) && *width == 1.0 && *color == border)), "行边框回到 1px 中性发丝边");
+    for rect in [selected_rect, hovered_rect]
+    {
+        assert!(commands.iter().any(|command| matches!(command, DrawCommand::FillRoundRect { rect: r, radius, color } if *r == Rect::new(rect.x, rect.y, rect.width, 2.0) && *radius == 0.0 && *color == focus)), "行顶 2px 焦点条取界面焦点色：{rect:?}");
+    }
+    assert!(!commands.iter().any(|command| matches!(command, DrawCommand::FillRoundRect { rect, color, .. } if *rect == boxed(selected_rect) && *color == ink.with_alpha(0.22))), "选中不再是旧的高亮整底");
 }
 
 /// 收集箱角色字号（加性模型）：标准字号 12–18 统一平移全部角色，显式 fontOffset 只取代默认 Δ；
@@ -682,11 +749,7 @@ fn collect_typography_roles_follow_standard_size_and_offsets()
     let near = |actual: f32, expected: f32| (actual - expected).abs() < 0.001;
     let mut content = Content::default();
     let baseline = content.collect_face();
-    assert_eq!(
-        (baseline.typography.standard(), baseline.header_title, baseline.subtitle, baseline.row_title, baseline.row_detail, baseline.status),
-        (13., 10., 12., 12., 11., 13.),
-        "13px 基线：标题 Δ−3、摘要 Δ−1、行标题 Δ−1、行摘要 Δ−2、状态/折叠摘要 Δ0"
-    );
+    assert_eq!((baseline.typography.standard(), baseline.header_title, baseline.subtitle, baseline.row_title, baseline.row_detail, baseline.status), (13., 10., 12., 12., 11., 13.), "13px 基线：标题 Δ−3、摘要 Δ−1、行标题 Δ−1、行摘要 Δ−2、状态/折叠摘要 Δ0");
     // 标准 18：所有角色一起平移，Δ 保持默认。
     let mut p = ApplicationPreferences { font_size: 18, ..Default::default() };
     content.apply_display_preferences(&p);
@@ -755,11 +818,16 @@ fn collect_row_metrics_follow_typography_and_keep_fixed_slot()
     let outer = Rect::new(0., 0., 360., 360.);
     let mut base_list = DrawList::new();
     content.draw(&mut base_list, "official.collect-box", "c1", outer, 28., Color::TRANSPARENT);
-    fn captions(list: &DrawList) -> Vec<(&str, Rect, f32)> {
-        list.commands().iter().filter_map(|command| match command {
-            DrawCommand::Caption { rect, text, size, .. } => Some((text.as_str(), *rect, *size)),
-            _ => None,
-        }).collect()
+    fn captions(list: &DrawList) -> Vec<(&str, Rect, f32)>
+    {
+        list.commands()
+            .iter()
+            .filter_map(|command| match command
+            {
+                DrawCommand::Caption { rect, text, size, .. } => Some((text.as_str(), *rect, *size)),
+                _ => None,
+            })
+            .collect()
     }
     let base_caps = captions(&base_list);
     let title = base_caps.iter().find(|(text, ..)| *text == "标题").copied().expect("第一行标题");
@@ -806,10 +874,15 @@ fn collect_row_metrics_follow_typography_and_keep_fixed_slot()
     let placeholder = large_caps.iter().find(|(text, ..)| *text == "加载中").copied().expect("中性加载占位");
     assert!(near(placeholder.1.width, 120.) && near(placeholder.1.height, 80.), "图片槽固定宽×2/3：{:?}", placeholder.1);
     assert_eq!(placeholder.2, face.row_detail, "占位文字用行摘要角色字号");
-    let slot = large.commands().iter().find_map(|command| match command {
-        DrawCommand::FillRoundRect { rect, radius, .. } if (rect.width - 120.).abs() < 0.01 && (rect.height - 80.).abs() < 0.01 => Some(*rect),
-        _ => None,
-    }).expect("槽背景仍为 120×80");
+    let slot = large
+        .commands()
+        .iter()
+        .find_map(|command| match command
+        {
+            DrawCommand::FillRoundRect { rect, radius, .. } if (rect.width - 120.).abs() < 0.01 && (rect.height - 80.).abs() < 0.01 => Some(*rect),
+            _ => None,
+        })
+        .expect("槽背景仍为 120×80");
     assert!((slot.width / slot.height - 1.5).abs() < 0.01 && placeholder.1.x == slot.x && placeholder.1.y == slot.y);
     // 无摘要图片行的标题行高（32px 角色约 53.3）仍小于固定槽 80，行高继续由槽决定（不因字号放大而缩小槽）。
     assert!(title_h < slot_h && near(image_only_height, slot_h + 14.), "title_h={title_h} slot={slot_h}");
@@ -852,20 +925,30 @@ fn collect_status_and_drop_bands_follow_status_role()
     listed.draw(&mut draw, "official.collect-box", "c1", outer, 28., Color::TRANSPARENT);
     let content_area = Rect::new(outer.x + 10., outer.y + 28. + 6., outer.width - 20., outer.height - 28. - 12.);
     let (_, _, status_bar) = listed.collect_bands(content_area);
-    let status_caption = draw.commands().iter().find_map(|command| match command {
-        DrawCommand::Caption { rect, text, size, .. } if text == "4 项" => Some((*rect, *size)),
-        _ => None,
-    }).expect("状态栏文案");
+    let status_caption = draw
+        .commands()
+        .iter()
+        .find_map(|command| match command
+        {
+            DrawCommand::Caption { rect, text, size, .. } if text == "4 项" => Some((*rect, *size)),
+            _ => None,
+        })
+        .expect("状态栏文案");
     assert_eq!(status_caption.1, face.status);
     assert!(near(status_caption.0.y, status_bar.y) && near(status_caption.0.height, status_bar.height), "状态 Caption 占整条派生状态栏：{:?} vs {:?}", status_caption.0, status_bar);
     let mut empty = Content::default();
     empty.apply_display_preferences(&p);
     let mut empty_draw = DrawList::new();
     empty.draw(&mut empty_draw, "official.collect-box", "e1", outer, 28., Color::TRANSPARENT);
-    let empty_caption = empty_draw.commands().iter().find_map(|command| match command {
-        DrawCommand::Caption { rect, text, size, .. } if text == "暂无收集项" => Some((*rect, *size)),
-        _ => None,
-    }).expect("空态文案");
+    let empty_caption = empty_draw
+        .commands()
+        .iter()
+        .find_map(|command| match command
+        {
+            DrawCommand::Caption { rect, text, size, .. } if text == "暂无收集项" => Some((*rect, *size)),
+            _ => None,
+        })
+        .expect("空态文案");
     assert_eq!(empty_caption.1, face.status);
     assert!(near(empty_caption.0.height, face.status_line()), "空态行盒按状态角色行高：{:?}", empty_caption.0);
 }
@@ -882,7 +965,8 @@ fn collect_header_track_and_closed_height_follow_title_role()
             "schemaVersion": 1, "revision": 1, "fences": [], "unclassifiedItems": [],
             "components": [{ "instanceId": "c1", "componentId": "official.collect-box", "monitorId": "A", "bounds": { "left": 40, "top": 40, "width": 420, "height": 300 }, "stateVersion": 1, "state": {} }],
             "tileAppearances": { "component:c1": { "titleMode": "fixed", "buttonMode": "hover", "collapsed": collapsed, "autoExpand": false } }
-        })).unwrap()
+        }))
+        .unwrap()
     };
     let p = ApplicationPreferences { font_size: 18, ..Default::default() };
     let mut p = p;
@@ -1005,10 +1089,7 @@ fn collect_key_tracks_font_roles_and_generation()
     assert_ne!(content.collect_key("c1"), key_generation_a, "再次换代仍须换指纹");
 }
 
-fn fake_shell_result() -> Option<std::sync::Arc<crate::backend::platform::windows::shell_image::ShellImage>>
-{
-    Some(std::sync::Arc::new(crate::backend::platform::windows::shell_image::ShellImage { width: 2, height: 1, bgra: vec![24, 58, 66, 255, 88, 144, 120, 255], data_url: String::new() }))
-}
+fn fake_shell_result() -> Option<std::sync::Arc<crate::backend::platform::windows::shell_image::ShellImage>> { Some(std::sync::Arc::new(crate::backend::platform::windows::shell_image::ShellImage { width: 2, height: 1, bgra: vec![24, 58, 66, 255, 88, 144, 120, 255], data_url: String::new() })) }
 
 /// 首次失败可重试、首次慢仍等结果、Shell 慢也不阻止本地回退，持续失败返回空且不冒充不可用。
 #[test]
@@ -1024,7 +1105,9 @@ fn thumbnail_attempts_retry_first_failure_and_accept_slow_or_fallback()
         || {
             let attempt = requests.fetch_add(1, Ordering::SeqCst);
             let (sender, receiver) = std::sync::mpsc::channel();
-            std::thread::spawn(move || { let _ = sender.send(if attempt == 0 { None } else { fake_shell_result() }); });
+            std::thread::spawn(move || {
+                let _ = sender.send(if attempt == 0 { None } else { fake_shell_result() });
+            });
             Some(receiver)
         },
         |_, _| None,
@@ -1095,7 +1178,9 @@ fn thumbnail_attempts_retry_first_failure_and_accept_slow_or_fallback()
         || {
             failures.fetch_add(1, Ordering::SeqCst);
             let (sender, receiver) = std::sync::mpsc::channel();
-            std::thread::spawn(move || { let _ = sender.send(None); });
+            std::thread::spawn(move || {
+                let _ = sender.send(None);
+            });
             Some(receiver)
         },
         |_, _| None,

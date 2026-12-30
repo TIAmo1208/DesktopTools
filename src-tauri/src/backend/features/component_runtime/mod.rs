@@ -85,17 +85,32 @@ impl ComponentRuntimeState
     fn catalog(&self) -> std::sync::MutexGuard<'_, ComponentCatalog> { self.catalog.lock().unwrap_or_else(|error| error.into_inner()) }
 
     /// 绘制线程按偏好取已注册的主题字族。Arc 身份即这一版资产的代次，同名重装不会复用旧字形。
-    pub(crate) fn active_font(&self, p: &crate::contracts::settings::ApplicationPreferences) -> Option<std::sync::Arc<[u8]>> {
+    pub(crate) fn active_font(&self, p: &crate::contracts::settings::ApplicationPreferences) -> Option<std::sync::Arc<[u8]>>
+    {
         let mut catalog = self.catalog();
-        let path = p.theme_plugin_id.as_ref().filter(|id| !p.disabled_plugins.contains(id))
-            .and_then(|id| catalog.manifests.get(id)).and_then(|m| m.theme_fonts.iter().find(|f| f.family == p.font_family)).map(|f| f.file.clone());
-        let Some(path) = path else { catalog.font_cache=None; return None };
-        if let Some((cached,bytes))=&catalog.font_cache && *cached==path { return bytes.clone(); }
-        let bytes=match read_font_bytes(&self.plugin_directory,&path) {
-            Ok(bytes)=>Some(std::sync::Arc::<[u8]>::from(bytes)),
-            Err(error)=>{crate::log_warn!("主题字体：无法读取 {path}，回退界面字体：{error}");None}
+        let path = p.theme_plugin_id.as_ref().filter(|id| !p.disabled_plugins.contains(id)).and_then(|id| catalog.manifests.get(id)).and_then(|m| m.theme_fonts.iter().find(|f| f.family == p.font_family)).map(|f| f.file.clone());
+        let Some(path) = path
+        else
+        {
+            catalog.font_cache = None;
+            return None;
         };
-        catalog.font_cache=Some((path,bytes.clone())); bytes
+        if let Some((cached, bytes)) = &catalog.font_cache
+            && *cached == path
+        {
+            return bytes.clone();
+        }
+        let bytes = match read_font_bytes(&self.plugin_directory, &path)
+        {
+            Ok(bytes) => Some(std::sync::Arc::<[u8]>::from(bytes)),
+            Err(error) =>
+            {
+                crate::log_warn!("主题字体：无法读取 {path}，回退界面字体：{error}");
+                None
+            }
+        };
+        catalog.font_cache = Some((path, bytes.clone()));
+        bytes
     }
 
     /// 实例的清单类型级下限（只读）：清单未声明 `[tiles]` 或所选类型没写最小尺寸时返回 `None`，
@@ -1009,9 +1024,9 @@ fn validate_fence_tokens(tokens: &crate::contracts::ThemeFenceTokens) -> Result<
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ThemeTokenData
 {
-    pub fence: crate::contracts::ThemeFenceTokens, // 桌面围栏令牌。
-    pub menu: crate::contracts::ThemeMenuTokens,   // 自绘菜单令牌。
-    pub decoration: Option<crate::contracts::ThemeDecoration>, // 原生装饰参数（十类），缺省不装饰。
+    pub fence: crate::contracts::ThemeFenceTokens,                 // 桌面围栏令牌。
+    pub menu: crate::contracts::ThemeMenuTokens,                   // 自绘菜单令牌。
+    pub decoration: Option<crate::contracts::ThemeDecoration>,     // 原生装饰参数（十类），缺省不装饰。
     pub ui: std::collections::BTreeMap<String, serde_json::Value>, // UI 参数（扁平键 → 原始值），类型与范围由渲染侧逐键校验。
 }
 
@@ -1039,8 +1054,7 @@ fn validate_menu_tokens(tokens: &crate::contracts::ThemeMenuTokens) -> Result<()
 /// 校验十类装饰参数：颜色 6/8 位十六进制、枚举有限、数值在区间内；任一非法让整份主题注册失败。
 fn validate_decoration(decoration: &crate::contracts::ThemeDecoration) -> Result<(), String>
 {
-    let color = |name: &str, value: &Option<String>| -> Result<(), String>
-    {
+    let color = |name: &str, value: &Option<String>| -> Result<(), String> {
         if let Some(value) = value.as_deref().filter(|value| !is_theme_rgba(value))
         {
             return Err(format!("主题装饰 {name} 颜色无效：{value}"));
@@ -1147,6 +1161,32 @@ fn validate_decoration(decoration: &crate::contracts::ThemeDecoration) -> Result
             return Err("主题装饰 overlay.opacity 超出范围".to_string());
         }
     }
+    if let Some(focus) = &decoration.focus
+    {
+        if focus.style.as_deref().is_some_and(|style| !matches!(style, "top" | "none"))
+        {
+            return Err("主题装饰 focus.style 无效".to_string());
+        }
+        if focus.duration_ms.is_some_and(|value| value > 1000)
+        {
+            return Err("主题装饰 focus.durationMs 超出范围".to_string());
+        }
+    }
+    if let Some(ticks) = &decoration.ticks
+        && ticks.style.as_deref().is_some_and(|style| !matches!(style, "corners" | "none"))
+    {
+        return Err("主题装饰 ticks.style 无效".to_string());
+    }
+    if let Some(selection) = &decoration.selection
+        && selection.style.as_deref().is_some_and(|style| !matches!(style, "wash" | "outline"))
+    {
+        return Err("主题装饰 selection.style 无效".to_string());
+    }
+    if let Some(material) = &decoration.material
+        && material.style.as_deref().is_some_and(|style| !matches!(style, "plate" | "none"))
+    {
+        return Err("主题装饰 material.style 无效".to_string());
+    }
     Ok(())
 }
 
@@ -1159,8 +1199,10 @@ fn validate_theme_ui_shape(value: &serde_json::Value) -> Result<(), String>
         let scalar = |value: &serde_json::Value| value.is_number() || value.is_string() || value.is_boolean();
         match value
         {
-            serde_json::Value::Number(_) | serde_json::Value::String(_) | serde_json::Value::Bool(_) => {}
-            serde_json::Value::Object(modes) if !modes.is_empty() && modes.keys().all(|mode| mode == "light" || mode == "dark") && modes.values().all(scalar) => {}
+            serde_json::Value::Number(_) | serde_json::Value::String(_) | serde_json::Value::Bool(_) =>
+            {}
+            serde_json::Value::Object(modes) if !modes.is_empty() && modes.keys().all(|mode| mode == "light" || mode == "dark") && modes.values().all(scalar) =>
+            {}
             _ => return Err(format!("主题 ui 键 {key} 只接受数值、字符串、布尔或浅/深对象")),
         }
     }
@@ -1184,16 +1226,7 @@ fn tokens_from_ui(ui: &serde_json::Map<String, serde_json::Value>) -> Result<(cr
     for mode in ["light", "dark"]
     {
         let mut set = serde_json::Map::new();
-        for (field, key) in [
-            ("border", "fence.color.border"),
-            ("surface", "fence.color.surface"),
-            ("text", "fence.color.text"),
-            ("active", "fence.color.active"),
-            ("warning", "fence.color.warning"),
-            ("error", "fence.color.error"),
-            ("muted", "fence.color.muted"),
-            ("itemTextShadow", "fence.itemTextShadow"),
-        ]
+        for (field, key) in [("border", "fence.color.border"), ("surface", "fence.color.surface"), ("text", "fence.color.text"), ("active", "fence.color.active"), ("warning", "fence.color.warning"), ("error", "fence.color.error"), ("muted", "fence.color.muted"), ("itemTextShadow", "fence.itemTextShadow")]
         {
             if let Some(value) = ui_mode(ui, key, mode)
             {
@@ -1255,6 +1288,11 @@ fn tokens_from_ui(ui: &serde_json::Map<String, serde_json::Value>) -> Result<(cr
         ("overlay.kind", "decoration.overlay.kind"),
         ("overlay.color", "decoration.overlay.color"),
         ("overlay.opacity", "decoration.overlay.opacity"),
+        ("focus.style", "decoration.focus.style"),
+        ("focus.durationMs", "decoration.focus.durationMs"),
+        ("ticks.style", "decoration.ticks.style"),
+        ("selection.style", "decoration.selection.style"),
+        ("material.style", "decoration.material.style"),
     ]
     {
         if let Some(value) = ui.get(key)
@@ -1308,15 +1346,26 @@ pub(crate) fn read_theme_tokens(folder: &std::path::Path) -> Result<ThemeTokenDa
 }
 
 /// 每次打开字体都复核插件路径边界；按实际读取量限制内存，文件并发增长也不能绕过上限。
-pub(crate) fn read_font_bytes(folder: &std::path::Path, file: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn read_font_bytes(folder: &std::path::Path, file: &str) -> Result<Vec<u8>, String>
+{
     use std::io::Read;
-    let extension=std::path::Path::new(file).extension().and_then(|ext|ext.to_str()).unwrap_or("");
-    if !THEME_FONT_EXTENSIONS.contains(&extension) {return Err("主题字体文件类型不支持".into());}
-    confirm_plugin_asset(folder,file,extension,false)?;
-    let source=std::fs::File::open(folder.join(file)).map_err(|e|format!("读取主题字体失败：{e}"))?;
-    if source.metadata().map_err(|e|e.to_string())?.len()>THEME_FONT_FILE_LIMIT {return Err("主题字体文件超过 16 MiB".into());}
-    let mut bytes=Vec::new(); source.take(THEME_FONT_FILE_LIMIT+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
-    if bytes.len() as u64>THEME_FONT_FILE_LIMIT {return Err("主题字体文件超过 16 MiB".into());}
+    let extension = std::path::Path::new(file).extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    if !THEME_FONT_EXTENSIONS.contains(&extension)
+    {
+        return Err("主题字体文件类型不支持".into());
+    }
+    confirm_plugin_asset(folder, file, extension, false)?;
+    let source = std::fs::File::open(folder.join(file)).map_err(|e| format!("读取主题字体失败：{e}"))?;
+    if source.metadata().map_err(|e| e.to_string())?.len() > THEME_FONT_FILE_LIMIT
+    {
+        return Err("主题字体文件超过 16 MiB".into());
+    }
+    let mut bytes = Vec::new();
+    source.take(THEME_FONT_FILE_LIMIT + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > THEME_FONT_FILE_LIMIT
+    {
+        return Err("主题字体文件超过 16 MiB".into());
+    }
     Ok(bytes)
 }
 

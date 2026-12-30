@@ -3,7 +3,12 @@ use super::*;
 /// 固定测量：全角 1em、ASCII 0.55em，避免单测依赖系统字体。
 fn measure(text: &str, size: f32, _weight: u16) -> f32 { text.chars().map(|character| if (character as u32) > 0x2E80 { size } else { size * 0.55 }).sum() }
 
-fn view(state: PortalState, items: usize) -> PortalView { let items = (0..items).map(|index| PortalItem { name: format!("素材文件 {index}.pdf"), is_dir: index % 4 == 0 }).collect::<Vec<_>>(); let icon_facts = items.iter().map(|item| PortalIconFact { path: format!("C:\\资料\\{}", item.name), modified_unix: Some(item.name.len() as u64) }).collect(); PortalView { root: "C:\\资料".into(), current: "C:\\资料".into(), breadcrumb: vec![Breadcrumb { label: "资料".into(), path: "C:\\资料".into() }], items, icon_facts, state, error: None, selected: None, hover: None, view: PortalViewMode::List } }
+fn view(state: PortalState, items: usize) -> PortalView
+{
+    let items = (0..items).map(|index| PortalItem { name: format!("素材文件 {index}.pdf"), is_dir: index % 4 == 0 }).collect::<Vec<_>>();
+    let icon_facts = items.iter().map(|item| PortalIconFact { path: format!("C:\\资料\\{}", item.name), modified_unix: Some(item.name.len() as u64) }).collect();
+    PortalView { root: "C:\\资料".into(), current: "C:\\资料".into(), breadcrumb: vec![Breadcrumb { label: "资料".into(), path: "C:\\资料".into() }], items, icon_facts, state, error: None, selected: None, hover: None, view: PortalViewMode::List }
+}
 
 /// 同一图标槽优先使用 Shell 位图，无位图时仍绘制内置文件夹；文件行保持不变。
 #[test]
@@ -12,11 +17,11 @@ fn folders_use_shell_icon_without_changing_file_rows_or_geometry()
     use crate::native_ui::render::{draw::ImageRef, geometry_dump::keys};
     let view = view(PortalState::Ready, 2);
     let layout = layout_with(&view, Rect::new(0., 0., 300., 280.), 0., 13., measure);
-    let style = PortalStyle { text: Color(0xffffffff), accent: Color(0x2266ffff), dark: true };
+    let style = PortalStyle { text: Color(0xffffffff), accent: Color(0x2266ffff), dark: true, row: Default::default() };
     let image = ImageRef::new(std::sync::Arc::new(crate::backend::platform::windows::shell_image::ShellImage { width: 1, height: 1, bgra: vec![0, 0, 0, 255], data_url: String::new() }));
     let icons = |image: Option<&ImageRef>| {
         let mut list = DrawList::new();
-        draw_with_folder_icon(&mut list, &view, &layout, &style, image);
+        draw_with_folder_icon(&mut list, &view, &layout, &style, image, "");
         list.commands().iter().enumerate().filter(|(index, _)| list.tag_at(*index) == Some(keys::PORTAL_ITEM_ICON)).map(|(_, cmd)| cmd.clone()).collect::<Vec<_>>()
     };
     let fallback = icons(None);
@@ -44,7 +49,7 @@ fn list_and_tile_views_read_the_same_icon_facts()
             Some(self.image.clone())
         }
     }
-    let style = PortalStyle { text: Color(0xffffffff), accent: Color(0x2266ffff), dark: true };
+    let style = PortalStyle { text: Color(0xffffffff), accent: Color(0x2266ffff), dark: true, row: Default::default() };
     let image = ImageRef::new(std::sync::Arc::new(crate::backend::platform::windows::shell_image::ShellImage { width: 1, height: 1, bgra: vec![0, 0, 0, 255], data_url: String::new() }));
     let mut seen = Vec::new();
     for mode in [PortalViewMode::List, PortalViewMode::Tile]
@@ -54,7 +59,7 @@ fn list_and_tile_views_read_the_same_icon_facts()
         let layout = layout_with(&view, Rect::new(0., 0., 300., 280.), 0., 13., measure);
         let provider = Counting { calls: std::cell::RefCell::new(Vec::new()), image: image.clone() };
         let mut list = DrawList::new();
-        draw_with_folder_icon(&mut list, &view, &layout, &style, Some(&provider));
+        draw_with_folder_icon(&mut list, &view, &layout, &style, Some(&provider), "");
         let calls = provider.calls.into_inner();
         assert!(!calls.is_empty(), "两种视图都应取图标");
         for (path, is_dir, modified) in &calls
@@ -166,7 +171,7 @@ fn breadcrumb_folds_middle_segments()
     let ancestor_hit = hit(&layout, &deep, (ancestor.x + 1.0, ancestor.y + 1.0));
     assert_eq!(ancestor_hit, Some(PortalHit::Crumb(2)));
     // 绘制 → 命中 → 选择：省略号画在按钮内的文字盒里，点它命中 `Folded`，菜单项用该实例的导航动作。
-    let style = PortalStyle { text: Color::rgba(0xE8, 0xEF, 0xF0, 0xFF), accent: Color::rgba(0x25, 0x63, 0xEB, 0xFF), dark: true };
+    let style = PortalStyle { text: Color::rgba(0xE8, 0xEF, 0xF0, 0xFF), accent: Color::rgba(0x25, 0x63, 0xEB, 0xFF), dark: true, row: Default::default() };
     let mut list = DrawList::new();
     draw(&mut list, &deep, &layout, &style);
     let painted = list
@@ -252,7 +257,7 @@ fn draw_tags_contract_elements()
     let content = content_box(Rect::new(0.0, 0.0, 480.0, 360.0), 28.0);
     let data = view(PortalState::Ready, 3);
     let layout = layout_with(&data, content, 0.0, 13.0, measure);
-    let style = PortalStyle { text: Color::rgba(0xE8, 0xEF, 0xF0, 0xFF), accent: Color::rgba(0x25, 0x63, 0xEB, 0xFF), dark: true };
+    let style = PortalStyle { text: Color::rgba(0xE8, 0xEF, 0xF0, 0xFF), accent: Color::rgba(0x25, 0x63, 0xEB, 0xFF), dark: true, row: Default::default() };
     let mut list = DrawList::new();
     draw(&mut list, &data, &layout, &style);
     for key in [super::super::geometry_dump::keys::PORTAL_CONTENT, super::super::geometry_dump::keys::PORTAL_BREADCRUMB, super::super::geometry_dump::keys::PORTAL_ITEMS, super::super::geometry_dump::keys::PORTAL_ITEM, super::super::geometry_dump::keys::PORTAL_ITEM_ICON, super::super::geometry_dump::keys::PORTAL_ITEM_NAME]
@@ -285,10 +290,7 @@ fn tile_view_lays_items_in_autofill_grid()
     const CELL_HEIGHT: f32 = 90.0;
     const ICON: f32 = 48.0;
     /// 从内容盒推出列表盒左/上边与宽度：门户内距 + 导航轨道 + 内容内距。
-    fn list_box(content: Rect) -> (f32, f32, f32)
-    {
-        (content.x + PORTAL_PADDING + CONTENT_PADDING, content.y + PORTAL_PADDING + NAV_HEIGHT + CONTENT_PADDING, content.width - (PORTAL_PADDING + CONTENT_PADDING) * 2.0)
-    }
+    fn list_box(content: Rect) -> (f32, f32, f32) { (content.x + PORTAL_PADDING + CONTENT_PADDING, content.y + PORTAL_PADDING + NAV_HEIGHT + CONTENT_PADDING, content.width - (PORTAL_PADDING + CONTENT_PADDING) * 2.0) }
     let mut wide = view(PortalState::Ready, 18);
     wide.view = PortalViewMode::Tile;
     let content = content_box(Rect::new(0.0, 0.0, 480.0, 360.0), 28.0);
@@ -333,4 +335,34 @@ fn visible_name_rect_requires_full_name_inside_scroll_viewport()
     assert_eq!(visible_name_rect(&scrolled, 0), None, "名称被视口截断时不提供编辑盒");
     let visible_after = scrolled.rows.iter().find(|row| row.index == 2).expect("第三行在视口内");
     assert_eq!(visible_name_rect(&scrolled, 2), Some(visible_after.name));
+}
+
+/// 封锁橙行语言：选中/悬停行底走中性墨色提亮 + 1px 发丝边，橙色只画在行顶 2px 焦点条上。
+#[test]
+fn wash_rows_use_neutral_fills_and_top_focus_bar()
+{
+    let mut listed = view(PortalState::Ready, 3);
+    listed.selected = Some(0);
+    listed.hover = Some(1);
+    let layout = layout_with(&listed, Rect::new(0., 0., 300., 280.), 0., 13., measure);
+    let ink = Color::rgba(0xf2, 0xf4, 0xf7, 0xff);
+    let focus = Color::rgba(0xa6, 0x76, 0x2e, 0xff);
+    let border = Color::rgba(0x1c, 0x1a, 0x16, 0x33);
+    // animate=false：关闭动效直接画整条，不启动重绘线程，测试不依赖时钟。
+    let style = PortalStyle { text: ink, accent: Color(0x2266ffff), dark: false, row: crate::native_ui::render::theme::RowStyle { focus, border, ink, focus_top: true, wash: true, animate: false, duration_ms: 500. } };
+    let mut list = DrawList::new();
+    draw_with_folder_icon(&mut list, &listed, &layout, &style, None::<&crate::native_ui::render::draw::ImageRef>, "wash");
+    let commands = list.commands();
+    let selected_rect = layout.rows.iter().find(|row| row.index == 0).expect("选中行").rect;
+    let hovered_rect = layout.rows.iter().find(|row| row.index == 1).expect("悬停行").rect;
+    assert!(commands.iter().any(|command| matches!(command, DrawCommand::FillRoundRect { rect, color, .. } if *rect == selected_rect && *color == ink.with_alpha(0.10))), "选中行底为中性墨色 10%：{commands:?}");
+    assert!(commands.iter().any(|command| matches!(command, DrawCommand::FillRoundRect { rect, color, .. } if *rect == hovered_rect && *color == ink.with_alpha(0.06))), "悬停行底为中性墨色 6%");
+    for rect in [selected_rect, hovered_rect]
+    {
+        let hair = Rect::new(rect.x + 0.5, rect.y + 0.5, rect.width - 1.0, rect.height - 1.0);
+        assert!(commands.iter().any(|command| matches!(command, DrawCommand::StrokeRoundRect { rect: r, color, width, .. } if *r == hair && *width == 1.0 && *color == border)), "行边框回到 1px 中性发丝边：{rect:?}");
+        assert!(commands.iter().any(|command| matches!(command, DrawCommand::FillRoundRect { rect: r, radius, color } if *r == Rect::new(rect.x, rect.y, rect.width, 2.0) && *radius == 0.0 && *color == focus)), "行顶 2px 焦点条取界面焦点色：{rect:?}");
+    }
+    assert!(!commands.iter().any(|command| matches!(command, DrawCommand::FillRoundRect { rect, color, .. } if *rect == selected_rect && *color == style.accent.with_alpha(0.32))), "选中不再铺橙色整底");
+    assert!(!commands.iter().any(|command| matches!(command, DrawCommand::FillRoundRect { rect, color, .. } if *rect == hovered_rect && *color == style.accent.with_alpha(0.18))), "悬停不再铺橙色整底");
 }

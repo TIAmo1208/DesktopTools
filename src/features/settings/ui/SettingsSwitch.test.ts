@@ -32,7 +32,21 @@ test("settings switches submit independently of submenu navigation", async () =>
         assert.match(switchCss, /input:disabled \+ \.settings-switch__track::after\s*\{[^}]*background: var\(--color-surface\);[^}]*box-shadow: 0 0 0 1px var\(--color-border\);/s); // 禁用滑块与轨道保持可分辨。
         assert.doesNotMatch(switchCss, /clip-path|drop-shadow|width: 16px|height: 18px/);
 
+        // 开关状态过渡只在有效动画开启时按 --switch-transition-duration 生效，动效关闭直接落位。
+        assert.match(
+            switchCss,
+            /\.settings-switch__track,\s*\.settings-switch__track::after\s*\{[^}]*transition-property: border-color, background-color, inset-inline-start, filter;[^}]*transition-duration: var\(--switch-transition-duration, 0ms\);/s,
+        );
+        // 高对比度下开关不做过渡，且焦点不再与 checked 合并成同一组状态色。
+        const forcedColors = switchCss.slice(switchCss.indexOf("@media (forced-colors: active)"));
+        assert.match(forcedColors, /transition: none;/);
+        assert.match(forcedColors, /input:checked \+ \.settings-switch__track\s*\{[^}]*border-color: Highlight;[^}]*background: Canvas;/s);
+        assert.doesNotMatch(forcedColors, /input:checked \+ \.settings-switch__track,\s*\.settings-switch input:focus-visible \+ \.settings-switch__track\s*\{/s);
+        assert.match(forcedColors, /input:focus-visible \+ \.settings-switch__track\s*\{[^}]*outline: 2px solid Highlight;/s);
+
         const variantCss = readFileSync(new URL("../../../styles/global.css", import.meta.url), "utf8"); // 同一 data-button 语义层。
+        assert.match(variantCss, /:root\[data-interface-animations="on"\]\s*\{[^}]*--switch-transition-duration: 180ms;/s);
+        assert.match(variantCss, /@media \(prefers-reduced-motion: reduce\)\s*\{[^}]*--switch-transition-duration: 0ms;/s);
         assert.match(variantCss, /button\[data-button="danger"\]:not\(:disabled\)[^{]*\{[^}]*var\(--color-error\)[^}]*background: transparent;/s);
         assert.match(variantCss, /button\[data-button="danger"\]:hover:not\(:disabled\)[^{]*\{[^}]*var\(--color-error-surface\)/s);
         assert.match(variantCss, /button\[data-button="danger"\]:disabled\s*\{[^}]*var\(--color-border\)[^}]*var\(--color-subtle\)/s);
@@ -40,6 +54,36 @@ test("settings switches submit independently of submenu navigation", async () =>
         const confirmCss = readFileSync(new URL("../plugins/PluginSettingsPage.css", import.meta.url), "utf8"); // 安装确认沿用主命令色。
         assert.match(confirmCss, /\[data-button="primary"\]\s*\{[^}]*var\(--color-action\)[^}]*var\(--color-action-text\)/s);
         assert.doesNotMatch(confirmCss, /\.plugin-settings__dialog-actions \.plugin-settings__confirm\s*\{/);
+
+        // 封锁橙主题：设置导航选中项恢复行顶 2px 橙线与从左展开动画；四角 L 角标加 0.5px 橙框只用于 Tab 聚焦的开关。
+        const themeCss = readFileSync(new URL("../../../styles/themeDecoration.css", import.meta.url), "utf8"); // 主题装饰的实际样式。
+        assert.match(themeCss, /:root\[data-interface-animations="on"\]\s*\{[^}]*--focus-bar-duration: var\(--decoration-focus-duration, 500ms\);/s);
+        assert.match(themeCss, /\.settings__navigation-item::before\s*\{[^}]*content: none;/s); // 基础左侧竖条在主题下停用。
+        assert.match(
+            themeCss,
+            /\.settings__navigation-item::after\s*\{[^}]*inset-inline: 0;[^}]*top: 0;[^}]*height: 2px;[^}]*background: var\(--color-focus\);[^}]*opacity: 0;[^}]*transform: scaleX\(0\);[^}]*transform-origin: left center;[^}]*transition:\s*transform var\(--focus-bar-duration\) cubic-bezier\(0\.22, 0\.88, 0\.24, 1\),\s*opacity calc\(var\(--focus-bar-duration\) \* 0\.6\) ease;/s,
+        ); // 行顶 2px 橙条从左展开并渐显。
+        assert.match(
+            themeCss,
+            /\.settings__navigation-item\[aria-current="page"\]::after\s*\{\s*opacity: 1;\s*transform: scaleX\(1\);/s,
+        ); // 当前页选中项显示整条橙线。
+        assert.doesNotMatch(themeCss, /\.settings__navigation-item::after\s*\{[^}]*(linear-gradient|box-shadow)/s); // 导航不再画橙框或四角角标。
+        assert.match(themeCss, /\.settings button:not\(\.settings__navigation-item\):focus-visible,\s*:root\[data-decoration-focus="top"\] button\[data-button="danger"\]:focus-visible\s*\{[^}]*outline: 1px solid var\(--color-focus\);/s);
+        assert.match(themeCss, /\.settings \.settings__window-controls button:focus-visible\s*\{[^}]*outline: 1px solid var\(--color-focus\);[^}]*outline-offset: -3px;/s);
+        assert.match(themeCss, /\.settings-switch input:checked \+ \.settings-switch__track\s*\{[^}]*border-color: var\(--color-focus\);[^}]*background: var\(--color-surface\);/s);
+        assert.doesNotMatch(
+            themeCss,
+            /input:checked \+ \.settings-switch__track,\s*:root\[data-decoration-bevel="bevel"\] \.settings-switch input:focus-visible \+ \.settings-switch__track\s*\{/s,
+        ); // 已勾选与键盘焦点不再合并，焦点不会把关闭的滑块拨到右侧。
+        assert.doesNotMatch(
+            themeCss,
+            /input:checked \+ \.settings-switch__track::after,\s*:root\[data-decoration-bevel="bevel"\] \.settings-switch input:focus-visible \+ \.settings-switch__track::after\s*\{/s,
+        );
+        assert.match(
+            themeCss,
+            /\.settings-switch input:focus-visible \+ \.settings-switch__track::before\s*\{[^}]*--switch-focus-corner: 6px;[^}]*--switch-focus-weight: 2px;[^}]*inset: -3px;[^}]*box-shadow: inset 0 0 0 0\.5px var\(--color-focus\);[^}]*linear-gradient/s,
+        ); // Tab 聚焦的开关：四角短 L 角标加 0.5px 橙框。
+        assert.match(themeCss, /\.settings-switch input:focus-visible \+ \.settings-switch__track\s*\{\s*outline: none;\s*\}/s); // 胶囊开关不再用整圈 outline。
 
         const { FeatureSettings } = await server.ssrLoadModule("/src/features/settings/features/FeatureSettings.tsx"); // 二级菜单入口。
         const markup = renderToStaticMarkup(createElement(FeatureSettings, { disabled: false, debugBuild: true, onPreferences: () => {} })); // 未加载配置的禁用入口。

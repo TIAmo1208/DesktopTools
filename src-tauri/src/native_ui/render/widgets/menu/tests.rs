@@ -1,5 +1,6 @@
 use super::*;
 use crate::native_ui::render::draw::Color;
+use std::time::{Duration, Instant};
 
 /// 测试用内置菜单颜色（不读主题数据）。
 fn menu_colors() -> super::super::theme::MenuColors { super::super::theme::MenuColors::builtin(true, super::super::input::focus_border_color("#2563EB")) }
@@ -278,4 +279,92 @@ fn checked_entry_draws_a_check_mark()
     assert_eq!(texts, vec!["✓", "折叠时自动展开", "未勾选项", "移除"], "只有勾选项画 ✓");
     let danger_colored = list.commands().iter().any(|command| matches!(command, DrawCommand::Text { text, color, .. } if text == "移除" && *color == colors.danger));
     assert!(danger_colored, "危险项用错误色");
+}
+
+/// 菜单高亮行焦点条：hover 起点后按注入时刻从左侧展开，500ms 到点整条；常驻泵按剩余时长逐帧推进。
+#[test]
+fn focus_bar_animates_from_highlight_start_and_reaches_full()
+{
+    let style = MenuStyle::default();
+    let work = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+    let mut state = MenuState::open(entries(), (0.0, 0.0), &style, work).expect("应打开");
+    let params = crate::native_ui::render::ui_params::UiParams::baseline();
+    let mut colors = menu_colors();
+    colors.focus_top = true;
+    colors.animate = true;
+    colors.focus_duration_ms = 500.0;
+    colors.focus = Color::rgba(0xFF, 0xB0, 0x3A, 0xFF);
+    // 行顶焦点条：高 2、RGB 与焦点色一致（中途只改透明度）。
+    let bars = |list: &DrawList, colors: &super::super::theme::MenuColors| -> Vec<(Rect, Color)> {
+        list.commands()
+            .iter()
+            .filter_map(|command| match command
+            {
+                DrawCommand::FillRoundRect { rect, color, .. } if rect.height == 2.0 && (color.0 & 0xFFFF_FF00) == (colors.focus.0 & 0xFFFF_FF00) => Some((*rect, *color)),
+                _ => None,
+            })
+            .collect()
+    };
+    // 刚打开还没有高亮：不画条（旧 WebView 一致）。
+    assert!(bars(&state.draw_with_params_at(&style, &colors, &params, Instant::now()), &colors).is_empty(), "没有高亮时不画条");
+    assert!(matches!(state.hover(20.0, 5.0), Some(MenuEvent::Highlight(_, 0))), "悬停第一行");
+    let since = state.highlight_since().expect("高亮应记录起点");
+    let row = state.layout.rows.iter().find(|row| row.index == 0).expect("首行").rect;
+    // 起点瞬间：进度为 0，不画条。
+    assert!(bars(&state.draw_with_params_at(&style, &colors, &params, since), &colors).is_empty(), "起点不画条");
+    // 100ms：左侧展开的窄条、透明度渐显。
+    let mid = bars(&state.draw_with_params_at(&style, &colors, &params, since + Duration::from_millis(100)), &colors);
+    assert_eq!(mid.len(), 1, "中途应有一条行顶焦点条：{mid:?}");
+    assert!(mid[0].0.x == row.x && mid[0].0.width > 0.0 && mid[0].0.width < row.width, "中途应是左侧展开的窄条：{:?} vs {row:?}", mid[0].0);
+    let alpha = mid[0].1.0 & 0xFF;
+    assert!(alpha > 0 && alpha < 0xFF, "中途透明度应渐显：{alpha}");
+    // 500ms：整条、恢复原色。
+    let full = bars(&state.draw_with_params_at(&style, &colors, &params, since + Duration::from_millis(500)), &colors);
+    assert_eq!(full.len(), 1, "到点应有一条整条：{full:?}");
+    assert_eq!(full[0].0, Rect::new(row.x, row.y, row.width, 2.0), "到点铺满整行");
+    assert_eq!(full[0].1, colors.focus, "到点恢复焦点色原透明度");
+    // 常驻泵等待：展开期间有剩余、播完（含收尾余量）后为 None，关闭动效也为 None。
+    assert!(state.focus_bar_wait(since + Duration::from_millis(100), true, 500.0).is_some(), "展开期间应继续逐帧重画");
+    assert!(state.focus_bar_wait(since + Duration::from_millis(540), true, 500.0).is_none(), "播完收尾后不再重画");
+    assert!(state.focus_bar_wait(since, false, 500.0).is_none(), "关闭动效不逐帧重画");
+}
+
+/// 关闭动效：高亮行首帧直接整条；切换高亮与清空后重新高亮都会重置起点。
+#[test]
+fn focus_bar_disabled_motion_is_immediate_and_highlight_changes_restart()
+{
+    let style = MenuStyle::default();
+    let work = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+    let mut state = MenuState::open(entries(), (0.0, 0.0), &style, work).expect("应打开");
+    let params = crate::native_ui::render::ui_params::UiParams::baseline();
+    let mut colors = menu_colors();
+    colors.focus_top = true;
+    colors.animate = false;
+    colors.focus_duration_ms = 500.0;
+    colors.focus = Color::rgba(0xFF, 0xB0, 0x3A, 0xFF);
+    state.hover(20.0, 5.0);
+    let since = state.highlight_since().expect("高亮应记录起点");
+    let list = state.draw_with_params_at(&style, &colors, &params, since);
+    let bar = list
+        .commands()
+        .iter()
+        .find_map(|command| match command
+        {
+            DrawCommand::FillRoundRect { rect, color, .. } if rect.height == 2.0 => Some((*rect, *color)),
+            _ => None,
+        })
+        .expect("关闭动效也要画整条");
+    let row = state.layout.rows.iter().find(|row| row.index == 0).expect("首行").rect;
+    assert_eq!(bar.0, Rect::new(row.x, row.y, row.width, 2.0), "关闭动效直接整条");
+    assert_eq!(bar.1, colors.focus, "关闭动效直接原色");
+    // 切到第二行：起点重置。
+    state.hover(20.0, 45.0);
+    let moved = state.highlight_since().expect("切换高亮应重置起点");
+    assert!(moved >= since, "切行应刷新起点");
+    // 清空高亮后重新高亮同一行：事件重新产生、起点再次重置（不沿用旧时刻直接整条）。
+    state.clear_highlight();
+    assert_eq!(state.highlight_since(), None, "清空高亮同时清掉起点");
+    assert!(matches!(state.hover(20.0, 45.0), Some(MenuEvent::Highlight(_, 1))), "同一项再次高亮应产生事件");
+    let again = state.highlight_since().expect("重新高亮应重新计时");
+    assert!(again >= moved, "同一项再次高亮应重置起点");
 }

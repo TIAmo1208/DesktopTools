@@ -510,6 +510,40 @@
     cursor: default;
 }
 
+/* 设置页分段切换：轨道内边距与间隔各 2px、圆角 6px，选项高 34px、横内距 16px、圆角 4px，整组高 38px。 */
+.settings__segmented {
+    display: inline-flex;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 6px;
+    background: var(--color-background);
+}
+
+/* 分段选项默认态：透明底、次要文字色，宽度由各段文字与内边距撑开。 */
+.settings__segment {
+    height: 34px;
+    padding: 0 16px;
+    border: 0;
+    border-radius: 4px;
+    color: var(--color-muted);
+    background: transparent;
+    font: inherit;
+    cursor: pointer;
+}
+
+/* 未选中的可用选项悬停提亮文字与表面。 */
+.settings__segment:hover:not(:disabled, .is-active) {
+    color: var(--color-text);
+    background: var(--color-subtle);
+}
+
+/* 选中项使用表面色与轻微阴影，不描边。 */
+.settings__segment.is-active {
+    color: var(--color-text);
+    background: var(--color-surface);
+    box-shadow: 0 1px 2px rgb(0 0 0 / 12%);
+}
+
 /* 所有可交互控件的键盘焦点。 */
 .settings button:focus-visible,
 .settings input:focus-visible,
