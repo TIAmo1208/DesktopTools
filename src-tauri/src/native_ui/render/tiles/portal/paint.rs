@@ -1,13 +1,15 @@
 //! 将门户布局绘制成带几何键的指令。
+use crate::native_ui::render::focus_bar::{BarSlot, ScreenMotion};
+use std::time::Instant;
 use super::*;
 use crate::native_ui::render::{draw::fit_center, thumbs::PortalIconProvider};
 
 /// 绘制：导航、滚动列表或状态行；所有会进几何契约的元素就地打清单键。
-pub fn draw(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle) { draw_with_folder_icon(list, view, layout, style, None::<&crate::native_ui::render::draw::ImageRef>, ""); }
+pub fn draw(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle) { draw_with_folder_icon(list, view, layout, style, None::<&crate::native_ui::render::draw::ImageRef>, "", &mut Default::default(), std::time::Instant::now()); }
 
 /// 生产入口：图标提供者在列表与平铺共用同一个缓存；独立诊断和失败路径仍画内置图形。
 /// `instance` 是门户实例 id，只用来隔离各门户的行顶焦点条动画槽位；独立诊断传空串共用默认槽位。
-pub(in crate::native_ui::render) fn draw_with_folder_icon<P: PortalIconProvider + ?Sized>(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle, folder_icon: Option<&P>, instance: &str)
+pub(in crate::native_ui::render) fn draw_with_folder_icon<P: PortalIconProvider + ?Sized>(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle, folder_icon: Option<&P>, instance: &str, motion: &mut ScreenMotion, now: Instant)
 {
     if layout.content.width <= 0.0 || layout.content.height <= 0.0
     {
@@ -21,7 +23,7 @@ pub(in crate::native_ui::render) fn draw_with_folder_icon<P: PortalIconProvider 
     match view.state
     {
         PortalState::Loading | PortalState::Empty | PortalState::Error => draw_state(list, view, layout, style),
-        PortalState::Ready => draw_items(list, view, layout, style, folder_icon, instance),
+        PortalState::Ready => draw_items(list, view, layout, style, folder_icon, instance, motion, now),
     }
     list.push(DrawCommand::PopClip);
     // 只要有可滚动内容就画：顶部不画会让人以为这里没有更多内容。
@@ -63,7 +65,7 @@ fn draw_nav(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style
 }
 
 /// 列表：行底色（悬停 / 选中）、图标槽、名称；行盒与名称盒都按布局导出。
-fn draw_items<P: PortalIconProvider + ?Sized>(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle, icons: Option<&P>, instance: &str)
+fn draw_items<P: PortalIconProvider + ?Sized>(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle, icons: Option<&P>, instance: &str, motion: &mut ScreenMotion, now: Instant)
 {
     let Some(items) = layout.items
     else
@@ -73,17 +75,11 @@ fn draw_items<P: PortalIconProvider + ?Sized>(list: &mut DrawList, view: &Portal
     list.note_box(crate::native_ui::render::geometry_dump::keys::PORTAL_ITEMS, items);
     let rows = &style.row;
     // 行顶焦点条槽位按门户实例隔离：多个门户同帧绘制时只清理各自的槽位，不互相重置动画。
-    let slot = if instance.is_empty() { "portal-row".to_string() } else { format!("portal-row:{instance}") };
+
     // 选中的行常亮整条；只有悬停的非选中行才播一次展开动画。
     let animating = view.hover.filter(|index| Some(*index) != view.selected);
-    if rows.focus_top
-    {
-        match animating.map(|index| index.to_string())
-        {
-            Some(key) => _ = crate::native_ui::render::focus_bar::row_bar_progress(&slot, Some(&key), rows.animate, rows.duration_ms),
-            None => _ = crate::native_ui::render::focus_bar::row_bar_progress(&slot, None, rows.animate, rows.duration_ms),
-        }
-    }
+    let key = animating.filter(|_| rows.focus_top).map(|index| index.to_string());
+    let progress = motion.bar(BarSlot::PortalRow(instance.into()), key.as_deref(), rows.animate, rows.duration_ms, now);
     for row in &layout.rows
     {
         list.note_rounded_box(crate::native_ui::render::geometry_dump::keys::PORTAL_ITEM, row.rect, ITEM_RADIUS);
@@ -112,15 +108,7 @@ fn draw_items<P: PortalIconProvider + ?Sized>(list: &mut DrawList, view: &Portal
         }
         if rows.focus_top && (selected || hovered)
         {
-            let progress = if selected
-            {
-                (1., 1.)
-            }
-            else
-            {
-                let key = row.index.to_string();
-                crate::native_ui::render::focus_bar::row_bar_progress(&slot, Some(&key), rows.animate, rows.duration_ms)
-            };
+            let progress = if selected { (1., 1.) } else { progress };
             if let Some(bar) = crate::native_ui::render::focus_bar::bar_command(row.rect, rows.focus, progress)
             {
                 list.push(bar);

@@ -1,4 +1,6 @@
 //! 诊断首帧的只读内容。读取权威用例，不启动刷新调度，不持有条目正文或凭据。
+use crate::native_ui::render::focus_bar::ScreenMotion;
+use std::time::Instant;
 use super::{
     draw::{Color, DrawCommand, DrawList, Rect, TextAlign},
     host::{DemoReport, run_scene},
@@ -313,8 +315,6 @@ impl Content
         self.collect_peek.as_ref().hash(&mut hasher);
         // 视图（排列/筛选）变了才重建。
         format!("{:?}", self.collect_views.get(instance)).hash(&mut hasher);
-        // 行焦点条展开期间逐帧推进的代数：让缓存块跟着重画；播完即稳定，块恢复复用。
-        crate::native_ui::render::focus_bar::row_animation_generation().hash(&mut hasher);
         hasher.finish()
     }
 
@@ -326,8 +326,7 @@ impl Content
         self.epoch("portal").hash(&mut hasher);
         self.instance_epoch(instance).hash(&mut hasher);
         self.portals.generation().hash(&mut hasher);
-        // 行焦点条展开期间逐帧推进的代数：让缓存块跟着重画；播完即稳定，块恢复复用。
-        crate::native_ui::render::focus_bar::row_animation_generation().hash(&mut hasher);
+        self.portals.hovered_row(instance).hash(&mut hasher);
         hasher.finish()
     }
 
@@ -400,10 +399,10 @@ impl Content
 
     /// 每条行框受格子内容内边距与剩余高度双重限制；收集箱按行模型绘制，超出内容盒的行不画（原生暂无滚动）。
     #[cfg(test)]
-    pub(super) fn draw(&self, list: &mut DrawList, component: &str, id: &str, r: Rect, header: f32, color: Color) { self.draw_with_params(list, component, id, r, header, color, &crate::native_ui::render::ui_params::UiParams::baseline(), &crate::native_ui::render::theme::RowStyle::default()); }
+    pub(super) fn draw(&self, list: &mut DrawList, component: &str, id: &str, r: Rect, header: f32, color: Color) { self.draw_with_params(list, component, id, r, header, color, &crate::native_ui::render::ui_params::UiParams::baseline(), &crate::native_ui::render::theme::RowStyle::default(), &mut Default::default(), std::time::Instant::now()); }
 
     /// 带场景参数快照的绘制：天气的文字尺寸按元素键取值；`row` 是主题给列表行（收集箱）的中性选中与行顶焦点条样式。
-    pub(super) fn draw_with_params(&self, list: &mut DrawList, component: &str, id: &str, r: Rect, header: f32, color: Color, params: &crate::native_ui::render::ui_params::UiParams, row: &crate::native_ui::render::theme::RowStyle)
+    pub(super) fn draw_with_params(&self, list: &mut DrawList, component: &str, id: &str, r: Rect, header: f32, color: Color, params: &crate::native_ui::render::ui_params::UiParams, row: &crate::native_ui::render::theme::RowStyle, motion: &mut ScreenMotion, now: Instant)
     {
         let area = if component == "official.weather"
         {
@@ -441,7 +440,7 @@ impl Content
                     list.push(DrawCommand::TabularCaption { rect: Rect::new(area.x, area.y + y, area.width, h), text: clock, size, weight, color, align: TextAlign::Center });
                 }
             }
-            "official.collect-box" => self.draw_collect(list, area, id, color, params, row),
+            "official.collect-box" => self.draw_collect(list, area, id, color, params, row, motion, now),
             "official.weather" => self.draw_weather(list, area, id, color, params),
             _ =>
             {}
@@ -494,7 +493,7 @@ pub fn run_content(example: bool) -> windows::core::Result<DemoReport>
         Duration::from_secs(8),
         |g, m, _, _| {
             let id = remap.as_ref().filter(|(_, new)| new == &m.id).map_or(m.id.as_str(), |(old, _)| old.as_str());
-            draw_with_focus_content_thumbs_plugins_selected(&scene, &preferences, id, g, None, Some(&content), None, None, &[], None)
+            draw_with_focus_content_thumbs_plugins_selected(&scene, &preferences, id, g, None, Some(&content), None, None, &[], None, &mut Default::default(), std::time::Instant::now())
         },
         None,
     )

@@ -29,7 +29,7 @@ fn partially_visible_selected_member_uses_the_production_content_clip()
     // 首行只露出一部分；选择第三项，与契约默认选中两项的场景隔离。
     snapshot.fences[0].scroll_top = 16.;
     let selected = &snapshot.fences[0].members[2..3];
-    let list = draw_with_focus_content_thumbs_plugins_selected(&snapshot, &prefs, MONITOR, host_geometry(1.), None, None, None, None, selected, None);
+    let list = draw_with_focus_content_thumbs_plugins_selected(&snapshot, &prefs, MONITOR, host_geometry(1.), None, None, None, None, selected, None, &mut Default::default(), std::time::Instant::now());
     let grid = list.boxes().iter().find(|(tag, _, _)| *tag == FENCE_ITEMS).unwrap().1;
     let index = (0..list.len()).find(|i| list.tag_at(*i) == Some(FENCE_ITEM_SELECTION)).unwrap();
     assert!(matches!(list.commands()[index - 1], DrawCommand::PushClip { rect } if rect == grid));

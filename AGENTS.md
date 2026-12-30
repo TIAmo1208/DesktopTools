@@ -25,7 +25,7 @@ Desktop Tools 是 Windows 桌面内容工作区（Tauri + React）：前端负�
 | 代码风格与注释             | `docs/agents/代码风格.md`          |
 | 前端实现与生命周期约定     | `docs/agents/前端约定.md`          |
 | 设计确认流程               | `docs/design/设计确认流程.md`      |
-| 新增或修改原生功能块、刷新事件、动效、图片或图形缓存 | [原生渲染制作规范](docs/agents/原生渲染制作规范.md) |
+| 新增或修改原生绘制/渲染、功能块、刷新事件、动效、焦点条/标题动画、多屏或暂停调度、图片/图形缓存、渲染性能优化 | [原生渲染制作规范](docs/agents/原生渲染制作规范.md) |
 | 桌面层还原方案与夹具       | `docs/design/原生还原方案.md`      |
 | UX/UI 工具调用（Penpot）   | `docs/agents/UI工具调用.md`        |
 | CSS 归属约定               | `docs/design/CSS约定.md`           |
@@ -114,6 +114,7 @@ Desktop Tools 是 Windows 桌面内容工作区（Tauri + React）：前端负�
 - 计划、功能扩展方式、轮询与事件驱动取舍、异步回调的 ref 与清理规则见 `docs/agents/前端约定.md`。
 - 新增或改变界面时按 `docs/design/设计确认流程.md` 走确认流程；视觉基线是 `docs/design/视觉规范.md`。
 - 样式写在哪、归谁维护见 `docs/design/CSS约定.md`；主题可覆盖的令牌见 `docs/design/主题变量契约.md`。
+- 改绘制、重绘调度、动效或缓存键前，先按[原生渲染制作规范](docs/agents/原生渲染制作规范.md)回答「变脏范围、状态归属、每帧成本、预算与验收、收尾」；涉及动画/多屏/暂停的改动必须附调度测试与 `[卡顿]` 日志前后对比。
 
 ## 版本与兼容
 

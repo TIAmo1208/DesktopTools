@@ -200,6 +200,9 @@ impl PortalSessions
     /// 某个实例的只读视图。
     pub(super) fn view(&self, id: &str) -> Option<PortalView> { self.sessions.get(id).map(Session::view) }
 
+    /// 实例悬停只影响自己的内容缓存。
+    pub(super) fn hovered_row(&self, id: &str) -> Option<usize> { self.sessions.get(id)?.hover }
+
     /// 滚动偏移。
     pub(super) fn scroll(&self, id: &str) -> f32 { self.sessions.get(id).map_or(0.0, |session| session.scroll) }
 
@@ -437,7 +440,6 @@ impl PortalSessions
             return false;
         }
         session.hover = index;
-        self.touch();
         true
     }
 

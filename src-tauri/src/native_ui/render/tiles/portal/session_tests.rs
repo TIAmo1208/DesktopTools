@@ -1,20 +1,19 @@
 use super::*;
 use super::super::portal_tile::PortalViewMode;
 
-/// 进、出门户行都让缓存重建；同一行移动不重复失效。
+/// 悬停只改变对应实例的键，其他屏的门户仍可复用。
 #[test]
-fn hover_transition_advances_portal_cache_key()
+fn hover_transition_only_changes_its_own_portal()
 {
     let mut sessions = PortalSessions::fixture("p", r"C:\资料", vec![], PortalState::Ready, None);
     let before = sessions.base_generation();
     assert!(sessions.hover("p", Some(0)));
-    assert_eq!(sessions.view("p").unwrap().hover, Some(0));
-    assert_eq!(sessions.base_generation(), before + 1);
+    assert_eq!(sessions.hovered_row("p"), Some(0));
+    assert_eq!(sessions.hovered_row("other"), None);
     assert!(!sessions.hover("p", Some(0)));
-    assert_eq!(sessions.base_generation(), before + 1);
     assert!(sessions.hover("p", None));
-    assert_eq!(sessions.view("p").unwrap().hover, None);
-    assert_eq!(sessions.base_generation(), before + 2);
+    assert_eq!(sessions.hovered_row("p"), None);
+    assert_eq!(sessions.base_generation(), before);
 }
 
 /// 面包屑：根目录只有根节点，子目录逐级追加；盘符根显示 `C:`。

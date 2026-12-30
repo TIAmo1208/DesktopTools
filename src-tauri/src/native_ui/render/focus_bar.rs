@@ -1,13 +1,8 @@
 //! 主题焦点反馈的一次性动效：行顶焦点条按旧 WebView 的 500ms 从左展开、300ms 渐显。
 //!
-//! 每个槽位（格子焦点、桌面项悬停/选中、门户与收集箱行）记住当前目标的激活时刻；目标变化或离开后
-//! 重新出现会重新计时。展开期间由后台线程按 16ms 唤醒原生桌面重绘；关闭界面动效或系统
-//! 要求减少动效时直接返回终态，不启动线程。自带起点的模型（菜单高亮行）用
-//! [`bar_progress_at`] 注入时刻复用同一条曲线，由常驻泵自行逐帧重画弹层。
+//! 槽位随屏创建和释放。常驻泵用同一时刻采样这一帧，菜单自带起点，直接复用曲线。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::contracts::settings::ApplicationPreferences;
@@ -25,81 +20,74 @@ fn system_animations_enabled() -> bool
     unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(std::ptr::addr_of_mut!(enabled).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).is_ok() && enabled.as_bool() }
 }
 
-/// 某个槽位当前激活的目标与起始时刻。
-struct BarSlot
+/// 同屏互斥的反馈位置，两个列表按实例独立计时。
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) enum BarSlot
+{
+    ItemHover,
+    ItemSelected,
+    TileFocus,
+    PortalRow(String),
+    CollectRow(String),
+}
+
+struct BarState
 {
     key: String,
     at: Instant,
     duration_ms: f32,
 }
 
-fn slots() -> &'static Mutex<HashMap<String, Option<BarSlot>>>
+impl BarState
 {
-    static SLOTS: OnceLock<Mutex<HashMap<String, Option<BarSlot>>>> = OnceLock::new();
-    SLOTS.get_or_init(|| Mutex::new(HashMap::new()))
+    fn end(&self) -> Instant { self.at + Duration::from_secs_f64(f64::from(self.duration_ms.max(1.)) / 1000.) }
 }
 
-/// 列表行焦点条的推进计数：展开期间每帧递增，混进行块指纹让缓存的列表块逐帧重画。
-static ROW_GENERATION: AtomicU64 = AtomicU64::new(0);
-
-/// 列表行动画代数：门户/收集箱块键读取它，焦点条播完或没有行在播时保持不变（块照常缓存）。
-pub(in crate::native_ui::render) fn row_animation_generation() -> u64 { ROW_GENERATION.load(Ordering::Relaxed) }
-
-/// 焦点条进度：返回（横向展开比例，不透明度）。
-///
-/// `slot` 是同一时刻只显示一条焦点条的绘制槽位；`key` 为 `None` 表示该槽位当前没有激活目标，
-/// 会清掉记录，使同一目标再次出现时重新播放展开。目标变化时重新计时并唤醒重绘。
-pub(in crate::native_ui::render) fn bar_progress(slot: &str, key: Option<&str>, enabled: bool, duration_ms: f32) -> (f32, f32)
+/// 每个桌面宿主只有一份动画状态。终态保留目标，避免下一次内容重画重播。
+#[derive(Default)]
+pub(super) struct ScreenMotion
 {
-    let Some(key) = key
-    else
+    slots: HashMap<BarSlot, BarState>,
+    row_generation: u64,
+}
+
+impl ScreenMotion
+{
+    pub(super) fn bar(&mut self, slot: BarSlot, key: Option<&str>, enabled: bool, duration_ms: f32, now: Instant) -> (f32, f32)
     {
-        if let Ok(mut map) = slots().lock()
+        let Some(key) = key else {
+            self.slots.remove(&slot);
+            return (0., 1.);
+        };
+        if !enabled || duration_ms <= 0.
         {
-            map.insert(slot.to_string(), None);
+            self.slots.remove(&slot);
+            return (1., 1.);
         }
-        return (0., 1.);
-    };
-    if !enabled || duration_ms <= 0.
-    {
-        return (1., 1.);
+        let row = matches!(slot, BarSlot::PortalRow(_) | BarSlot::CollectRow(_));
+        let state = self.slots.entry(slot).or_insert_with(|| BarState { key: key.into(), at: now, duration_ms });
+        if state.key != key
+        {
+            *state = BarState { key: key.into(), at: now, duration_ms };
+        }
+        if now >= state.end()
+        {
+            return (1., 1.);
+        }
+        if row
+        {
+            self.row_generation = self.row_generation.wrapping_add(1);
+        }
+        bar_progress_at(state.at, now, true, state.duration_ms)
     }
-    let now = Instant::now();
-    let mut map = slots().lock().unwrap_or_else(|error| error.into_inner());
-    let fresh = !matches!(map.get(slot), Some(Some(current)) if current.key == key);
-    if fresh
+
+    pub(super) fn row_generation(&self) -> u64 { self.row_generation }
+
+    /// 从已经画出的时刻安排下一帧，最后一帧精确落在终点。
+    pub(super) fn next_due(&self, now: Instant) -> Option<Instant>
     {
-        map.insert(slot.to_string(), Some(BarSlot { key: key.to_string(), at: now, duration_ms }));
+        self.slots.values().map(BarState::end).filter(|end| *end > now).min().map(|end| end.min(now + Duration::from_millis(16)))
     }
-    let current = match map.get(slot).and_then(Option::as_ref)
-    {
-        Some(current) => current,
-        None => return (0., 1.),
-    };
-    let elapsed_ms = now.saturating_duration_since(current.at).as_secs_f32() * 1000.;
-    let duration = current.duration_ms.max(1.);
-    if elapsed_ms >= duration
-    {
-        return (1., 1.);
-    }
-    if fresh
-    {
-        // 展开期间按 16ms 唤醒常驻宿主重绘；线程只负责唤醒，不改槽位记录。
-        let total = duration + 32.;
-        std::thread::spawn(move || {
-            let started = Instant::now();
-            loop
-            {
-                std::thread::sleep(Duration::from_millis(16));
-                super::resident::request_repaint();
-                if started.elapsed().as_secs_f32() * 1000. >= total
-                {
-                    break;
-                }
-            }
-        });
-    }
-    bar_progress_at(current.at, now, enabled, current.duration_ms)
 }
 
 /// 指定起点与当前时刻的焦点条进度：返回（横向展开比例，不透明度）。
@@ -122,18 +110,6 @@ pub(in crate::native_ui::render) fn bar_progress_at(since: Instant, now: Instant
     // 旧 WebView 曲线 cubic-bezier(0.22, 0.88, 0.24, 1)；透明度按总时长的 60% 渐显（500ms → 300ms）。
     let fade = (elapsed_ms / (duration * 0.6).max(1.)).clamp(0., 1.);
     (cubic_bezier(x, 0.22, 0.88, 0.24, 1.0), fade)
-}
-
-/// 列表行（门户、收集箱）的焦点条进度：与 `bar_progress` 同一套动画，另外在展开期间推进行块指纹，
-/// 让被缓存的行块在 500ms 内逐帧重建；到终态后不再递增，块恢复缓存复用。
-pub(in crate::native_ui::render) fn row_bar_progress(slot: &str, key: Option<&str>, enabled: bool, duration_ms: f32) -> (f32, f32)
-{
-    let progress = bar_progress(slot, key, enabled, duration_ms);
-    if enabled && key.is_some() && progress != (1., 1.)
-    {
-        ROW_GENERATION.fetch_add(1, Ordering::Relaxed);
-    }
-    progress
 }
 
 /// 三次贝塞尔缓动：按 x 二分求参数 t 再算 y（20 次迭代精度足够 500ms 的焦点条）。
@@ -185,49 +161,29 @@ mod tests
 {
     use super::*;
 
-    /// 关闭动效时直接返回终态，不记录槽位。
     #[test]
-    fn disabled_motion_is_immediate()
+    fn independent_screens_keep_one_deadline_through_retarget_and_clear()
     {
-        assert_eq!(bar_progress("test-slot", Some("a"), false, 500.), (1., 1.));
-        assert_eq!(bar_progress("test-slot", Some("a"), true, 0.), (1., 1.));
-    }
-
-    /// 槽位清空后同一目标重新出现会重新从 0 开始；激活后进度按时间推进到 1。
-    #[test]
-    fn slot_restarts_after_clearing()
-    {
-        let slot = "test-slot-restart";
-        let first = bar_progress(slot, Some("tile"), true, 500.);
-        assert!(first.0 <= 0.05, "首次激活从左侧开始：{first:?}");
-        assert_eq!(bar_progress(slot, None, true, 500.), (0., 1.));
-        let again = bar_progress(slot, Some("tile"), true, 500.);
-        assert!(again.0 <= 0.05, "清空后重新激活应重新计时：{again:?}");
-        bar_progress(slot, None, true, 500.);
-    }
-
-    /// 槽位互相独立：清空一个槽位（另一屏没有目标）不得清掉其他槽位正在播的动画。
-    #[test]
-    fn clearing_one_slot_keeps_another_screen_running()
-    {
-        let a = "test-slot-screen-a";
-        let b = "test-slot-screen-b";
-        let _ = bar_progress(a, Some("row"), true, 500.);
-        let _ = bar_progress(b, Some("row"), true, 500.);
-        let started = {
-            let map = slots().lock().unwrap();
-            map.get(a).and_then(Option::as_ref).map(|current| current.at)
-        };
-        assert!(started.is_some(), "A 槽应记录激活起点");
-        let _ = bar_progress(b, None, true, 500.);
+        let now = Instant::now();
+        let mut a = ScreenMotion::default();
+        let mut b = ScreenMotion::default();
+        for i in 0..100
         {
-            let map = slots().lock().unwrap();
-            let still = map.get(a).and_then(Option::as_ref).map(|current| current.at);
-            assert_eq!(started, still, "清空 B 槽不得重置 A 槽的起点");
-            assert!(matches!(map.get(b), Some(None)), "B 槽已被清空");
+            assert_eq!(a.bar(BarSlot::ItemHover, Some(&i.to_string()), true, 500., now), (0., 0.));
+            assert_eq!(a.slots.len(), 1);
         }
-        let _ = bar_progress(a, None, true, 500.);
-        let _ = bar_progress(b, None, true, 500.);
+        b.bar(BarSlot::ItemHover, Some("99"), true, 500., now);
+        b.bar(BarSlot::ItemHover, None, true, 500., now);
+        assert_eq!(b.next_due(now), None);
+        assert_eq!(a.next_due(now), Some(now + Duration::from_millis(16)));
+        let end = now + Duration::from_millis(500);
+        assert_eq!(a.next_due(end - Duration::from_millis(4)), Some(end));
+        assert_eq!(a.bar(BarSlot::ItemHover, Some("99"), true, 500., end), (1., 1.));
+        assert_eq!(a.next_due(end), None);
+        assert_eq!(b.bar(BarSlot::ItemHover, Some("99"), true, 500., end), (0., 0.));
+        assert_eq!(b.bar(BarSlot::ItemHover, Some("99"), false, 500., end), (1., 1.));
+        assert_eq!(b.bar(BarSlot::ItemHover, Some("99"), true, 0., end), (1., 1.));
+        assert_eq!(b.next_due(end), None);
     }
 
     /// 注入起点与时刻：0 起步、中途为渐显窄条、500ms 到点后整条；关闭动效立即整条。

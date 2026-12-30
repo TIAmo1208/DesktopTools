@@ -107,7 +107,7 @@ impl Scene
         // 窗口有自己的底色，明确区别于透明桌面；工作区空白仍可命中。
         l.push(DrawCommand::FillRoundRect { rect: size, radius: 0., color: Color(0x283236ff) });
         let plugins = self.plugins.borrow();
-        let contents = draw_with_focus_content_thumbs_plugins_selected(&self.s, &self.p, &self.id, self.desktop, f, self.content.as_ref(), None, plugins.frames_for(&self.id), &[], None).translated(-self.crop.x, -self.crop.y);
+        let contents = draw_with_focus_content_thumbs_plugins_selected(&self.s, &self.p, &self.id, self.desktop, f, self.content.as_ref(), None, plugins.frames_for(&self.id), &[], None, &mut Default::default(), std::time::Instant::now()).translated(-self.crop.x, -self.crop.y);
         for c in contents.commands()
         {
             l.push(c.clone());

@@ -67,15 +67,25 @@ impl HeaderCommands
     pub(in crate::native_ui::render) fn pin_hover(&self, screen: usize, id: &str)
     {
         self.pointer(screen, Some(id), false, 0);
-        self.sample(0, false, |_| {});
+        self.sample(screen, 0, false);
     }
 
-    /// 只为变化帧与退出末帧标脏；终态不再请求重绘，关闭动画时直接落到目标。
-    pub(in crate::native_ui::render) fn sample(&self, now_ms: u64, animate: bool, mut dirty: impl FnMut(usize)) -> bool
+    /// 轨道按屏取最早终点，下一次采样最迟在一帧后。消息到达不会顺延期限。
+    pub(super) fn next_due(&self, screen: usize, epoch: std::time::Instant, next_frame: std::time::Instant) -> Option<std::time::Instant>
     {
-        let mut tracks = self.0.lock().unwrap_or_else(|error| error.into_inner()); // 采样会改透明度，不能与同一屏的绘制借用重叠。
-        let mut active = false;
+        let tracks = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        tracks.values().filter(|t| t.screen == screen).filter_map(|t| {
+            let end_ms = t.start_ms + t.motion.as_ref()?.duration_ms().ceil() as u64;
+            Some(next_frame.min(epoch + std::time::Duration::from_millis(end_ms)))
+        }).min()
+    }
+
+    /// 只有实际出帧的屏才采样。恢复时直接按当前时刻落到最新状态。
+    pub(super) fn sample(&self, screen: usize, now_ms: u64, animate: bool)
+    {
+        let mut tracks = self.0.lock().unwrap_or_else(|error| error.into_inner());
         tracks.retain(|_, t| {
+            if t.screen != screen { return true; }
             let Some(motion) = &t.motion
             else
             {
@@ -84,19 +94,13 @@ impl HeaderCommands
             let elapsed = (now_ms - t.start_ms) as f64;
             let done = !animate || motion.done_at(elapsed);
             let opacity = if done { if t.hot { 1. } else { 0. } } else { motion.value_at(elapsed) };
-            if opacity != t.opacity || done && !t.hot
-            {
-                dirty(t.screen);
-            }
             t.opacity = opacity;
             if done
             {
                 t.motion = None;
             }
-            active |= !done;
             !done || t.hot
         });
-        active
     }
 }
 
@@ -109,22 +113,27 @@ mod tests
     #[test]
     fn pointer_fades_in_out_and_samples_by_screen()
     {
-        let dirty_screens = std::cell::RefCell::new(Vec::new());
+        let epoch = std::time::Instant::now();
         let state = HeaderCommands::default();
         state.pointer(0, Some("m1"), false, 0);
-        state.sample(100, true, |screen| dirty_screens.borrow_mut().push(screen));
+        let late = epoch + std::time::Duration::from_millis(208);
+        assert_eq!(state.next_due(0, epoch, late), Some(epoch + std::time::Duration::from_millis(200)));
+        assert_eq!(state.next_due(1, epoch, late), None);
+        state.sample(1, 500, true);
+        assert_eq!(state.opacity("m1"), 0.);
+        state.sample(0, 100, true);
         let mid = state.opacity("m1");
         assert!(mid > 0. && mid < 1., "淡入中：{mid}");
         assert!(state.presented("m1"));
-        state.sample(1000, true, |_| {});
+        state.sample(0, 1000, true);
         assert_eq!(state.opacity("m1"), 1.);
         state.pointer(0, None, true, 1000);
-        state.sample(1100, true, |_| {});
+        state.sample(0, 1100, true);
         let out = state.opacity("m1");
         assert!(out < 1., "淡出中：{out}");
-        state.sample(2000, true, |_| {});
+        state.sample(0, 2000, true);
         assert!(!state.presented("m1"), "退出末帧后释放轨道");
-        assert!(dirty_screens.borrow().iter().all(|screen| *screen == 0));
+        assert_eq!(state.next_due(0, epoch, epoch), None);
     }
 
     /// 另一屏迟到的 leave 不能清掉当前屏已呈现的标题。
@@ -135,10 +144,10 @@ mod tests
         state.pin_hover(1, "w1");
         assert_eq!(state.opacity("w1"), 1.);
         state.pointer(0, None, true, 500);
-        state.sample(900, true, |_| {});
+        state.sample(1, 900, true);
         assert!(state.presented("w1"), "其它屏的 leave 不应影响本屏");
         state.pointer(1, None, true, 500);
-        state.sample(900, true, |_| {});
+        state.sample(1, 900, true);
         assert!(!state.presented("w1"));
     }
 }

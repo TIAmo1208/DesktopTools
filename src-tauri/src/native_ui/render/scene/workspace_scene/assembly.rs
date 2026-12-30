@@ -1,3 +1,5 @@
+use crate::native_ui::render::focus_bar::{BarSlot, ScreenMotion};
+use std::time::Instant;
 use super::shell::{Companion, header_commands_opacity};
 use super::*;
 use crate::native_ui::render::ui_params::UiParams;
@@ -322,7 +324,7 @@ impl FenceRows
 /// 焦点块整体移到末尾：内容与边框一起上移，命中也随之最先命中焦点块。
 /// 静态场景装配唯一入口：可选标题态、动态内容、缩略图、插件帧、参数快照都由调用方按需传入；
 /// 宿主绘制与命中使用同一份每屏参数快照，静态夹具与命中重建显式传入 `UiParams::load`。
-pub(in crate::native_ui::render) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, titles: Option<&crate::native_ui::render::headers::HeaderCommands>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, params: &UiParams) -> Vec<Block> { scene_blocks_with_music(s, p, id, g, content, titles, thumbs, plugins, focus, &[], None, params) }
+pub(in crate::native_ui::render) fn scene_blocks(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, titles: Option<&crate::native_ui::render::headers::HeaderCommands>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, params: &UiParams) -> Vec<Block> { scene_blocks_with_music(s, p, id, g, content, titles, thumbs, plugins, focus, &[], None, params, &mut Default::default(), std::time::Instant::now()) }
 
 /// 只有正在呈现的常驻帧提供采样器；诊断与命中重建不能推进动效状态。
 pub(in crate::native_ui::render) type MusicPainter<'a> = dyn FnMut(&str, &crate::native_ui::render::music_tile::MusicLayout, Color, Color) -> (DrawList, [Rect; 3]) + 'a;
@@ -330,6 +332,8 @@ pub(in crate::native_ui::render) type MusicPainter<'a> = dyn FnMut(&str, &crate:
 /// 一帧场景组装所需的全部输入；只在本轮有效，按「这一帧画什么、带哪些运行态」成束传递。
 struct SceneFrame<'a, 'm: 'a>
 {
+    motion: &'a mut ScreenMotion,
+    now: Instant,
     scene: &'a WorkspaceSnapshot,
     prefs: &'a ApplicationPreferences,
     monitor: &'a str,
@@ -348,24 +352,24 @@ struct SceneFrame<'a, 'm: 'a>
     params: &'a UiParams,
 }
 
-fn scene_blocks_with_music(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, titles: Option<&crate::native_ui::render::headers::HeaderCommands>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, selected: &[String], sample: Option<&mut MusicPainter<'_>>, params: &UiParams) -> Vec<Block> { scene_blocks_impl(SceneFrame { scene: s, prefs: p, monitor: id, geometry: g, content, titles, thumbs, plugins, focus, sample, cache: None, keys: None, live: None, hover: None, selected, params }) }
+fn scene_blocks_with_music(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, titles: Option<&crate::native_ui::render::headers::HeaderCommands>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, selected: &[String], sample: Option<&mut MusicPainter<'_>>, params: &UiParams, motion: &mut ScreenMotion, now: Instant) -> Vec<Block> { scene_blocks_impl(SceneFrame { motion, now, scene: s, prefs: p, monitor: id, geometry: g, content, titles, thumbs, plugins, focus, sample, cache: None, keys: None, live: None, hover: None, selected, params }) }
 
 /// 逐块复用入口：全局输入不变时，内容块按各自脏来源指纹决定重建还是复用（仅测试直接使用）。
 #[cfg(test)]
-pub(in crate::native_ui::render) fn scene_blocks_cached(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, expanded: Option<&str>, sample: Option<&mut MusicPainter<'_>>, cache: &mut SceneCache, keys: &BlockKeys, live: Option<(&str, crate::contracts::WorkspaceRect)>, hover: Option<&str>) -> Vec<Block> { scene_blocks_cached_inner(s, p, id, g, content, None, thumbs, plugins, focus, expanded, sample, cache, keys, live, hover, &[]) }
+pub(in crate::native_ui::render) fn scene_blocks_cached(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, expanded: Option<&str>, sample: Option<&mut MusicPainter<'_>>, cache: &mut SceneCache, keys: &BlockKeys, live: Option<(&str, crate::contracts::WorkspaceRect)>, hover: Option<&str>) -> Vec<Block> { scene_blocks_cached_inner(s, p, id, g, content, None, thumbs, plugins, focus, expanded, sample, cache, keys, live, hover, &[], &mut Default::default(), std::time::Instant::now()) }
 
 /// 逐块复用入口的共用实现：块缓存重建或调参版本变化时换一份参数快照，块与快照同生命周期。
 #[allow(clippy::too_many_arguments)]
-fn scene_blocks_cached_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, titles: Option<&crate::native_ui::render::headers::HeaderCommands>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, expanded: Option<&str>, sample: Option<&mut MusicPainter<'_>>, cache: &mut SceneCache, keys: &BlockKeys, live: Option<(&str, crate::contracts::WorkspaceRect)>, hover: Option<&str>, selected: &[String]) -> Vec<Block>
+fn scene_blocks_cached_inner(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, content: Option<&crate::native_ui::render::content::Content>, titles: Option<&crate::native_ui::render::headers::HeaderCommands>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, focus: Option<&str>, expanded: Option<&str>, sample: Option<&mut MusicPainter<'_>>, cache: &mut SceneCache, keys: &BlockKeys, live: Option<(&str, crate::contracts::WorkspaceRect)>, hover: Option<&str>, selected: &[String], motion: &mut ScreenMotion, now: Instant) -> Vec<Block>
 {
     let _ = cache.begin(s, g, focus, expanded, p);
     let params = cache.params.snapshot();
-    scene_blocks_impl(SceneFrame { scene: s, prefs: p, monitor: id, geometry: g, content, titles, thumbs, plugins, focus, sample, cache: Some(cache), keys: Some(keys), live, hover, selected, params: &params })
+    scene_blocks_impl(SceneFrame { motion, now, scene: s, prefs: p, monitor: id, geometry: g, content, titles, thumbs, plugins, focus, sample, cache: Some(cache), keys: Some(keys), live, hover, selected, params: &params })
 }
 
 fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
 {
-    let SceneFrame { scene: s, prefs: p, monitor: id, geometry: g, content, titles, thumbs, plugins, focus, sample: mut sample, mut cache, keys, live, hover, selected, params } = frame;
+    let SceneFrame { motion, now, scene: s, prefs: p, monitor: id, geometry: g, content, titles, thumbs, plugins, focus, mut sample, mut cache, keys, live, hover, selected, params } = frame;
     if let Some(state) = cache.as_mut()
     {
         state.rebuilt = 0;
@@ -658,7 +662,7 @@ fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
             }
             else
             {
-                content.draw_with_params(&mut l, &c.component_id, &c.instance_id, r, header, text, params, &crate::native_ui::render::theme::RowStyle::from_theme(&theme, p));
+                content.draw_with_params(&mut l, &c.component_id, &c.instance_id, r, header, text, params, &crate::native_ui::render::theme::RowStyle::from_theme(&theme, p), motion, now);
             }
         }
         if (music || weather) && header == 0. && hot_header
@@ -731,7 +735,7 @@ fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
                     {
                         let layout = crate::native_ui::render::portal_tile::layout(view, area, content.portal_scroll(&portal.id), p.font_size as f32);
                         let folder_icon = thumbs.and_then(Thumbs::folder_icon);
-                        crate::native_ui::render::portal_tile::draw_with_folder_icon(&mut l, view, &layout, &portal_style(p), folder_icon.as_ref(), &portal.id);
+                        crate::native_ui::render::portal_tile::draw_with_folder_icon(&mut l, view, &layout, &portal_style(p), folder_icon.as_ref(), &portal.id, motion, now);
                     }
                     content_clip = Some(area);
                 }
@@ -889,11 +893,11 @@ fn join(blocks: Vec<Block>, p: &ApplicationPreferences, params: &UiParams) -> Dr
 
 /// 静态绘制唯一入口：焦点、内容、真实图标、插件帧、选择集合与可选音乐动画采样器都走这里；
 /// 常驻桌面只在此之外改用逐块复用入口 [`draw_with_focus_content_thumbs_plugins_selected_cached`]。
-pub(in crate::native_ui::render) fn draw_with_focus_content_thumbs_plugins_selected(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, selected: &[String], sample: Option<&mut MusicPainter<'_>>) -> DrawList
+pub(in crate::native_ui::render) fn draw_with_focus_content_thumbs_plugins_selected(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, content: Option<&crate::native_ui::render::content::Content>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, selected: &[String], sample: Option<&mut MusicPainter<'_>>, motion: &mut ScreenMotion, now: Instant) -> DrawList
 {
     let params = UiParams::load(p);
-    let blocks = scene_blocks_with_music(s, p, id, g, content, None, thumbs, plugins, focus, selected, sample, &params);
-    let list = finish_blocks(blocks, p, g, id, focus, None, selected, &params);
+    let blocks = scene_blocks_with_music(s, p, id, g, content, None, thumbs, plugins, focus, selected, sample, &params, motion, now);
+    let list = finish_blocks(blocks, p, g, motion, now, focus, None, selected, &params);
     #[cfg(debug_assertions)]
     report_params(&params, s, p, id);
     list
@@ -901,12 +905,12 @@ pub(in crate::native_ui::render) fn draw_with_focus_content_thumbs_plugins_selec
 
 /// 逐块复用入口：块由缓存决定，焦点/选择/叠加仍走同一个收尾，避免描边重复追加。
 #[allow(clippy::too_many_arguments)]
-pub(in crate::native_ui::render) fn draw_with_focus_content_thumbs_plugins_selected_cached(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, expanded: Option<&str>, content: Option<&crate::native_ui::render::content::Content>, titles: Option<&crate::native_ui::render::headers::HeaderCommands>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, selected: &[String], sample: Option<&mut MusicPainter<'_>>, cache: &mut SceneCache, keys: &BlockKeys, live: Option<(&str, crate::contracts::WorkspaceRect)>, hover: Option<&str>) -> DrawList
+pub(in crate::native_ui::render) fn draw_with_focus_content_thumbs_plugins_selected_cached(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry, focus: Option<&str>, expanded: Option<&str>, content: Option<&crate::native_ui::render::content::Content>, titles: Option<&crate::native_ui::render::headers::HeaderCommands>, thumbs: Option<&Thumbs>, plugins: Option<&PluginTiles>, selected: &[String], sample: Option<&mut MusicPainter<'_>>, cache: &mut SceneCache, keys: &BlockKeys, live: Option<(&str, crate::contracts::WorkspaceRect)>, hover: Option<&str>, motion: &mut ScreenMotion, now: Instant) -> DrawList
 {
-    let blocks = scene_blocks_cached_inner(s, p, id, g, content, titles, thumbs, plugins, focus, expanded, sample, cache, keys, live, hover, selected);
+    let blocks = scene_blocks_cached_inner(s, p, id, g, content, titles, thumbs, plugins, focus, expanded, sample, cache, keys, live, hover, selected, motion, now);
     let params = cache.params.snapshot();
     let rebuilt = cache.rebuilt;
-    let list = finish_blocks(blocks, p, g, id, focus, hover, selected, &params);
+    let list = finish_blocks(blocks, p, g, motion, now, focus, hover, selected, &params);
     // 只在真正重建的帧跑诊断：复用帧没有重新读取记录，避免把已读键误报成未读。
     #[cfg(debug_assertions)]
     if rebuilt > 0
@@ -917,7 +921,7 @@ pub(in crate::native_ui::render) fn draw_with_focus_content_thumbs_plugins_selec
 }
 
 /// 块列表的收尾：主题焦点反馈（行顶 2px 焦点条，或默认的强调色整框 + 冷光）、选择描边与页面级叠加。
-fn finish_blocks(mut blocks: Vec<Block>, p: &ApplicationPreferences, g: HostGeometry, monitor: &str, focus: Option<&str>, hover: Option<&str>, selected: &[String], params: &UiParams) -> DrawList
+fn finish_blocks(mut blocks: Vec<Block>, p: &ApplicationPreferences, g: HostGeometry, motion: &mut ScreenMotion, now: Instant, focus: Option<&str>, hover: Option<&str>, selected: &[String], params: &UiParams) -> DrawList
 {
     use crate::native_ui::render::input::TargetKind;
     let theme = crate::native_ui::render::theme::resolve(p);
@@ -930,11 +934,6 @@ fn finish_blocks(mut blocks: Vec<Block>, p: &ApplicationPreferences, g: HostGeom
     let animate = crate::native_ui::render::focus_bar::animations_enabled(p);
     let duration = theme.decor.focus_duration_ms.unwrap_or(500.);
     let is_picked = |id: &str| selected.iter().any(|picked| picked == id);
-    // 行动画槽位按显示器隔离：多屏轮流重绘时，另一屏「本屏没有目标」的收尾只能清理自己的槽位，
-    // 不能把当前屏正在展开的焦点条清掉再重播（否则每帧从头计时，橙条始终窄不可见，还会叠生唤醒线程）。
-    let selected_slot = format!("item-selected:{monitor}");
-    let tile_focus_slot = format!("tile-focus:{monitor}");
-    let hover_slot = format!("item-hover:{monitor}");
     // 桌面项/围栏成员的单项身份：只有真实行目标进入行动画槽，围栏/门户等容器 id 不占槽。
     let is_row = |id: &str| blocks.iter().any(|block| (block.kind == TargetKind::Item && block.id == id) || block.members.iter().any(|(member, _)| member == id));
     // 槽位每帧只留一个目标：格子焦点一条、行悬停/焦点一条、选中集合一条；目标离开时清空，再出现时重新展开。
@@ -951,24 +950,21 @@ fn finish_blocks(mut blocks: Vec<Block>, p: &ApplicationPreferences, g: HostGeom
             .filter(|id| is_picked(id))
             .collect();
         let key = (!picked_rows.is_empty()).then(|| picked_rows.join("\u{1f}"));
-        crate::native_ui::render::focus_bar::bar_progress(&selected_slot, key.as_deref(), animate, duration)
+        motion.bar(BarSlot::ItemSelected, key.as_deref(), animate, duration, now)
     }
     else
     {
         (1., 1.)
     };
-    if focus_top
-    {
-        let _ = crate::native_ui::render::focus_bar::bar_progress(&tile_focus_slot, tile_focus, animate, duration);
-        let _ = crate::native_ui::render::focus_bar::bar_progress(&hover_slot, row_target, animate, duration);
-    }
+    let tile_progress = motion.bar(BarSlot::TileFocus, tile_focus.filter(|_| focus_top), animate, duration, now);
+    let hover_progress = motion.bar(BarSlot::ItemHover, row_target.filter(|_| focus_top), animate, duration, now);
     if let Some(target) = focus
     {
         if focus_top
         {
             // 格子焦点：橙条画在格子自己的指令末尾（随块上移）；桌面项焦点条在下面的条目循环里画。
             if let Some(block) = blocks.iter_mut().rev().find(|block| block.id == target && block.kind != TargetKind::Item)
-                && let Some(command) = crate::native_ui::render::focus_bar::bar_command(block.rect, focus_color, crate::native_ui::render::focus_bar::bar_progress(&tile_focus_slot, Some(target), animate, duration))
+                && let Some(command) = crate::native_ui::render::focus_bar::bar_command(block.rect, focus_color, tile_progress)
             {
                 block.list.push(command);
             }
@@ -1021,7 +1017,7 @@ fn finish_blocks(mut blocks: Vec<Block>, p: &ApplicationPreferences, g: HostGeom
                 }
                 else if row_target == Some(info.id.as_str())
                 {
-                    crate::native_ui::render::focus_bar::bar_progress(&hover_slot, Some(info.id.as_str()), animate, duration)
+                    hover_progress
                 }
                 else
                 {
@@ -1062,7 +1058,7 @@ fn finish_blocks(mut blocks: Vec<Block>, p: &ApplicationPreferences, g: HostGeom
                 }
                 else
                 {
-                    crate::native_ui::render::focus_bar::bar_progress(&hover_slot, Some(member.as_str()), animate, duration)
+                    hover_progress
                 };
                 if let Some(command) = crate::native_ui::render::focus_bar::bar_command(*rect, focus_color, progress)
                 {
@@ -1118,7 +1114,7 @@ mod block_cache_tests
         list.push(DrawCommand::PopClip);
         let block = Block { layout: BlockLayout { id: "f".into(), kind: crate::native_ui::render::input::TargetKind::Fence, rect: Rect::new(0., 0., 130., 100.), header: 15., members: vec![("item".into(), row)], actions: vec![], content_clip: Some(clip), priority: 50, z: 1, component_id: None }, list };
         let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 400, 300), DpiScale::new(96));
-        let list = finish_blocks(vec![block], &ApplicationPreferences::default(), g, "A", None, None, &["item".into()], &UiParams::baseline());
+        let list = finish_blocks(vec![block], &ApplicationPreferences::default(), g, &mut ScreenMotion::default(), Instant::now(), None, None, &["item".into()], &UiParams::baseline());
         let i = (0..list.len()).find(|i| list.tag_at(*i) == Some(crate::native_ui::render::geometry_dump::keys::FENCE_ITEM_SELECTION)).unwrap();
         assert!(matches!(list.commands()[i - 1], DrawCommand::PushClip { rect } if rect == clip));
         let DrawCommand::StrokeRoundRect { rect, width, .. } = list.commands()[i]
@@ -1487,10 +1483,12 @@ mod block_cache_tests
         let member = |id: &str| fence.members.iter().find(|(name, _)| name == id).map(|(_, rect)| *rect).unwrap_or_else(|| panic!("围栏成员 {id}"));
         let (m1, m2) = (member("m1"), member("m2"));
         let focus = crate::native_ui::render::theme::resolve(&animated).palette.resolve_name("--fence-focus-border").expect("主题焦点色");
-        let draw = |prefs: &ApplicationPreferences, focus: Option<&str>, hover: Option<&str>, selected: &[String]| {
+        let now = std::cell::Cell::new(Instant::now());
+        let mut motion = ScreenMotion::default();
+        let mut draw = |prefs: &ApplicationPreferences, focus: Option<&str>, hover: Option<&str>, selected: &[String]| {
             let params = UiParams::load(prefs);
             let blocks = scene_blocks(&scene, prefs, "A", g, None, None, None, None, focus, &params);
-            finish_blocks(blocks, prefs, g, "A", focus, hover, selected, &params)
+            finish_blocks(blocks, prefs, g, &mut motion, now.get(), focus, hover, selected, &params)
         };
         // 某一行当前画出的行顶焦点条（高 2、RGB 与焦点色一致）：返回（宽度, 颜色）。
         let bar = |list: &DrawList, row: Rect| -> Option<(f32, Color)> {
@@ -1500,7 +1498,7 @@ mod block_cache_tests
                 _ => None,
             })
         };
-        let sleep = |millis: u64| std::thread::sleep(std::time::Duration::from_millis(millis));
+        let advance = |millis: u64| now.set(now.get() + std::time::Duration::from_millis(millis));
         let selected = |ids: &[&str]| ids.iter().map(|id| (*id).to_string()).collect::<Vec<_>>();
 
         // 基准：无悬停、无选中时所有行都没有焦点条；同时清掉全局槽位，避免受其他用例影响。
@@ -1509,19 +1507,19 @@ mod block_cache_tests
         // 悬停桌面项：起点从左侧展开，中途是窄条，约 200ms 后铺满整行并恢复原透明度。
         let first = draw(&animated, None, Some("item:a"), &[]);
         assert!(bar(&first, item_a).is_none_or(|(width, _)| width < item_a.width * 0.5), "悬停首帧不应直接整条：{:?}", bar(&first, item_a));
-        sleep(25);
+        advance(25);
         let mid = bar(&draw(&animated, None, Some("item:a"), &[]), item_a).expect("悬停中途应画行顶焦点条");
         assert!(mid.0 > 0. && mid.0 < item_a.width, "悬停中途应是左侧展开的窄条：{mid:?} vs {item_a:?}");
         assert!((mid.1.0 & 0xFF) < 0xFF, "悬停中途透明度渐显：{mid:?}");
-        sleep(210);
+        advance(210);
         let done = bar(&draw(&animated, None, Some("item:a"), &[]), item_a).expect("悬停到点应保留整条");
         assert_eq!(done, (item_a.width, focus), "悬停到点铺满整行并恢复原色");
         // 悬停围栏成员：同一套动画，条画在成员行矩形上。
         let _ = draw(&animated, None, Some("m1"), &[]);
-        sleep(25);
+        advance(25);
         let m1_bar = bar(&draw(&animated, None, Some("m1"), &[]), m1).expect("围栏成员悬停中途应有行顶焦点条");
         assert!(m1_bar.0 > 0. && m1_bar.0 < m1.width, "围栏成员悬停也是左侧展开的窄条：{m1_bar:?} vs {m1:?}");
-        sleep(210);
+        advance(210);
         let m1_done = draw(&animated, None, Some("m1"), &[]);
         assert_eq!(bar(&m1_done, m1).map(|(width, _)| width), Some(m1.width), "围栏成员悬停到点整条");
         assert!(bar(&m1_done, m2).is_none(), "未悬停成员不画条");
@@ -1530,31 +1528,31 @@ mod block_cache_tests
         let sel_b = selected(&["item:b"]);
         let first = draw(&animated, None, None, &sel_a);
         assert!(bar(&first, item_a).is_none_or(|(width, _)| width < item_a.width * 0.5), "选中首帧不应直接整条：{:?}", bar(&first, item_a));
-        sleep(25);
+        advance(25);
         let picked = bar(&draw(&animated, None, None, &sel_a), item_a).expect("选中中途应画行顶焦点条");
         assert!(picked.0 > 0. && picked.0 < item_a.width, "选中中途应是左侧展开的窄条：{picked:?} vs {item_a:?}");
-        sleep(210);
+        advance(210);
         let picked_done = bar(&draw(&animated, None, None, &sel_a), item_a).expect("选中到点应保留整条");
         assert_eq!(picked_done, (item_a.width, focus), "选中到点铺满整行并恢复原色");
         let _ = draw(&animated, None, None, &sel_b);
-        sleep(25);
+        advance(25);
         let switched = draw(&animated, None, None, &sel_b);
         assert!(bar(&switched, item_a).is_none(), "取消选中的项不再画条");
         let b_mid = bar(&switched, item_b).expect("新选中项中途应重新展开");
         assert!(b_mid.0 > 0. && b_mid.0 < item_b.width, "新选中项从头展开：{b_mid:?} vs {item_b:?}");
-        sleep(210);
+        advance(210);
         assert_eq!(bar(&draw(&animated, None, None, &sel_b), item_b).map(|(width, _)| width), Some(item_b.width), "新选中项到点整条");
         // 选中桌面项与围栏成员共存，并叠加悬停另一项：选中集合槽与悬停槽各自计时互不打架。
         let sel_mix = selected(&["item:a", "m1"]);
         let _ = draw(&animated, None, None, &sel_mix);
         let _ = draw(&animated, None, Some("item:b"), &sel_mix);
-        sleep(25);
+        advance(25);
         let mix = draw(&animated, None, Some("item:b"), &sel_mix);
         let m1_mid = bar(&mix, m1).expect("选中的围栏成员中途应展开");
         assert!(m1_mid.0 > 0. && m1_mid.0 < m1.width, "选中成员从头展开：{m1_mid:?} vs {m1:?}");
         let b_hover = bar(&mix, item_b).expect("同时悬停的未选中项也应展开");
         assert!(b_hover.0 > 0. && b_hover.0 < item_b.width, "悬停项与选中项各自计时：{b_hover:?} vs {item_b:?}");
-        sleep(210);
+        advance(210);
         let ready = draw(&animated, None, Some("item:b"), &sel_mix);
         assert_eq!(bar(&ready, item_a).map(|(width, _)| width), Some(item_a.width), "选中项到点整条");
         assert_eq!(bar(&ready, m1).map(|(width, _)| width), Some(m1.width), "选中成员到点整条");
@@ -1562,10 +1560,10 @@ mod block_cache_tests
         // 清空选中后再选同一项：槽位已清，重新从窄条展开而不是沿用旧时刻直接整条。
         assert!(bar(&draw(&animated, None, None, &[]), item_a).is_none(), "清空选中后不画条");
         let _ = draw(&animated, None, None, &sel_a);
-        sleep(25);
+        advance(25);
         let again = bar(&draw(&animated, None, None, &sel_a), item_a).expect("再次选中同一项中途应重新展开");
         assert!(again.0 > 0. && again.0 < item_a.width, "再次选中同一项重新展开：{again:?} vs {item_a:?}");
-        sleep(210);
+        advance(210);
         assert_eq!(bar(&draw(&animated, None, None, &sel_a), item_a).map(|(width, _)| width), Some(item_a.width), "再次选中到点整条");
         // 关闭界面动效：悬停与选中都直接整条、原色，不播动画。
         let still_hover = draw(&reduced, None, Some("item:a"), &[]);
@@ -1605,10 +1603,12 @@ mod block_cache_tests
         let fence = layout.iter().find(|block| block.id == "f").expect("围栏");
         let m1 = fence.members.iter().find(|(name, _)| name == "m1").map(|(_, rect)| *rect).expect("围栏成员 m1");
         let focus = crate::native_ui::render::theme::resolve(&animated).palette.resolve_name("--fence-focus-border").expect("主题焦点色");
+        let now = std::cell::Cell::new(Instant::now());
+        let motions = [std::cell::RefCell::new(ScreenMotion::default()), std::cell::RefCell::new(ScreenMotion::default())];
         let paint = |monitor: &str, hover: Option<&str>, selected: &[String]| {
             let params = UiParams::load(&animated);
             let blocks = scene_blocks(&scene, &animated, monitor, g, None, None, None, None, None, &params);
-            finish_blocks(blocks, &animated, g, monitor, None, hover, selected, &params)
+            finish_blocks(blocks, &animated, g, &mut motions[usize::from(monitor == monitor_b)].borrow_mut(), now.get(), None, hover, selected, &params)
         };
         // 某一行当前画出的行顶焦点条（高 2、RGB 与焦点色一致）：返回（宽度, 颜色）。
         let bar = |list: &DrawList, row: Rect| -> Option<(f32, Color)> {
@@ -1618,7 +1618,7 @@ mod block_cache_tests
                 _ => None,
             })
         };
-        let sleep = |millis: u64| std::thread::sleep(std::time::Duration::from_millis(millis));
+        let advance = |millis: u64| now.set(now.get() + std::time::Duration::from_millis(millis));
         let none_selected: Vec<String> = Vec::new();
         // B 屏（空场景）：被唤醒重绘时没有悬停/选中目标，只能清理自己的槽位。
         let other_screen = || { let _ = paint(monitor_b, None, &none_selected); };
@@ -1628,12 +1628,12 @@ mod block_cache_tests
         let first = paint(monitor_a, Some("item:a"), &none_selected);
         assert!(bar(&first, item_a).is_none_or(|(width, _)| width < item_a.width * 0.5), "悬停首帧应从起点展开");
         other_screen();
-        sleep(25);
+        advance(25);
         other_screen();
         let mid = bar(&paint(monitor_a, Some("item:a"), &none_selected), item_a).expect("另一屏重绘后本屏悬停条应继续展开并可见");
         assert!(mid.0 > item_a.width * 0.05 && mid.0 < item_a.width, "本屏悬停条应处于展开中途而非被重置：{mid:?} vs {item_a:?}");
         other_screen();
-        sleep(210);
+        advance(210);
         other_screen();
         assert_eq!(bar(&paint(monitor_a, Some("item:a"), &none_selected), item_a), Some((item_a.width, focus)), "另一屏重绘不影响本屏悬停条到点整条");
 
@@ -1642,11 +1642,11 @@ mod block_cache_tests
         other_screen();
         let _ = paint(monitor_a, Some("m1"), &none_selected);
         other_screen();
-        sleep(25);
+        advance(25);
         other_screen();
         let m1_bar = bar(&paint(monitor_a, Some("m1"), &none_selected), m1).expect("另一屏重绘后围栏成员悬停条应继续展开并可见");
         assert!(m1_bar.0 > m1.width * 0.05 && m1_bar.0 < m1.width, "围栏成员悬停条不应被另一屏重置：{m1_bar:?} vs {m1:?}");
-        sleep(210);
+        advance(210);
         other_screen();
         assert_eq!(bar(&paint(monitor_a, Some("m1"), &none_selected), m1).map(|(width, _)| width), Some(m1.width), "围栏成员悬停到点整条且不受另一屏重绘影响");
 
@@ -1657,12 +1657,12 @@ mod block_cache_tests
         let first = paint(monitor_a, None, &picked);
         assert!(bar(&first, item_a).is_none_or(|(width, _)| width < item_a.width * 0.5), "选中首帧应从起点展开");
         other_screen();
-        sleep(25);
+        advance(25);
         other_screen();
         let mid = bar(&paint(monitor_a, None, &picked), item_a).expect("另一屏重绘后本屏选中条应继续展开并可见");
         assert!(mid.0 > item_a.width * 0.05 && mid.0 < item_a.width, "选中条不应被另一屏重置：{mid:?} vs {item_a:?}");
         other_screen();
-        sleep(210);
+        advance(210);
         other_screen();
         assert_eq!(bar(&paint(monitor_a, None, &picked), item_a), Some((item_a.width, focus)), "另一屏重绘不影响本屏选中条到点整条");
         other_screen();

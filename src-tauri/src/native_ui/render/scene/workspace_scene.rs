@@ -528,7 +528,7 @@ pub fn run_workspace(plugin_dir: Option<&std::path::Path>) -> Result<DemoReport>
     let plugin_instances: usize = frames.values().map(|tiles| tiles.len()).sum();
     let report = run_scene(
         Duration::from_secs(8),
-        |geometry, monitor, _, _| draw_with_focus_content_thumbs_plugins_selected(&scene, &settings, &monitor.id, geometry, None, None, Some(&thumbs), frames.get(&monitor.id), &[], None),
+        |geometry, monitor, _, _| draw_with_focus_content_thumbs_plugins_selected(&scene, &settings, &monitor.id, geometry, None, None, Some(&thumbs), frames.get(&monitor.id), &[], None, &mut Default::default(), std::time::Instant::now()),
         Some(&thumbs),
     );
     eprintln!("原生工作区插件帧：屏数={} 实例数={plugin_instances}", frames.len());

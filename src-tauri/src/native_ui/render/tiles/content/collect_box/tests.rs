@@ -722,7 +722,7 @@ fn wash_rows_use_neutral_fills_and_top_focus_bar()
     // animate=false：关闭动效直接画整条，不启动重绘线程，测试不依赖时钟。
     let style = crate::native_ui::render::theme::RowStyle { focus, border, ink, focus_top: true, wash: true, animate: false, duration_ms: 500. };
     let mut list = DrawList::new();
-    content.draw_with_params(&mut list, "official.collect-box", "c1", r, header, ink, &crate::native_ui::render::ui_params::UiParams::baseline(), &style);
+    content.draw_with_params(&mut list, "official.collect-box", "c1", r, header, ink, &crate::native_ui::render::ui_params::UiParams::baseline(), &style, &mut Default::default(), std::time::Instant::now());
     let area = Rect::new(r.x + 10., r.y + header + 6., (r.width - 20.).max(0.), (r.height - header - 12.).max(0.));
     let (list_area, _, _) = content.collect_bands(area);
     let rows = content.collect_rows_in(list_area, "c1");

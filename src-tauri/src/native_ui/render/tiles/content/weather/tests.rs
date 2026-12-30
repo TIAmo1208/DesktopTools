@@ -664,7 +664,7 @@ fn element_font_sizes_are_scoped()
     let key = "official.weather.hourly.time.fontSize";
     let params = crate::native_ui::render::ui_params::UiParams::build(&std::collections::BTreeMap::new(), &std::collections::BTreeMap::new(), &std::collections::BTreeMap::from([(key.to_string(), 20.)]));
     let mut tuned = DrawList::new();
-    content.draw_with_params(&mut tuned, "official.weather", "id", area, 28., Color::TRANSPARENT, &params, &crate::native_ui::render::theme::RowStyle::default());
+    content.draw_with_params(&mut tuned, "official.weather", "id", area, 28., Color::TRANSPARENT, &params, &crate::native_ui::render::theme::RowStyle::default(), &mut Default::default(), std::time::Instant::now());
     let weather = &content.weather["id"];
     let hour = weather.hours.first().expect("夹具应有小时");
     let size_of = |list: &DrawList, text: &str| {

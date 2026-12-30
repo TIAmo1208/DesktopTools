@@ -3,7 +3,7 @@ use super::*;
 use crate::native_ui::render::ui_params::UiParams;
 
 /// 旧静态绘制入口的测试别名：统一走完整场景唯一静态入口，所有可选项为空。
-fn draw_snapshot(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry) -> DrawList { draw_with_focus_content_thumbs_plugins_selected(s, p, id, g, None, None, None, None, &[], None) }
+fn draw_snapshot(s: &WorkspaceSnapshot, p: &ApplicationPreferences, id: &str, g: HostGeometry) -> DrawList { draw_with_focus_content_thumbs_plugins_selected(s, p, id, g, None, None, None, None, &[], None, &mut Default::default(), std::time::Instant::now()) }
 
 /// 只含设置层字体差值的参数快照：不读主题/覆盖文件，几何与测试可直接断言。
 fn ui_params_with(entries: &[(&str, f32)]) -> UiParams
@@ -146,18 +146,18 @@ fn hover_title_takes_the_raw_header_track_not_the_button_preference()
             };
             // 进入：起点 0、中间帧取轨道值。
             titles.pointer(0, Some(id), false, 0);
-            titles.sample(0, true, |_| {});
+            titles.sample(0, 0, true);
             title_at(&titles, 0., "进入首帧");
-            titles.sample(100, true, |_| {});
+            titles.sample(0, 100, true);
             let mid = titles.opacity(id);
             assert!(mid > 0. && mid < 1., "{target}/{button_mode} 进入中间帧应在 0 与 1 之间：{mid}");
             title_at(&titles, mid, "进入中间帧");
             // 端点 1。
-            titles.sample(1000, true, |_| {});
+            titles.sample(0, 1000, true);
             title_at(&titles, 1., "进入端点");
             // 退出：中间帧逐步回落，端点后覆盖层消失由 presented 决定。
             titles.pointer(0, None, true, 1000);
-            titles.sample(1100, true, |_| {});
+            titles.sample(0, 1100, true);
             let out = titles.opacity(id);
             assert!(out > 0. && out < 1., "{target}/{button_mode} 退出中间帧应在 0 与 1 之间：{out}");
             title_at(&titles, out, "退出中间帧");
@@ -167,7 +167,7 @@ fn hover_title_takes_the_raw_header_track_not_the_button_preference()
         let content = super::super::content::Content::default();
         let titles = crate::native_ui::render::headers::HeaderCommands::default();
         titles.pointer(0, Some("m1"), false, 0);
-        titles.sample(100, true, |_| {});
+        titles.sample(0, 100, true);
         let mid = titles.opacity("m1");
         let blocks = scene_blocks(&scene, &p, "A", g, Some(&content), Some(&titles), None, None, None, &UiParams::load(&p));
         let block = blocks.iter().find(|block| block.id == "m1").expect("固定标题音乐块");
@@ -302,7 +302,7 @@ fn draw_and_hit_share_one_block_order()
     assert_eq!(HitScene::new(focused_hits, Some("low")).hit(100.0, 100.0).unwrap().id, "low", "焦点格置顶后应吃掉重叠区命中");
 
     // 焦点边框画在焦点块自己的指令末尾：内容与边框同层，一起上移。
-    let list = draw_with_focus_content_thumbs_plugins_selected(&scene, &p, "A", g, Some("low"), None, None, None, &[], None);
+    let list = draw_with_focus_content_thumbs_plugins_selected(&scene, &p, "A", g, Some("low"), None, None, None, &[], None, &mut Default::default(), std::time::Instant::now());
     let last_is_accent = matches!(list.commands().last(), Some(DrawCommand::StrokeRoundRect { width, .. }) if (*width - 1.0).abs() < f32::EPSILON);
     assert!(last_is_accent, "最后一条应是焦点边框描边");
 }
@@ -342,7 +342,7 @@ fn unfiled_desktop_item_stays_below_tiles_when_focused()
     let focused_item_hit = hit(Some(item));
     assert_ne!(focused_item_hit.id, item);
     assert_ne!(focused_item_hit.kind, TargetKind::Item);
-    let list = draw_with_focus_content_thumbs_plugins_selected(&scene, &p, "A", g, Some(item), None, None, None, &[], None);
+    let list = draw_with_focus_content_thumbs_plugins_selected(&scene, &p, "A", g, Some(item), None, None, None, &[], None, &mut Default::default(), std::time::Instant::now());
     let outline = list.commands().iter().position(|command| matches!(command, DrawCommand::StrokeRoundRect { width, .. } if (*width - 1.0).abs() < f32::EPSILON)).expect("项获焦仍有描边");
     let tail = &list.commands()[outline + 1..];
     assert!(tail.iter().any(|command| matches!(command, DrawCommand::Text { text, .. } if text == "围栏")), "项描边之后还应继续画上层格子");
@@ -475,7 +475,7 @@ fn focus_glow_uses_theme_light()
     .unwrap();
     let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
     let themed = ApplicationPreferences { theme_plugin_id: Some("plugin.test-glow".into()), plugin_directory: root.to_string_lossy().to_string(), ..Default::default() };
-    let list = draw_with_focus_content_thumbs_plugins_selected(&scene, &themed, "A", g, Some("f"), None, None, None, &[], None);
+    let list = draw_with_focus_content_thumbs_plugins_selected(&scene, &themed, "A", g, Some("f"), None, None, None, &[], None, &mut Default::default(), std::time::Instant::now());
     let halos: Vec<_> = list
         .commands()
         .iter()
@@ -548,9 +548,9 @@ fn focus_draw_includes_builtin_content_only_when_provided()
     let directory = std::env::temp_dir().join(format!("desktop-tools-live-content-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let content = super::super::content::Content::read(&directory, &scene, &p);
-    let with = draw_with_focus_content_thumbs_plugins_selected(&scene, &p, "A", g, None, Some(&content), None, None, &[], None);
+    let with = draw_with_focus_content_thumbs_plugins_selected(&scene, &p, "A", g, None, Some(&content), None, None, &[], None, &mut Default::default(), std::time::Instant::now());
     assert!(with.commands().iter().any(|command| matches!(command, DrawCommand::TabularCaption { .. })), "传入内容时应画时钟文字（等宽数字指令）");
-    let without = draw_with_focus_content_thumbs_plugins_selected(&scene, &p, "A", g, None, None, None, None, &[], None);
+    let without = draw_with_focus_content_thumbs_plugins_selected(&scene, &p, "A", g, None, None, None, None, &[], None, &mut Default::default(), std::time::Instant::now());
     assert!(!without.commands().iter().any(|command| matches!(command, DrawCommand::Caption { .. } | DrawCommand::TabularCaption { .. })), "不传内容时只画外壳");
     std::fs::remove_dir_all(&directory).unwrap();
 }
@@ -575,7 +575,7 @@ fn collapsed_collect_box_uses_latest_item_peek_and_hides_rows()
     let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 800, 600), DpiScale::new(96));
     let content = super::super::content::Content::read(&dir, &scene, &p);
     let (title, summary) = content.collect_peek().expect("应读到最新一条");
-    let list = draw_with_focus_content_thumbs_plugins_selected(&scene, &p, "A", g, None, Some(&content), None, None, &[], None);
+    let list = draw_with_focus_content_thumbs_plugins_selected(&scene, &p, "A", g, None, Some(&content), None, None, &[], None, &mut Default::default(), std::time::Instant::now());
     let texts: Vec<String> = list
         .commands()
         .iter()

@@ -736,7 +736,7 @@ pub(crate) fn run_protected_desktop() -> std::result::Result<(), String>
         windows.hwnds.push(hwnd);
         shell.attach_hidden(hwnd, monitor)?;
         let mut host = SurfaceHost::attach(hwnd, geometry, &devices.composition).map_err(|e| e.to_string())?;
-        let list = super::workspace_scene::draw_with_focus_content_thumbs_plugins_selected(&scene, &settings, &monitor.id, geometry, None, None, None, None, &[], None);
+        let list = super::workspace_scene::draw_with_focus_content_thumbs_plugins_selected(&scene, &settings, &monitor.id, geometry, None, None, None, None, &[], None, &mut Default::default(), std::time::Instant::now());
         host.submit(geometry, &mut painter, &devices, &list, None).map_err(|e| Error::from(e).to_string())?;
         crate::log_info!("原生宿主：已附着未显示，显示器={}，HWND={:?}，Explorer父窗=0x{:X}，布局修订={}，指令数={}", monitor.id, hwnd, shell.explorer_host, scene.revision, list.len());
         hosts.push(host);

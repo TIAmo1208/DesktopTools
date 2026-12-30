@@ -537,7 +537,7 @@ fn draw_fixture_screen(screen: &str, state: &str, width: u32, height: u32, prefe
 fn draw_selected_fixture(snapshot: &WorkspaceSnapshot, preferences: &ApplicationPreferences, geometry: HostGeometry) -> DrawList
 {
     let selected = &snapshot.fences[0].members[..2]; // 契约指定前两个成员。
-    super::workspace_scene::draw_with_focus_content_thumbs_plugins_selected(snapshot, preferences, MONITOR, geometry, None, None, None, None, selected, None)
+    super::workspace_scene::draw_with_focus_content_thumbs_plugins_selected(snapshot, preferences, MONITOR, geometry, None, None, None, None, selected, None, &mut Default::default(), std::time::Instant::now())
 }
 
 /// 天气格 / 收集箱 / 围栏 / 门户：真实工作区场景（自包含快照 + 内容夹具）。

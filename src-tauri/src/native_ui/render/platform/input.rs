@@ -2171,7 +2171,7 @@ pub fn run_input() -> Result<InputReport>
                     focus_changed: change.is_some(),
                 });
             }
-            draw_with_focus_content_thumbs_plugins_selected(effective, &prefs, &monitor_id, geometry, focus.focused_id(), None, None, None, &[], None)
+            draw_with_focus_content_thumbs_plugins_selected(effective, &prefs, &monitor_id, geometry, focus.focused_id(), None, None, None, &[], None, &mut Default::default(), std::time::Instant::now())
         },
         step_count,
         std::time::Duration::from_millis(std::env::var("DESKTOP_NATIVE_INPUT_HOLD_MS").ok().and_then(|value| value.parse().ok()).unwrap_or(320)),
