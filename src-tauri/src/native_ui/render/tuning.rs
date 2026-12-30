@@ -55,11 +55,14 @@ fn parse_overrides(text: &str) -> Result<BTreeMap<String, f32>, String>
     Ok(file.ui.into_iter().filter(|(_, value)| value.is_finite()).collect())
 }
 
-/// 调参状态：覆盖表、选中键、文件路径与解析/复制状态（浮层读取）。
+/// 调参状态：内存覆盖、磁盘基线、选中键、文件路径与解析/复制状态（浮层读取）。
 struct State
 {
     path: PathBuf,
+    /// 当前生效的内存覆盖（滚轮临时调整只改这里，不写盘）。
     overrides: BTreeMap<String, f32>,
+    /// 最近一次成功加载的磁盘覆盖：与 `overrides` 不同即存在未落盘的临时修改。
+    file_overrides: BTreeMap<String, f32>,
     selected: Option<String>,
     parse_error: Option<String>,
     file_seen: bool,
@@ -138,7 +141,7 @@ fn overrides_path() -> Option<PathBuf>
 /// 读并解析一次；解析失败只记错误，覆盖表的保留由调用方决定。
 fn load_state(path: &Path) -> State
 {
-    let mut next = State { path: path.to_path_buf(), overrides: BTreeMap::new(), selected: None, parse_error: None, file_seen: false, copy_status: None };
+    let mut next = State { path: path.to_path_buf(), overrides: BTreeMap::new(), file_overrides: BTreeMap::new(), selected: None, parse_error: None, file_seen: false, copy_status: None };
     match std::fs::read_to_string(path)
     {
         Ok(text) =>
@@ -147,6 +150,7 @@ fn load_state(path: &Path) -> State
             {
                 Ok(overrides) =>
                 {
+                    next.file_overrides = overrides.clone();
                     next.overrides = overrides;
                     next.file_seen = true;
                 }
@@ -388,7 +392,7 @@ pub(in crate::native_ui::render) fn wheel(component: &str, _p: &ApplicationPrefe
     let state = slot.as_mut()?;
     let key = selected_key(state, &keys)?;
     let (_, value, base, min, max) = *keys.iter().find(|(candidate, ..)| *candidate == key)?;
-    let step = if ctrl && (key.ends_with("fontSize") || is_font_offset_key(&key)) { 0.5 } else { 1. };
+    let step = if ctrl && !shift && (key.ends_with("fontSize") || is_font_offset_key(&key)) { 0.5 } else { 1. };
     let next = stepped(value, delta, step, min, max, base);
     let changed = set_field(&mut state.overrides, &key, next);
     if changed
@@ -429,6 +433,45 @@ fn copy_status(empty: bool, copied: bool) -> String
     }
 }
 
+/// 浮层里的来源标签：按四层优先级确认当前生效的配置层（覆盖 > 主题 > 设置 > 内置）。
+fn source_label(key: &str, overrides: &BTreeMap<String, f32>, theme_ui: &BTreeMap<String, f32>, settings: &BTreeMap<String, f32>) -> &'static str
+{
+    if overrides.contains_key(key)
+    {
+        "覆盖"
+    }
+    else if theme_ui.contains_key(key)
+    {
+        "主题"
+    }
+    else if settings.contains_key(key)
+    {
+        "设置"
+    }
+    else
+    {
+        "内置"
+    }
+}
+
+/// 浮层状态行：文件加载/解析状态，加上内存覆盖是否偏离最近一次成功加载的磁盘内容。
+/// 返回（状态文案、是否解析错误、是否有未落盘临时覆盖）；颜色由调用处按错误优先决定。
+fn status_line(state: &State) -> (String, bool, bool)
+{
+    let dirty = state.overrides != state.file_overrides;
+    let (mut text, error) = match &state.parse_error
+    {
+        Some(error) => (format!("解析失败，保留上一份：{error}"), true),
+        None if state.file_seen => (format!("已加载（{} 个覆盖键）", state.file_overrides.len()), false),
+        None => ("文件不存在，保存后自动生效".into(), false),
+    };
+    if dirty
+    {
+        text.push_str("；有未落盘临时覆盖（Ctrl+Shift+C 复制补丁）");
+    }
+    (text, error, dirty)
+}
+
 /// 浮层：屏幕左下角一块半透明面板，列出当前悬停组件的可调键；只画指令、不参与命中。
 pub(in crate::native_ui::render) fn append_overlay(list: &mut DrawList, g: HostGeometry, p: &ApplicationPreferences, monitor: &str, params: &UiParams)
 {
@@ -459,19 +502,12 @@ pub(in crate::native_ui::render) fn append_overlay(list: &mut DrawList, g: HostG
         let slot = STATE.lock().unwrap_or_else(|error| error.into_inner());
         match slot.as_ref()
         {
-            Some(state) => (
-                state.overrides.clone(),
-                state.selected.clone(),
-                state.path.display().to_string(),
-                match &state.parse_error
-                {
-                    Some(error) => format!("解析失败，保留上一份：{error}"),
-                    None if state.file_seen => format!("已加载（{} 个覆盖键）", state.overrides.len()),
-                    None => "文件不存在，保存后自动生效".into(),
-                },
-                if state.parse_error.is_some() { bad } else { ok },
-                state.copy_status.clone().unwrap_or_default(),
-            ),
+            Some(state) =>
+            {
+                let (status, error, dirty) = status_line(state);
+                let status_color = if error { bad } else if dirty { select } else { ok };
+                (state.overrides.clone(), state.selected.clone(), state.path.display().to_string(), status, status_color, state.copy_status.clone().unwrap_or_default())
+            }
             None => (BTreeMap::new(), None, String::new(), "未启用".into(), muted, String::new()),
         }
     };
@@ -504,7 +540,7 @@ pub(in crate::native_ui::render) fn append_overlay(list: &mut DrawList, g: HostG
                         for (offset, (key, value, _base, min, max)) in keys.iter().skip(start).take(count).enumerate()
                         {
                             let slot = offset + 1;
-                            let source = if overrides.contains_key(key) { "覆盖" } else if theme.ui.contains_key(key) { "主题" } else { "内置" };
+                            let source = source_label(key, &overrides, &theme.ui, &p.ui_params);
                             let selected_row = current.as_deref() == Some(key.as_str());
                             let prefix = if selected_row { "▶" } else { " " };
                             let text_value = if is_font_offset_key(key)
@@ -610,6 +646,49 @@ mod tests
         assert!(set_field(&mut map, "a", Some(2.)));
         assert!(set_field(&mut map, "a", None));
         assert!(map.is_empty());
+    }
+
+    /// 构造状态行测试用的调参状态。
+    fn tuning_state(overrides: BTreeMap<String, f32>, file_overrides: BTreeMap<String, f32>, file_seen: bool, parse_error: Option<&str>) -> State
+    {
+        State { path: PathBuf::from("build/ui-overrides.json"), overrides, file_overrides, selected: None, parse_error: parse_error.map(str::to_string), file_seen, copy_status: None }
+    }
+
+    /// 来源标签按四层优先级显示：覆盖 > 主题 > 设置 > 内置。
+    #[test]
+    fn source_label_covers_all_four_layers()
+    {
+        let overrides = BTreeMap::from([("k".to_string(), 1.)]);
+        let theme_ui = BTreeMap::from([("k".to_string(), 2.), ("t".to_string(), 2.)]);
+        let settings = BTreeMap::from([("k".to_string(), 3.), ("t".to_string(), 3.), ("s".to_string(), 3.)]);
+        assert_eq!(source_label("k", &overrides, &theme_ui, &settings), "覆盖");
+        assert_eq!(source_label("t", &overrides, &theme_ui, &settings), "主题");
+        assert_eq!(source_label("s", &overrides, &theme_ui, &settings), "设置");
+        assert_eq!(source_label("official.card.radius", &overrides, &theme_ui, &settings), "内置");
+    }
+
+    /// 滚轮临时覆盖与磁盘不一致时状态行必须提示未落盘；文件写回一致、解析失败与文件未创建时分别给出正确状态。
+    #[test]
+    fn status_line_reports_unwritten_wheel_overrides()
+    {
+        let key = "official.weather.card.radius";
+        let on_disk = BTreeMap::from([(key.to_string(), 15.)]);
+        let in_memory = BTreeMap::from([(key.to_string(), 16.)]);
+        let (text, error, dirty) = status_line(&tuning_state(in_memory.clone(), on_disk.clone(), true, None));
+        assert!(!error && dirty, "内存 16 与磁盘 15 不一致应提示未落盘：{text}");
+        assert!(text.contains("已加载（1 个覆盖键）") && text.contains("未落盘"), "{text}");
+        let (text, error, dirty) = status_line(&tuning_state(on_disk.clone(), on_disk.clone(), true, None));
+        assert!(!error && !dirty, "写回同样内容后不再提示未落盘：{text}");
+        assert!(!text.contains("未落盘"), "{text}");
+        let (text, error, dirty) = status_line(&tuning_state(BTreeMap::new(), on_disk.clone(), true, None));
+        assert!(!error && dirty, "内存删空覆盖但磁盘仍有一个键时应提示未落盘：{text}");
+        assert!(text.contains("已加载（1 个覆盖键）") && text.contains("未落盘"), "计数应取最近一次加载的文件：{text}");
+        let (text, error, dirty) = status_line(&tuning_state(in_memory.clone(), on_disk, true, Some("EOF")));
+        assert!(error && dirty, "解析失败但仍有内存临时修改时两个状态都要保留：{text}");
+        assert!(text.contains("解析失败") && text.contains("未落盘"), "{text}");
+        let (text, error, dirty) = status_line(&tuning_state(BTreeMap::new(), BTreeMap::new(), false, None));
+        assert!(!error && !dirty);
+        assert_eq!(text, "文件不存在，保存后自动生效");
     }
 
     /// 未启用时覆盖表为空，调参不读盘、不影响正式路径。

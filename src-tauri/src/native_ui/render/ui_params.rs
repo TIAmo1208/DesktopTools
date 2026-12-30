@@ -118,11 +118,18 @@ impl UiParams
     /// 长度类取值（DIP）：覆盖 > 主题 > 设置 > 调用处默认；越界值回退默认并记一次诊断。
     pub(in crate::native_ui::render) fn len(&self, key: &str, base: f32, min: f32, max: f32) -> f32
     {
+        self.len_in(None, key, base, min, max)
+    }
+
+    /// 带组件作用域的长度取值：作用域写进 debug 读取记录，供浮层只列实际回退到全局键的组件。
+    fn len_in(&self, scope: Option<&str>, key: &str, base: f32, min: f32, max: f32) -> f32
+    {
+        let _ = scope;
         let (value, source) = self.resolved_value(key, base, min, max);
         #[cfg(debug_assertions)]
         if self.recorded
         {
-            self.record_read(key, base, min, max, value, source, true);
+            self.record_read(scope, key, base, min, max, value, source, true);
         }
         value
     }
@@ -130,11 +137,18 @@ impl UiParams
     /// 字号差值读取：值与同键不同默认值不误报（浮岛折叠/展开共用键时默认 Δ 本就不同）；越界仍回退默认并诊断。
     fn font_offset_with_default(&self, key: &str, default_delta: f32, min_delta: f32, max_delta: f32) -> f32
     {
+        self.font_offset_with_default_in(None, key, default_delta, min_delta, max_delta)
+    }
+
+    /// 带组件作用域的字号差值读取：与 [`Self::len_in`] 一样记录作用域，越界仍回退默认并诊断。
+    fn font_offset_with_default_in(&self, scope: Option<&str>, key: &str, default_delta: f32, min_delta: f32, max_delta: f32) -> f32
+    {
+        let _ = scope;
         let (value, source) = self.resolved_value(key, default_delta, min_delta, max_delta);
         #[cfg(debug_assertions)]
         if self.recorded
         {
-            self.record_read(key, default_delta, min_delta, max_delta, value, source, false);
+            self.record_read(scope, key, default_delta, min_delta, max_delta, value, source, false);
         }
         value
     }
@@ -159,28 +173,57 @@ impl UiParams
         let key = format!("{scope}.{suffix}");
         if self.values.contains_key(&key)
         {
-            return self.font_offset_with_default(&key, default_delta, min_delta, max_delta);
+            return self.font_offset_with_default_in(Some(scope), &key, default_delta, min_delta, max_delta);
         }
         let global = format!("official.{suffix}");
         if self.values.contains_key(&global)
         {
-            return self.font_offset_with_default(&global, default_delta, min_delta, max_delta);
+            return self.font_offset_with_default_in(Some(scope), &global, default_delta, min_delta, max_delta);
         }
-        self.font_offset_with_default(&key, default_delta, min_delta, max_delta) // 两侧未配置：仍记录组件键，浮层可调。
+        self.font_offset_with_default_in(Some(scope), &key, default_delta, min_delta, max_delta) // 两侧未配置：仍记录组件键，浮层可调。
     }
 
     /// 记录一次读取；字号差值与普通长度共用读取/越界记录，但差值不参与同键不同默认值告警。
+    /// 全局键会被多个组件按各自调用处默认值共同读取，跨作用域的默认值差异属设计，不做告警；
+    /// 同一作用域内对同一全局键写出不同默认值仍视为错误并告警。
     #[cfg(debug_assertions)]
-    fn record_read(&self, key: &str, base: f32, min: f32, max: f32, value: f32, source: Option<Source>, check_mismatch: bool)
+    fn record_read(&self, scope: Option<&str>, key: &str, base: f32, min: f32, max: f32, value: f32, source: Option<Source>, check_mismatch: bool)
     {
         let mut record = self.record.borrow_mut();
-        match record.reads.get(key)
+        let duplicate = record.reads.get(key).is_some_and(|entry| {
+            check_mismatch
+                && if is_global_key(key)
+                {
+                    scope.is_some_and(|scope| entry.scopes.get(scope).is_some_and(|read| (read.base - base).abs() > f32::EPSILON))
+                }
+                else
+                {
+                    (entry.base - base).abs() > f32::EPSILON
+                }
+        });
+        if duplicate
         {
-            Some(entry) if check_mismatch && (entry.base - base).abs() > f32::EPSILON => _ = record.mismatched.insert(key.to_string()),
-            Some(_) => {}
+            _ = record.mismatched.insert(key.to_string());
+        }
+        let deviates = source == Some(Source::Override) && (value - base).abs() > f32::EPSILON;
+        match record.reads.get_mut(key)
+        {
+            Some(entry) =>
+            {
+                entry.override_deviates |= deviates;
+                if let Some(scope) = scope
+                {
+                    _ = entry.scopes.insert(scope.to_string(), ScopeRead { value, base, min, max });
+                }
+            }
             None =>
             {
-                let entry = ReadEntry { value, base, min, max, source };
+                let mut scopes = BTreeMap::new();
+                if let Some(scope) = scope
+                {
+                    _ = scopes.insert(scope.to_string(), ScopeRead { value, base, min, max });
+                }
+                let entry = ReadEntry { value, base, min, max, source, scopes, override_deviates: deviates };
                 _ = record.reads.insert(key.to_string(), entry);
             }
         }
@@ -193,17 +236,17 @@ impl UiParams
         let key = format!("{scope}.{suffix}");
         if self.values.contains_key(&key)
         {
-            return self.len(&key, base, min, max);
+            return self.len_in(Some(scope), &key, base, min, max);
         }
         let global = format!("official.{suffix}");
         if self.values.contains_key(&global)
         {
-            return self.len(&global, base, min, max);
+            return self.len_in(Some(scope), &global, base, min, max);
         }
-        self.len(&key, base, min, max) // 两侧都未配置：记录到组件键，浮层仍可列出并调整它。
+        self.len_in(Some(scope), &key, base, min, max) // 两侧都未配置：记录到组件键，浮层仍可列出并调整它。
     }
 
-    /// 本场景的诊断：未读键、同一键的不同默认值、越界回退；调用方负责去重后写日志。
+    /// 本场景的诊断：未读键、非全局键的同键不同默认值、越界回退；调用方负责去重后写日志。
     #[cfg(debug_assertions)]
     pub(in crate::native_ui::render) fn report(&self, present: &[&str]) -> Vec<String>
     {
@@ -235,16 +278,35 @@ impl UiParams
         messages
     }
 
-    /// 本场景某个组件下真正读到的键（浮层清单）；按字典序稳定排列。
+    /// 本场景某个组件下真正读到的键（浮层清单）：先组件自身键、再本组件实际回退到的全局键；
+    /// 两组内均按字典序稳定排列，默认选中的第一项优先落在组件自身键上。全局键按该组件的默认差值返回。
     #[cfg(debug_assertions)]
     pub(in crate::native_ui::render) fn reads_for(&self, component: &str) -> Vec<(String, f32, f32, f32, f32)>
     {
         let prefix = format!("{component}.");
         let record = self.record.borrow();
-        record.reads.iter().filter(|(key, _)| key.starts_with(&prefix) || is_global_key(key)).map(|(key, entry)| (key.clone(), entry.value, entry.base, entry.min, entry.max)).collect()
+        let mut own = Vec::new();
+        let mut fallback = Vec::new();
+        for (key, entry) in &record.reads
+        {
+            let scoped = entry.scopes.get(component).copied();
+            if key.starts_with(&prefix)
+            {
+                let (value, base, min, max) = scoped.map_or((entry.value, entry.base, entry.min, entry.max), |read| (read.value, read.base, read.min, read.max));
+                own.push((key.clone(), value, base, min, max));
+            }
+            else if is_global_key(key) && let Some(read) = scoped
+            {
+                fallback.push((key.clone(), read.value, read.base, read.min, read.max));
+            }
+        }
+        own.extend(fallback);
+        own
     }
 
     /// 导出覆盖层偏离内置默认的键（只含本帧读到的），供浮层复制验收单。
+    /// 全局键可被多个作用域读取，任一作用域实际偏离其默认值即导出；值取原始覆盖值，
+    /// 避免首个作用域越界回退时导出回退后的默认值。
     #[cfg(debug_assertions)]
     pub(in crate::native_ui::render) fn patch(&self) -> BTreeMap<String, f32>
     {
@@ -252,8 +314,8 @@ impl UiParams
         record
             .reads
             .iter()
-            .filter(|(_, entry)| entry.source == Some(Source::Override) && (entry.value - entry.base).abs() > f32::EPSILON)
-            .map(|(key, entry)| (key.clone(), entry.value))
+            .filter(|(_, entry)| entry.source == Some(Source::Override) && entry.override_deviates)
+            .map(|(key, entry)| (key.clone(), self.values.get(key).map(|resolved| resolved.value).unwrap_or(entry.value)))
             .collect()
     }
 
@@ -313,15 +375,15 @@ struct Record
 {
     /// 键 → 首次读取的值、默认值、区间与来源。
     reads: BTreeMap<String, ReadEntry>,
-    /// 同一键在不同调用处默认值不一致的键。
+    /// 非全局键在不同调用处默认值不一致的键（全局键跨组件默认值不同属设计，不记入）。
     mismatched: std::collections::BTreeSet<String>,
     /// 越界后被回退默认的配置值。
     fallbacks: BTreeMap<String, (f32, f32, f32)>,
 }
 
-/// 一次取值读取。
+/// 一次取值读取（含各组件作用域实际读到的默认值与区间）。
 #[cfg(debug_assertions)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct ReadEntry
 {
     value: f32,
@@ -329,6 +391,21 @@ struct ReadEntry
     min: f32,
     max: f32,
     source: Option<Source>,
+    /// 通过作用域取值读到该键的组件 → 该组件看到的生效值、默认值与区间；全局键回退时各组件默认值不同。
+    scopes: BTreeMap<String, ScopeRead>,
+    /// 本帧是否至少有一次覆盖读取实际偏离了该调用处默认值；用于补丁导出，不受首个作用域限制。
+    override_deviates: bool,
+}
+
+/// 一个组件作用域读取某键时的生效值、默认值与区间。
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy, Debug)]
+struct ScopeRead
+{
+    value: f32,
+    base: f32,
+    min: f32,
+    max: f32,
 }
 
 #[cfg(test)]
@@ -387,6 +464,30 @@ mod tests
         let _ = params.len(key, 10., 0., 32.);
         let messages = params.report(&["official.weather"]);
         assert!(messages.iter().any(|message| message.contains("不同的默认值")), "{messages:?}");
+    }
+
+    /// 全局键被天气与其它格子以各自调用处默认值共同读取时，不应误报“同键不同默认值”。
+    #[test]
+    fn shared_global_key_does_not_report_scope_specific_defaults()
+    {
+        let key = "official.card.radius";
+        let params = UiParams::build(&map(&[(key, 24.)]), &BTreeMap::new(), &BTreeMap::new());
+        assert_eq!(params.len_scoped("official.weather", "card.radius", 3., 0., 32.), 24.);
+        assert_eq!(params.len_scoped("official.music-control", "card.radius", 4., 0., 32.), 24.);
+        let messages = params.report(&["official.weather", "official.music-control"]);
+        assert!(!messages.iter().any(|message| message.contains("不同的默认值")), "全局键跨组件默认值不同不是配置错误：{messages:?}");
+    }
+
+    /// 同一作用域内对同一全局键写错默认值时，仍应报告同键不同默认值。
+    #[test]
+    fn global_key_same_scope_different_defaults_is_still_reported()
+    {
+        let key = "official.card.radius";
+        let params = UiParams::build(&map(&[(key, 24.)]), &BTreeMap::new(), &BTreeMap::new());
+        assert_eq!(params.len_scoped("official.weather", "card.radius", 3., 0., 32.), 24.);
+        assert_eq!(params.len_scoped("official.weather", "card.radius", 4., 0., 32.), 24.);
+        let messages = params.report(&["official.weather"]);
+        assert!(messages.iter().any(|message| message.contains(key) && message.contains("不同的默认值")), "{messages:?}");
     }
 
     /// 快照不随来源表变化：装配后修改主题/覆盖表不影响已取快照。
@@ -454,10 +555,34 @@ mod tests
         assert_eq!(params.len_scoped("official.weather", "card.radius", 8., 0., 32.), 5.);
         assert_eq!(params.len_scoped("official.collect-box", "card.radius", 8., 0., 32.), 5.);
         assert_eq!(params.len_scoped("fence", "card.radius", 8., 0., 32.), 5.);
-        let params = UiParams::build(&map(&[(key, 5.), ("official.weather.card.radius", 3.)]), &BTreeMap::new(), &BTreeMap::new());
-        assert_eq!(params.len_scoped("official.weather", "card.radius", 8., 0., 32.), 3., "组件键压过全局键");
-        assert_eq!(params.len_scoped("fence", "card.radius", 8., 0., 32.), 5., "未配置组件键的格子用全局键");
-        assert!(params.reads_for("official.collect-box").iter().any(|(read, ..)| read == key), "全局键进入浮层清单");
+        assert!(params.reads_for("official.collect-box").iter().any(|(read, ..)| read == key), "全局键进入实际读取它的组件清单");
+        let mixed = UiParams::build(&map(&[(key, 5.), ("official.weather.card.radius", 3.)]), &BTreeMap::new(), &BTreeMap::new());
+        assert_eq!(mixed.len_scoped("official.weather", "card.radius", 8., 0., 32.), 3., "组件键压过全局键");
+        assert_eq!(mixed.len_scoped("fence", "card.radius", 8., 0., 32.), 5., "未配置组件键的格子用全局键");
+        assert!(mixed.reads_for("official.music-control").is_empty(), "未读取该全局键的组件不列出它");
+    }
+
+    /// 浮层清单只列本组件自身键与实际回退到的全局键；组件自身键排在全局键之前，全局键按读取它的作用域记录默认差值。
+    #[test]
+    fn reads_for_lists_only_globals_the_component_read_and_own_keys_first()
+    {
+        let settings = map(&[("official.card.radius", 24.), ("official.weather.card.radius", 10.), ("official.title.fontOffset", 2.)]);
+        let params = UiParams::build(&settings, &BTreeMap::new(), &BTreeMap::new());
+        assert_eq!(params.len_scoped("official.weather", "card.radius", 3., 0., 32.), 10.);
+        assert_eq!(params.font_offset_scoped("official.weather", "title.fontOffset", Role::ReducedCardTitle), 2.);
+        assert_eq!(params.len_scoped("official.music-control", "card.radius", 4., 0., 32.), 24.);
+        assert_eq!(params.font_offset_scoped("official.music-control", "title.fontOffset", Role::CardTitle), 2.);
+        let weather = params.reads_for("official.weather");
+        let weather_keys: Vec<&str> = weather.iter().map(|(key, ..)| key.as_str()).collect();
+        assert_eq!(weather_keys, vec!["official.weather.card.radius", "official.title.fontOffset"], "自身键在前，只带本组件读过的全局键");
+        let weather_global = weather.iter().find(|(key, ..)| key == "official.title.fontOffset").expect("天气标题回退到全局键");
+        assert_eq!(weather_global.2, Role::ReducedCardTitle.default_delta(), "全局键按天气作用域的默认差值记录");
+        let music = params.reads_for("official.music-control");
+        let music_keys: Vec<&str> = music.iter().map(|(key, ..)| key.as_str()).collect();
+        assert_eq!(music_keys, vec!["official.card.radius", "official.title.fontOffset"], "音乐卡实际读到这两个全局键");
+        let music_global = music.iter().find(|(key, ..)| key == "official.title.fontOffset").expect("音乐标题回退到全局键");
+        assert_eq!(music_global.2, Role::CardTitle.default_delta(), "同一全局键在音乐作用域使用自己的默认差值");
+        assert!(params.reads_for("official.collect-box").is_empty(), "没有读取全局键的组件不应看到它们");
     }
 
     /// 补丁只导出本帧读到、且来源是本地覆盖的偏离值。
@@ -471,6 +596,43 @@ mod tests
         let params = UiParams::build(&BTreeMap::new(), &BTreeMap::new(), &map(&[(key, 15.)]));
         assert_eq!(params.len(key, 12., 8., 24.), 15.);
         assert_eq!(params.patch().get(key).copied(), Some(15.));
+    }
+
+    /// 全局键先被默认值等于覆盖值的作用域读取，后续作用域的实际偏离也必须导出。
+    #[test]
+    fn patch_keeps_global_override_when_any_scope_deviates()
+    {
+        let key = "official.card.radius";
+        let params = UiParams::build(&BTreeMap::new(), &BTreeMap::new(), &map(&[(key, 6.)]));
+        assert_eq!(params.len_scoped("fence", "card.radius", 6., 0., 32.), 6.);
+        assert_eq!(params.len_scoped("official.weather", "card.radius", 3., 0., 32.), 6.);
+        assert_eq!(params.patch().get(key).copied(), Some(6.), "后续作用域实际由 3 变为 6，补丁不能漏掉全局圆角");
+    }
+
+    /// 覆盖值等于所有作用域默认值，或对所有作用域都越界回退时，不进入补丁。
+    #[test]
+    fn patch_skips_override_equal_to_bases_or_out_of_range()
+    {
+        let key = "official.card.radius";
+        let equal = UiParams::build(&BTreeMap::new(), &BTreeMap::new(), &map(&[(key, 6.)]));
+        assert_eq!(equal.len_scoped("fence", "card.radius", 6., 0., 32.), 6.);
+        assert_eq!(equal.len_scoped("official.weather", "card.radius", 6., 0., 32.), 6.);
+        assert!(equal.patch().is_empty(), "所有作用域都没有偏离默认值时补丁应为空");
+        let fallback = UiParams::build(&BTreeMap::new(), &BTreeMap::new(), &map(&[(key, 99.)]));
+        assert_eq!(fallback.len_scoped("fence", "card.radius", 6., 0., 32.), 6.);
+        assert_eq!(fallback.len_scoped("official.weather", "card.radius", 3., 0., 32.), 3.);
+        assert!(fallback.patch().is_empty(), "全部作用域越界回退默认值时不应导出无效覆盖");
+    }
+
+    /// 首个作用域越界回退、后续作用域生效时，导出原始覆盖值而不是首个作用域的回退值。
+    #[test]
+    fn patch_exports_raw_override_after_first_scope_falls_back()
+    {
+        let key = "official.card.radius";
+        let params = UiParams::build(&BTreeMap::new(), &BTreeMap::new(), &map(&[(key, 6.)]));
+        assert_eq!(params.len_scoped("fence", "card.radius", 4., 0., 4.), 4.);
+        assert_eq!(params.len_scoped("official.weather", "card.radius", 3., 0., 32.), 6.);
+        assert_eq!(params.patch().get(key).copied(), Some(6.), "导出的应是覆盖文件中的 6，而不是首个作用域回退的 4");
     }
 
     /// 浮岛用调用方传入的 Island theme.ui 合成，不能再走一次桌面解析。
