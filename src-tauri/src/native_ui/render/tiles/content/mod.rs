@@ -1,6 +1,5 @@
 //! 诊断首帧的只读内容。读取权威用例，不启动刷新调度，不持有条目正文或凭据。
-use crate::native_ui::render::focus_bar::ScreenMotion;
-use std::time::Instant;
+use crate::native_ui::render::focus_bar::RowBar;
 use super::{
     draw::{Color, DrawCommand, DrawList, Rect, TextAlign},
     host::{DemoReport, run_scene},
@@ -318,14 +317,14 @@ impl Content
         hasher.finish()
     }
 
-    /// 门户块指纹：门户类别代次 + 实例交互代次 + 会话内部代数（导航/滚动/选中/视图）。
+    /// 门户块指纹：实例交互、目录事实与图标就绪。
     pub(super) fn portal_key(&self, instance: &str) -> u64
     {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.epoch("portal").hash(&mut hasher);
         self.instance_epoch(instance).hash(&mut hasher);
-        self.portals.generation().hash(&mut hasher);
+        self.portals.generation(instance).hash(&mut hasher);
+        super::thumbs::icon_epoch().hash(&mut hasher);
         self.portals.hovered_row(instance).hash(&mut hasher);
         hasher.finish()
     }
@@ -344,10 +343,6 @@ impl Content
         if kinds & RELOAD_COLLECT != 0
         {
             self.bump_kind("collect");
-        }
-        if kinds & RELOAD_PORTAL != 0
-        {
-            self.bump_kind("portal");
         }
         if kinds & RELOAD_SCENE != 0
         {
@@ -399,10 +394,10 @@ impl Content
 
     /// 每条行框受格子内容内边距与剩余高度双重限制；收集箱按行模型绘制，超出内容盒的行不画（原生暂无滚动）。
     #[cfg(test)]
-    pub(super) fn draw(&self, list: &mut DrawList, component: &str, id: &str, r: Rect, header: f32, color: Color) { self.draw_with_params(list, component, id, r, header, color, &crate::native_ui::render::ui_params::UiParams::baseline(), &crate::native_ui::render::theme::RowStyle::default(), &mut Default::default(), std::time::Instant::now()); }
+    pub(super) fn draw(&self, list: &mut DrawList, component: &str, id: &str, r: Rect, header: f32, color: Color) { self.draw_with_params(list, component, id, r, header, color, &crate::native_ui::render::ui_params::UiParams::baseline(), &crate::native_ui::render::theme::RowStyle::default(), &mut None); }
 
     /// 带场景参数快照的绘制：天气的文字尺寸按元素键取值；`row` 是主题给列表行（收集箱）的中性选中与行顶焦点条样式。
-    pub(super) fn draw_with_params(&self, list: &mut DrawList, component: &str, id: &str, r: Rect, header: f32, color: Color, params: &crate::native_ui::render::ui_params::UiParams, row: &crate::native_ui::render::theme::RowStyle, motion: &mut ScreenMotion, now: Instant)
+    pub(super) fn draw_with_params(&self, list: &mut DrawList, component: &str, id: &str, r: Rect, header: f32, color: Color, params: &crate::native_ui::render::ui_params::UiParams, row: &crate::native_ui::render::theme::RowStyle, row_bar: &mut Option<RowBar>)
     {
         let area = if component == "official.weather"
         {
@@ -440,7 +435,7 @@ impl Content
                     list.push(DrawCommand::TabularCaption { rect: Rect::new(area.x, area.y + y, area.width, h), text: clock, size, weight, color, align: TextAlign::Center });
                 }
             }
-            "official.collect-box" => self.draw_collect(list, area, id, color, params, row, motion, now),
+            "official.collect-box" => self.draw_collect(list, area, id, color, params, row, row_bar),
             "official.weather" => self.draw_weather(list, area, id, color, params),
             _ =>
             {}

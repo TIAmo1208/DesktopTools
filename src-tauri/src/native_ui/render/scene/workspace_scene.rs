@@ -445,9 +445,9 @@ impl PluginStage
     pub(super) fn frames(&self) -> std::collections::HashMap<String, crate::native_ui::render_tree::PluginTiles> { self.frames.clone() }
 
     /// 只采样该屏已编译好的轨道，不重新执行插件入口或布局。
-    pub(super) fn advance_animations(&mut self, monitor_id: &str, delta_ms: f64) -> bool
+    pub(super) fn sample_animations(&mut self, monitor_id: &str, now: std::time::Instant, animate: bool) -> bool
     {
-        self.frames.get_mut(monitor_id).is_some_and(|tiles| tiles.advance_animations(delta_ms))
+        self.frames.get_mut(monitor_id).is_some_and(|tiles| tiles.sample_animations(now, animate))
     }
 
     /// 某屏的插件帧。

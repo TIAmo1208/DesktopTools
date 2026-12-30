@@ -444,6 +444,25 @@ impl DrawList
     /// 追加一条指令（不带语义标签）。
     pub fn push(&mut self, command: DrawCommand) { self.push_inner(None, command); }
 
+    /// 装配单个块时回填行条，保留原裁剪栈与指令标签的对应关系。
+    pub(super) fn insert_overlay(&mut self, at: usize, command: DrawCommand)
+    {
+        debug_assert!(self.blocks.is_empty());
+        self.tags.resize(self.commands.len(), None);
+        self.commands.insert(at, command);
+        self.tags.insert(at, None);
+    }
+
+    /// 标题命令组的透明层紧贴带语义标签的裁剪指令；只更新该层，不影响文字与内容层。
+    pub(super) fn set_header_opacity(&mut self, value: f32)
+    {
+        if let Some(index) = self.tags.iter().position(|tag| tag.as_deref() == Some(super::geometry_dump::keys::FRAME_HEADER_COMMANDS))
+            && let Some(DrawCommand::PushOpacity { opacity }) = self.commands.get_mut(index.saturating_sub(1))
+        {
+            *opacity = value;
+        }
+    }
+
     /// 把一组底层背景指令插到列表最前面（选中/悬停行底必须先于图标与文字绘制）。
     pub fn prepend_background(&mut self, commands: &[DrawCommand])
     {

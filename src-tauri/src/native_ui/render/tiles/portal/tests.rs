@@ -21,7 +21,7 @@ fn folders_use_shell_icon_without_changing_file_rows_or_geometry()
     let image = ImageRef::new(std::sync::Arc::new(crate::backend::platform::windows::shell_image::ShellImage { width: 1, height: 1, bgra: vec![0, 0, 0, 255], data_url: String::new() }));
     let icons = |image: Option<&ImageRef>| {
         let mut list = DrawList::new();
-        draw_with_folder_icon(&mut list, &view, &layout, &style, image, "", &mut Default::default(), std::time::Instant::now());
+        draw_with_folder_icon(&mut list, &view, &layout, &style, image, "", &mut None);
         list.commands().iter().enumerate().filter(|(index, _)| list.tag_at(*index) == Some(keys::PORTAL_ITEM_ICON)).map(|(_, cmd)| cmd.clone()).collect::<Vec<_>>()
     };
     let fallback = icons(None);
@@ -59,7 +59,7 @@ fn list_and_tile_views_read_the_same_icon_facts()
         let layout = layout_with(&view, Rect::new(0., 0., 300., 280.), 0., 13., measure);
         let provider = Counting { calls: std::cell::RefCell::new(Vec::new()), image: image.clone() };
         let mut list = DrawList::new();
-        draw_with_folder_icon(&mut list, &view, &layout, &style, Some(&provider), "", &mut Default::default(), std::time::Instant::now());
+        draw_with_folder_icon(&mut list, &view, &layout, &style, Some(&provider), "", &mut None);
         let calls = provider.calls.into_inner();
         assert!(!calls.is_empty(), "两种视图都应取图标");
         for (path, is_dir, modified) in &calls
@@ -351,7 +351,7 @@ fn wash_rows_use_neutral_fills_and_top_focus_bar()
     // animate=false：关闭动效直接画整条，不启动重绘线程，测试不依赖时钟。
     let style = PortalStyle { text: ink, accent: Color(0x2266ffff), dark: false, row: crate::native_ui::render::theme::RowStyle { focus, border, ink, focus_top: true, wash: true, animate: false, duration_ms: 500. } };
     let mut list = DrawList::new();
-    draw_with_folder_icon(&mut list, &listed, &layout, &style, None::<&crate::native_ui::render::draw::ImageRef>, "wash", &mut Default::default(), std::time::Instant::now());
+    draw_with_folder_icon(&mut list, &listed, &layout, &style, None::<&crate::native_ui::render::draw::ImageRef>, "wash", &mut None);
     let commands = list.commands();
     let selected_rect = layout.rows.iter().find(|row| row.index == 0).expect("选中行").rect;
     let hovered_rect = layout.rows.iter().find(|row| row.index == 1).expect("悬停行").rect;

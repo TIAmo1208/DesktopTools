@@ -278,6 +278,8 @@ struct Screen
     /// 此屏的橙条轨道与最早到期时刻。
     motion: super::focus_bar::ScreenMotion,
     motion_due: Option<Instant>,
+    /// 只在本屏音乐采样或内容更新时推进，避免无关动画刷新音乐块。
+    music_revision: u64,
     music_frame_due: Option<Instant>,
     music_next_allowed: Instant, // 合并频谱推送与歌词动画，两者共用用户配置的帧预算。
     hovered_control: Option<(String, String)>,
@@ -4516,12 +4518,8 @@ fn system_animations_enabled() -> bool
     unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(std::ptr::addr_of_mut!(enabled).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).is_ok() && enabled.as_bool() }
 }
 
-/// 一帧：场景 + 焦点边框 + 该屏菜单；`thumbs` 给桌面项目真实图标，缺图时由绘制回退占位。
-/// 音乐块每帧都要重建：它的构造会保存按钮框并决定下一帧调度，不能复用旧列表。
-static MUSIC_BLOCK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 /// 内容块各自的脏来源指纹：只有对应功能区变化时才重建那一块。
-fn block_keys(shared: &Shared, motion: &super::focus_bar::ScreenMotion, content: Option<&crate::native_ui::render::content::Content>) -> BlockKeys
+fn block_keys(shared: &Shared, content: Option<&crate::native_ui::render::content::Content>) -> BlockKeys
 {
     let mut keys = BlockKeys::default();
     // 字号角色/字体指纹实际接入块键：设置层的标准字号与 fontOffset、字体代次都混入组件与门户块。
@@ -4546,20 +4544,17 @@ fn block_keys(shared: &Shared, motion: &super::focus_bar::ScreenMotion, content:
     if let Some(content) = content
     {
         keys.clock = content.clock_key();
-        keys.music = MUSIC_BLOCK_SEQ.fetch_add(1, Ordering::Relaxed);
         for component in &shared.s.components
         {
-            // 标题工具的淡入淡出是逐帧动画：把当前不透明度折进块指纹，动画期间该块重建。
-            let opacity = shared.titles.opacity(&component.instance_id).to_bits() as u64;
             match component.component_id.as_str()
             {
                 "official.weather" =>
                 {
-                    keys.weather.insert(component.instance_id.clone(), content.weather_key(&component.instance_id) ^ opacity);
+                    keys.weather.insert(component.instance_id.clone(), content.weather_key(&component.instance_id));
                 }
                 "official.collect-box" =>
                 {
-                    keys.collect.insert(component.instance_id.clone(), content.collect_key(&component.instance_id) ^ motion.row_generation() ^ opacity);
+                    keys.collect.insert(component.instance_id.clone(), content.collect_key(&component.instance_id));
                 }
                 _ =>
                 {}
@@ -4567,8 +4562,7 @@ fn block_keys(shared: &Shared, motion: &super::focus_bar::ScreenMotion, content:
         }
         for portal in &shared.s.folder_portals
         {
-            let opacity = shared.titles.opacity(&portal.id).to_bits() as u64;
-            keys.portal.insert(portal.id.clone(), content.portal_key(&portal.id) ^ motion.row_generation() ^ opacity.rotate_left(32));
+            keys.portal.insert(portal.id.clone(), content.portal_key(&portal.id));
         }
     }
     keys
@@ -4578,15 +4572,18 @@ fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, dev
 {
     let now = Instant::now();
     let now_ms = now.duration_since(shared.music_epoch).as_millis() as u64;
-    let animations = (if shared.p.follow_system_reduced_motion
+    let animate = if shared.p.follow_system_reduced_motion
     {
         shared.system_animated
     }
     else
     {
         shared.p.interface_animations
-    }) && !crate::backend::platform::windows::refresh_policy::is_paused(&screen.monitor);
-    let mut next_frame = false;
+    };
+    let animations = animate && !crate::backend::platform::windows::refresh_policy::is_paused(&screen.monitor);
+    let plugin_active = shared.plugins.borrow_mut().sample_animations(&screen.monitor, now, animate);
+    let refresh_music = screen.dirty || screen.music_frame_due.is_some_and(|due| due <= now);
+    let mut music_active = false;
     // `--tuning`：记录当前悬停格子，浮层在帧尾读取；未激活时一次原子读即返回。
     if crate::native_ui::render::tuning::enabled()
         && let Some(id) = screen.hovered.as_deref()
@@ -4596,10 +4593,14 @@ fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, dev
     }
     let mut list = {
         let plugins = shared.plugins.borrow();
-        // 只有出现在这次真实绘制中的实例会写回按钮框；收起、移屏与删除后释放历史。
-        for (_, buttons) in screen.music_motion.values_mut()
+        // 复用音乐块时也保留已发布按钮框和原期限，只有真正重采样才清理离场实例。
+        if refresh_music
         {
-            *buttons = None;
+            screen.music_revision = screen.music_revision.wrapping_add(1);
+            for (_, buttons) in screen.music_motion.values_mut()
+            {
+                *buttons = None;
+            }
         }
         let state = &mut screen.music_motion;
         let content = shared.session.content.as_ref();
@@ -4612,10 +4613,11 @@ fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, dev
             let (motion, last_buttons) = state.get_mut(instance).unwrap();
             let (list, buttons, active) = motion.draw(now_ms, animations, &data.music_song_key, &data.music, layout, text, border, |line, size| painter.measure_caption_width(line, size, 400).ok());
             *last_buttons = Some(buttons);
-            next_frame |= active;
+            music_active |= active;
             (list, buttons)
         };
-        let mut keys = block_keys(shared, &screen.motion, content);
+        let mut keys = block_keys(shared, content);
+        keys.music = screen.music_revision;
         keys.fence_scroll_hover.clone_from(&screen.fence_scroll_hover);
         keys.fence_scroll_pressed = screen.fence_scroll_drag.as_ref().map(|(id, _)| id.clone());
         let expanded = shared.hover_expand.as_ref().map(|(id, _)| id.as_str());
@@ -4626,12 +4628,16 @@ fn paint_screen(shared: &Shared, screen: &mut Screen, painter: &mut Painter, dev
     };
     screen.next_frame = now + FRAME_INTERVAL;
     screen.motion_due = screen.motion.next_due(now);
-    screen.music_motion.retain(|_, (_, buttons)| buttons.is_some());
-    // 频谱帧间隔取设置里的「刷新帧率」：这里是原生侧唯一的节奏来源，不能写死 16ms，
-    // 否则界面上的帧率设置无效，而且比设置的帧率多烧数倍 CPU。
-    let spectrum_frame = Duration::from_millis(u64::from(1000 / u32::from(shared.p.music_spectrum_fps.clamp(15, 60))));
-    screen.music_next_allowed = now + spectrum_frame;
-    screen.music_frame_due = (animations && next_frame).then_some(screen.music_next_allowed);
+    if plugin_active { screen.request_motion_frame(); }
+    if refresh_music || music_active
+    {
+        screen.music_motion.retain(|_, (_, buttons)| buttons.is_some());
+        // 频谱帧间隔取设置里的「刷新帧率」：这里是原生侧唯一的节奏来源，不能写死 16ms，
+        // 否则界面上的帧率设置无效，而且比设置的帧率多烧数倍 CPU。
+        let spectrum_frame = Duration::from_millis(u64::from(1000 / u32::from(shared.p.music_spectrum_fps.clamp(15, 60))));
+        screen.music_next_allowed = now + spectrum_frame;
+        screen.music_frame_due = (animations && music_active).then_some(screen.music_next_allowed);
+    }
     // 菜单不再画进桌面宿主：它由置顶弹层窗口承载（见 `menu_popup`），否则任何前台窗口都能盖住它。
     // 拖动反馈：目标围栏描边 + 指针旁的状态芯片。
     if let Some((items, (px, py), target)) = screen.drag.as_ref()
@@ -5123,7 +5129,7 @@ pub fn spawn_native_desktop(app: tauri::AppHandle)
                 }
             });
             let _ = app.listen(crate::contracts::APPLICATION_SNAPSHOT_CHANGED_EVENT, |_| request_repaint());
-            let _ = app.listen("desktop-refresh-policy-changed", |_| request_repaint());
+            let _ = app.listen("desktop-refresh-policy-changed", |_| wake_pump());
             let _ = app.listen("windows-accent-color-changed", |_| {
                 // 系统强调色不写偏好：原生缓存已由 monitor 更新，这里只让场景块和预览窗重新取色。
                 ACCENT_CHANGED.store(true, Ordering::SeqCst);
@@ -5334,6 +5340,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             music_motion: Default::default(),
             motion: Default::default(),
             motion_due: None,
+            music_revision: 0,
             music_frame_due: None,
             music_next_allowed: Instant::now(),
             hovered_control: None,
@@ -5434,8 +5441,6 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
     // 首次隐藏桌面图标后重建一次接管可见性；此后只有 Explorer 又显示图标时才再做，壁纸切换完全不触发。
     recompose_desktop_layer(&screens, takeover_guard.shell);
     let start = Instant::now();
-    // 插件轨道只取常驻循环的单调时间，不向 QuickJS 注入墙钟或新增线程。
-    let mut plugin_sample = start;
     // 前台窗口轮询：本窗口不抢激活，收不到可靠的失活消息；靠前台身份变化清理残留输入态。
     let mut last_foreground = unsafe { GetForegroundWindow() };
     let mut foreground_checked = start;
@@ -5500,12 +5505,6 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         if let Some(action) = take_pending_drag_start(&shared.drag_pause)
         {
             (shared, screens, painter, thumbs) = modal_scroll::run(shared, screens, painter, thumbs, &devices, action)?;
-        }
-        let delta_ms = now.duration_since(plugin_sample).as_secs_f64() * 1000.;
-        plugin_sample = now;
-        for screen in &mut screens
-        {
-            screen.dirty |= shared.plugins.borrow_mut().advance_animations(&screen.monitor, delta_ms);
         }
         // 前台换了别的程序：本窗口不抢激活，收不到可靠的失活消息，这里统一清理拖动/框选/悬停/菜单，
         // 否则下一次进来的鼠标移动会被残留的拖动分支吃掉，用户看到的就是「桌面层卡住」。
@@ -7729,6 +7728,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             else if std::mem::take(&mut screen.resume_pending)
             {
                 screen.motion_due = Some(anim_now);
+                screen.music_frame_due = Some(anim_now);
             }
             if frame_due(anim_now, screen.dirty, screen.animation_due(header), visible, paused, screen.next_frame).is_none_or(|due| due > anim_now)
             {
@@ -8008,6 +8008,27 @@ mod tests
         }
         assert_eq!(frames, [31, 0]);
         assert_eq!(due, None);
+    }
+
+    #[test]
+    fn rapid_hover_targets_share_one_screen_budget()
+    {
+        use super::super::focus_bar::{BarSlot, ScreenMotion};
+        let mut motion = ScreenMotion::default();
+        let start = Instant::now();
+        let mut next = start;
+        let mut frames = 0;
+        for ms in 0..3000
+        {
+            let now = start + Duration::from_millis(ms);
+            if frame_due(now, false, Some(now), true, false, next) == Some(now)
+            {
+                motion.bar(BarSlot::ItemHover, Some(&ms.to_string()), true, 500., now);
+                frames += 1;
+                next = now + FRAME_INTERVAL;
+            }
+        }
+        assert!((1..=180).contains(&frames));
     }
 
     #[test]
@@ -8966,7 +8987,7 @@ mod hover_expand_tests
         let reloaded = Content::read(&root, &snapshot, &ApplicationPreferences::default());
         // 生产里菜单在画过之后打开：先走一次同一绘制入口，自动档才有实际几何档位。
         let mut probe = DrawList::new();
-        reloaded.draw_with_params(&mut probe, "official.weather", &weather_id, super::super::draw::Rect::new(0., 0., 454., 372.), 28., Color::TRANSPARENT, &crate::native_ui::render::ui_params::UiParams::baseline(), &crate::native_ui::render::theme::RowStyle::default(), &mut Default::default(), std::time::Instant::now());
+        reloaded.draw_with_params(&mut probe, "official.weather", &weather_id, super::super::draw::Rect::new(0., 0., 454., 372.), 28., Color::TRANSPARENT, &crate::native_ui::render::ui_params::UiParams::baseline(), &crate::native_ui::render::theme::RowStyle::default(), &mut None);
         assert_eq!(reloaded.weather_display_mode(&weather_id), Some((false, "full")), "重载后按几何显示完整预报");
         // 模拟泵线程采纳这次写入：让后面的菜单读到新的工作区与内容。
         shared.s = snapshot.clone();
@@ -8993,7 +9014,7 @@ mod hover_expand_tests
         drop(shared);
         let reloaded = Content::read(&root, &snapshot, &ApplicationPreferences::default());
         let mut probe = DrawList::new();
-        reloaded.draw_with_params(&mut probe, "official.weather", &weather_id, super::super::draw::Rect::new(0., 0., 404., 172.), 28., Color::TRANSPARENT, &crate::native_ui::render::ui_params::UiParams::baseline(), &crate::native_ui::render::theme::RowStyle::default(), &mut Default::default(), std::time::Instant::now());
+        reloaded.draw_with_params(&mut probe, "official.weather", &weather_id, super::super::draw::Rect::new(0., 0., 404., 172.), 28., Color::TRANSPARENT, &crate::native_ui::render::ui_params::UiParams::baseline(), &crate::native_ui::render::theme::RowStyle::default(), &mut None);
         assert_eq!(reloaded.weather_display_mode(&weather_id), Some((false, "hourly")), "重载后显示小时预报");
         std::fs::remove_dir_all(root).ok();
     }
@@ -9011,6 +9032,78 @@ mod hover_expand_tests
     }
 
     #[test]
+    fn cached_list_motion_matches_each_sample_without_rebuilding_content()
+    {
+        use super::super::geometry::{DpiScale, PixelRect};
+        use super::super::focus_bar::ScreenMotion;
+        let root = std::env::temp_dir().join(format!("desktop-tools-block-motion-{}", std::process::id()));
+        let folder = root.join("主题-行条");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("manifest.ini"), "[plugin]\nid = plugin.test-block-motion\nname = 主题-行条\nversion = 1.0.0\nrole = theme\n").unwrap();
+        std::fs::write(folder.join("theme.json"), r#"{"appearance":{},"ui":{"decoration.focus.style":"top","decoration.focus.durationMs":500,"decoration.selection.style":"wash"}}"#).unwrap();
+        for (kind, id, floating) in [("collect-box", "c1", false), ("portal", "p1", false), ("weather", "c1", false), ("portal", "p1", true), ("weather", "c1", true)]
+        {
+            let mut snapshot = scene();
+            snapshot.fences.clear();
+            snapshot.components[0].component_id = if kind == "weather" { "official.weather" } else { "official.collect-box" }.into();
+            snapshot.components[0].bounds.height = 300.;
+            snapshot.components[0].bounds.width = 360.;
+            snapshot.tile_appearances.get_mut("component:c1").unwrap().collapsed = false;
+            snapshot.folder_portals[0].appearance.collapsed = false;
+            if floating
+            {
+                snapshot.tile_appearances.get_mut("component:c1").unwrap().title_mode = crate::contracts::TileTitleMode::Hover;
+                snapshot.folder_portals[0].appearance.title_mode = crate::contracts::TileTitleMode::Hover;
+            }
+            let prefs = ApplicationPreferences {
+                plugin_directory: root.to_string_lossy().into_owned(),
+                theme_plugin_id: Some("plugin.test-block-motion".into()),
+                follow_system_reduced_motion: false,
+                interface_animations: true,
+                folder_portal_enabled: true,
+                weather_enabled: true,
+                ..Default::default()
+            };
+            let mut content = super::super::content::geometry_content(kind, "有内容", id).unwrap();
+            if kind == "portal" { content.portals_mut().hover(id, Some(1)); }
+            if kind == "collect-box" { content.set_collect_hover(id, Some(1)); }
+            let shared = shared_state(snapshot, prefs, Some(content), std::cell::RefCell::new(PluginStage::empty()), None);
+            let g = HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, 960, 840), DpiScale::new(96));
+            let mut cache = SceneCache::default();
+            let mut motion = ScreenMotion::default();
+            let start = Instant::now();
+            shared.titles.pointer(0, Some(id), false, 0);
+            let mut previous = None;
+            let mut reference = ScreenMotion::default();
+            for ms in [0, 100, 200, 300, 500, 600, 800]
+            {
+                if ms == 500 { shared.titles.pointer(0, None, true, ms); }
+                shared.titles.sample(0, ms, true);
+                let now = start + Duration::from_millis(ms);
+                let content = shared.session.content.as_ref();
+                let keys = block_keys(&shared, content);
+                let draw = |cache: &mut SceneCache, motion: &mut ScreenMotion| {
+                    draw_with_focus_content_thumbs_plugins_selected_cached(&shared.s, &shared.p, "A", g, None, None, content, Some(&shared.titles), None, None, &[], None, cache, &keys, None, None, motion, now)
+                };
+                let list = draw(&mut cache, &mut motion);
+                assert!(list.is_balanced());
+                assert_eq!(list, draw(&mut SceneCache::default(), &mut reference), "{kind} {ms}ms 缓存命中与重装指令一致");
+                if ms > 0
+                {
+                    assert_eq!(cache.rebuilt, 0, "{kind} {ms}ms 动画只改覆盖指令");
+                }
+                if ms == 100 || ms == 600 || (ms == 300 && kind != "weather")
+                {
+                    assert_ne!(previous.as_ref(), Some(&list), "{kind} {ms}ms 仍需画出过渡");
+                }
+                if kind != "weather" && ms == 0 { assert!(motion.next_due(now).is_some(), "{kind}"); }
+                previous = Some(list);
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn row_motion_keeps_the_other_screens_content_keys()
     {
         use super::super::focus_bar::{BarSlot, ScreenMotion};
@@ -9018,11 +9111,14 @@ mod hover_expand_tests
         snapshot.components[0].component_id = "official.collect-box".into();
         let shared = shared_state(snapshot, ApplicationPreferences::default(), Some(Content::default()), std::cell::RefCell::new(PluginStage::empty()), None);
         let mut a = ScreenMotion::default();
-        let b = ScreenMotion::default();
-        let before = block_keys(&shared, &b, shared.session.content.as_ref());
+        let before = block_keys(&shared, shared.session.content.as_ref());
         assert!(!before.collect.is_empty() && !before.portal.is_empty());
-        a.bar(BarSlot::CollectRow("c".into()), Some("1"), true, 500., Instant::now());
-        let after = block_keys(&shared, &b, shared.session.content.as_ref());
+        let now = Instant::now();
+        a.bar(BarSlot::CollectRow("c".into()), Some("1"), true, 500., now);
+        assert!(a.next_due(now).is_some());
+        shared.titles.pointer(0, Some("c1"), false, 0);
+        shared.titles.sample(0, 100, true);
+        let after = block_keys(&shared, shared.session.content.as_ref());
         assert_eq!(before.collect, after.collect);
         assert_eq!(before.portal, after.portal);
     }

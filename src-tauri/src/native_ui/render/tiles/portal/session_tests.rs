@@ -6,14 +6,36 @@ use super::super::portal_tile::PortalViewMode;
 fn hover_transition_only_changes_its_own_portal()
 {
     let mut sessions = PortalSessions::fixture("p", r"C:\资料", vec![], PortalState::Ready, None);
-    let before = sessions.base_generation();
+    let before = sessions.generation("p");
     assert!(sessions.hover("p", Some(0)));
     assert_eq!(sessions.hovered_row("p"), Some(0));
     assert_eq!(sessions.hovered_row("other"), None);
     assert!(!sessions.hover("p", Some(0)));
     assert!(sessions.hover("p", None));
     assert_eq!(sessions.hovered_row("p"), None);
-    assert_eq!(sessions.base_generation(), before);
+    assert_eq!(sessions.generation("p"), before);
+}
+
+/// 两屏门户共用会话表，实例的本地输入不能导致其它门户重建。
+#[test]
+fn portal_interactions_only_invalidate_the_owning_instance()
+{
+    let mut sessions = PortalSessions::fixture("TEST-MON-A", r"C:\资料", vec![], PortalState::Ready, None);
+    sessions.sessions.extend(PortalSessions::fixture("TEST-MON-B", r"D:\资料", vec![], PortalState::Ready, None).sessions);
+    let initial = sessions.generation("TEST-MON-A");
+    let before = sessions.generation("TEST-MON-B");
+    sessions.set_scroll("TEST-MON-A", 20.);
+    sessions.select("TEST-MON-A", Some(1));
+    sessions.toggle_view("TEST-MON-A");
+    assert_eq!(sessions.generation("TEST-MON-A"), initial + 3);
+    assert_eq!(sessions.generation("TEST-MON-B"), before);
+    assert_eq!(sessions.scroll("TEST-MON-B"), 0.);
+
+    let mut fresh = PortalSessions::fixture("TEST-MON-A", r"C:\资料", vec![], PortalState::Empty, None);
+    fresh.sessions.extend(PortalSessions::fixture("TEST-MON-B", r"D:\资料", vec![], PortalState::Ready, None).sessions);
+    sessions.adopt_refreshed(fresh);
+    assert_eq!(sessions.generation("TEST-MON-A"), initial + 4);
+    assert_eq!(sessions.generation("TEST-MON-B"), before);
 }
 
 /// 面包屑：根目录只有根节点，子目录逐级追加；盘符根显示 `C:`。
@@ -35,14 +57,14 @@ fn rename_item_projects_new_name_and_moves_selection_with_row()
     let mut sessions = PortalSessions::fixture("p", r"C:\资料", items, PortalState::Ready, None);
     sessions.select("p", Some(2));
     assert!(sessions.hover("p", Some(2)));
-    let before = sessions.base_generation();
+    let before = sessions.generation("p");
     assert!(sessions.rename_item("p", "z.txt", "0.txt"));
     let view = sessions.view("p").unwrap();
     assert_eq!(view.items.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), ["A目录", "0.txt", "b.txt"], "目录仍优先，文件按新名称升序重排");
     assert!(!view.items.iter().any(|item| item.name == "z.txt"), "旧名称行立即消失");
     assert_eq!(view.icon_facts.iter().map(|fact| fact.path.as_str()).collect::<Vec<_>>(), [r"C:\资料\A目录", r"C:\资料\0.txt", r"C:\资料\b.txt"], "图标事实随条目同步换位与换路径");
     assert_eq!((view.selected, view.hover), (Some(1), Some(1)), "选中/悬停跟随被改名的行，不留在原索引");
-    assert_eq!(sessions.base_generation(), before + 1, "会话代数推进以失效缓存");
+    assert_eq!(sessions.generation("p"), before + 1, "会话代数推进以失效缓存");
     assert!(!sessions.rename_item("p", "z.txt", "别的.txt"), "旧名已不存在，不重复改名");
     assert!(!sessions.rename_item("missing", "b.txt", "c.txt"));
 

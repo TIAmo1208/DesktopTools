@@ -14,7 +14,7 @@ fn forecast(city: &str, temp: i32) -> Arc<Value> { Arc::new(json!({"source":"for
 fn temperatures(c: &Content, id: &str) -> Vec<String>
 {
     let mut l = DrawList::new();
-    c.draw_with_params(&mut l, "official.weather", id, Rect::new(0., 0., 454., 372.), 28., Color(0xffffffff), &crate::native_ui::render::ui_params::UiParams::baseline(), &crate::native_ui::render::theme::RowStyle::default(), &mut Default::default(), std::time::Instant::now());
+    c.draw_with_params(&mut l, "official.weather", id, Rect::new(0., 0., 454., 372.), 28., Color(0xffffffff), &crate::native_ui::render::ui_params::UiParams::baseline(), &crate::native_ui::render::theme::RowStyle::default(), &mut None);
     l.commands()
         .iter()
         .filter_map(|cmd| match cmd

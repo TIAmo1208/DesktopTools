@@ -77,6 +77,20 @@ impl PluginTiles
     /// 记录某实例的帧（后写覆盖，同一实例只保留最新一帧）。
     pub fn insert(&mut self, instance_id: impl Into<String>, frame: TileFrame) { self.0.insert(instance_id.into(), frame); }
 
+    /// 只在所属屏出帧时采样。返回仍有轨道在播放，包括当前透明度恰好没变的区间。
+    pub(crate) fn sample_animations(&mut self, now: std::time::Instant, animate: bool) -> bool
+    {
+        let mut active = false;
+        for frame in self.0.values_mut()
+        {
+            if let Some(track) = &mut frame.opacity_motion
+            {
+                active |= track.sample_at(&mut frame.draw, now, animate);
+            }
+        }
+        active
+    }
+
     /// 推进本屏全部轨道；返回实际透明度是否改变，平台据此决定是否重绘。
     pub fn advance_animations(&mut self, delta_ms: f64) -> bool
     {

@@ -89,6 +89,8 @@ pub struct TileOpacity
 {
     spec: Box<TileMotion>,
     motion: Motion<f64>,
+    /// 新插件帧有独立起点，暂停恢复按墙钟跳到当前值。
+    started: std::time::Instant,
     elapsed_ms: f64,
 }
 
@@ -164,7 +166,15 @@ impl TileOpacity
         draw.push(DrawCommand::PushOpacity { opacity: spec.keyframes[0].value as f32 });
         draw.append(&content);
         draw.push(DrawCommand::PopOpacity);
-        Ok(Box::new(Self { spec, motion, elapsed_ms: 0. }))
+        Ok(Box::new(Self { spec, motion, started: std::time::Instant::now(), elapsed_ms: 0. }))
+    }
+
+    /// 同一帧即使处于透明度平台段也要保留下一个期限。
+    pub(super) fn sample_at(&mut self, draw: &mut DrawList, now: std::time::Instant, animate: bool) -> bool
+    {
+        let elapsed = if animate { now.saturating_duration_since(self.started).as_secs_f64() * 1000. } else { self.motion.duration_ms() };
+        self.advance(draw, (elapsed - self.elapsed_ms).max(0.));
+        !self.motion.done_at(self.elapsed_ms)
     }
 
     /// 时钟由宿主提供；走完后只保留终帧，不再采样。

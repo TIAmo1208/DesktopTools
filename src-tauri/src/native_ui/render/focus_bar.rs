@@ -21,7 +21,7 @@ fn system_animations_enabled() -> bool
 }
 
 /// 同屏互斥的反馈位置，两个列表按实例独立计时。
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum BarSlot
 {
     ItemHover,
@@ -48,7 +48,6 @@ impl BarState
 pub(super) struct ScreenMotion
 {
     slots: HashMap<BarSlot, BarState>,
-    row_generation: u64,
 }
 
 impl ScreenMotion
@@ -64,7 +63,6 @@ impl ScreenMotion
             self.slots.remove(&slot);
             return (1., 1.);
         }
-        let row = matches!(slot, BarSlot::PortalRow(_) | BarSlot::CollectRow(_));
         let state = self.slots.entry(slot).or_insert_with(|| BarState { key: key.into(), at: now, duration_ms });
         if state.key != key
         {
@@ -74,19 +72,55 @@ impl ScreenMotion
         {
             return (1., 1.);
         }
-        if row
-        {
-            self.row_generation = self.row_generation.wrapping_add(1);
-        }
         bar_progress_at(state.at, now, true, state.duration_ms)
     }
 
-    pub(super) fn row_generation(&self) -> u64 { self.row_generation }
+    /// 折叠、换页、移屏或删除实例也会让悬停行消失。
+    pub(super) fn retain_rows(&mut self, present: impl Fn(&BarSlot) -> bool)
+    {
+        self.slots.retain(|slot, _| !matches!(slot, BarSlot::CollectRow(_) | BarSlot::PortalRow(_)) || present(slot));
+    }
 
     /// 从已经画出的时刻安排下一帧，最后一帧精确落在终点。
     pub(super) fn next_due(&self, now: Instant) -> Option<Instant>
     {
         self.slots.values().map(BarState::end).filter(|end| *end > now).min().map(|end| end.min(now + Duration::from_millis(16)))
+    }
+}
+
+/// 缓存行底与文字之间的插入位置，采样后的指令只写入本帧副本。
+#[derive(Clone)]
+pub(super) struct RowBar
+{
+    pub slot: BarSlot,
+    key: String,
+    at: usize,
+    rect: Rect,
+    color: Color,
+    duration_ms: f32,
+}
+
+impl RowBar
+{
+    pub(super) fn record(list: &mut super::draw::DrawList, pending: &mut Option<Self>, slot: BarSlot, index: usize, rect: Rect, selected: bool, style: &super::theme::RowStyle)
+    {
+        if !selected && style.animate && style.duration_ms > 0.
+        {
+            *pending = Some(Self { slot, key: index.to_string(), at: list.len(), rect, color: style.focus, duration_ms: style.duration_ms });
+        }
+        else if let Some(bar) = bar_command(rect, style.focus, (1., 1.))
+        {
+            list.push(bar);
+        }
+    }
+
+    pub(super) fn paint(self, list: &mut super::draw::DrawList, motion: &mut ScreenMotion, enabled: bool, now: Instant)
+    {
+        let progress = motion.bar(self.slot, Some(&self.key), enabled, self.duration_ms, now);
+        if let Some(bar) = bar_command(self.rect, self.color, progress)
+        {
+            list.insert_overlay(self.at, bar);
+        }
     }
 }
 

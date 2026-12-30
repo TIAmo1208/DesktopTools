@@ -1,15 +1,22 @@
 //! 将门户布局绘制成带几何键的指令。
-use crate::native_ui::render::focus_bar::{BarSlot, ScreenMotion};
-use std::time::Instant;
+use crate::native_ui::render::focus_bar::{BarSlot, RowBar};
 use super::*;
 use crate::native_ui::render::{draw::fit_center, thumbs::PortalIconProvider};
 
 /// 绘制：导航、滚动列表或状态行；所有会进几何契约的元素就地打清单键。
-pub fn draw(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle) { draw_with_folder_icon(list, view, layout, style, None::<&crate::native_ui::render::draw::ImageRef>, "", &mut Default::default(), std::time::Instant::now()); }
+pub fn draw(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle)
+{
+    let mut pending = None;
+    draw_with_folder_icon(list, view, layout, style, None::<&crate::native_ui::render::draw::ImageRef>, "", &mut pending);
+    if let Some(bar) = pending
+    {
+        bar.paint(list, &mut Default::default(), false, std::time::Instant::now());
+    }
+}
 
 /// 生产入口：图标提供者在列表与平铺共用同一个缓存；独立诊断和失败路径仍画内置图形。
-/// `instance` 是门户实例 id，只用来隔离各门户的行顶焦点条动画槽位；独立诊断传空串共用默认槽位。
-pub(in crate::native_ui::render) fn draw_with_folder_icon<P: PortalIconProvider + ?Sized>(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle, folder_icon: Option<&P>, instance: &str, motion: &mut ScreenMotion, now: Instant)
+/// `instance` 是门户实例 id，只用来隔离各门户的行顶焦点条动画槽位；独立诊断直接画终态。
+pub(in crate::native_ui::render) fn draw_with_folder_icon<P: PortalIconProvider + ?Sized>(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle, folder_icon: Option<&P>, instance: &str, row_bar: &mut Option<RowBar>)
 {
     if layout.content.width <= 0.0 || layout.content.height <= 0.0
     {
@@ -23,7 +30,7 @@ pub(in crate::native_ui::render) fn draw_with_folder_icon<P: PortalIconProvider 
     match view.state
     {
         PortalState::Loading | PortalState::Empty | PortalState::Error => draw_state(list, view, layout, style),
-        PortalState::Ready => draw_items(list, view, layout, style, folder_icon, instance, motion, now),
+        PortalState::Ready => draw_items(list, view, layout, style, folder_icon, instance, row_bar),
     }
     list.push(DrawCommand::PopClip);
     // 只要有可滚动内容就画：顶部不画会让人以为这里没有更多内容。
@@ -65,7 +72,7 @@ fn draw_nav(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style
 }
 
 /// 列表：行底色（悬停 / 选中）、图标槽、名称；行盒与名称盒都按布局导出。
-fn draw_items<P: PortalIconProvider + ?Sized>(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle, icons: Option<&P>, instance: &str, motion: &mut ScreenMotion, now: Instant)
+fn draw_items<P: PortalIconProvider + ?Sized>(list: &mut DrawList, view: &PortalView, layout: &PortalLayout, style: &PortalStyle, icons: Option<&P>, instance: &str, row_bar: &mut Option<RowBar>)
 {
     let Some(items) = layout.items
     else
@@ -74,12 +81,6 @@ fn draw_items<P: PortalIconProvider + ?Sized>(list: &mut DrawList, view: &Portal
     };
     list.note_box(crate::native_ui::render::geometry_dump::keys::PORTAL_ITEMS, items);
     let rows = &style.row;
-    // 行顶焦点条槽位按门户实例隔离：多个门户同帧绘制时只清理各自的槽位，不互相重置动画。
-
-    // 选中的行常亮整条；只有悬停的非选中行才播一次展开动画。
-    let animating = view.hover.filter(|index| Some(*index) != view.selected);
-    let key = animating.filter(|_| rows.focus_top).map(|index| index.to_string());
-    let progress = motion.bar(BarSlot::PortalRow(instance.into()), key.as_deref(), rows.animate, rows.duration_ms, now);
     for row in &layout.rows
     {
         list.note_rounded_box(crate::native_ui::render::geometry_dump::keys::PORTAL_ITEM, row.rect, ITEM_RADIUS);
@@ -108,11 +109,7 @@ fn draw_items<P: PortalIconProvider + ?Sized>(list: &mut DrawList, view: &Portal
         }
         if rows.focus_top && (selected || hovered)
         {
-            let progress = if selected { (1., 1.) } else { progress };
-            if let Some(bar) = crate::native_ui::render::focus_bar::bar_command(row.rect, rows.focus, progress)
-            {
-                list.push(bar);
-            }
+            RowBar::record(list, row_bar, BarSlot::PortalRow(instance.into()), row.index, row.rect, selected, rows);
         }
         let item = &view.items[row.index];
         // 图标事实与条目同序：按图标槽边长取原生尺寸的系统图标（列表 16、平铺 48）。

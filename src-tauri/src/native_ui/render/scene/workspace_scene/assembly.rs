@@ -1,4 +1,4 @@
-use crate::native_ui::render::focus_bar::{BarSlot, ScreenMotion};
+use crate::native_ui::render::focus_bar::{BarSlot, RowBar, ScreenMotion};
 use std::time::Instant;
 use super::shell::{Companion, header_commands_opacity};
 use super::*;
@@ -28,7 +28,17 @@ pub(in crate::native_ui::render) struct Block
     /// 布局半：矩形、成员、动作、优先级与裁剪。
     pub layout: BlockLayout,
     /// 绘制半：该块的绘制指令。
-    pub list: DrawList, // 该块的绘制指令。
+    pub list: DrawList,
+    /// 只缓存叠加位置和内容，透明度与宽度在取出副本后采样。
+    row_bar: Option<RowBar>,
+    header_overlay: Option<HeaderOverlay>,
+}
+
+#[derive(Clone)]
+enum HeaderOverlay
+{
+    Commands,
+    Floating { label: String, companion: Option<Companion>, pinned: bool, collapsed: bool },
 }
 
 impl std::ops::Deref for Block
@@ -407,7 +417,7 @@ fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
         }
         draw_item(&mut l, &item.stable_reference, rect, false, text, item_shadow, thumbs, &item_name_face);
         // 未归类桌面项始终铺在格子下层：层级键单独分一层，不让持久 zIndex 越过任何格子。
-        blocks.push(Block { layout: BlockLayout { id: item.stable_reference.clone(), kind: TargetKind::Item, rect, header: 0., members: Vec::new(), actions: Vec::new(), content_clip: None, priority: 70, z: item.z_index as i32, component_id: None }, list: l });
+        blocks.push(Block { row_bar: None, header_overlay: None, layout: BlockLayout { id: item.stable_reference.clone(), kind: TargetKind::Item, rect, header: 0., members: Vec::new(), actions: Vec::new(), content_clip: None, priority: 70, z: item.z_index as i32, component_id: None }, list: l });
     }
     for f in &s.fences
     {
@@ -504,7 +514,7 @@ fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
             draw_fence_header(&mut l, r, title_face.track, label, title_face.size, title_weight, text, commands_opacity.unwrap_or(0.), title_opacity, FenceHeaderStyle { collapsed, sort: f.sort_mode, list_layout: f.layout_mode == FenceLayoutMode::List }, g.dpi.scale());
         }
         // 围栏本体：`1000 + 持久 z`、优先级 50。
-        blocks.push(Block { layout: BlockLayout { id: f.id.clone(), kind: TargetKind::Fence, rect: r, header, members, actions, content_clip, priority: 50, z: TILE_Z_BASE + f.z_index as i32, component_id: None }, list: l });
+        blocks.push(Block { row_bar: None, header_overlay: None, layout: BlockLayout { id: f.id.clone(), kind: TargetKind::Fence, rect: r, header, members, actions, content_clip, priority: 50, z: TILE_Z_BASE + f.z_index as i32, component_id: None }, list: l });
     }
     for c in &s.components
     {
@@ -568,17 +578,9 @@ fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
         let subtitle: Option<&str> = peek.map(|(_, summary)| summary).filter(|summary| !summary.is_empty());
         let music = c.component_id == "official.music-control";
         let collect = c.component_id == "official.collect-box";
-        let hot_header = titles.is_some_and(|titles| titles.presented(&c.instance_id));
-        let commands_opacity = (music || weather || collect).then(|| {
-            if a.is_some_and(|a| a.button_mode != Default::default())
-            {
-                1.
-            }
-            else
-            {
-                titles.map_or(0., |titles| titles.opacity(&c.instance_id))
-            }
-        });
+        let pinned = a.is_some_and(|a| a.button_mode != Default::default());
+        let commands_opacity = (music || weather || collect).then_some(if pinned { 1. } else { 0. });
+        let mut row_bar = None;
         let (mut l, r, header) = shell_with_commands(
             p,
             g,
@@ -662,22 +664,24 @@ fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
             }
             else
             {
-                content.draw_with_params(&mut l, &c.component_id, &c.instance_id, r, header, text, params, &crate::native_ui::render::theme::RowStyle::from_theme(&theme, p), motion, now);
+                content.draw_with_params(&mut l, &c.component_id, &c.instance_id, r, header, text, params, &crate::native_ui::render::theme::RowStyle::from_theme(&theme, p), &mut row_bar);
             }
         }
-        if (music || weather) && header == 0. && hot_header
+        let header_overlay = if (music || weather) && header == 0.
         {
-            // 悬浮标题覆盖带与外壳同源圆角：调大卡片圆角时顶部不能留旧弧度。
-            let band_radius = params.len_scoped(&c.component_id, "card.radius", super::card_radius_base(&c.component_id, p), 0., CARD_RADIUS_MAX);
-            l.append(&super::shell::header_band(r, HEADER, band_radius, theme.palette.resolve_name("--fence-surface").unwrap_or(Color(0x20262894))));
-            // 悬浮标题只取原始轨道：固定按钮偏好只让命令组常显 1，标题仍按 200ms 轨道淡入淡出。
-            let title_opacity = titles.map_or(0., |titles| titles.opacity(&c.instance_id));
-            let title_size = params.len_scoped(&c.component_id, "title.fontSize", super::title_size_base(&c.component_id, p), 6., 32.);
-            let title_weight = params.len_scoped(&c.component_id, "title.fontWeight", theme.decor.title_weight.unwrap_or(650) as f32, 100., 900.) as u16;
-            draw_component_header(&mut l, r, HEADER, a.and_then(|a| a.title.as_deref()).unwrap_or(title_text).to_string(), title_size, title_weight, text, commands_opacity.unwrap_or(0.), title_opacity, false, g.dpi.scale(), detail_enabled.map(Companion::Detail));
+            Some(HeaderOverlay::Floating {
+                label: a.and_then(|a| a.title.as_deref()).unwrap_or(title_text).to_owned(),
+                companion: detail_enabled.map(Companion::Detail),
+                pinned,
+                collapsed: false,
+            })
         }
+        else
+        {
+            (commands_opacity.is_some() && !pinned).then_some(HeaderOverlay::Commands)
+        };
         // 组件本体是 `data-hit-kind="component"`、优先级 60；顶层组件没有自己的 z-index，按 0 计。
-        let block = Block { layout: BlockLayout { id: c.instance_id.clone(), kind: TargetKind::Component, rect: r, header, members: Vec::new(), actions, content_clip, priority: 60, z: 0, component_id: Some(c.component_id.clone()) }, list: l };
+        let block = Block { row_bar, header_overlay, layout: BlockLayout { id: c.instance_id.clone(), kind: TargetKind::Component, rect: r, header, members: Vec::new(), actions, content_clip, priority: 60, z: 0, component_id: Some(c.component_id.clone()) }, list: l };
         if let (Some(state), Some(key)) = (cache.as_deref_mut(), block_key)
         {
             state.blocks.insert(block.id.clone(), (key, block.clone()));
@@ -702,7 +706,7 @@ fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
         {
             let label = Path::new(&portal.root_path).file_name().and_then(|v| v.to_str()).unwrap_or("文件夹门户");
             let appearance = &portal.appearance;
-            let sampled = titles.map_or(0., |titles| titles.opacity(&portal.id));
+            let mut row_bar = None;
             let view = content.and_then(|data| data.portal_view(&portal.id));
             let companion = (!appearance.collapsed).then(|| Companion::View(view.as_ref().map_or(crate::native_ui::render::portal_tile::PortalViewMode::List, |view| view.view)));
             // 和其它格子共用标题外壳与工具组，仅提供视图切换动作。
@@ -715,7 +719,7 @@ fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
                 portal.appearance.collapsed,
                 HEADER,
                 None,
-                Some(header_commands_opacity(appearance, false, sampled)),
+                Some(header_commands_opacity(appearance, false, 0.)),
                 companion,
                 super::shell::portal_commands_width(appearance.collapsed), // 与门户实际画出的命令组等宽。
                 None,
@@ -735,30 +739,63 @@ fn scene_blocks_impl(frame: SceneFrame<'_, '_>) -> Vec<Block>
                     {
                         let layout = crate::native_ui::render::portal_tile::layout(view, area, content.portal_scroll(&portal.id), p.font_size as f32);
                         let folder_icon = thumbs.and_then(Thumbs::folder_icon);
-                        crate::native_ui::render::portal_tile::draw_with_folder_icon(&mut l, view, &layout, &portal_style(p), folder_icon.as_ref(), &portal.id, motion, now);
+                        crate::native_ui::render::portal_tile::draw_with_folder_icon(&mut l, view, &layout, &portal_style(p), folder_icon.as_ref(), &portal.id, &mut row_bar);
                     }
                     content_clip = Some(area);
                 }
             }
-            if header <= 0. && appearance.title_mode == crate::contracts::TileTitleMode::Hover && sampled > 0.
+            let header_overlay = if header <= 0. && appearance.title_mode == crate::contracts::TileTitleMode::Hover
             {
-                let radius = params.len_scoped("portal", "card.radius", super::card_radius_base("portal", p), 0., CARD_RADIUS_MAX);
-                let band = super::shell::header_band(r, HEADER, radius, theme.palette.resolve_name("--fence-surface").unwrap_or(Color(0x20262894)));
-                l.push(DrawCommand::PushOpacity { opacity: sampled });
-                l.append(&band);
-                l.push(DrawCommand::PopOpacity);
-                let size = params.len_scoped("portal", "title.fontSize", super::title_size_base("portal", p), 6., 32.);
-                let weight = params.len_scoped("portal", "title.fontWeight", theme.decor.title_weight.unwrap_or(650) as f32, 100., 900.) as u16;
-                draw_component_header(&mut l, r, HEADER, appearance.title.as_deref().unwrap_or(label).to_owned(), size, weight, text, header_commands_opacity(appearance, true, sampled), sampled, appearance.collapsed, g.dpi.scale(), companion);
+                Some(HeaderOverlay::Floating { label: appearance.title.as_deref().unwrap_or(label).to_owned(), companion, pinned: false, collapsed: appearance.collapsed })
             }
+            else
+            {
+                (appearance.button_mode == Default::default()).then_some(HeaderOverlay::Commands)
+            };
             // 门户同样是 `1000 + 持久 z`、优先级 60（与组件同优先级，靠插入顺序决定先后：门户在后）。
-            let block = Block { layout: BlockLayout { id: portal.id.clone(), kind: TargetKind::Portal, rect: r, header, members: Vec::new(), actions: Vec::new(), content_clip, priority: 60, z: TILE_Z_BASE + portal.z_index as i32, component_id: None }, list: l };
+            let block = Block { row_bar, header_overlay, layout: BlockLayout { id: portal.id.clone(), kind: TargetKind::Portal, rect: r, header, members: Vec::new(), actions: Vec::new(), content_clip, priority: 60, z: TILE_Z_BASE + portal.z_index as i32, component_id: None }, list: l };
             if let (Some(state), Some(key)) = (cache.as_deref_mut(), portal_key)
             {
                 state.blocks.insert(block.id.clone(), (key, block.clone()));
                 state.rebuilt += 1;
             }
             blocks.push(block);
+        }
+    }
+
+    // 每块按原来的指令位置叠加，随后整体参加排序，重叠的格子仍按原层序遮挡。
+    motion.retain_rows(|slot| blocks.iter().any(|block| block.row_bar.as_ref().is_some_and(|bar| &bar.slot == slot)));
+    for block in &mut blocks
+    {
+        if let Some(bar) = block.row_bar.take()
+        {
+            bar.paint(&mut block.list, motion, crate::native_ui::render::focus_bar::animations_enabled(p), now);
+        }
+        let Some(overlay) = block.header_overlay.take() else { continue; };
+        let Some(titles) = titles else { continue; };
+        let sampled = titles.opacity(&block.id);
+        match overlay
+        {
+            HeaderOverlay::Commands => block.list.set_header_opacity(sampled),
+            HeaderOverlay::Floating { label, companion, pinned, collapsed } =>
+            {
+                let portal = block.kind == TargetKind::Portal;
+                if (portal && sampled <= 0.) || (!portal && !titles.presented(&block.id))
+                {
+                    continue;
+                }
+                let scope = block.layout.component_id.as_deref().unwrap_or("portal");
+                let r = block.layout.rect;
+                let radius = params.len_scoped(scope, "card.radius", super::card_radius_base(scope, p), 0., CARD_RADIUS_MAX);
+                let band = super::shell::header_band(r, HEADER, radius, theme.palette.resolve_name("--fence-surface").unwrap_or(Color(0x20262894)));
+                // 门户的背景跟随淡出，天气和音乐的标题带在呈现期间保持实色。
+                if portal { block.list.push(DrawCommand::PushOpacity { opacity: sampled }); }
+                block.list.append(&band);
+                if portal { block.list.push(DrawCommand::PopOpacity); }
+                let size = params.len_scoped(scope, "title.fontSize", super::title_size_base(scope, p), 6., 32.);
+                let weight = params.len_scoped(scope, "title.fontWeight", theme.decor.title_weight.unwrap_or(650) as f32, 100., 900.) as u16;
+                draw_component_header(&mut block.list, r, HEADER, label, size, weight, text, if pinned { 1. } else { sampled }, sampled, collapsed, g.dpi.scale(), companion);
+            }
         }
     }
 
@@ -954,7 +991,7 @@ fn finish_blocks(mut blocks: Vec<Block>, p: &ApplicationPreferences, g: HostGeom
     }
     else
     {
-        (1., 1.)
+        motion.bar(BarSlot::ItemSelected, None, false, duration, now)
     };
     let tile_progress = motion.bar(BarSlot::TileFocus, tile_focus.filter(|_| focus_top), animate, duration, now);
     let hover_progress = motion.bar(BarSlot::ItemHover, row_target.filter(|_| focus_top), animate, duration, now);
@@ -998,7 +1035,7 @@ fn finish_blocks(mut blocks: Vec<Block>, p: &ApplicationPreferences, g: HostGeom
     // 选中和 hover 共用项目/行外缘；描边与焦点条都归所属块，并裁到相同的内容视口。
     for block in blocks.iter_mut()
     {
-        let Block { layout: info, list } = block;
+        let Block { layout: info, list, .. } = block;
         if info.kind == TargetKind::Item
         {
             let picked = is_picked(&info.id);
@@ -1112,7 +1149,7 @@ mod block_cache_tests
         list.push(DrawCommand::PushClip { rect: clip });
         draw_item_hover(&mut list, row, Color(0xffffffff), true);
         list.push(DrawCommand::PopClip);
-        let block = Block { layout: BlockLayout { id: "f".into(), kind: crate::native_ui::render::input::TargetKind::Fence, rect: Rect::new(0., 0., 130., 100.), header: 15., members: vec![("item".into(), row)], actions: vec![], content_clip: Some(clip), priority: 50, z: 1, component_id: None }, list };
+        let block = Block { row_bar: None, header_overlay: None, layout: BlockLayout { id: "f".into(), kind: crate::native_ui::render::input::TargetKind::Fence, rect: Rect::new(0., 0., 130., 100.), header: 15., members: vec![("item".into(), row)], actions: vec![], content_clip: Some(clip), priority: 50, z: 1, component_id: None }, list };
         let g = HostGeometry::for_work_area(PixelRect::new(0, 0, 400, 300), DpiScale::new(96));
         let list = finish_blocks(vec![block], &ApplicationPreferences::default(), g, &mut ScreenMotion::default(), Instant::now(), None, None, &["item".into()], &UiParams::baseline());
         let i = (0..list.len()).find(|i| list.tag_at(*i) == Some(crate::native_ui::render::geometry_dump::keys::FENCE_ITEM_SELECTION)).unwrap();

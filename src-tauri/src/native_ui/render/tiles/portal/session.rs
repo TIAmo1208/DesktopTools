@@ -67,8 +67,6 @@ pub(super) struct PortalSessions
     /// 本地确认改名的全局递增序号：后台刷新快照只能清理它读取前已存在的那段历史，不能清掉之后的新确认。
     pending_sequence: u64,
     on_read: Option<fn()>, // 常驻输入只排队，独立诊断同步读取。
-    /// 会话内部代数：导航/滚动/选中/悬停/视图任何变化都自增，块缓存据此判断门户块是否重建。
-    generation: u64,
 }
 
 /// 一条本地已确认、待目录事实核对的门户改名记录。
@@ -85,6 +83,8 @@ pub(super) struct PendingPortalRename
 #[derive(Clone)]
 struct Session
 {
+    /// 目录、选中、滚动与视图变动只失效本实例。
+    generation: u64,
     root: String,
     current: String,
     items: Vec<PortalItem>,
@@ -100,13 +100,30 @@ struct Session
 
 impl Session
 {
+    fn touch(&mut self) { self.generation = self.generation.wrapping_add(1); }
+
+    /// 后台一次重读多个门户，只有目录事实变化的实例才换缓存键。
+    fn preserve_interaction(&mut self, current: &Session)
+    {
+        self.scroll = current.scroll;
+        self.selected = current.selected;
+        self.hover = current.hover;
+        self.view = current.view;
+        self.generation = current.generation;
+        if self.root != current.root || self.current != current.current || self.state != current.state
+            || self.error != current.error || self.items != current.items || self.icon_facts != current.icon_facts
+        {
+            self.touch();
+        }
+    }
+
     /// 从绑定根目录起步读取一次；失败时保留绑定路径并进入错误态。
     fn read(root: &str) -> Self { Self::read_at(root, root) }
 
     /// 从指定根/当前目录起步读取一次（调用方已在后台核对仍属同一绑定）；失败时保留规范根与目标目录，供错误态重试当前目录。
     fn read_at(root: &str, current: &str) -> Self
     {
-        let mut session = Self { root: root.to_string(), current: current.to_string(), items: Vec::new(), icon_facts: Vec::new(), state: PortalState::Loading, error: None, scroll: 0.0, selected: None, hover: None, view: Default::default() };
+        let mut session = Self { generation: 1, root: root.to_string(), current: current.to_string(), items: Vec::new(), icon_facts: Vec::new(), state: PortalState::Loading, error: None, scroll: 0.0, selected: None, hover: None, view: Default::default() };
         session.reload();
         session
     }
@@ -162,6 +179,7 @@ impl Session
     }
 
     fn request_read(&mut self,notify:Option<fn()>) {
+        self.touch();
         if let Some(notify)=notify {self.state=PortalState::Loading;self.error=None;self.items.clear();notify();} else {self.reload();}
     }
 
@@ -193,7 +211,7 @@ impl PortalSessions
     {
         let icon_facts = items.iter().map(|item| PortalIconFact { path: std::path::Path::new(root).join(&item.name).to_string_lossy().into_owned(), modified_unix: None }).collect();
         let mut sessions = Self::default();
-        sessions.sessions.insert(id.to_string(), Session { root: root.to_string(), current: root.to_string(), items, icon_facts, state, error, scroll: 0.0, selected: None, hover: None, view: Default::default() });
+        sessions.sessions.insert(id.to_string(), Session { generation: 1, root: root.to_string(), current: root.to_string(), items, icon_facts, state, error, scroll: 0.0, selected: None, hover: None, view: Default::default() });
         sessions
     }
 
@@ -209,10 +227,12 @@ impl PortalSessions
     /// 写入滚动偏移（上界由布局钳位，不在状态里猜可视高度）。
     pub(super) fn set_scroll(&mut self, id: &str, value: f32)
     {
-        self.touch();
+        let next = value.max(0.0);
         if let Some(session) = self.sessions.get_mut(id)
+            && session.scroll != next
         {
-            session.scroll = value.max(0.0);
+            session.scroll = next;
+            session.touch();
         }
     }
 
@@ -246,6 +266,7 @@ impl PortalSessions
             session.icon_facts = paired.into_iter().map(|(_, fact)| fact).collect();
             session.selected = selected_name.and_then(|name| session.items.iter().position(|item| item.name == name));
             session.hover = hover_name.and_then(|name| session.items.iter().position(|item| item.name == name));
+            session.touch();
             session.current.clone()
         };
         // 追加而非覆盖：连续改名 a→b→c 时保留整条历史，迟到的 a 旧快照也不能越过更新的 c。
@@ -256,7 +277,6 @@ impl PortalSessions
             new_name: new_name.to_string(),
             sequence: self.pending_sequence,
         });
-        self.touch();
         true
     }
 
@@ -338,10 +358,7 @@ impl PortalSessions
                         session.root = current.root.clone();
                         session.current = current.current.clone();
                     }
-                    session.scroll = current.scroll;
-                    session.selected = current.selected;
-                    session.hover = current.hover;
-                    session.view = current.view;
+                    session.preserve_interaction(&current);
                     self.sessions.insert(id, session);
                 }
                 Some(current) if current.root != session.root || current.current != session.current =>
@@ -369,10 +386,7 @@ impl PortalSessions
                             self.pending_renames.remove(&id);
                         }
                     }
-                    session.scroll = current.scroll;
-                    session.selected = current.selected;
-                    session.hover = current.hover;
-                    session.view = current.view;
+                    session.preserve_interaction(&current);
                     self.sessions.insert(id, session);
                 }
                 None => { self.sessions.insert(id, session); }
@@ -383,15 +397,8 @@ impl PortalSessions
         self.pending_renames.retain(|id, _| active.contains(id));
     }
 
-    /// 会话内部代数（导航/滚动/选中/悬停/视图变化都会推进）。
-    pub(super) fn generation(&self) -> u64 { self.generation ^ crate::native_ui::render::thumbs::icon_epoch() }
-
-    /// 不含图标落定代次的会话代数：状态迁移单测用它核对精确增量，避免并行取图干扰。
-    #[cfg(test)]
-    pub(super) fn base_generation(&self) -> u64 { self.generation }
-
-    /// 推进会话代数：内容块的缓存键据此变化。
-    fn touch(&mut self) { self.generation = self.generation.wrapping_add(1); }
+    /// 实例交互与共享图标就绪分别参与内容指纹，避免两个来源同时推进时互相抵消。
+    pub(super) fn generation(&self, id: &str) -> u64 { self.sessions.get(id).map_or(0, |session| session.generation) }
 
     /// 目录事件重读后保留会话内的呈现状态：滚动、选中、悬停与列表/平铺视图。
     #[cfg(test)]
@@ -420,10 +427,11 @@ impl PortalSessions
     /// 记录选中行（`None` 清空）。
     pub(super) fn select(&mut self, id: &str, index: Option<usize>)
     {
-        self.touch();
         if let Some(session) = self.sessions.get_mut(id)
+            && session.selected != index
         {
             session.selected = index;
+            session.touch();
         }
     }
 
@@ -446,9 +454,9 @@ impl PortalSessions
     /// 列表 / 平铺互切：只改会话呈现，不动目录与选中；滚动回到顶部（两种布局行高不同）。
     pub(super) fn toggle_view(&mut self, id: &str)
     {
-        self.touch();
         if let Some(session) = self.sessions.get_mut(id)
         {
+            session.touch();
             session.view = match session.view
             {
                 super::portal_tile::PortalViewMode::List => super::portal_tile::PortalViewMode::Tile,

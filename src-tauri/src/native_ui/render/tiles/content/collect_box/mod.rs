@@ -1,6 +1,5 @@
 //! 收集行、预览来源、列表滚动、命中与绘制。
-use crate::native_ui::render::focus_bar::{BarSlot, ScreenMotion};
-use std::time::Instant;
+use crate::native_ui::render::focus_bar::{BarSlot, RowBar};
 use super::*;
 use crate::native_ui::render::input::VerticalScrollbar;
 
@@ -1034,7 +1033,7 @@ impl Content
 
     pub(in crate::native_ui::render) fn available_collect_name(&self, index: usize) -> Option<&str> { self.collect_meta.get(index).filter(|meta| meta.available).map(|meta| meta.name.as_str()) }
 
-    pub(super) fn draw_collect(&self, list: &mut DrawList, area: Rect, id: &str, color: Color, _params: &crate::native_ui::render::ui_params::UiParams, row_style: &crate::native_ui::render::theme::RowStyle, motion: &mut ScreenMotion, now: Instant)
+    pub(super) fn draw_collect(&self, list: &mut DrawList, area: Rect, id: &str, color: Color, _params: &crate::native_ui::render::ui_params::UiParams, row_style: &crate::native_ui::render::theme::RowStyle, row_bar: &mut Option<RowBar>)
     {
         // 行/状态文字与行盒/带高都取同一份角色快照，布局与命中不再各算一套。
         let face = &self.collect_face;
@@ -1070,13 +1069,8 @@ impl Content
             }
             // 分离排列的类型分隔线：旧界面 `li[data-group-start]::before` 的 1px 线，位于该组第一条上方 4 DIP。
             let separated = self.collect_view(id).separated;
-            // 行顶焦点条槽位按收集箱实例隔离；选中行常亮整条，只有悬停的非选中行播一次展开动画。
-
             let hover_row = self.collect_hover(id);
             let selected_row = |index: usize| self.collect_name(index).is_some_and(|name| self.collect_selections.get(id).is_some_and(|s| s.contains(name)));
-            let animating = hover_row.filter(|&index| !selected_row(index));
-            let key = animating.filter(|_| row_style.focus_top).map(|index| index.to_string());
-            let progress = motion.bar(BarSlot::CollectRow(id.into()), key.as_deref(), row_style.animate, row_style.duration_ms, now);
             let mut previous_kind: Option<usize> = None;
             list.push(DrawCommand::PushClip { rect: area });
             for (index, rect, visible_rect) in self.collect_rows_in(area, id)
@@ -1109,11 +1103,7 @@ impl Content
                 }
                 if row_style.focus_top && (selected || hovered)
                 {
-                    let progress = if selected { (1., 1.) } else { progress };
-                    if let Some(bar) = crate::native_ui::render::focus_bar::bar_command(rect, row_style.focus, progress)
-                    {
-                        list.push(bar);
-                    }
+                    RowBar::record(list, row_bar, BarSlot::CollectRow(id.into()), index, rect, selected, row_style);
                 }
                 draw_collect_row(list, item, rect, visible_rect, self.collect_image_width, color, face);
             }
