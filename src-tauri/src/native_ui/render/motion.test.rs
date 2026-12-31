@@ -16,16 +16,6 @@ fn curves_hit_endpoints()
     }
 }
 
-/// 规格表的时间函数能直接换成曲线；认不出的按线性兜底。
-#[test]
-fn curve_from_spec_timing()
-{
-    assert_eq!(Curve::from_timing(&TimingFunction::EaseOut), Curve::EaseOut);
-    assert_eq!(Curve::from_timing(&TimingFunction::CubicBezier([0.2, 0.0, 0.0, 1.0])), Curve::CubicBezier([0.2, 0.0, 0.0, 1.0]));
-    assert_eq!(Curve::from_timing(&TimingFunction::Steps { count: 4, jump: "end".into() }), Curve::Steps { count: 4 });
-    assert_eq!(Curve::from_timing(&TimingFunction::Other("spring(1)".into())), Curve::Linear, "未知曲线按线性兜底");
-}
-
 /// `ease-in` 前段慢、`ease-out` 前段快。
 #[test]
 fn keyword_curves_bend_the_right_way()
@@ -123,17 +113,4 @@ fn rect_values_interpolate()
         assert!((actual - expected).abs() < 1e-6, "矩形插值应逐分量相等：{middle:?}");
     }
     assert_eq!(motion.value_at(100.0), [10.0, 20.0, 20.0, 30.0]);
-}
-
-/// 规格表动效段直接变成动效：时长与曲线取段落值，零时长回落默认值。
-#[test]
-fn motion_from_spec_segment()
-{
-    let segment = MotionSegment { target: "opacity".into(), duration_ms: 180.0, delay_ms: 20.0, timing: TimingFunction::CubicBezier([0.2, 0.0, 0.0, 1.0]) };
-    let motion = Motion::from_segment(&segment, 0.0f32, 1.0, 200.0);
-    assert_eq!(motion.duration_ms(), 180.0);
-    assert!(motion.value_at(20.0).abs() < 1e-9, "延迟边界应停在起点");
-    assert_eq!(motion.value_at(200.0), 1.0);
-    let zero = MotionSegment { duration_ms: 0.0, delay_ms: 0.0, ..segment };
-    assert_eq!(Motion::from_segment(&zero, 0.0f32, 1.0, 200.0).duration_ms(), 200.0);
 }

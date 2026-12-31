@@ -73,4 +73,4 @@ React feature -> bridge -> Tauri command/event -> src-tauri/src
 
 ## 已删除与去向
 
-旧 WebView 桌面树（`features/workspace`、`features/tiles` 的格子外框、`features/tile-content` 的各格子、`features/desktop-items`、`features/components` 的运行时装配、`?desktop-host=1` 页面分支与启动覆盖层）随原生渲染删除；桌面装配、命中、投放与浮岛内容现在由 `src-tauri/src/native_ui/render/` 持有。旧界面样式仍作为视觉对照保存在 `scripts/ui-fixtures/` 与只读对照仓，不参与运行。
+旧 WebView 桌面树（`features/workspace`、`features/tiles` 的格子外框、`features/tile-content` 的各格子、`features/desktop-items`、`features/components` 的运行时装配、`?desktop-host=1` 页面分支与启动覆盖层）随原生渲染删除；桌面装配、命中、投放与浮岛内容现在由 `src-tauri/src/native_ui/render/` 持有。`scripts/ui-fixtures/` 提供原生绘制回归的场景参数。

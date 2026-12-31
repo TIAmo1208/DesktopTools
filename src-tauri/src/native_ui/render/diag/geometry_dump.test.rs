@@ -1,6 +1,6 @@
 //! `render::geometry_dump` 的合同测试：全量矩阵、键序列、DPI 不变性与矩形边界。
 //!
-//! 断言的依据是共享清单 `scripts/几何元素清单.json`（与旧 UI 夹具同一份）：
+//! 断言的依据是共享清单 `scripts/几何元素清单.json`：
 //! 键集合与顺序、矩阵规模都以它为准，不在测试里另抄一份屏幕表。
 
 use super::*;
@@ -162,7 +162,7 @@ fn screens_paint_the_expected_element_keys()
     {
         assert!(music.iter().any(|painted| painted == key) && empty_music.iter().any(|painted| painted == key), "有无会话都应保留 {key}");
     }
-    // 门户：有内容时画导航、列表、首条、图标与名称（旧 UI 没有溢出提示，原生也不画）；
+    // 门户：有内容时画导航、列表、首条、图标与名称；
     // 空目录只画外壳、导航、状态行与 0 高的列表节点。
     let portal = present("portal", "宽", "dark", "有内容");
     for key in shell.iter().copied().chain(["portal.content", "portal.breadcrumb", "portal.items", "portal.item", "portal.item.icon", "portal.item.name"])

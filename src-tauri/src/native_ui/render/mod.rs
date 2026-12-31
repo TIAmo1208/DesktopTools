@@ -12,7 +12,6 @@
 //! `--native-content-overflow-example`、`--native-surface-input`（命中与焦点）、
 //! `--native-surface-resident`（常驻原生桌面骨架，默认不自动退出）、
 //! `--native-geometry-dump`（原生几何导出，见 [`geometry_dump`]）、
-//! `--native-spec-diff`（规格表与几何导出对账，见 [`spec_diff`]）、
 //! `--native-layer-trace-snapshot`（显式轨迹环境变量下的只读层级快照，见 [`layer_trace`]）。
 
 mod focus_bar;
@@ -65,10 +64,6 @@ pub(crate) mod geometry_dump;
 pub mod layout;
 #[path = "motion.rs"]
 pub mod motion;
-#[path = "spec.rs"]
-pub mod spec;
-#[path = "diag/spec_diff.rs"]
-mod spec_diff;
 
 #[path = "widgets/common/mod.rs"]
 pub mod common;
@@ -154,7 +149,6 @@ pub use preview_window::run_preview;
 pub(crate) use resident::request_desktop_item_rename;
 pub(crate) use resident::{collect_saved, weather_forecast};
 pub use resident::{run_resident, spawn_native_desktop};
-pub use spec_diff::run_spec_diff;
 /// 菜单动作自检：无窗口、无桌面改动，只在进程内走菜单计划与动作解释。
 pub fn run_menu_selftest() -> serde_json::Value { crate::backend::commands::workspace_menu::selftest_report() }
 

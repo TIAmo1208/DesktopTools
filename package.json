@@ -24,7 +24,6 @@
         "preui:golden": "node scripts/with-tmp.mjs cargo build --manifest-path src-tauri/Cargo.toml --features ui-golden --bin desktop-tools --bin ui-golden-diff --target-dir build/target",
         "ui:golden": "node scripts/ui-golden.mjs",
         "ui:workbench": "node scripts/ui-workbench.mjs",
-        "ui:spec-diff": "node scripts/with-tmp.mjs cargo run --manifest-path src-tauri/Cargo.toml --bin desktop-tools -- --native-spec-diff",
         "test:scripts": "node --test \"scripts/*.test.mjs\" && npm run docs:check",
         "scratch:check": "node scripts/检查scratch索引.mjs",
         "native:candidate": "node scripts/native-candidate.mjs",

@@ -511,7 +511,7 @@ pub(super) fn shell_with_commands(p: &ApplicationPreferences, g: HostGeometry, b
                 // 标题行交给布局求解器：标题占剩余宽、工具列固定宽、间距与内边距取页面值。
                 let title_rect = if commands_width > 0.
                 {
-                    let container = crate::native_ui::render::layout::RowInput { width: inset.width, height: track, padding: crate::native_ui::render::spec::Edges { top: 2., right: 4., bottom: 2., left: 4. }, gap: 2., align: crate::native_ui::render::spec::AlignItems::Center };
+                    let container = crate::native_ui::render::layout::RowInput { width: inset.width, height: track, padding: crate::native_ui::render::layout::Edges { top: 2., right: 4., bottom: 2., left: 4. }, gap: 2., align: crate::native_ui::render::layout::AlignItems::CENTER };
                     let children = [crate::native_ui::render::layout::RowChild { width: None, height: line }, crate::native_ui::render::layout::RowChild { width: Some(commands_width), height: 24. }];
                     match crate::native_ui::render::layout::flex_row(&container, &children)
                     {

@@ -5,8 +5,7 @@
 //!   `scripts/几何元素清单.json`，内容数据全部由本模块与 [`super::content`] 的自包含夹具造出；
 //! - 几何只从**绘制处**读取：绘制代码用 [`DrawList::push_tagged`] / [`DrawList::note_box`] /
 //!   [`DrawList::begin_group`] 就地打上清单键，导出侧汇总，不在导出侧复制布局公式；
-//! - `rect` 一律是 DIP、原点为格子外框左上角；DPI 只改光栅：同一 `尺寸/主题/状态` 只算一次几何，
-//!   `dpi=1` 与 `dpi=1.25` 的 capture 共享同一份元素数组。
+//! - `rect` 一律是 DIP、原点为格子外框左上角。每档 DPI 单独求解原生布局。
 
 use std::path::PathBuf;
 
@@ -32,7 +31,7 @@ use crate::contracts::{
     ComponentInstanceSnapshot, FenceLayoutMode, FenceSnapshot, FenceSortMode, FolderPortalInstance, TileAppearance, WorkspaceGrid, WorkspaceInteractionSnapshot, WorkspaceRect, WorkspaceSnapshot,
 };
 
-/// 共享几何元素清单（与旧 WebView 基准夹具同一份键集合与矩阵）。
+/// 原生几何元素与场景清单。
 const CONTRACT: &str = include_str!("../../../../../scripts/几何元素清单.json");
 
 /// 输出格式标识。
@@ -59,11 +58,11 @@ pub(super) mod keys
     pub const FRAME_HEADER_COMMANDS: &str = "frame.header.commands";
     /// 标题折叠按钮。
     pub const FRAME_HEADER_COLLAPSE: &str = "frame.header.collapse";
-    /// 围栏标题排序按钮（旧 UI 契约未单列，仅用于命中与绘制标注）。
+    /// 围栏标题排序按钮（仅用于命中与绘制标注）。
     pub const FRAME_HEADER_SORT: &str = "frame.header.sort";
-    /// 围栏标题平铺/列表切换按钮（旧 UI 契约未单列，仅用于命中与绘制标注）。
+    /// 围栏标题平铺/列表切换按钮（仅用于命中与绘制标注）。
     pub const FRAME_HEADER_LAYOUT: &str = "frame.header.layout";
-    /// 收集箱标题「新建收集项」按钮（旧 UI 契约未单列，仅用于命中与绘制标注）。
+    /// 收集箱标题「新建收集项」按钮（仅用于命中与绘制标注）。
     pub const FRAME_HEADER_NEW: &str = "frame.header.new";
 
     /// 音乐内容盒。
@@ -694,12 +693,12 @@ fn host_geometry(scale: f64) -> HostGeometry
 fn music_view(state: &str) -> MusicView
 {
     if state == "无会话" { return MusicView::default(); }
-    // 与冻结的旧 UI 输入相同：有会话与能力位，但没有封面、时间轴、歌词或音频样本。
+    // 音乐样本：有会话与能力位，但没有封面、时间轴、歌词或音频样本。
     MusicView { has_session: true, title: "晴天".into(), artist: "周杰伦".into(), source: "Fixture 播放器".into(), playback: if state == "暂停" { "paused" } else { "playing" }.into(), enabled: [true; 3], ..Default::default() }
 }
 
 /// 门户夹具视图占位已移除：门户走真实场景，四种状态的内容夹具在 `content::geometry_content`。
-/// 同名多项的上限：与旧 UI 夹具同口径（每个多项键最多 8 条），避免两侧条目数不一致。
+/// 同名多项的导出上限。
 const MULTI_LIMIT: usize = 8;
 
 /// 画面上命中的一条实例：要么是一条带标签的指令，要么是一个布局盒。

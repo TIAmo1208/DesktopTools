@@ -1544,8 +1544,7 @@ fn tick_drop_scroll(shared: &mut Shared, screen: &mut Screen, now: Instant)
     screen.drop_scroll_due = Some(now + Duration::from_millis(16));
 }
 
-/// 围栏滚轮每格的位移：旧页面由 Chromium 的 overflow 滚动，一格 120 单位滚 100 CSS px；
-/// 夹具实测 `deltaY 240 → scrollTop 240`（`build/reference/交互.json`）。
+/// 围栏滚轮每 120 单位滚动 100 DIP。
 fn fence_wheel_step(delta: i16) -> f32 { f32::from(delta) / 120.0 * 100.0 }
 
 /// 围栏滚动位置：向下滚（正 delta）减小，夹在 `[0, max]`，不越过内容两端。

@@ -1,7 +1,5 @@
 //! 浮岛切态形变计划。这里只计算帧，不持有 HWND、业务快照或计时器。
 //!
-//! 起点取法对齐旧 WebView 基线的参考实现
-//! （`build/reference/对照前端/src/features/island/islandMotion.ts` 的 `islandStaggeredFrame`）：
 //! 卡片按工作区绝对坐标插值，沿边轴由贴边锚点反推位置、宽度不继承回弹；窗口盒只做裁剪，
 //! 尺寸夹在两端点内。逐坐标分别插值 `left` 与 `width` 会让边在终点前冲过头再回位，
 //! 观感就是「展开整体先右移再回位」。

@@ -1,8 +1,6 @@
 //! 文件夹门户内容：导航（上一级 / 根目录 / 折叠面包屑）、目录列表与滚动、加载·空·错误状态。
 //!
-//! 基准是旧 WebView 的 `FolderPortalSurface.tsx` / `FolderPortal.tsx` / `FolderPortal.css`，
-//! 逐项数值以 [`docs/design/原生还原契约.md`] 的 `portal.*` 键为准（宽 480×360 内容盒 476×328）：
-//! - 内容盒 = 格子内容视口（`.desktop-tile-viewport`：四周内缩 2、标题轨道下 2）；
+//! - 内容盒取格子内容视口，四周内缩 2、标题轨道下 2。
 //! - 门户内边距 1，导航轨道 28；上一级 / 根目录按钮 30×25、图标 16；
 //! - 面包屑基准字号 12、节点间距 4、分隔符左右各 4；超过三段的省略号与祖先段同为导航按钮，
 //!   点开的层级菜单只列被折叠段，选择后按该实例的导航动作切换；
@@ -82,7 +80,7 @@ const MUTED_LIGHT: Color = Color::rgba(0x68, 0x74, 0x81, 0xFF);
 const ERROR_DARK: Color = Color::rgba(0xFD, 0xA2, 0x9B, 0xFF);
 const ERROR_LIGHT: Color = Color::rgba(0xB4, 0x23, 0x18, 0xFF);
 
-/// 一次门户读取的状态；错误与空目录必须可区分（旧 UI 的空态与错误态是两条分支）。
+/// 一次门户读取的状态；错误与空目录必须可区分。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PortalState
 {

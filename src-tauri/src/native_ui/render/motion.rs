@@ -2,15 +2,12 @@
 //!
 //! 边界：
 //! - 不建线程、不取时钟、不持有全局状态：`value_at` 是纯函数，同一时刻必得同一结果；
-//! - 曲线优先取规格表 `transition` / `animation` 的 `cubic-bezier(...)` 与关键字，另支持 CSS `steps()`；
 //! - 编排层用 `keyframe` 的 [`AnimationSequence`]：多关键帧、每段独立曲线、中途改目标（`retarget`）；
 //! - 值类型不限标量：`f32`、`[f32; 4]`（矩形）等实现了 `CanTween + Default` 的类型都能用。
 
 use keyframe::{AnimationSequence, EasingFunction, Keyframe};
 
-use crate::native_ui::render::spec::{MotionSegment, TimingFunction};
-
-/// 缓动曲线：把规格表的 [`TimingFunction`] 变成 `keyframe` 能直接使用的类型。
+/// 原生关键帧的缓动曲线。
 #[derive(Clone, Debug, PartialEq)]
 pub enum Curve
 {
@@ -36,27 +33,6 @@ pub enum Curve
         /// 段数。
         count: u32,
     },
-}
-
-impl Curve
-{
-    /// 由规格表的动效时间函数换算；认不出的曲线按线性处理（不阻断绘制）。
-    pub fn from_timing(timing: &TimingFunction) -> Self
-    {
-        match timing
-        {
-            TimingFunction::Linear => Self::Linear,
-            TimingFunction::Ease => Self::Ease,
-            TimingFunction::EaseIn => Self::EaseIn,
-            TimingFunction::EaseOut => Self::EaseOut,
-            TimingFunction::EaseInOut => Self::EaseInOut,
-            TimingFunction::StepStart => Self::StepStart,
-            TimingFunction::StepEnd => Self::StepEnd,
-            TimingFunction::CubicBezier(points) => Self::CubicBezier(*points),
-            TimingFunction::Steps { count, .. } => Self::Steps { count: (*count).max(1) },
-            TimingFunction::Other(_) => Self::Linear,
-        }
-    }
 }
 
 impl EasingFunction for Curve
@@ -201,13 +177,6 @@ where
 
     /// 中途改目标：以 `elapsed_ms` 时刻的值为新起点重起一条；用于布局切换反转、悬停进出打断。
     pub fn retarget(&self, elapsed_ms: f64, to: T, duration_ms: f64, curve: Curve) -> Self { Self::tween(self.value_at(elapsed_ms), to, duration_ms, curve) }
-
-    /// 由规格表的一段动效构造；零时长回落到调用方给的默认时长。
-    pub fn from_segment(segment: &MotionSegment, from: T, to: T, fallback_ms: f64) -> Self
-    {
-        let duration_ms = if segment.duration_ms > 0.0 { segment.duration_ms } else { fallback_ms };
-        Self::tween(from, to, duration_ms, Curve::from_timing(&segment.timing)).delayed(segment.delay_ms)
-    }
 }
 
 #[cfg(test)]
