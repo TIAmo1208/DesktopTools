@@ -111,6 +111,7 @@ export interface ComponentManifest {
     description?: string; // 插件简介。缺省不展示。
     author?: string; // 插件作者。缺省时信息行不拼 @。
     repository?: string; // 仓库地址。只表示有没有，页面不拿它打开。
+    updatedAt?: string; // 版本日期（YYYY-MM-DD）。未声明时信息栏不展示该行。
     persistenceVersion: number;
 }
 
@@ -419,6 +420,7 @@ export const parseComponentRuntimeSnapshot = (value: unknown): ComponentRuntimeS
             description: parseOptionalText(item.description),
             author: parseOptionalText(item.author),
             repository: parseOptionalText(item.repository),
+            updatedAt: parseOptionalText(item.updatedAt),
             persistenceVersion: item.persistenceVersion as number,
         };
     });

@@ -125,7 +125,6 @@ pub fn request_repaint()
 /// 请求重建场景（工作区/插件/设置变化时调用）。
 pub fn request_reload()
 {
-    mark_notice();
     if !RELOAD.swap(true, Ordering::SeqCst)
     {
         wake_pump();
@@ -150,28 +149,10 @@ fn take_reload_kinds() -> u8
     let kinds = RELOAD_KINDS.swap(0, Ordering::SeqCst);
     if kinds == 0 { crate::native_ui::render::content::RELOAD_ALL } else { kinds }
 }
-/// 最早一条尚未呈现的通知到达时刻：把「通知→首个可见帧」记成一段实测。
-///
-/// 只保留最早一条：用户感知的是第一个迟到的画面，后续同类通知不重置起点。
-static NOTICE_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-
-/// 记下最早一条未呈现通知的到达时刻。
-fn mark_notice()
-{
-    if let Ok(mut slot) = NOTICE_AT.lock()
-    {
-        slot.get_or_insert_with(std::time::Instant::now);
-    }
-}
-
-/// 取走最早一条通知的到达时刻（呈现后清空）。
-fn take_notice() -> Option<std::time::Instant> { NOTICE_AT.lock().ok().and_then(|mut slot| slot.take()) }
-
 /// 只重读指定类别的内容：通知方声明自己改变了什么，未变的功能块保留上一次结果。
 fn request_reload_kinds(kinds: u8)
 {
     RELOAD_KINDS.fetch_or(kinds, Ordering::SeqCst);
-    mark_notice();
     request_reload();
 }
 
@@ -3151,7 +3132,7 @@ impl Shared
                 let Some(new_name) = desktop_rename_name(&original_name, &text)
                 else
                 {
-                    crate::log_info!("原生常驻：桌面项目名称未变化或为空，保持原名，项目={id}");
+                    crate::log_debug!("原生常驻：桌面项目名称未变化或为空，保持原名，项目={id}");
                     return;
                 };
                 let new_name = new_name.to_string();
@@ -3178,7 +3159,7 @@ impl Shared
                 let trimmed = text.trim();
                 if trimmed.is_empty()
                 {
-                    crate::log_info!("原生常驻：门户项目名称未变化或为空，保持原名，门户={}，项目={}", target.portal_id, target.original_name);
+                    crate::log_debug!("原生常驻：门户项目名称未变化或为空，保持原名，门户={}，项目={}", target.portal_id, target.original_name);
                     return;
                 }
                 if let Err(reason) = crate::backend::commands::folder_portal::checked_portal_new_name(trimmed)
@@ -3189,7 +3170,7 @@ impl Shared
                 let Some(new_name) = portal_rename_name(&target.original_name, trimmed)
                 else
                 {
-                    crate::log_info!("原生常驻：门户项目名称未变化或为空，保持原名，门户={}，项目={}", target.portal_id, target.original_name);
+                    crate::log_debug!("原生常驻：门户项目名称未变化或为空，保持原名，门户={}，项目={}", target.portal_id, target.original_name);
                     return;
                 };
                 // 泵线程只做纯内存过滤；canonicalize 与文件身份比对全部在提交后台线程（见 portal_rename_guard_precheck）。
@@ -5482,10 +5463,6 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
     let mut diag_paint_ms = 0u128;
     let mut diag_reload_ms = 0u128;
     let mut diag_content_ms = 0u128;
-    // [时序] 后台重读的起点与已采纳待呈现的那一批：通知→读取→采纳→首帧连成一条实测。
-    let mut reload_spawned_at: Option<Instant> = None;
-    let mut pending_frame: Option<(Instant, u8, Option<Instant>, Option<Instant>)> = None;
-    let mut pending_paint_left: usize = 0; // 当前已采纳快照还剩几屏要尝试绘制；全部无可见变化则丢弃该采样。
     let mut next_screen = 0; // 上次服务的下一屏优先，持续活动的首屏不能饿死副屏。
     let exit;
     loop
@@ -7127,7 +7104,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         {
             if shared.rename_edit.is_some()
             {
-                crate::log_info!("原生常驻：已有重命名编辑窗，忽略新的重命名请求，项目={item_id}");
+                crate::log_debug!("原生常驻：已有重命名编辑窗，忽略新的重命名请求，项目={item_id}");
             }
             else if let Some(index) = screens.iter().position(|screen| desktop_item_name_rect(&shared.s, &screen.hits, &item_id, &shared.p).is_some())
             {
@@ -7156,7 +7133,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         {
             if shared.rename_edit.is_some()
             {
-                crate::log_info!("原生常驻：已有重命名编辑窗，忽略新的重命名请求，门户={}，项目={}", ticket.portal_id, ticket.name);
+                crate::log_debug!("原生常驻：已有重命名编辑窗，忽略新的重命名请求，门户={}，项目={}", ticket.portal_id, ticket.name);
                 continue;
             }
             let located = screens.iter().enumerate().find_map(|(index, screen)| {
@@ -7180,7 +7157,7 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
         {
             if shared.rename_edit.is_some()
             {
-                crate::log_info!("原生常驻：已有重命名编辑窗，忽略新的重命名请求，门户={}，项目={}", ticket.portal_id, ticket.name);
+                crate::log_debug!("原生常驻：已有重命名编辑窗，忽略新的重命名请求，门户={}，项目={}", ticket.portal_id, ticket.name);
             }
             else
             {
@@ -7426,8 +7403,6 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                     }
                     shared.reloads += 1;
                     diag_reload_ms = diag_reload_ms.max(adopted_at.elapsed().as_millis());
-                    pending_frame = Some((adopted_at, kinds, take_notice(), reload_spawned_at.take()));
-                    pending_paint_left = screens.len(); // 采纳后所有屏都标脏，逐屏尝试绘制直到有可见提交或全部同帧。
                     // Explorer 可能在 Shell 变化后把图标重新显示出来：按事件确认后再压一次。
                     if takeover_guard.reassert_hidden()
                     {
@@ -7457,7 +7432,6 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             reload_in_flight = true;
             reload_generation += 1;
             in_flight_generation = Some(reload_generation);
-            reload_spawned_at = Some(Instant::now());
             let portal_targets = shared.session.content.as_ref().map(|content| content.portal_navigation_targets()).unwrap_or_default();
             let portal_rename_watches = shared.session.content.as_mut().map(|content| content.portals_mut().pending_rename_watches()).unwrap_or_default();
             spawn_reload(reload_tx.clone(), shared.app.clone(), shared.s.clone(), shared.p.clone(), take_reload_kinds(), portal_targets, portal_rename_watches);
@@ -7714,11 +7688,6 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
                 if !screen.resume_pending && due.is_some()
                 {
                     diag_skipped += 1;
-                    if !screen.dirty
-                    {
-                        pending_frame = None;
-                        pending_paint_left = 0;
-                    }
                 }
                 screen.resume_pending |= due.is_some();
                 screen.motion_due = None;
@@ -7751,23 +7720,6 @@ fn run_resident_once(app: Option<tauri::AppHandle>) -> Result<serde_json::Value>
             };
 
             let paint_cost = painted_at.elapsed().as_millis();
-            // [时序] 一条通知到用户真正看见的完整链路：通知、读取合并、采纳、首帧各一段，缺哪段就查哪段。
-            if painted
-            {
-                pending_paint_left = 0;
-                if let Some((adopted, kinds, notice, spawned)) = pending_frame.take()
-                {
-                    crate::log_info!("[时序] 通知→首帧={:?} 通知→采纳={:?} 读取合并={:?} 采纳→绘制={}ms 本帧绘制={}ms 显示器={} 类别={:#04x}", notice.map(|at| at.elapsed().as_millis()), notice.map(|at| adopted.saturating_duration_since(at).as_millis()), spawned.map(|at| at.elapsed().as_millis()), adopted.elapsed().as_millis(), paint_cost, screen.monitor, kinds);
-                }
-            }
-            else if pending_frame.is_some()
-            {
-                pending_paint_left = pending_paint_left.saturating_sub(1);
-                if pending_paint_left == 0
-                {
-                    pending_frame = None; // 全部屏尝试后没有任何可见提交：这不是可归因于该通知的首帧，丢弃采样。
-                }
-            }
             // 合成提交变慢时先把动画帧降频，避免「每帧都卡」把输入拖死。
             if paint_cost > 120
             {

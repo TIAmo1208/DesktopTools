@@ -142,12 +142,11 @@ pub(crate) fn start_cancellable_drag(app: &AppHandle, state: &DesktopItemState, 
     finish_started_drag(token, result)
 }
 
-/// 统一补时间线并记录交接结果；失败仍是明确错误。
-fn finish_started_drag(token: u64, result: Result<ShellOperationResult, String>) -> Result<ShellOperationResult, DesktopItemError>
+/// 统一补时间线；失败仍是明确错误。
+fn finish_started_drag(_token: u64, result: Result<ShellOperationResult, String>) -> Result<ShellOperationResult, DesktopItemError>
 {
     let mut result = result.map_err(|error| DesktopItemError::shell_operation_failed(&error))?;
     result.completed_at_unix_micros = crate::backend::infrastructure::tools::time::next_timeline_timestamp();
-    crate::log_info!("拖放：宿主 OLE 交接结束，凭据={token}，效果={}，取消={}", result.effect.as_deref().unwrap_or("无"), u8::from(result.aborted));
     Ok(result)
 }
 

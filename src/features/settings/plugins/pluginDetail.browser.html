@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="zh-CN">
+    <meta charset="utf-8" />
+    <title>插件二级页：设置 / 概述与自适应布局</title>
+    <body>
+        <pre id="result">RUNNING</pre>
+        <div id="root"></div>
+        <script type="module">
+            // 全部动态导入；失败原因直接写进 #result，便于断言页运行器报告。
+            const result = document.getElementById("result");
+            try {
+                const React = await import("react");
+                const { createRoot } = await import("react-dom/client");
+                const { mockIPC, mockWindows } = await import("@tauri-apps/api/mocks");
+                const { PreferencesProvider } = await import("../../../app/preferences/PreferencesProvider.tsx");
+                const { SettingsPage } = await import("../SettingsPage.tsx");
+                await import("../../../styles/global.css");
+
+                const preferences = {
+                    configDirectory: "C:\\Users\\TIAmo\\Documents\\DesktopTools",
+                    pluginDirectory: "",
+                    theme: "light",
+                    doubleClickToOpen: true,
+                    accentColor: "#2563eb",
+                    useWindowsAccentColor: true,
+                    cornerRadius: 3,
+                    fontFamily: "Segoe UI Variable",
+                    fontSize: 13,
+                    clockEnabled: true,
+                    musicEnabled: false,
+                    musicSpectrumEnabled: false,
+                    collectEnabled: true,
+                    folderPortalEnabled: true,
+                    debugEnabled: false,
+                    weatherEnabled: true,
+                    pauseOnFullscreen: false,
+                    pauseOnFocus: false,
+                    disabledPlugins: [],
+                    desktopGrid: { width: 68, height: 90, columnGap: 10, rowGap: 8 },
+                    fenceGrid: { width: 68, height: 90, columnGap: 6, rowGap: 8 },
+                };
+                const base = { entry: "plugin:slot", script: "", role: "theme", requiredCapabilities: [], creatable: false, removable: true, persistenceVersion: 1 };
+                const snapshot = {
+                    revision: 1,
+                    manifests: [
+                        { ...base, id: "plugin.demo-readme", name: "演示插件·有文档", version: "1.2.0", author: "Desktop Tools Project", description: "在设置页验证说明文档、插件信息与自适应布局。", repository: "https://example.com/repo", updatedAt: "2026-11-29" },
+                        { ...base, id: "plugin.demo-plain", name: "演示插件·无文档", version: "1.0.0", description: "没有 README 的插件不显示概述页签。" },
+                    ],
+                    instances: [],
+                    failures: [],
+                };
+                const readme = [
+                    "# 演示插件·有文档",
+                    "",
+                    "这是插件自带的 README。",
+                    "",
+                    "## 使用说明",
+                    "",
+                    "- **设置条目**由插件脚本提供。",
+                    "- 说明文档支持列表、代码与链接。",
+                    "",
+                    "```js",
+                    "console.log('readme')",
+                    "```",
+                    "",
+                    "[外链](https://example.com/docs) · [相对文档](../docs/a.md) · ![封锁橙方案预览](./bevel-scheme-preview.png) · ![远程图](https://example.com/remote.png)",
+                    "",
+                    "<script>window.__readmeXss = 1<\/script>",
+                    "",
+                    ...Array.from({ length: 36 }, (_, index) => `补充段落 ${index + 1}：用于撑开说明文档并验证标题与页签吸顶。`),
+                ].join("\n");
+
+                const imageRequests = [];
+                const previewDataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+                mockWindows("main");
+                mockIPC((command, payload) => {
+                    switch (command) {
+                        case "get_preferences":
+                            return preferences;
+                        case "get_windows_accent_color":
+                            return "#2563eb";
+                        case "get_component_runtime_snapshot":
+                            return snapshot;
+                        case "resolved_plugin_directory":
+                            return "C:\\Users\\TIAmo\\AppData\\Roaming\\TIAmo\\plugins";
+                        case "get_plugin_settings":
+                            return null;
+                        case "read_plugin_readme":
+                            return payload?.pluginId === "plugin.demo-readme" ? readme : null;
+                        case "read_plugin_readme_image":
+                            imageRequests.push({ pluginId: payload?.pluginId, reference: payload?.reference });
+                            return payload?.pluginId === "plugin.demo-readme" && payload?.reference === "./bevel-scheme-preview.png" ? previewDataUrl : null;
+                        default:
+                            return null;
+                    }
+                });
+
+                createRoot(document.getElementById("root")).render(
+                    React.createElement(React.StrictMode, null, React.createElement(PreferencesProvider, null, React.createElement(SettingsPage, null))),
+                );
+
+                const waitFor = async (check, label) => {
+                    const start = performance.now();
+                    while (performance.now() - start < 4000) {
+                        const value = check();
+                        if (value) return value;
+                        await new Promise((resolve) => setTimeout(resolve, 20));
+                    }
+                    throw new Error(`等待超时：${label}`);
+                };
+                const nextFrame = () => new Promise((resolve) => requestAnimationFrame(() => resolve()));
+                const assert = (condition, message) => {
+                    if (!condition) throw new Error(message);
+                };
+                const clickButton = (label) => {
+                    const button = [...document.querySelectorAll("button")].find((item) => item.getAttribute("aria-label") === label);
+                    assert(button, `找不到按钮 ${label}`);
+                    button.click();
+                };
+
+                const pluginsNav = await waitFor(() => [...document.querySelectorAll("button.settings__navigation-item")].find((item) => item.getAttribute("aria-label") === "插件"), "插件导航");
+                pluginsNav.click();
+                const firstRow = await waitFor(() => document.querySelector('button[aria-label="演示插件·有文档设置"]'), "第一个插件行");
+                firstRow.click();
+                await waitFor(() => document.querySelector(".plugin-settings__tabs"), "设置与概述页签");
+                const rail = await waitFor(() => document.querySelector(".plugin-settings__rail"), "右侧插件信息栏");
+                for (const text of ["开发者", "Desktop Tools Project", "插件 ID", "plugin.demo-readme", "版本", "1.2.0", "更新日期", "2026-11-29"]) {
+                    assert(rail.textContent.includes(text), `信息栏缺少 ${text}`);
+                }
+                assert(rail.querySelector(".plugin-settings__rail-action")?.textContent.includes("打开仓库"), "有 repository 时应显示打开仓库入口");
+
+                const tabs = [...document.querySelectorAll('.plugin-settings__tabs [role="tab"]')];
+                assert(tabs.map((tab) => tab.textContent.trim()).join(",") === "设置,概述", "应有两个页签：设置、概述");
+                const about = await waitFor(() => document.querySelector(".settings-about"), "description 简述");
+                assert(about.textContent.includes("在设置页验证说明文档"), "应保留插件 description 小字");
+                const head = document.querySelector(".plugin-settings__detail-head");
+                assert(head.compareDocumentPosition(about) & Node.DOCUMENT_POSITION_FOLLOWING, "description 应在名称下方");
+                assert(about.compareDocumentPosition(document.querySelector(".plugin-settings__tabs")) & Node.DOCUMENT_POSITION_FOLLOWING, "页签应在 description 下方");
+
+                // 容器不足 760px 时上下排列，足够宽时右侧出现信息栏。
+                const detail = document.querySelector(".plugin-settings--detail");
+                const grid = document.querySelector(".plugin-settings__detail-grid");
+                detail.style.width = "680px";
+                await nextFrame();
+                const narrowColumns = getComputedStyle(grid).gridTemplateColumns.split(" ").filter(Boolean);
+                assert(narrowColumns.length === 1, `窄容器应上下排列，实际为 ${narrowColumns.join(" / ")}`);
+                detail.style.width = "900px";
+                await nextFrame();
+                const wideColumns = getComputedStyle(grid).gridTemplateColumns.split(" ").filter(Boolean);
+                assert(wideColumns.length === 2, `宽容器应左右排列，实际为 ${wideColumns.join(" / ")}`);
+                assert(getComputedStyle(rail).position === "sticky", "宽容器信息栏应保持可见");
+
+                // 键盘切到概述页并渲染 Markdown；无 README 的原生 HTML 不得执行。
+                tabs[0].focus();
+                tabs[0].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+                const readmeElement = await waitFor(() => document.querySelector(".plugin-readme"), "README 正文");
+                assert(tabs[1].getAttribute("aria-selected") === "true", "方向键应切到概述");
+                assert(document.activeElement === tabs[1], "方向键应把焦点交给目标页签");
+                assert(readmeElement.querySelector("h2")?.textContent === "使用说明", "README 二级标题应渲染");
+                assert(!readmeElement.querySelector("h1"), "与插件名相同的 README 一级标题应去掉");
+                assert(!readmeElement.querySelector("script"), "README 原始 HTML 不应生成脚本元素");
+                assert(window.__readmeXss === undefined, "README 原始 HTML 不应执行");
+                assert(readmeElement.querySelector('a[href="https://example.com/docs"]'), "外链应可点击");
+                assert(readmeElement.querySelector(".plugin-readme__relative-link"), "相对链接应降级为文本");
+                const previewImage = await waitFor(() => readmeElement.querySelector("img.plugin-readme__image"), "README 本地图片");
+                await waitFor(() => previewImage.complete && previewImage.naturalWidth > 0, "README 本地图片解码");
+                assert(previewImage.getAttribute("src") === previewDataUrl, "README 本地图片应使用宿主回传的 data URL");
+                assert(previewImage.getAttribute("alt") === "封锁橙方案预览", "README 图片应保留替代文字");
+                assert(imageRequests.some((request) => request.pluginId === "plugin.demo-readme" && request.reference === "./bevel-scheme-preview.png"), "宿主应按插件与相对路径读取图片");
+                assert(readmeElement.querySelector(".plugin-readme__image-placeholder")?.textContent.includes("远程图"), "远程图片不应自动加载，只显示占位");
+                assert(readmeElement.querySelector("pre code")?.textContent.includes("console.log('readme')"), "代码块应渲染");
+
+                // 滚动到底部后标题、简介与页签仍吸在顶部，右侧信息栏停在页签下方。
+                const scroller = document.querySelector(".settings__content");
+                assert(scroller && scroller.scrollHeight > scroller.clientHeight, "说明文档应足够长以触发滚动");
+                scroller.scrollTop = scroller.scrollHeight;
+                await nextFrame();
+                const sticky = document.querySelector(".plugin-settings__sticky");
+                const stickyBox = sticky.getBoundingClientRect();
+                const scrollerTop = scroller.getBoundingClientRect().top;
+                assert(scroller.scrollTop > 0, "设置内容区应实际发生滚动");
+                assert(Math.abs(stickyBox.top - scrollerTop) <= 1, `滚动后标题页签应吸在滚动容器顶部（容器 top=${scrollerTop}，实际 top=${stickyBox.top}，scrollTop=${scroller.scrollTop}）`);
+                const tabsBox = document.querySelector(".plugin-settings__tabs").getBoundingClientRect();
+                assert(tabsBox.top >= 0 && tabsBox.bottom <= window.innerHeight, "滚动后页签应保持可见");
+                const titleBox = document.querySelector(".plugin-settings__detail-head h2").getBoundingClientRect();
+                assert(titleBox.top >= scrollerTop - 1 && titleBox.bottom <= window.innerHeight, "滚动后标题应保持可见");
+                const railBox = document.querySelector(".plugin-settings__rail").getBoundingClientRect();
+                assert(railBox.top >= stickyBox.bottom - 1, `滚动后右侧信息栏不应压住页签（railTop=${railBox.top}，railHeight=${railBox.height}，stickyTop=${stickyBox.top}，stickyBottom=${stickyBox.bottom}，stickyHeight=${detail.style.getPropertyValue("--plugin-detail-sticky-height")}，railInset=${getComputedStyle(document.querySelector(".plugin-settings__rail")).insetBlockStart}，gridTop=${grid.getBoundingClientRect().top}，gridBottom=${grid.getBoundingClientRect().bottom}，innerHeight=${window.innerHeight}，scrollerTop=${scrollerTop}，scrollTop=${scroller.scrollTop}，scrollHeight=${scroller.scrollHeight}，clientHeight=${scroller.clientHeight}）`);
+                scroller.scrollTop = 0;
+                await nextFrame();
+                detail.style.removeProperty("width");
+
+                // 返回列表，选择没有 README 的插件：不出现概述页签，不显示未声明的更新日期。
+                document.querySelector(".plugin-settings__back").click();
+                const secondRow = await waitFor(() => document.querySelector('button[aria-label="演示插件·无文档设置"]'), "第二个插件行");
+                secondRow.click();
+                const secondRail = await waitFor(() => document.querySelector(".plugin-settings__rail"), "第二个插件的信息栏");
+                await new Promise((resolve) => setTimeout(resolve, 60));
+                assert(!document.querySelector(".plugin-settings__tabs"), "没有 README 时不应显示设置 / 概述页签");
+                assert(!secondRail.textContent.includes("更新日期"), "没有 updatedAt 时不应显示更新日期行");
+                assert(secondRail.textContent.includes("未声明"), "缺少作者或版本时应显示未声明");
+
+                result.textContent = "PASS 插件详情页：description 保留、设置/概述页签、插件信息栏、容器自适应、标题页签滚动吸顶且信息栏避让、README Markdown 与本地图片安全渲染、无 README 隐藏页签、缺失日期隐藏";
+            } catch (error) {
+                result.textContent = `FAIL ${error && error.message ? error.message : String(error)}`;
+            }
+        </script>
+    </body>
+</html>

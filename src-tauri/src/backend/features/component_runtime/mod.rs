@@ -4,7 +4,7 @@ use std::sync::{Condvar, LazyLock, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -574,6 +574,7 @@ fn plugin_manifest_from_ini(folder_name: &str, folder: &std::path::Path, text: &
     let repository = plugin_repository(&id, values.get("repository").map(String::as_str)); // 非法地址视同未声明。
     let description = plugin_description(values.get("description").map(String::as_str)); // ini 按行切，换行写成 \n。
     let author = values.get("author").map(|value| value.trim().to_string()).unwrap_or_default(); // 缺省没有作者。
+    let updated_at = plugin_updated_at(values.get("updatedAt").map(String::as_str))?; // 可选版本日期；缺失不展示。
     let required_capabilities = plugin_capabilities(values.get("required_capabilities").map(String::as_str))?; // 缺省不声明任何能力。
     // 主题与格子共用入口脚本通道；只有入口文件真的不存在时才清空，免得现有无脚本主题收到一份假的加载失败。
     let script = if role == ComponentRole::Theme && !folder.join(&entry).is_file() { String::new() } else { script };
@@ -581,7 +582,7 @@ fn plugin_manifest_from_ini(folder_name: &str, folder: &std::path::Path, text: &
     let creatable = creatable && (role == ComponentRole::Tile || !script.is_empty());
     let max_tiles = if role == ComponentRole::Theme && !creatable { 0 } else { max_tiles }; // 不能创建的主题忽略格子上限。
     let icon_path = plugin_icon_path(folder, folder_name, &id, values.get("icon").map(String::as_str)); // 图标失败只清空该字段。
-    let manifest = ComponentManifest { id, name, version, entry: PLUGIN_SLOT_ENTRY.to_string(), script, role, stylesheet, stylesheet_cache_key, icon_path, theme_appearance, theme_ui_tokens, theme_ui, theme_notification, theme_boot, theme_fonts, required_capabilities, creatable, removable, island, persistence_version: 1, max_tiles, tile_types, repository, description, author };
+    let manifest = ComponentManifest { id, name, version, entry: PLUGIN_SLOT_ENTRY.to_string(), script, role, stylesheet, stylesheet_cache_key, icon_path, theme_appearance, theme_ui_tokens, theme_ui, theme_notification, theme_boot, theme_fonts, required_capabilities, creatable, removable, island, persistence_version: 1, max_tiles, tile_types, repository, description, author, updated_at };
     validate_manifest(&manifest).map_err(|error| error.message)?;
     Ok(manifest)
 }
@@ -713,6 +714,22 @@ fn plugin_flag(plugin_id: &str, key: &str, raw: Option<&str>, default: bool) -> 
 
 /// 现有 ini 不支持跨行，简介里的换行写成 \n，读的时候还原。
 fn plugin_description(raw: Option<&str>) -> String { raw.map(str::trim).filter(|value| !value.is_empty()).unwrap_or("").replace("\\n", "\n") }
+
+/// 可选版本日期，只接受零填充的 YYYY-MM-DD 真实公历日期；缺失返回空串。
+fn plugin_updated_at(raw: Option<&str>) -> Result<String, String>
+{
+    let value = raw.map(str::trim).filter(|value| !value.is_empty()).unwrap_or("");
+    if value.is_empty()
+    {
+        return Ok(String::new());
+    }
+    let padded = value.len() == 10 && value.bytes().enumerate().all(|(index, byte)| if index == 4 || index == 7 { byte == b'-' } else { byte.is_ascii_digit() });
+    if !padded || NaiveDate::parse_from_str(value, "%Y-%m-%d").is_err()
+    {
+        return Err("插件更新日期无效，应为 YYYY-MM-DD".to_string());
+    }
+    Ok(value.to_string())
+}
 
 /// 只保留 http 或 https。空值和非法值都视同未声明。
 pub(crate) fn plugin_repository(plugin_id: &str, raw: Option<&str>) -> String

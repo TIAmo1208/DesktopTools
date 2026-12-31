@@ -12,7 +12,7 @@ use backend::commands;
 use backend::commands::get_desktop_item_image;
 use backend::commands::plugin::{open_uri, plugin_credential_clear, plugin_credential_exchange, plugin_credential_set, publish_island_message};
 use backend::commands::sync_message_appearance;
-use backend::commands::{apply_plugin_install, apply_plugin_installs, cancel_plugin_install, choose_plugin_directory, create_plugin_component, get_plugin_settings, open_plugin_directory, open_plugin_repository, prepare_plugin_install_from_archive, prepare_plugin_install_from_folder, resolved_plugin_directory, save_plugin_settings, uninstall_plugin};
+use backend::commands::{apply_plugin_install, apply_plugin_installs, cancel_plugin_install, choose_plugin_directory, create_plugin_component, get_plugin_settings, open_plugin_directory, open_plugin_repository, prepare_plugin_install_from_archive, prepare_plugin_install_from_folder, read_plugin_readme, read_plugin_readme_image, resolved_plugin_directory, save_plugin_settings, uninstall_plugin};
 use backend::commands::{apply_workspace_command, apply_workspace_interaction, delete_desktop_items, execute_music_action, get_application_snapshot, get_component_runtime_snapshot, get_current_music_session, get_desktop_host_snapshot, get_desktop_item_snapshot, get_workspace_snapshot, inspect_workspace_backup, invoke_component_capability, list_workspace_auto_snapshots, open_desktop_items, open_settings_window, paste_desktop_items, publish_message_notification, redo_workspace, rename_desktop_item, restore_workspace_backup, seek_music_position, set_application_status, set_desktop_item_clipboard, show_workspace_context_menu, start_desktop_item_change_monitor, start_desktop_item_drag, undo_workspace, write_workspace_backup};
 use backend::commands::{cancel_desktop_item_drag_preparation, prepare_desktop_item_drag};
 use backend::commands::{dismiss_island_message, get_island_messages};
@@ -116,6 +116,8 @@ pub fn run()
             create_plugin_component,
             resolved_plugin_directory,
             get_plugin_settings,
+            read_plugin_readme,
+            read_plugin_readme_image,
             open_plugin_repository,
             uninstall_plugin,
             open_plugin_directory,

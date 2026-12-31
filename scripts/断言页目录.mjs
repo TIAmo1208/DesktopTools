@@ -3,6 +3,7 @@
 // 断言页：页面把结果写进 <pre id="result">，以 PASS 开头为通过、FAIL 开头为失败。
 // 系统开启减少动效时页面可自报 SKIP 并列出跳过的动效时序项；运行器把 SKIP 记为跳过，不计失败。
 export const 断言页 = [
+    "src/features/settings/plugins/pluginDetail.browser.html", // 插件二级页：设置 / 概述、信息栏、自适应布局与 README 安全渲染。
     "src/features/settings/weather/weatherSettings.browser.html", // 天气设置完整交互链路。
     "src/features/settings/island/islandSettings.browser.html", // 浮岛设置：胶囊消息通知开关与插件卡卸载入口。
     "src/features/popup-layer/popupMenu.browser.html", // 弹层菜单左右贴边、宽窄子菜单与窗口盒稳定性。

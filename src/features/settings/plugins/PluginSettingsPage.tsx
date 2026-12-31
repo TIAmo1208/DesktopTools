@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 
 import { getComponentRuntimeSnapshot, listenComponentRuntimeSnapshots } from "../../../bridge/components";
 import { pluginCapabilityContext } from "../../../bridge/pluginCapabilityHost";
@@ -16,6 +16,7 @@ import {
     preparePluginInstallsFromArchive,
     preparePluginInstallsFromFolder,
     readPluginApi,
+    readPluginReadme,
     resolvedPluginDirectory,
     subscribePluginShell,
     uninstallPlugin,
@@ -39,6 +40,7 @@ import linkIcon from "../../../../resources/plugin-repository.svg?raw";
 import infoIcon from "../../../../resources/info.svg?raw";
 import { SettingsSwitch, SettingsAbout } from "../ui";
 import { PluginTaskMenu } from "./PluginTaskMenu";
+import { PluginReadme } from "./PluginReadme";
 import {
     entriesFor,
     installConfirmLabel,
@@ -62,6 +64,13 @@ import { usePluginSettings } from "./usePluginSettings";
 import "./PluginSettingsPage.css";
 
 export { entriesFor, installConfirmLabel, installFailureMessage, installNotice, installSuccessMessage, pluginDirectoryShown, pluginRows, requestPluginScript, taskMenuPlacement };
+
+/** 当前插件 README 的一次读取结果；重试加载时保留已经出现的概述页签。 */
+type PluginReadmeLoad =
+    | { pluginId: string; kind: "loading"; keepTab: boolean }
+    | { pluginId: string; kind: "none" }
+    | { pluginId: string; kind: "ready"; markdown: string }
+    | { pluginId: string; kind: "error"; message: string };
 
 
 /** 设置页「插件」：一行一个插件，条目在本页展开。卸载确认、右键菜单和失效节不在这里。 */
@@ -119,6 +128,47 @@ export const PluginSettingsPage = ({
         handleRemoveRequest,
         handleConfirm,
     } = usePluginSettings({ preferences, onPreferences });
+
+    const detailId = useId(); // 页签与面板的关联标识。
+    const detailSectionRef = useRef<HTMLElement | null>(null); // 读取吸顶区高度并传给右侧信息栏。
+    const detailStickyRef = useRef<HTMLDivElement | null>(null); // 标题、简介与页签的吸顶容器。
+    const [detailTab, setDetailTab] = useState<"settings" | "overview">("settings");
+    const [readme, setReadme] = useState<PluginReadmeLoad>();
+    const [readmeAttempt, setReadmeAttempt] = useState(0);
+    const selectedPluginId = selected?.id;
+    useEffect(() => {
+        setDetailTab("settings"); // 换插件时回到设置页。
+    }, [selectedPluginId]);
+    useEffect(() => {
+        if (!selectedPluginId) return;
+        let cancelled = false;
+        void readPluginReadme(selectedPluginId)
+            .then((markdown) => {
+                if (cancelled) return;
+                setReadme(markdown === null || markdown.trim().length === 0 ? { pluginId: selectedPluginId, kind: "none" } : { pluginId: selectedPluginId, kind: "ready", markdown });
+            })
+            .catch((error: unknown) => {
+                if (cancelled) return;
+                setReadme({ pluginId: selectedPluginId, kind: "error", message: commandErrorMessage(error) });
+            });
+        return () => {
+            cancelled = true;
+        };
+    }, [selectedPluginId, readmeAttempt]);
+    useEffect(() => {
+        const root = detailSectionRef.current;
+        const sticky = detailStickyRef.current;
+        if (!root || !sticky) return;
+        const update = () => root.style.setProperty("--plugin-detail-sticky-height", `${sticky.offsetHeight}px`); // 右侧信息栏按实际页头高度避让。
+        update();
+        if (typeof ResizeObserver === "undefined") return;
+        const observer = new ResizeObserver(update);
+        observer.observe(sticky);
+        return () => {
+            observer.disconnect();
+            root.style.removeProperty("--plugin-detail-sticky-height");
+        };
+    }, [selectedPluginId]);
 
     // 从二级页返回列表后把焦点放回进入前的插件行；停留在二级页时不动，行已删除时不强制。
     const detailOpen = Boolean(selected);
@@ -222,10 +272,32 @@ export const PluginSettingsPage = ({
         const tileRoom = pluginTileRoom(selected.maxTiles, usedTiles); // 没有声明类型时按整体额度判断。
         const allFull = typeStatus ? [...typeStatus.values()].every((room) => room.full) : tileRoom.full; // 声明了类型时全部类型都满才禁用。
         const tightest = pluginTightestRemaining(typeStatus); // 加号悬停按最紧的一类报数。
+        const selectedReadme: PluginReadmeLoad = readme?.pluginId === selected.id ? readme : { pluginId: selected.id, kind: "loading", keepTab: false }; // 换插件先当作未知，读完再决定是否显示概述页签。
+        const showsReadmeTab = selectedReadme.kind === "ready" || selectedReadme.kind === "error" || (selectedReadme.kind === "loading" && selectedReadme.keepTab); // 没有 README 就不显示概述页。
+        const activeTab = showsReadmeTab && detailTab === "overview" ? "overview" : "settings"; // 页签不存在或尚未读到文档时停在设置。
+        const settingsTabId = `${detailId}-settings-tab`;
+        const overviewTabId = `${detailId}-overview-tab`;
+        const settingsPanelId = `${detailId}-settings-panel`;
+        const overviewPanelId = `${detailId}-overview-panel`;
+        const handleDetailTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+            if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+            event.preventDefault();
+            const next: "settings" | "overview" = event.key === "Home" ? "settings" : event.key === "End" ? (showsReadmeTab ? "overview" : "settings") : activeTab === "settings" ? "overview" : "settings";
+            if (next === "overview" && !showsReadmeTab) return;
+            setDetailTab(next);
+            event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]').forEach((tab) => {
+                if (tab.dataset.tab === next) tab.focus();
+            });
+        };
+        const handleReadmeRetry = () => {
+            setReadme({ pluginId: selected.id, kind: "loading", keepTab: true });
+            setReadmeAttempt((attempt) => attempt + 1);
+        };
         return (
             <>
-                <section className="plugin-settings plugin-settings--detail">
-                    <div className="plugin-settings__detail-head">
+                <section className="plugin-settings plugin-settings--detail" ref={detailSectionRef}>
+                    <div className="plugin-settings__sticky" ref={detailStickyRef}>
+                        <div className="plugin-settings__detail-head">
                         <button className="plugin-settings__back" type="button" aria-label="返回插件" onClick={() => setSelectedId(undefined)} data-button="icon">
                             <span aria-hidden="true" dangerouslySetInnerHTML={{ __html: backIcon }} />
                         </button>
@@ -275,22 +347,50 @@ export const PluginSettingsPage = ({
                                 onChange={(checked) => handleEnabled(selected.id, checked)}
                             />
                         </div>
-                    </div>
-                    <p className="plugin-settings__meta">
-                        <span>{pluginIdentity(selected.author, selected.id)}</span>
-                        {selected.repository ? (
+                        </div>
+                        {selected.description ? <SettingsAbout text={selected.description} /> : null}
+                        {showsReadmeTab ? (
+                            <div className="plugin-settings__tabs" role="tablist" aria-label="插件详情">
                             <button
-                                className="plugin-settings__repo"
+                                className={`plugin-settings__tab${activeTab === "settings" ? " is-active" : ""}`}
+                                id={settingsTabId}
                                 type="button"
-                                title="打开仓库"
-                                aria-label="打开仓库"
-                                onClick={() => handleOpenRepository(selected.id)}
-                             data-button="secondary">
-                                <span aria-hidden="true" dangerouslySetInnerHTML={{ __html: repoIcon }} />
+                                role="tab"
+                                aria-selected={activeTab === "settings"}
+                                aria-controls={settingsPanelId}
+                                tabIndex={activeTab === "settings" ? 0 : -1}
+                                data-tab="settings"
+                                onClick={() => setDetailTab("settings")}
+                                onKeyDown={handleDetailTabKeyDown}
+                            >
+                                设置
                             </button>
+                            <button
+                                className={`plugin-settings__tab${activeTab === "overview" ? " is-active" : ""}`}
+                                id={overviewTabId}
+                                type="button"
+                                role="tab"
+                                aria-selected={activeTab === "overview"}
+                                aria-controls={overviewPanelId}
+                                tabIndex={activeTab === "overview" ? 0 : -1}
+                                data-tab="overview"
+                                onClick={() => setDetailTab("overview")}
+                                onKeyDown={handleDetailTabKeyDown}
+                            >
+                                概述
+                            </button>
+                            </div>
                         ) : null}
-                    </p>
-                    {selected.description ? <SettingsAbout text={selected.description} /> : null}
+                    </div>
+                    <div className="plugin-settings__detail-grid">
+                        <div className="plugin-settings__detail-main">
+                            <div
+                                className="plugin-settings__panel"
+                                id={showsReadmeTab ? settingsPanelId : undefined}
+                                role={showsReadmeTab ? "tabpanel" : undefined}
+                                aria-labelledby={showsReadmeTab ? settingsTabId : undefined}
+                                hidden={showsReadmeTab && activeTab !== "settings"}
+                            >
                     {instanceHint ? (
                         <p className="plugin-settings__status" role="status">
                             设置先保存在本地，添加该格子或启用浮岛卡后自动应用。
@@ -334,6 +434,62 @@ export const PluginSettingsPage = ({
                     ) : (
                         <p className="plugin-settings__empty">插件未提供设置条目</p>
                     )}
+                            </div>
+                            {showsReadmeTab ? (
+                                <div
+                                    className="plugin-settings__panel"
+                                    id={overviewPanelId}
+                                    role="tabpanel"
+                                    aria-labelledby={overviewTabId}
+                                    hidden={activeTab !== "overview"}
+                                >
+                                    {selectedReadme.kind === "loading" ? (
+                                        <p className="plugin-settings__status" role="status" aria-busy="true">
+                                            正在加载插件说明…
+                                        </p>
+                                    ) : selectedReadme.kind === "error" ? (
+                                        <div className="plugin-settings__error" role="alert">
+                                            <p>读取插件说明失败：{selectedReadme.message}</p>
+                                            <button type="button" onClick={handleReadmeRetry}>
+                                                重新读取
+                                            </button>
+                                        </div>
+                                    ) : selectedReadme.kind === "ready" ? (
+                                        <PluginReadme markdown={selectedReadme.markdown} pluginName={selected.name} pluginId={selected.id} />
+                                    ) : null}
+                                </div>
+                            ) : null}
+                        </div>
+                        <aside className="plugin-settings__rail" aria-label="插件信息">
+                            <h3 className="plugin-settings__rail-title">插件信息</h3>
+                            <dl className="plugin-settings__facts">
+                                <div className="plugin-settings__fact">
+                                    <dt>开发者</dt>
+                                    <dd>{selected.author?.trim() || "未声明"}</dd>
+                                </div>
+                                <div className="plugin-settings__fact">
+                                    <dt>插件 ID</dt>
+                                    <dd className="plugin-settings__mono">{selected.id}</dd>
+                                </div>
+                                <div className="plugin-settings__fact">
+                                    <dt>版本</dt>
+                                    <dd>{selected.version?.trim() || "未声明"}</dd>
+                                </div>
+                                {selected.updatedAt ? (
+                                    <div className="plugin-settings__fact">
+                                        <dt>更新日期</dt>
+                                        <dd>{selected.updatedAt}</dd>
+                                    </div>
+                                ) : null}
+                            </dl>
+                            {selected.repository ? (
+                                <button className="plugin-settings__rail-action" type="button" title="打开仓库" aria-label="打开仓库" onClick={() => handleOpenRepository(selected.id)} data-button="secondary">
+                                    <span aria-hidden="true" dangerouslySetInnerHTML={{ __html: repoIcon }} />
+                                    打开仓库
+                                </button>
+                            ) : null}
+                        </aside>
+                    </div>
                 </section>
                 {overlays}
             </>

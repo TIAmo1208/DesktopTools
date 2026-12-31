@@ -451,9 +451,7 @@ impl ShellStaRuntime
                         }
                         ShellRequest::ShowMenu { target, screen_x, screen_y, product_commands, reply } =>
                         {
-                            crate::log_info!("菜单：Shell STA 开始处理，位置=({screen_x},{screen_y})");
                             let _ = reply.send(show_native_context_menu(&mut menu_owner, target, screen_x, screen_y, &product_commands));
-                            crate::log_info!("菜单：Shell STA 处理结束");
                         }
                         ShellRequest::Shutdown => break,
                     }

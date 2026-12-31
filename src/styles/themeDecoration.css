@@ -133,11 +133,20 @@
     background-color: var(--color-subtle);
 }
 
-/* 方形开关：轨道直角块、1px 中性边、表面底；滑块 16×18 只切左上角。 */
+/* 方形开关（S 档）：轨道与滑块同切左上、右下 45°，切角取 --bevel-size 的 3/8（封锁橙 8px → 3px）。
+    轨道 40×22、1px 中性边、表面底；滑块 16×18，关态为 55% 次要色。 */
 :root[data-decoration-bevel="bevel"] .settings-switch__track {
+    --switch-cut: calc(var(--bevel-size, 8px) * 0.375);
     padding: 0;
     border: 1px solid var(--color-muted);
-    border-radius: 2px;
+    border-start-start-radius: var(--switch-cut);
+    border-start-end-radius: 0;
+    border-end-start-radius: 0;
+    border-end-end-radius: var(--switch-cut);
+    corner-top-left-shape: bevel;
+    corner-top-right-shape: round;
+    corner-bottom-left-shape: round;
+    corner-bottom-right-shape: bevel;
     background: var(--color-surface);
 }
 :root[data-decoration-bevel="bevel"] .settings-switch__track::after {
@@ -145,8 +154,14 @@
     inset-inline-start: 1px;
     width: 16px;
     height: 18px;
-    border-radius: 0;
-    clip-path: polygon(3px 0, 100% 0, 100% 100%, 0 100%, 0 3px);
+    border-start-start-radius: var(--switch-cut);
+    border-start-end-radius: 0;
+    border-end-start-radius: 0;
+    border-end-end-radius: var(--switch-cut);
+    corner-top-left-shape: bevel;
+    corner-top-right-shape: round;
+    corner-bottom-left-shape: round;
+    corner-bottom-right-shape: bevel;
     background: color-mix(in oklch, var(--color-muted) 55%, transparent);
 }
 /* 开态只由已勾选决定轨道颜色，键盘焦点不参与状态几何与颜色。 */
@@ -182,24 +197,83 @@
     filter: none;
 }
 
-/* 45° 切角只作用于交互控件（左上、右下）；整行命中层与结构表面不参与。 */
-:root[data-decoration-bevel="bevel"] button:not([data-button="row-hit"]),
-:root[data-decoration-bevel="bevel"] input:not([type="checkbox"]):not([type="radio"]),
+/* 交互控件 45° 切角（方案 A）：只切左上与右下的单轴对角线，按控件尺度分三档。
+    L 档 = --bevel-size（封锁橙 8px）：38px 级文字命令、文本/数字输入、下拉与文本域；
+    M 档 = 一半（封锁橙 4px）：图标按钮、色块、取色器、窗口按钮等紧凑控件；
+    S 档 = 3/8（封锁橙 3px）：上方方形开关的轨道与滑块。
+    整行命中层、分段控件、结构面与菜单命令不参与切角。 */
+:root[data-decoration-bevel="bevel"] button:not([data-button="row-hit"], .settings__segment, .plugin-settings__tab),
+:root[data-decoration-bevel="bevel"] input:not([type="checkbox"], [type="radio"]),
 :root[data-decoration-bevel="bevel"] select,
 :root[data-decoration-bevel="bevel"] textarea {
-    border-start-start-radius: var(--bevel-size, 8px);
+    --bevel-cut: var(--bevel-size, 8px);
+    border-start-start-radius: var(--bevel-cut);
     border-start-end-radius: 0;
     border-end-start-radius: 0;
-    border-end-end-radius: var(--bevel-size, 8px);
+    border-end-end-radius: var(--bevel-cut);
     corner-top-left-shape: bevel;
     corner-top-right-shape: round;
     corner-bottom-left-shape: round;
     corner-bottom-right-shape: bevel;
 }
 
-/* 自绘菜单命令保持 2px 圆角：行高只有 28px，主题切角会吃掉文字两侧留白。 */
+/* M 档紧凑切角：图标、色块、取色器、窗口按钮、切换导航和小型对话框命令统一取 --bevel-size 的一半。 */
+:root[data-decoration-bevel="bevel"] :is(
+    button[data-button="icon"],
+    .settings-info,
+    .settings__navigation-toggle,
+    .settings__window-controls button,
+    .appearance-settings__color,
+    .plugin-settings__rail-action,
+    .settings-about__toggle,
+    .popup-confirm__actions button,
+    .collect-editor__content .vditor-toolbar__item > button
+) {
+    --bevel-cut: calc(var(--bevel-size, 8px) / 2);
+}
+
+/* 插件添加按钮是相连的双段控件：只在外侧左上与右下切 L 档，内侧接缝保持直角。 */
+:root[data-decoration-bevel="bevel"] .plugin-settings__add-main {
+    border-start-start-radius: var(--bevel-size, 8px);
+    border-start-end-radius: 0;
+    border-end-start-radius: 0;
+    border-end-end-radius: 0;
+    corner-top-left-shape: bevel;
+    corner-top-right-shape: round;
+    corner-bottom-left-shape: round;
+    corner-bottom-right-shape: round;
+}
+:root[data-decoration-bevel="bevel"] .plugin-settings__add-more {
+    border-start-start-radius: 0;
+    border-start-end-radius: 0;
+    border-end-start-radius: 0;
+    border-end-end-radius: var(--bevel-size, 8px);
+    corner-top-left-shape: round;
+    corner-top-right-shape: round;
+    corner-bottom-left-shape: round;
+    corner-bottom-right-shape: bevel;
+}
+
+/* 分段切换（封锁橙）：轨道与选项保持 2px 小圆角、不加 45° 切角；轨道用 1px 内阴影细边不占高度，
+    选中项改用行顶 2px 橙条并去掉选中阴影，与设置导航同一套焦点语言。 */
+:root[data-decoration-focus="top"] .settings__segmented {
+    border-radius: 2px;
+    background: var(--color-background);
+    box-shadow: inset 0 0 0 1px var(--color-border);
+}
+:root[data-decoration-focus="top"] .settings__segment {
+    border-radius: 2px;
+    box-shadow: none;
+}
+:root[data-decoration-focus="top"] .settings__segment.is-active {
+    background: var(--color-surface);
+    box-shadow: inset 0 2px 0 var(--color-focus);
+}
+
+/* 自绘菜单命令保持 2px 圆角：行高只有 28–32px，主题切角会吃掉文字两侧留白。 */
 :root[data-decoration-bevel="bevel"] .desktop-tile-menu button,
-:root[data-decoration-bevel="bevel"] .folder-portal__breadcrumb-menu button {
+:root[data-decoration-bevel="bevel"] .folder-portal__breadcrumb-menu button,
+:root[data-decoration-bevel="bevel"] .collect-editor__image-menu button {
     border-radius: 2px;
     corner-shape: round;
 }

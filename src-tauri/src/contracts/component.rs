@@ -563,6 +563,9 @@ pub struct ComponentManifest
     /// 插件作者。空字符串表示未写。
     #[serde(default)]
     pub author: String,
+    /// 插件版本日期（YYYY-MM-DD）。空字符串表示未声明。
+    #[serde(default)]
+    pub updated_at: String,
     /// 组件持久状态 Schema 版本。
     pub persistence_version: u32,
 }

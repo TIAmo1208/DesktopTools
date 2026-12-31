@@ -1440,31 +1440,26 @@ pub fn start_desktop_item_drag(prepared: crate::backend::platform::shell::Prepar
     let portal_source = prepared.portal_source;
     let collect_names = prepared.collect.as_ref().map(|(names, _)| names.clone()); // 收集条目身份只取自本进程登记。
     let collect_source = collect_names.is_some(); // 收集来源仍与外部文件共用数据对象和系统拖放协商；登记身份只用于拒收本进程收集目标。
-    // 阶段日志：准备 → 登记 → DoDragDrop 返回；失败时能直接看出停在哪一步。
-    crate::log_info!("拖放：源数据对象准备开始，项目数量={}，收集源={}", references.len(), u8::from(collect_source));
     let data_object = build_prepared_drag_data(&prepared).map_err(|error| {
         crate::log_error!("拖放：源数据对象准备失败：{error}");
         format!("创建系统拖放数据对象失败：{error}")
     })?; // 数据对象必须在当前 OLE 公寓内创建，不能跨线程复用。
-    crate::log_info!("拖放：源数据对象准备完成，项目数量={}", references.len());
     let drop_started = Arc::new(AtomicBool::new(false)); // 目标已经开始 Drop 后不得取消真实文件操作。
     let drop_source: IDropSource = ShellDragSource { lifetime: lifetime.clone(), drop_started: Arc::clone(&drop_started) }.into(); // 使用系统默认光标的 OLE 拖动源。
     let allowed = drag_allowed_effects(collect_source); // 桌面/门户项目参与完整协商；收集条目始终复制出，源库保留。
     let mut effect = DROPEFFECT_NONE; // DoDragDrop 返回的最终系统效果。
     let session = super::drop_target::SourceDragGuard::register(&data_object, references, pointer_offset, portal_source, collect_names, source_positions).map_err(|error| {
-        // 登记失败多半是跨了公寓：阶段、HRESULT 与来源数一起留下。
+        // 登记失败多半是跨了公寓：留下 HRESULT 与来源数。
         crate::log_error!("拖放：登记系统拖动会话失败，HRESULT={:#010x}，来源数={}，错误={error}", error.code().0, references.len());
         format!("登记系统拖动会话失败：{error}")
     })?; // 原生目标只认可本次完整数据对象。
-    crate::log_info!("拖放：系统拖动会话已登记，项目数量={}", references.len());
     let source_thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }; // COM 与 OLE 所属 STA。
     let (stop_release_watch, release_watch) = watch_source_drag_release(source_thread, Arc::clone(&drop_started), lifetime.clone())?; // 松键检查不依赖可能失去消息的源循环。
     // 启动前置条件与占位**只走一处**（`run_source_drag_session`）：闸门先于占位、CAS 抢占、
     // RAII 还原；这里不复制同一套逻辑，避免两处顺序不一致又退回自拒。
     // 先在输入线程把捕获交给源窗口：OLE 模态循环靠本线程捕获收鼠标移动与释放。
-    let capture = DragCapture::acquire(owner_window);
+    let _capture = DragCapture::acquire(owner_window); // 保持源窗口捕获到本次拖放结束。
     let pressed = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(windows::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON.0 as i32) } < 0;
-    crate::log_info!("拖放：DoDragDrop 开始，项目数量={}，允许效果={:#010x}，源窗口捕获={}", references.len(), allowed.0, u8::from(capture.0.is_some()));
     let outcome = run_source_drag_session(pressed && lifetime.begin(), references.len(), || unsafe { DoDragDrop(&data_object, &drop_source, allowed, &mut effect) });
     let status = match outcome
     {
@@ -1476,7 +1471,6 @@ pub fn start_desktop_item_drag(prepared: crate::backend::platform::shell::Prepar
             DRAGDROP_S_CANCEL
         }
     };
-    crate::log_info!("拖放：DoDragDrop 返回，状态={status:?}，系统效果={}，内部布局已提交={}", effect.0, session.layout_committed());
     drop_started.store(true, Ordering::Release);
     let _ = stop_release_watch.send(()); // 不让检查线程延续到下一个用户操作。
     if release_watch.join().is_err()
@@ -1484,7 +1478,6 @@ pub fn start_desktop_item_drag(prepared: crate::backend::platform::shell::Prepar
         crate::log_error!("拖放：释放检查线程异常结束");
     }
     // 占位的还原由 `run_source_drag_session` 的 RAII 守卫负责，这里不再手动清除。
-    crate::log_info!("拖放：OLE 源会话结束，状态={status:?}，系统效果={}，内部布局已提交={}", effect.0, session.layout_committed());
     if status.is_err() && !session.layout_committed()
     {
         // DoDragDrop 失败最常见的原因是调用线程没有 OLE 公寓（CO_E_NOTINITIALIZED）；把 HRESULT 记全再返回。

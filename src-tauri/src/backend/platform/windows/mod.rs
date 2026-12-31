@@ -4,7 +4,7 @@ pub(crate) mod credentials;
 mod desktop_host;
 pub(crate) mod directory_watch;
 pub(crate) mod refresh_policy;
-pub(crate) use desktop_host::{SETTINGS_PROTOCOL, active_theme_stylesheet, anchor_layer_above_shell, dispatch_settings_protocol, frontend_asset_response, settings_page_url, ui_overrides_css};
+pub(crate) use desktop_host::{SETTINGS_PROTOCOL, active_theme_stylesheet, anchor_layer_above_shell, decode_plugin_relative, dispatch_settings_protocol, frontend_asset_response, settings_page_url, ui_overrides_css};
 mod desktop_sources;
 pub(crate) mod drop_content;
 pub mod drop_target;

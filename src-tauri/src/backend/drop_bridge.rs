@@ -64,17 +64,6 @@ pub(crate) fn fence_insertion(fence: &crate::contracts::FenceSnapshot, regions: 
         Some(next) => slot_of(next).map(|slot| marker(slot, true)),
         None => fence.members.last().and_then(|id| slot_of(id)).map(|slot| marker(slot, false)),
     };
-    // 只在落点变化时留一条读数：拖动 Over 每秒几十次，逐帧打会把日志淹掉。
-    {
-        static LAST: std::sync::Mutex<Option<(String, Option<String>)>> = std::sync::Mutex::new(None);
-        let mark = (fence.id.clone(), before.clone());
-        if let Ok(mut last) = LAST.lock()
-            && last.as_ref() != Some(&mark)
-        {
-            *last = Some(mark);
-            crate::log_info!("插入预览：围栏={} 轴={} 指针={:.0},{:.0} 插入前={:?} 线={:?}", fence.id, if list { "纵" } else { "横" }, pointer.0, pointer.1, before, rect);
-        }
-    }
     Some((before, rect))
 }
 

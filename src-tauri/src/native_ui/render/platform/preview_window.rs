@@ -679,9 +679,6 @@ pub(super) struct PreviewState
     loading_caption: String, // 加载说明；只在文案或三点相位变化时重提交。
     loading_phase: usize, // 三点动画的当前点。
     shown_at: Instant, // 最近一次显示时刻，用于空闲销毁。
-    /// [时序] 图片外框出现与解码开始的时刻：区分排队、读取解码与呈现。
-    opened_at: Option<Instant>,
-    decode_started: Option<Instant>,
     /// 预览所属的格子实例：覆盖区内只保留它的 hover，被它盖住的其它格子不接输入。
     owner: Option<String>,
 }
@@ -689,7 +686,7 @@ impl PreviewState
 {
     pub(super) fn new(preferences: &ApplicationPreferences) -> Self
     {
-        Self { palette: super::theme::resolve(preferences).palette, params: crate::native_ui::render::ui_params::UiParams::load(preferences), window: None, generation: 0, decoding: None, animation: None, next_image: None, anchor: None, loading_caption: String::new(), loading_phase: 0, shown_at: Instant::now(), opened_at: None, decode_started: None, owner: None }
+        Self { palette: super::theme::resolve(preferences).palette, params: crate::native_ui::render::ui_params::UiParams::load(preferences), window: None, generation: 0, decoding: None, animation: None, next_image: None, anchor: None, loading_caption: String::new(), loading_phase: 0, shown_at: Instant::now(), owner: None }
     }
 
     pub(super) fn set_theme(&mut self, preferences: &ApplicationPreferences) { self.palette = super::theme::resolve(preferences).palette; self.params = crate::native_ui::render::ui_params::UiParams::load(preferences); }
@@ -704,16 +701,12 @@ impl PreviewState
     pub(super) fn show_owned(&mut self, owner: Option<String>, content: &PreviewContent, work: Rect, pointer: (f32, f32), dpi: DpiScale, offset_px: (i32, i32), devices: &Devices, painter: &mut Painter) -> Result<()>
     {
         self.begin_show(owner);
-        let opened = Instant::now();
         if let PreviewContent::Image(path) = content {
             self.loading_caption = loading_caption(path);
             self.loading_phase = 0;
             self.window = Some(PreviewWindow::show_card(loading_card(work, dpi, &self.loading_caption, 0), work, pointer, dpi, offset_px, &self.palette, devices, painter)?);
             self.shown_at = Instant::now();
-            self.opened_at = Some(opened);
-            let (width, height, (target_w, target_h)) = preview_box(work, dpi);
-            // [时序] 悬停到外框的可见延迟：窗口创建+首个提示帧，不含悬停停留这一段设计延时。
-            crate::log_debug!("[时序] 预览：外框创建={}ms 尺寸={width}x{height} 解码目标={target_w}x{target_h}", opened.elapsed().as_millis());
+            let (_, _, (target_w, target_h)) = preview_box(work, dpi);
             // 静态首帧和动图探测并行：线程内识别不是动图时静默结束，静态解码仍是唯一呈现来源。
             match AnimationStream::start(path.clone(), (target_w, target_h))
             {
@@ -727,7 +720,6 @@ impl PreviewState
         }
         self.window = Some(PreviewWindow::show(content, work, pointer, dpi, offset_px, &self.palette, devices, painter, &self.params)?);
         self.shown_at = Instant::now();
-        self.opened_at = None;
         Ok(())
     }
 
@@ -766,17 +758,6 @@ impl PreviewState
                         Ok(_) => window.presented = Some(list),
                         Err(error) => crate::log_warn!("图片预览重绘失败：{error:?}"),
                     }
-                    // [时序] 外框→最终图片：读取解码与最后一帧呈现各一段，区分冷热缓存看同一段读数。
-                    if let Some(opened) = self.opened_at.take()
-                    {
-                        let decoded = self.decode_started.take();
-                        crate::log_info!(
-                            "[时序] 预览：外框→图片={}ms 其中解码={}ms 排队={}ms",
-                            opened.elapsed().as_millis(),
-                            decoded.map_or(0, |at| at.elapsed().as_millis()),
-                            decoded.map_or(0, |at| at.saturating_duration_since(opened).as_millis())
-                        );
-                    }
                     self.shown_at = Instant::now();
                 },
                 _ => (),
@@ -789,7 +770,6 @@ impl PreviewState
             {
                 let (tx, rx) = std::sync::mpsc::channel();
                 self.decoding = Some((self.generation, rx));
-                self.decode_started = Some(Instant::now());
                 std::thread::spawn(move || { let _ = tx.send(decode_preview_sized(&path, target)); super::resident::wake_pump(); });
             }
         }
@@ -858,10 +838,6 @@ impl PreviewState
                     // 动图首帧已落地，静态并行的首帧不再覆盖它；大图只需保留展示中的目标帧。
                     self.decoding = None;
                     self.next_image = None;
-                    if let Some(opened) = self.opened_at.take()
-                    {
-                        crate::log_info!("[时序] 预览：外框→动图首帧={}ms（{}x{}，帧间隔 {}ms）", opened.elapsed().as_millis(), width, height, next.delay_ms);
-                    }
                 }
                 if playback.next.is_none()
                 {
@@ -937,7 +913,6 @@ impl PreviewState
     {
         self.generation = self.generation.wrapping_add(1); self.next_image = None; self.anchor = None; self.owner = None;
         self.animation = None; self.decoding = None;
-        self.opened_at = None; self.decode_started = None;
         if let Some(window) = self.window.take()
         {
             window.close();

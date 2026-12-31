@@ -169,44 +169,10 @@
     line-height: 38px;
 }
 
-/* 标题和它下面的两行说明。 */
+/* 标题与右侧命令之间的弹性名称区。 */
 .plugin-settings__identity {
     flex: 1;
     min-width: 0;
-}
-
-/* 名称和标识，右侧是仓库按钮。 */
-.plugin-settings__meta {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin: 0;
-    color: var(--color-muted);
-    font-size: 12px;
-    line-height: 18px;
-}
-
-/* 标识太长时裁掉，不把仓库图标挤出这一行。 */
-.plugin-settings__meta > span {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-
-/* 仓库图标贴右，尺寸跟这一行文字一样高。 */
-.plugin-settings__repo {
-    display: grid;
-    place-items: center;
-    flex: none;
-    width: 18px;
-    height: 18px;
-    margin-left: auto;
-    padding: 0;
-    border: 0;
-    color: var(--color-muted);
-    background: transparent;
-    cursor: pointer;
 }
 
 /* 卸载图标用现成的危险色。 */
@@ -760,4 +726,404 @@
 
 .plugin-settings__pairing-feedback--error {
     color: var(--color-error);
+}
+
+/* 插件详情：说明保持单行，页签在说明下方；内容和信息栏按容器宽度切换上下或左右。 */
+.plugin-settings--detail {
+    container-type: inline-size;
+    container-name: plugin-detail;
+    min-width: 0;
+}
+
+/* 标题、简介与页签吸在滚动视口顶部；背景遮住滚上来的正文，负上距抵消内距保持初始位置。 */
+.plugin-settings__sticky {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 3;
+    margin-block-start: -12px;
+    padding-block-start: 12px;
+    background: var(--color-background);
+}
+
+/* 两个文字页签共用一条底线，当前项用底部强调线标记，不套切角。 */
+.plugin-settings__tabs {
+    display: flex;
+    align-items: flex-end;
+    gap: 28px;
+    margin-top: 16px;
+    border-bottom: 1px solid color-mix(in oklab, var(--color-border) 65%, transparent);
+}
+
+.plugin-settings__tab {
+    position: relative;
+    padding: 8px 0 10px;
+    border: 0;
+    border-radius: 0;
+    color: var(--color-muted);
+    background: transparent;
+    font: inherit;
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 20px;
+    cursor: pointer;
+}
+
+@media (hover: hover) and (pointer: fine) {
+    .plugin-settings__tab:hover {
+        color: var(--color-text);
+    }
+}
+
+.plugin-settings__tab.is-active {
+    color: var(--color-text);
+    font-weight: 600;
+}
+
+.plugin-settings__tab.is-active::after {
+    content: "";
+    position: absolute;
+    inset-inline: 0;
+    inset-block-end: -1px;
+    height: 2px;
+    background: var(--color-focus);
+}
+
+.plugin-settings__tab:focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
+}
+
+/* 默认上下排列；容器足够宽时右侧让出 224px 给插件信息，左栏仍可滚动阅读。 */
+.plugin-settings__detail-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 24px;
+    align-items: start;
+    margin-top: 20px;
+}
+
+.plugin-settings__detail-main,
+.plugin-settings__panel,
+.plugin-settings__rail,
+.plugin-readme {
+    min-width: 0;
+}
+
+.plugin-settings__panel[hidden] {
+    display: none;
+}
+
+/* 窄容器把信息栏放在内容下方，用横向定义列表节省纵向空间。 */
+.plugin-settings__rail {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 12px;
+    padding-block-start: 16px;
+    border-block-start: 1px solid color-mix(in oklab, var(--color-border) 65%, transparent);
+}
+
+.plugin-settings__rail-title {
+    margin: 0;
+    color: var(--color-text);
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 20px;
+}
+
+.plugin-settings__facts {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 12px 24px;
+    width: 100%;
+    margin: 0;
+}
+
+.plugin-settings__fact {
+    min-width: 0;
+}
+
+.plugin-settings__fact dt {
+    margin: 0 0 4px;
+    color: var(--color-muted);
+    font-size: 12px;
+    line-height: 18px;
+}
+
+.plugin-settings__fact dd {
+    margin: 0;
+    color: var(--color-text);
+    font-size: 13px;
+    line-height: 20px;
+    overflow-wrap: anywhere;
+}
+
+.plugin-settings__mono {
+    font-family: "Cascadia Mono", Consolas, monospace;
+    font-size: 12px;
+}
+
+.plugin-settings__rail-action {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    color: var(--color-text);
+    background: transparent;
+    font: inherit;
+    font-size: 13px;
+    line-height: 20px;
+    cursor: pointer;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    text-decoration-color: color-mix(in oklab, var(--color-border) 80%, var(--color-text));
+}
+
+.plugin-settings__rail-action span {
+    display: grid;
+    place-items: center;
+    width: 16px;
+    height: 16px;
+}
+
+.plugin-settings__rail-action svg {
+    width: 14px;
+    height: 14px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+    .plugin-settings__rail-action:hover {
+        color: var(--color-focus);
+    }
+}
+
+.plugin-settings__rail-action:focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
+}
+
+@container plugin-detail (min-width: 760px) {
+    .plugin-settings__detail-grid {
+        grid-template-columns: minmax(0, 1fr) 224px;
+        gap: 32px;
+    }
+
+    .plugin-settings__rail {
+        position: sticky;
+        inset-block-start: calc(var(--plugin-detail-sticky-height, 0px) + 16px);
+        max-height: calc(100vh - var(--plugin-detail-sticky-height, 0px) - 80px);
+        overflow-y: auto;
+        padding-block-start: 0;
+        padding-inline-start: 24px;
+        border-block-start: 0;
+        border-inline-start: 1px solid color-mix(in oklab, var(--color-border) 65%, transparent);
+    }
+
+    .plugin-settings__facts {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 0;
+    }
+
+    .plugin-settings__fact {
+        padding-block: 10px;
+        border-block-end: 1px solid color-mix(in oklab, var(--color-border) 55%, transparent);
+    }
+
+    .plugin-settings__fact:first-child {
+        padding-block-start: 0;
+    }
+
+    .plugin-settings__fact:last-child {
+        padding-block-end: 0;
+        border-block-end: 0;
+    }
+}
+
+/* 只读 Markdown：正文允许选中；代码、表格和长 ID 都在自身范围内横向滚动或换行。 */
+.plugin-readme {
+    max-width: 74ch;
+    color: var(--color-text);
+    font-size: 13px;
+    line-height: 1.75;
+    overflow-wrap: anywhere;
+    user-select: text;
+    cursor: text;
+}
+
+.plugin-readme > :first-child {
+    margin-block-start: 0;
+}
+
+.plugin-readme > :last-child {
+    margin-block-end: 0;
+}
+
+.plugin-readme h1,
+.plugin-readme h2,
+.plugin-readme h3,
+.plugin-readme h4 {
+    color: var(--color-text);
+    font-weight: 600;
+    line-height: 1.4;
+}
+
+.plugin-readme h1 {
+    margin: 0 0 12px;
+    font-size: 22px;
+}
+
+.plugin-readme h2 {
+    margin: 24px 0 10px;
+    padding-block-end: 6px;
+    border-block-end: 1px solid color-mix(in oklab, var(--color-border) 65%, transparent);
+    font-size: 16px;
+}
+
+.plugin-readme h3 {
+    margin: 18px 0 6px;
+    font-size: 14px;
+}
+
+.plugin-readme h4 {
+    margin: 16px 0 6px;
+    font-size: 13px;
+}
+
+.plugin-readme p,
+.plugin-readme ul,
+.plugin-readme ol,
+.plugin-readme blockquote,
+.plugin-readme pre,
+.plugin-readme table {
+    margin: 0 0 12px;
+}
+
+.plugin-readme ul,
+.plugin-readme ol {
+    padding-inline-start: 22px;
+}
+
+.plugin-readme li {
+    margin-block: 4px;
+}
+
+.plugin-readme li::marker {
+    color: var(--color-muted);
+}
+
+.plugin-readme strong {
+    font-weight: 600;
+}
+
+.plugin-readme code {
+    padding: 1px 5px;
+    border-radius: 3px;
+    background: color-mix(in oklab, var(--color-text) 7%, transparent);
+    font-family: "Cascadia Mono", Consolas, monospace;
+    font-size: 12px;
+    overflow-wrap: anywhere;
+}
+
+.plugin-readme pre {
+    padding: 12px 14px;
+    border: 1px solid color-mix(in oklab, var(--color-border) 65%, transparent);
+    border-radius: 3px;
+    background: var(--color-surface);
+    overflow-x: auto;
+}
+
+.plugin-readme pre code {
+    padding: 0;
+    border-radius: 0;
+    background: transparent;
+    white-space: pre;
+    overflow-wrap: normal;
+}
+
+.plugin-readme blockquote {
+    padding-inline-start: 12px;
+    border-inline-start: 2px solid color-mix(in oklab, var(--color-border) 80%, var(--color-muted));
+    color: var(--color-muted);
+}
+
+.plugin-readme blockquote > :last-child {
+    margin-block-end: 0;
+}
+
+.plugin-readme a {
+    color: var(--color-focus);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+    .plugin-readme a:hover {
+        text-decoration-thickness: 2px;
+    }
+}
+
+.plugin-readme a:focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
+    border-radius: 2px;
+}
+
+.plugin-readme__relative-link {
+    color: var(--color-muted);
+    text-decoration: underline dotted;
+    text-underline-offset: 3px;
+    cursor: help;
+}
+
+.plugin-readme__image-placeholder {
+    display: inline-block;
+    padding: 1px 6px;
+    border: 1px dashed var(--color-border);
+    border-radius: 2px;
+    color: var(--color-muted);
+    font-size: 12px;
+}
+
+.plugin-readme__image {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    border: 1px solid color-mix(in oklab, var(--color-border) 70%, transparent);
+    border-radius: 2px;
+    background: var(--color-surface);
+}
+
+.plugin-readme hr {
+    margin: 20px 0;
+    border: 0;
+    border-block-start: 1px solid color-mix(in oklab, var(--color-border) 65%, transparent);
+}
+
+.plugin-readme table {
+    display: block;
+    max-width: 100%;
+    border-collapse: collapse;
+    overflow-x: auto;
+    font-size: 12px;
+    line-height: 1.6;
+}
+
+.plugin-readme th,
+.plugin-readme td {
+    padding: 6px 10px;
+    border: 1px solid color-mix(in oklab, var(--color-border) 70%, transparent);
+    text-align: start;
+    vertical-align: top;
+}
+
+.plugin-readme th {
+    background: color-mix(in oklab, var(--color-text) 4%, transparent);
+    font-weight: 600;
+}
+
+.plugin-readme input[type="checkbox"] {
+    margin-inline-end: 6px;
+    accent-color: var(--color-focus);
 }

@@ -70,10 +70,8 @@ pub(crate) fn apply_layout_drop(state:&WorkspaceState,snapshot:WorkspaceSnapshot
     let Some(mut target) = target_at(input, &snapshot, &item_ids)?
     else
     {
-        crate::log_info!("拖放：内部释放未提交，同围栏无插入意图或目标不可用，布局版本={}", snapshot.revision);
         return Ok(None);
     }; // 遮挡或失效目标拒绝投放。
-    crate::log_info!("拖放：内部释放目标，围栏={:?}，插入后继={:?}，桌面插入={:?}", target.fence_id, target.before_item_id, target.insertion);
     target.position = grabbed_position(target.position,pointer_offset);
     let placements = if target.fence_id.is_some()
     {

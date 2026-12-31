@@ -1126,7 +1126,7 @@ fn report_params(params: &UiParams, s: &WorkspaceSnapshot, p: &ApplicationPrefer
     {
         if warned.insert(message.clone())
         {
-            crate::log_warn!("{message}");
+            crate::log_debug!("{message}");
         }
     }
 }

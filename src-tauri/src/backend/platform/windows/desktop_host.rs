@@ -719,7 +719,7 @@ fn protocol_response(status: StatusCode, content_type: &str, csp: Option<&str>, 
 }
 
 /// 按路径段做百分号解码。段内的 `%2F`、`%5C` 不会变成分隔符。
-fn decode_plugin_relative(relative: &str) -> Option<String>
+pub(crate) fn decode_plugin_relative(relative: &str) -> Option<String>
 {
     if relative.is_empty() || relative.contains(['\\', '\0'])
     {

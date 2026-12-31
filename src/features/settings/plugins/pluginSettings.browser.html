@@ -46,6 +46,10 @@
                         {
                             id: "plugin.item",
                             name: "演示插件·正常",
+                            version: "1.0.0",
+                            author: "Desktop Tools Project",
+                            description: "演示插件设置的说明文字。",
+                            updatedAt: "2026-11-29",
                             entry: "plugin:slot",
                             script: "演示插件·正常/main.js",
                             requiredCapabilities: ["read-host-time"],
@@ -71,6 +75,8 @@
                             return "C:\\Users\\TIAmo\\AppData\\Roaming\\TIAmo\\plugins";
                         case "get_plugin_settings":
                             return null;
+                        case "read_plugin_readme":
+                            return "# 演示插件·正常\n\n演示说明文档。\n\n## 使用\n\n- 列表项\n";
                         default:
                             return null;
                     }
