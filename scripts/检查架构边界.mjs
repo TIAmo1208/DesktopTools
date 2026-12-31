@@ -1,5 +1,5 @@
 // 架构边界扫描：前端 feature 之间、设置子域之间、Rust 模块之间的禁止依赖。
-// 规则以基线运行：既有依赖必须逐条登记，新增违规会让 test:scripts 失败。
+// 规则以基线运行：既有依赖必须逐条登记，新增违规或失效豁免会让 test:scripts 失败。
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, posix } from "node:path";
 
@@ -100,7 +100,7 @@ const collectRustEdges = (root) => {
 };
 
 /** 汇总全部边界违规。 */
-export const collectViolations = (root) => ({
+const collectViolations = (root) => ({
     frontend: collectFeatureEdges(root),
     settings: collectSettingsEdges(root),
     rust: collectRustEdges(root),
@@ -113,24 +113,30 @@ const keys = {
     rust: (entry) => `${entry.file}>${entry.to}`,
 };
 
-/** 相对基线的新增违规；基线里已有的依赖不算回归。 */
-export const newViolations = (violations, baseline) =>
-    Object.fromEntries(
-        Object.keys(violations).map((kind) => [
-            kind,
-            violations[kind].filter((entry) => !(baseline[kind] ?? []).some((allowed) => keys[kind](allowed) === keys[kind](entry))),
-        ]),
-    );
-
-if (process.argv[1] && process.argv[1].endsWith("检查架构边界.mjs")) {
-    const root = process.cwd();
+/** 检查真实依赖和已批准的例外是否一致，重复导入只报告一次。 */
+export function checkBoundaries(root) {
     const baseline = JSON.parse(readFileSync(join(root, "scripts/架构边界基线.json"), "utf8"));
-    const extra = newViolations(collectViolations(root), baseline);
-    const lines = Object.entries(extra).flatMap(([kind, entries]) => entries.map((entry) => `${kind}: ${keys[kind](entry)}`));
-    if (lines.length === 0) {
-        console.log("架构边界：无新增违规");
-    } else {
-        console.error("架构边界：新增违规\n" + lines.join("\n"));
+    const current = collectViolations(root);
+    const problems = [];
+    for (const [kind, key] of Object.entries(keys)) {
+        const actual = new Set(current[kind].map(key)); // 当前模块间的依赖。
+        const allowed = new Set(baseline[kind].map(key)); // 已批准的存量例外。
+        for (const edge of actual) {
+            if (!allowed.has(edge)) problems.push(`新增违规 ${kind}: ${edge}`);
+        }
+        for (const edge of allowed) {
+            if (!actual.has(edge)) problems.push(`失效豁免 ${kind}: ${edge}`);
+        }
+    }
+    return problems;
+}
+
+if (process.argv[1]?.endsWith("检查架构边界.mjs")) {
+    const problems = checkBoundaries(process.cwd());
+    if (problems.length) {
+        console.error(problems.join("\n"));
         process.exitCode = 1;
+    } else {
+        console.log("架构边界：通过");
     }
 }

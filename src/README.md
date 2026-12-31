@@ -69,7 +69,7 @@ src/
 React feature -> bridge -> Tauri command/event -> src-tauri/src
 ```
 
-`features/` 使用 `contracts/` 与 `bridge/`；`bridge/` 使用 `contracts/`。全局偏好 Provider 位于 `app/preferences/`，功能域只经 `usePreferences` 读取，不从设置目录导入。前端与 Rust 的模块依赖由 `scripts/检查架构边界.mjs` 以基线校验，新增违规会让 `test:scripts` 失败。
+`features/` 使用 `contracts/` 与 `bridge/`；`bridge/` 使用 `contracts/`。全局偏好 Provider 位于 `app/preferences/`，功能域只经 `usePreferences` 读取，不从设置目录导入。前端与 Rust 的模块依赖由 `scripts/检查架构边界.mjs` 以基线校验，新增违规或失效豁免会让 `test:scripts` 失败。
 
 ## 已删除与去向
 
