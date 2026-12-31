@@ -1,25 +1,44 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 
-const ROUTER = new URL("../src-tauri/src/backend/commands/router.rs", import.meta.url);
-const MOD = new URL("../src-tauri/src/backend/commands/mod.rs", import.meta.url);
-const MANIFEST = new URL("./命令路由清单.json", import.meta.url);
+const router = readFileSync(new URL("../src-tauri/src/backend/commands/router.rs", import.meta.url), "utf8"); // 原生命令路由。
+const frontend = fileURLToPath(new URL("../src/", import.meta.url)); // 包含页面和 bridge 的前端源码。
 
-/** 从路由表的 match 模式提取命令名；or 模式拆成多条，保持源顺序。 */
-const commandNames = (source) => [...source.matchAll(/^        ("[^"]+"(?:\s*\|\s*"[^"]+")*) =>/gm)].flatMap((match) => [...match[1].matchAll(/"([^"]+)"/g)].map((name) => name[1]));
+// 同一 match 分支可以用 | 登记多个命令。
+const commands = [...router.matchAll(/^\s*("[\w-]+"(?:\s*\|\s*"[\w-]+")*)\s*=>/gm)]
+    .flatMap((match) => [...match[1].matchAll(/"([\w-]+)"/g)].map((name) => name[1]));
 
-test("路由表覆盖清单中的全部命令且只登记一次", () => {
-    const names = commandNames(readFileSync(ROUTER, "utf8")); // 当前 transport 命令。
-    const manifest = JSON.parse(readFileSync(MANIFEST, "utf8")); // 已确认的命令清单。
-    assert.equal(names.length, new Set(names).size, "同一命令不能在路由表中出现两次");
-    assert.deepEqual([...names].sort(), [...manifest.commands].sort(), "新增或删除命令时同步 scripts/命令路由清单.json");
+test("原生命令唯一，领域路由与分发调用一一对应", () => {
+    assert.ok(commands.length, "未识别到原生命令");
+    assert.deepEqual(commands, [...new Set(commands)], "同一命令不能在路由表中出现两次");
+    const mod = readFileSync(new URL("../src-tauri/src/backend/commands/mod.rs", import.meta.url), "utf8"); // 分发入口。
+    const routes = [...router.matchAll(/\bfn\s+(route_\w+)\s*\(/g)].map((match) => match[1]);
+    const calls = [...mod.matchAll(/\brouter::(route_\w+)\s*\(/g)].map((match) => match[1]);
+    assert.ok(routes.length, "未识别到领域路由");
+    assert.deepEqual(calls.sort(), routes.sort(), "分发入口必须且只能接入每个领域路由一次");
 });
 
-test("领域路由表全部接入分发表", () => {
-    const router = readFileSync(ROUTER, "utf8");
-    const mod = readFileSync(MOD, "utf8");
-    const routes = [...router.matchAll(/pub\(crate\) fn route_([a-z_]+)\(/g)].map((match) => match[1]); // 路由表函数名。
-    assert.ok(routes.length >= 10, `领域路由表过少：${routes.length}`);
-    for (const route of routes) assert.ok(mod.includes(`router::route_${route}(`), `分发表未接入 ${route} 路由`);
+test("前端静态调用的命令在原生或 Tauri 入口有登记", () => {
+    const lib = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8"); // Tauri 窗口命令注册。
+    const handlers = lib.match(/tauri::generate_handler!\s*\[([^\]]+)\]/)?.[1];
+    assert.ok(handlers, "未识别到 Tauri 命令注册表");
+    const registered = new Set(commands);
+    for (const match of handlers.matchAll(/\b(\w+)\s*(?=,|$)/g)) registered.add(match[1]);
+
+    // 只检查字面量，包含 loopback 注入的 invoke 与天气 read 包装。
+    const calls = [];
+    for (const file of readdirSync(frontend, { recursive: true })) {
+        if (!/\.tsx?$/.test(file) || /\.test\.tsx?$/.test(file)) continue;
+        const source = readFileSync(join(frontend, file), "utf8");
+        for (const match of source.matchAll(/\b(invokeRuntime|invoke|read)\s*(?:<[^;(]*?>)?\s*\(\s*["']([\w-]+)["']/g)) {
+            if (match[1] === "read" && !file.endsWith(join("bridge", "weather.ts"))) continue;
+            if (match[1] === "invoke" && !file.endsWith(join("bridge", "loopback.ts"))) continue;
+            calls.push({ file, command: match[2] });
+        }
+    }
+    assert.ok(calls.length, "未识别到前端命令调用");
+    assert.deepEqual(calls.filter(({ command }) => !registered.has(command)), [], "以下命令没有后端入口");
 });
