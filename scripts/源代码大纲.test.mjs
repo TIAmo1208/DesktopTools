@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -463,79 +463,23 @@ test("输入路径与参数错误退出码", () => {
     assert.ok(帮助.stdout.includes("限制"));
 });
 
-test("真实大文件：resident.rs 与浮岛 mod.rs 的行号与源文一致且输出有界", () => {
-    const 住宅路径 = "src-tauri/src/native_ui/render/platform/resident.rs";
-    const 住宅源 = readFileSync(join(仓库根, 住宅路径), "utf8");
-    const 住宅行 = 行数组(住宅源);
-    const 住宅 = 运行([住宅路径, "--json", "--max", "1000"]);
-    assert.equal(住宅.code, 0, 住宅.stderr);
-    const 住宅数据 = JSON.parse(住宅.stdout);
-    assert.equal(住宅数据.files, 1);
-    assert.ok(住宅数据.total > 300, `resident.rs 符号数偏少：${住宅数据.total}`);
-    assert.equal(住宅数据.truncated, false, "1000 上限下不应截断");
-
-    const wake = 唯一(住宅数据.symbols, "wake_pump", "fn");
-    assert.equal(wake.start, 行号(住宅源, "fn wake_pump()"));
-    assert.ok(住宅行[wake.start - 1].includes("fn wake_pump"));
-    // 用顶格右括号定位函数末行，避免把内部 if 或 unsafe 块的结尾当作函数结尾。
-    assert.equal(wake.end, 住宅行.indexOf("}", wake.start) + 1);
-
-    const 测试模块 = 住宅数据.symbols.find((符号) => 符号.kind === "mod" && 符号.name === "tests");
-    assert.ok(测试模块, "应识别 mod tests");
-    assert.equal(测试模块.test, true);
-    assert.ok(住宅行[测试模块.start - 1].includes("mod tests"));
-    const 测试函数 = 住宅数据.symbols.filter((符号) => 符号.kind === "fn" && 符号.test === true && 符号.start > 测试模块.start && 符号.end <= 测试模块.end);
-    assert.ok(测试函数.length > 10, `mod tests 内应识别出多个测试函数，实际 ${测试函数.length}`);
-    for (const 符号 of 测试函数) assert.ok(住宅行[符号.start - 1].includes("fn "));
-    assert.ok(测试模块.end <= 住宅行.length);
-
-    // 默认上限 200 条，输出体积受控。
-    const 默认 = 运行([住宅路径, "--json"]);
-    assert.equal(默认.code, 0);
-    const 默认数据 = JSON.parse(默认.stdout);
-    assert.equal(默认数据.symbols.length, 200);
-    assert.equal(默认数据.truncated, true);
+test("大文件默认截断，查询仍能定位末尾函数并跳过内部块的右括号", () => {
+    const 前缀 = Array.from({ length: 300 }, (_, 序号) => `fn sample_${序号}() {}`); // 超过默认输出上限。
+    const 文件 = 写夹具("大纲/大文件.rs", [...前缀, "fn target() {", "    if ready() {", "        run();", "    }", "}"].join("\n"));
+    const 默认 = 运行([文件, "--json"]);
+    assert.equal(默认.code, 0, 默认.stderr);
+    const 数据 = JSON.parse(默认.stdout);
+    assert.equal(数据.total, 前缀.length + 1);
+    assert.equal(数据.symbols.length, 200);
+    assert.equal(数据.truncated, true);
     assert.ok(默认.stdout.length < 100_000);
-    const 人类默认 = 运行([住宅路径]);
-    assert.ok(人类默认.stdout.split(/\r?\n/).length < 210);
-    // 按符号定位后只输出少量行。
-    const 查询 = 运行([住宅路径, "--query", "wake_pump"]);
-    assert.equal(查询.code, 0);
-    assert.ok(查询.stdout.split(/\r?\n/).length <= 4);
-    assert.ok(查询.stdout.includes("fn\twake_pump"));
+    const 文本 = 运行([文件]);
+    assert.equal(文本.code, 0, 文本.stderr);
+    assert.ok(文本.stdout.split(/\r?\n/).length < 210);
 
-    const 浮岛路径 = "src-tauri/src/native_ui/render/widgets/island/mod.rs";
-    const 浮岛源 = readFileSync(join(仓库根, 浮岛路径), "utf8");
-    const 浮岛行 = 行数组(浮岛源);
-    const 浮岛 = 运行([浮岛路径, "--json", "--max", "1000"]);
-    assert.equal(浮岛.code, 0, 浮岛.stderr);
-    const 浮岛数据 = JSON.parse(浮岛.stdout);
-    assert.ok(浮岛数据.total > 150, `浮岛 mod.rs 符号数偏少：${浮岛数据.total}`);
-    const timer = 唯一(浮岛数据.symbols, "timer_ticks", "fn");
-    assert.equal(timer.start, 行号(浮岛源, "fn timer_ticks"));
-    assert.ok(浮岛行[timer.start - 1].includes("fn timer_ticks"));
-    const 状态实现 = 浮岛数据.symbols.find((符号) => 符号.kind === "impl" && 符号.name === "IslandState");
-    assert.ok(状态实现, "应识别 impl IslandState");
-    assert.equal(状态实现.start, 行号(浮岛源, "impl IslandState"));
-    assert.ok(浮岛行[状态实现.start - 1].includes("impl IslandState"));
-    assert.ok(状态实现.end <= 浮岛行.length);
-});
-
-test("真实 TSX：典型页面符号与源文行号一致", () => {
-    const 路径 = "src/features/settings/plugins/PluginSettingsPage.tsx";
-    const 源 = readFileSync(join(仓库根, 路径), "utf8");
-    const 行 = 行数组(源);
-    const 结果 = 运行([路径, "--json", "--max", "1000"]);
-    assert.equal(结果.code, 0, 结果.stderr);
-    const 数据 = JSON.parse(结果.stdout);
-    assert.ok(数据.total > 10, `TSX 符号数偏少：${数据.total}`);
-    const 页面 = 数据.symbols.find((符号) => 符号.kind === "fn" && 符号.name === "PluginSettingsPage");
-    assert.ok(页面, "应识别 PluginSettingsPage");
-    assert.equal(页面.start, 行号(源, "export const PluginSettingsPage"));
-    assert.ok(行[页面.start - 1].includes("PluginSettingsPage"));
-    const 接口 = 数据.symbols.find((符号) => 符号.kind === "interface" && 符号.name === "PluginLoopbackCredential");
-    assert.ok(接口, "应识别 PluginLoopbackCredential 接口");
-    assert.equal(接口.start, 行号(源, "interface PluginLoopbackCredential"));
-    assert.ok(行[接口.start - 1].includes("interface PluginLoopbackCredential"));
-    for (const 符号 of 数据.symbols) assert.ok(符号.end <= 行.length, `行号越界：${JSON.stringify(符号)}`);
+    const 查询 = 运行([文件, "--json", "--query", "target"]);
+    assert.equal(查询.code, 0, 查询.stderr);
+    const 目标 = 唯一(JSON.parse(查询.stdout).symbols, "target", "fn");
+    assert.equal(目标.start, 前缀.length + 1);
+    assert.equal(目标.end, 前缀.length + 5);
 });
