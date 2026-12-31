@@ -1,16 +1,7 @@
-use super::{SHELL_HIDE_ICONS_BIT, component_host_event_needs_time_consumers, host_event_kind, is_pixel_probe_region, match_desktop_item_monitor_assignments, shell_flag_state_icons_visible};
-use crate::contracts::{DesktopHostMonitor, DesktopItem, DesktopItemAvailability, HitRegion};
+use super::{SHELL_HIDE_ICONS_BIT, match_desktop_item_monitor_assignments, shell_flag_state_icons_visible};
+use crate::contracts::{DesktopHostMonitor, DesktopItem, DesktopItemAvailability};
 use std::collections::HashMap;
 use windows::Win32::Foundation::POINT;
-
-/// 验证透明桌面背景保留输入能力且不参与渲染像素门槛。
-#[test]
-fn pixel_probe_excludes_the_workspace_background()
-{
-    let region = HitRegion { id: "workspace-background".to_string(), kind: "workspace-background".to_string(), left: 0.0, top: 0.0, width: 1920.0, height: 1080.0, priority: 1, target_path: None };
-
-    assert!(!is_pixel_probe_region(&region));
-}
 
 /// 验证 Shell `fHideIcons` 用户设置与恢复可见性语义相反。
 #[test]
@@ -29,42 +20,6 @@ fn explorer_positions_assign_items_to_monitors()
     let positions = HashMap::from([(r"c:\users\user\desktop\project".to_string(), POINT { x: -400, y: 120 })]); // Explorer 返回的绝对解析名称和物理坐标。
 
     assert_eq!(match_desktop_item_monitor_assignments(&items, &monitors, &positions), [(items[0].stable_reference.clone(), "DISPLAY2".to_string(), crate::contracts::WorkspacePoint { left: 704.0, top: 96.0 })]);
-}
-
-/// 验证 loopback 数据通知不依赖时间消费者，时间滴答仍按时间消费者过滤。
-#[test]
-fn loopback_host_events_do_not_require_time_consumers()
-{
-    let loopback = r#"{"sequence":3,"kind":"loopback-data:astrbot-push","unixMillis":1700000000000}"#;
-    let tick = r#"{"sequence":4,"kind":"time-tick","unixMillis":1700000000000}"#;
-    assert_eq!(host_event_kind(loopback).as_deref(), Some("loopback-data:astrbot-push"));
-    assert!(!component_host_event_needs_time_consumers(loopback));
-    assert!(component_host_event_needs_time_consumers(tick));
-    assert!(component_host_event_needs_time_consumers("{"));
-}
-
-/// 浮岛消息事件必须同时进入 Rust 转发白名单与注入桥的事件映射，否则订阅方收不到。
-#[test]
-fn island_message_event_is_forwarded_and_mapped_to_the_read_command()
-{
-    assert!(super::FORWARDED_EVENTS.contains(&"island-messages-changed"), "事件必须由宿主转发到原生 WebView");
-    let script = super::native_bridge_script("http://desktop-tools-host-0.localhost");
-    assert!(script.contains(r#""island-messages-changed": "get_island_messages""#), "注入桥必须把事件映射到只读投影命令");
-}
-
-/// 插件消息是一次性真事件：进转发白名单与真投递分支，不借原生消息快照恢复。
-#[test]
-fn plugin_message_event_uses_the_true_delivery_path()
-{
-    assert!(super::FORWARDED_EVENTS.contains(&crate::contracts::ISLAND_PLUGIN_MESSAGE_EVENT), "插件消息事件必须由宿主转发");
-    let script = super::native_bridge_script("http://desktop-tools-host-0.localhost");
-    assert!(script.contains(r#""island-plugin-message""#), "注入桥必须认识该事件");
-    assert!(!script.contains(r#""island-plugin-message": "get_island_messages""#), "插件消息不得走快照恢复命令");
-    assert!(script.contains(r#"eventName === "island-plugin-message""#), "必须进入一次性真事件分支");
-    // 真事件分支按暂停策略投递：它不在 always 白名单里，暂停时由通用过滤丢弃。
-    assert!(script.contains("if (!refreshPaused || always || payload?.error || payload?.deletedName) handler(payload)"), "真事件必须经过统一的暂停过滤");
-    assert!(!script.contains(r#"always = eventName === "island-plugin-message""#), "插件消息不应绕过暂停策略");
-    assert!(!script.contains("dsh_get_status"), "原生 DSH 事件已随领域删除");
 }
 
 /// 稳定身份的优先级：设备接口路径优先，其次 EDID 厂商/型号 + 连接器；两者都没有时不编造。
@@ -123,4 +78,18 @@ fn ui_overrides_projection_maps_known_tokens_only()
     assert_eq!(super::ui_css_from(&overrides).as_deref(), Some(":root{--interface-font-size:15px !important;--surface-radius:10px !important;}"));
     assert_eq!(super::ui_css_from(&std::collections::BTreeMap::new()), None);
     assert_eq!(super::ui_css_from(&std::collections::BTreeMap::from([("unknown.key".to_string(), 1.)])), None);
+}
+
+/// 系统层级宏分流：旧层级基线优先顶层 WorkerW，但在 Win+D 后只剩 Progman 直属可见视图时必须能原地采纳；
+/// 24H2+ 新层级仍只接受 Progman 直属 DefView。
+#[test]
+fn desktop_view_host_follows_modern_progman_macro()
+{
+    let progman = (0x1015Eisize, 0x1015Cisize);
+    let workerw = (0x10160isize, 0x901DAisize);
+    assert_eq!(super::select_desktop_view_host(false, Some(progman), Some(workerw)), Ok(workerw), "旧层级基线仍优先可见顶层 WorkerW");
+    assert_eq!(super::select_desktop_view_host(false, Some(progman), None), Ok(progman), "Win10 Win+D 后只剩可见的 Progman 直属视图，应原地采纳而不是一直等待已隐藏的旧 WorkerW");
+    assert_eq!(super::select_desktop_view_host(false, None, None), Err("旧桌面层未就绪：未发现可见且承载 SHELLDLL_DefView 的顶层 WorkerW 或 Progman 直属视图"), "两个实际候选都不可见时才等待下一次拓扑事件");
+    assert_eq!(super::select_desktop_view_host(true, Some(progman), Some(workerw)), Ok(progman), "24H2+ 新层级以 Progman 直属 DefView 为准");
+    assert_eq!(super::select_desktop_view_host(true, None, Some(workerw)), Err("24H2+ 桌面层未就绪：Progman 尚未直属承载 SHELLDLL_DefView"), "新层级不得退回旧 WorkerW 规则");
 }

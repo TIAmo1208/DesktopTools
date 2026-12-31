@@ -11,6 +11,10 @@ pub const REGISTRY_PATH: &str = r"Software\Classes\DesktopBackground\shell\Deskt
 const RECEIVER: PCWSTR = w!("DesktopToolsDesktopMenu"); // 当前会话的命令接收窗口。
 const MESSAGE: u32 = WM_APP + 0x64; // 仅传递固定数字动词，不接收路径或脚本。
 const DISPATCH_MESSAGE: u32 = MESSAGE + 1; // 脱离跨进程 SendMessage 的同步调用栈后再访问 COM。
+/// 同一次菜单点击会被 Shell 拆成多个辅助进程依次转发；这个窗口内的同名词只执行首次。
+const DISPATCH_MERGE_WINDOW: std::time::Duration = std::time::Duration::from_millis(1500);
+/// 各注册动词最近一次被接受执行的时刻，用于合并重复转发。
+static LAST_ACCEPTED: std::sync::Mutex<Vec<(u32, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
 static OWN_RECEIVER: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0); // 退出时只销毁本进程创建的窗口。
 const ACTIONS: [(&str, &str, u32); 6] = [("create-fence", "新建围栏", 0x7804), ("create-folder-portal", "新建文件夹映射", 0x7808), ("create-collect-box", "添加收集箱", 0x780A), ("create-weather-tile", "添加天气", 0x780C), ("settings", "打开软件设置", 0x7807), ("exit", "退出整理", 0x7809)]; // 运行态注册表、启动参数与消息校验共用的动作清单。
 
@@ -184,13 +188,33 @@ pub fn prepare_startup() -> Result<Startup, String>
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
+    crate::log_debug!("桌面菜单：辅助进程准备转发，进程={}，动作={action:?}", std::process::id());
     let mut acknowledged = 0; // 主实例确认接收后辅助进程才成功退出。
     let sent = unsafe { SendMessageTimeoutW(receiver, MESSAGE, WPARAM(action.unwrap_or(0x7807) as usize), LPARAM(0), SMTO_ABORTIFHUNG, 2000, Some(&mut acknowledged)) };
+    crate::log_debug!("桌面菜单：辅助进程已返回，进程={}，动作={action:?}，结果={sent:?}，确认={acknowledged}", std::process::id());
     if sent.0 == 0 || acknowledged != 1
     {
         return Err("运行中的程序未接收桌面菜单命令".into());
     }
+    let _ = crate::backend::infrastructure::tools::log::shutdown(); // 辅助进程即将退出，先排空转发日志供取证。
     Ok(Startup::Exit)
+}
+
+/// 裁决一次注册动词：同一动词距上次接受不足合并窗口时视为同一次点击的重复转发。
+fn accept_dispatch(action: u32, now: std::time::Instant) -> bool
+{
+    let mut accepted = LAST_ACCEPTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner); // 接收窗口只跑在主线程，锁仅防测试并发。
+    if let Some((_, at)) = accepted.iter_mut().find(|(verb, _)| *verb == action)
+    {
+        if now.saturating_duration_since(*at) < DISPATCH_MERGE_WINDOW
+        {
+            return false;
+        }
+        *at = now;
+        return true;
+    }
+    accepted.push((action, now));
+    true
 }
 
 /// 将经过校验的数字动词排入主线程，不在窗口过程内执行文件操作。
@@ -206,8 +230,16 @@ unsafe extern "system" fn receiver_proc(hwnd: HWND, message: u32, wparam: WPARAM
     {
         if message == MESSAGE
         {
-            return LRESULT(isize::from(unsafe { windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(hwnd), DISPATCH_MESSAGE, wparam, LPARAM(0)) }.is_ok()));
+            let posted = unsafe { windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(hwnd), DISPATCH_MESSAGE, wparam, LPARAM(0)) }.is_ok();
+            crate::log_debug!("桌面菜单：接收窗口收到跨进程消息，命令={:#x}，主进程={}，已排入={posted}", wparam.0, std::process::id());
+            return LRESULT(isize::from(posted));
         }
+        if !accept_dispatch(wparam.0 as u32, std::time::Instant::now())
+        {
+            crate::log_debug!("桌面菜单：合并重复转发，命令={:#x}，主进程={}", wparam.0, std::process::id());
+            return LRESULT(0);
+        }
+        crate::log_debug!("桌面菜单：接收窗口开始执行，命令={:#x}，主进程={}", wparam.0, std::process::id());
         let app = unsafe { &*pointer }; // 当前已回到主线程消息队列，不处于跨进程同步回调。
         if let Err(error) = crate::backend::commands::execute_registered_desktop_menu(app, wparam.0 as u32)
         {

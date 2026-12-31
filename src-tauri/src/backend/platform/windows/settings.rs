@@ -139,6 +139,12 @@ impl WindowsAccentMonitor
     {
         use tauri::Emitter;
         let settings = UISettings::new()?; // 当前用户的系统颜色来源。
+        // 原生绘制没有 Tauri state；安装时先写一份进程级缓存，晚于监听启动的窗口也能直接取到当前色。
+        match settings.GetColorValue(UIColorType::Accent)
+        {
+            Ok(color) => _ = super::system_theme::set_system_accent([color.R, color.G, color.B]),
+            Err(error) => crate::log_warn!("设置：初始 Windows 强调色读取失败，原生主题先回退自定义颜色，错误：{error}"),
+        }
         let token = settings.ColorValuesChanged(&TypedEventHandler::<UISettings, windows::core::IInspectable>::new(move |sender, _| {
             if let Some(sender) = sender.as_ref()
             {
@@ -147,10 +153,14 @@ impl WindowsAccentMonitor
                     Ok(color) =>
                     {
                         let accent = format!("#{:02x}{:02x}{:02x}", color.R, color.G, color.B); // 丢弃透明度的 CSS 强调色。
-                        crate::log_debug!("设置：Windows 强调色已更新，颜色：{accent}");
-                        if let Err(error) = app.emit("windows-accent-color-changed", accent)
+                        let changed = super::system_theme::set_system_accent([color.R, color.G, color.B]); // 原生绘制先更新缓存。
+                        if changed
                         {
-                            crate::log_warn!("设置：Windows 强调色事件发布失败，错误：{error}");
+                            crate::log_debug!("设置：Windows 强调色已更新，颜色：{accent}");
+                            if let Err(error) = app.emit("windows-accent-color-changed", accent)
+                            {
+                                crate::log_warn!("设置：Windows 强调色事件发布失败，错误：{error}");
+                            }
                         }
                     }
                     Err(error) => crate::log_error!("设置：读取 Windows 强调色失败，错误：{error}"),

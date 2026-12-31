@@ -7,131 +7,6 @@ use windows::Win32::System::Ole::{DROPEFFECT, DROPEFFECT_NONE, IDropTarget, IDro
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::core::{Ref, implement};
 
-/// 原生已登记会话的最新渲染确认，不允许页面创建拖放会话。
-static DROP_PREVIEWS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Option<DropPreview>>>> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
-thread_local! {
-    // 每个原生会话只在结束时输出统计，覆盖 OLE 未调用 Drop 的禁止放置路径。
-    static PREVIEW_CHECKS: RefCell<std::collections::HashMap<String, [u64; 7]>> = RefCell::new(std::collections::HashMap::new());
-}
-
-/// 当前已渲染落点的版本、几何和滚动事实，释放时由原生重新命中。
-#[derive(Clone, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct DropPreview
-{
-    #[serde(default)]
-    pub collect_items: Vec<CollectDropRegion>, // 已裁剪收集项，只有命中所属组件才参与分流。
-    pub geometry_revision: u64,                                     // 同一指针下滚动与悬停展开的渲染帧版本。
-    pub session: String,                                            // 原生登记的目标会话。
-    pub sequence: u64,                                              // 指针或布局改变时递增的原生序号。
-    pub revision: u64,                                              // Renderer 实际使用的布局版本。
-    pub monitor_id: String,                                         // 几何所属显示器。
-    pub pointer: crate::contracts::WorkspacePoint,                  // 已渲染的工作区 DIP 指针。
-    pub regions: Vec<crate::contracts::HitRegion>,                  // 裁剪后的完整可见语义图。
-    pub fence_scrolls: Vec<crate::contracts::WorkspaceFenceScroll>, // 自动滚动的最终位置。
-}
-
-/// 当前实际可见收集项的目标身份和有界几何。
-#[derive(Clone, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct CollectDropRegion
-{
-    pub instance_id: String, // 归属组件实例。
-    pub name: String,        // 收集项相对文件名。
-    #[serde(flatten)]
-    pub bounds: crate::contracts::WorkspaceRect, // 内容视口内的可见区域。
-}
-
-/// 注册或清除一个原生目标的预览确认槽位。
-pub(crate) fn set_preview_session(session: &str, active: bool)
-{
-    if let Ok(mut previews) = DROP_PREVIEWS.lock()
-    {
-        if active
-        {
-            previews.insert(session.to_string(), None);
-            PREVIEW_CHECKS.with(|checks| {
-                checks.borrow_mut().insert(session.to_string(), [0; 7]);
-            });
-        }
-        else
-        {
-            previews.remove(session);
-            PREVIEW_CHECKS.with(|checks| {
-                if let Some(counts) = checks.borrow_mut().remove(session)
-                {
-                    crate::log_info!("拖放：预览校验统计，会话={}，匹配={}，无确认={}，序号不符={}，布局版本不符={}，显示器不符={}，坐标不符={}，几何无效={}（拒绝原因可重叠）", session, counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6]);
-                }
-            });
-        }
-    }
-}
-
-/// 接受页面异步确认；未知会话和过期帧不能覆盖正在使用的落点。
-pub(crate) fn publish_preview(preview: DropPreview) -> Result<(), String>
-{
-    if preview.collect_items.len() > 4096 || preview.collect_items.iter().any(|item| item.name.len() > 1024 || item.instance_id.is_empty() || ![item.bounds.left, item.bounds.top, item.bounds.width, item.bounds.height].iter().all(|value| value.is_finite() && *value >= 0.0))
-    {
-        return Err("收集项投放几何无效".into());
-    }
-    if !preview.pointer.left.is_finite() || !preview.pointer.top.is_finite() || preview.regions.len() > 4096 || preview.fence_scrolls.iter().any(|scroll| !scroll.scroll_top.is_finite() || scroll.scroll_top < 0.0)
-    {
-        return Err("拖放预览数据无效".into());
-    }
-    let mut previews = DROP_PREVIEWS.lock().map_err(|error| error.to_string())?; // 只保存已登记目标的确认。
-    if let Some(current) = previews.get_mut(&preview.session)
-        && current.as_ref().is_none_or(|current| (current.sequence, current.geometry_revision) <= (preview.sequence, preview.geometry_revision))
-    {
-        *current = Some(preview);
-    }
-    Ok(())
-}
-
-/// 释放不等待 Renderer；缺少当前布局有效的确认就拒绝，实时指针负责重新命中区域。
-pub(crate) fn confirmed_preview(session: &str, sequence: u64, revision: u64, monitor: &crate::contracts::DesktopHostMonitor, _point: &POINTL) -> Option<DropPreview>
-{
-    let preview = DROP_PREVIEWS.lock().ok()?.get(session)?.clone(); // 未登记会话不创建统计，固定本次校验的完整几何快照。
-    let mut failures = preview.as_ref().map_or([true, false, false, false, false, false], |preview| [false, preview.sequence > sequence, preview.revision != revision, preview.monitor_id != monitor.id, false, false]); // 允许确认帧落后当前序号，实时指针不再与旧帧坐标比较。
-    if !failures.iter().any(|failed| *failed)
-        && let Some(preview) = preview.as_ref()
-    {
-        failures[5] = crate::contracts::validate_hit_regions(&preview.regions, f64::from(monitor.work_width) / monitor.scale_factor, f64::from(monitor.work_height) / monitor.scale_factor).is_err();
-    } // 保持原来的短路行为，过期帧不重复扫描完整几何。
-    let accepted = !failures.iter().any(|failed| *failed); // 不改变原有安全门槛。
-    PREVIEW_CHECKS.with(|checks| {
-        let mut checks = checks.borrow_mut(); // 原生线程本地计数，无日志 IO 和跨线程锁。
-        let counts = checks.entry(session.to_string()).or_default(); // 本次会话的聚合统计。
-        counts[0] += u64::from(accepted);
-        for (index, failed) in failures.iter().enumerate()
-        {
-            counts[index + 1] += u64::from(*failed);
-        }
-    });
-    if accepted { preview } else { None }
-}
-
-/// 使用当前原生指针在已确认几何上命中最高优先级区域。
-pub(crate) fn hit_region_at_point(preview: &DropPreview, monitor: &crate::contracts::DesktopHostMonitor, point: &POINTL) -> Option<crate::contracts::HitRegion>
-{
-    let x = (f64::from(point.x) - f64::from(monitor.work_x)) / monitor.scale_factor;
-    let y = (f64::from(point.y) - f64::from(monitor.work_y)) / monitor.scale_factor;
-    preview.regions.iter().filter(|region| x >= region.left && x < region.left + region.width && y >= region.top && y < region.top + region.height).max_by_key(|region| region.priority).cloned()
-}
-
-/// 只在实际释放失败时记录 Renderer 确认，避免移动回调刷屏。
-pub(crate) fn trace_rejected_preview(session: &str)
-{
-    if let Ok(previews) = DROP_PREVIEWS.lock()
-    {
-        match previews.get(session).and_then(Option::as_ref)
-        {
-            Some(preview) => crate::log_warn!("拖放：释放时页面确认，会话={}，序号={}，布局版本={}，几何版本={}，显示器={}，位置=({},{})，区域数={}", session, preview.sequence, preview.revision, preview.geometry_revision, preview.monitor_id, preview.pointer.left, preview.pointer.top, preview.regions.len()),
-            None => crate::log_warn!("拖放：释放时尚无页面确认，会话={session}"),
-        }
-    }
-}
-
 /// 当前源会话由进程登记，不从外部数据格式或项目路径推断内部身份。
 static SOURCE_DRAG: std::sync::Mutex<Option<std::sync::Arc<SourceDragSession>>> = std::sync::Mutex::new(None);
 
@@ -204,6 +79,14 @@ pub(crate) fn source_drag_session(data: &IDataObject) -> Option<std::sync::Arc<S
     (expected == actual).then_some(session)
 }
 
+/// 当前数据对象是否由本进程收集项拖出；桌面与浮岛收集目标共用同一来源判据。
+///
+/// 只认真实登记过的 COM 身份，外部对象即使携带同样的文件格式或正文也不得冒充收集来源。
+pub(crate) fn collect_drag_origin(data: &IDataObject) -> bool
+{
+    source_drag_session(data).is_some_and(|session| session.collect_names.is_some())
+}
+
 /// 在宿主 OLE 线程等待 Shell STA 结果，同时持续处理窗口和 COM 消息。
 pub(crate) fn wait_transfer<T>(result: std::sync::mpsc::Receiver<Result<T, String>>) -> Result<T, String>
 {
@@ -248,6 +131,23 @@ pub enum DropPhase<'a>
     Over(MODIFIERKEYS_FLAGS, &'a POINTL, DROPEFFECT),                   // 根据最新快照更新投放效果与预览。
     Leave,                                                              // 清理原生会话与前端预览。
     Drop(&'a IDataObject, MODIFIERKEYS_FLAGS, &'a POINTL, DROPEFFECT),  // 按释放点执行投放并反馈实际效果。
+}
+
+/// 当前 OLE 目标写入的描述；离开时清除，不遗留到下一个窗口。
+#[derive(Default)]
+pub(crate) struct DropHint(RefCell<Option<(IDataObject, Option<(windows::Win32::UI::Shell::DROPIMAGETYPE, &'static str, String)>)>>);
+impl DropHint {
+    pub fn enter(&self, data: &IDataObject) { self.0.replace(Some((data.clone(),None))); }
+    pub fn show(&self, hint: (windows::Win32::UI::Shell::DROPIMAGETYPE,&'static str,String)) {
+        // SetData 可同步重入，先取对象再放开借用。
+        let object = self.0.borrow_mut().as_mut().and_then(|(obj,last)| {
+            if last.as_ref() == Some(&hint) { None } else { *last=Some(hint.clone()); Some(obj.clone()) }
+        });
+        if let Some(obj) = object { let _ = super::shell::set_drop_description(&obj,hint.0,hint.1,&hint.2); }
+    }
+    pub fn leave(&self) {
+        if let Some((obj,Some(_))) = self.0.take() { let _ = super::shell::set_drop_description(&obj,windows::Win32::UI::Shell::DROPIMAGE_INVALID,"",""); }
+    }
 }
 
 /// 仅在注册窗口所属 OLE 线程调用的投放处理函数。
@@ -319,6 +219,62 @@ pub(crate) fn negotiated_effect(allowed: DROPEFFECT, keys: MODIFIERKEYS_FLAGS, p
     if (allowed & DROPEFFECT_COPY).0 != 0 { DROPEFFECT_COPY } else { allowed & DROPEFFECT_MOVE }
 }
 
+/// 收集箱拖入的实际文件操作：优先采用本次拖动显式按下的修饰键，未按时使用设置中的默认操作。
+///
+/// Windows 文件拖放约定为 Ctrl 复制、Shift 移动、Ctrl+Shift 生成链接；显式指定的效果若源端不允许则拒绝，
+/// 不静默改成另一种会动到用户文件的操作。未按修饰键时同样要求源端允许设置中的默认效果。
+pub(crate) fn collect_drop_choice(default_mode: &str, allowed: DROPEFFECT, keys: MODIFIERKEYS_FLAGS) -> Option<(DROPEFFECT, &'static str)>
+{
+    use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+    use windows::Win32::System::SystemServices::{MK_CONTROL, MK_RBUTTON, MK_SHIFT};
+    if keys.0 & MK_RBUTTON.0 != 0
+    {
+        return None;
+    }
+    let control = keys.0 & MK_CONTROL.0 != 0;
+    let shift = keys.0 & MK_SHIFT.0 != 0;
+    let explicit = match (control, shift)
+    {
+        (true, true) => Some((DROPEFFECT_LINK, "link")),
+        (true, false) => Some((DROPEFFECT_COPY, "copy")),
+        (false, true) => Some((DROPEFFECT_MOVE, "move")),
+        (false, false) => None,
+    };
+    if let Some((effect, mode)) = explicit
+    {
+        return ((allowed & effect).0 != 0).then_some((effect, mode));
+    }
+    let preferred = match default_mode
+    {
+        "move" => (DROPEFFECT_MOVE, "move"),
+        "link" => (DROPEFFECT_LINK, "link"),
+        _ => (DROPEFFECT_COPY, "copy"),
+    };
+    ((allowed & preferred.0).0 != 0).then_some(preferred) // 未按修饰键却无法执行默认操作时拒绝，不能静默改做另一种可能移动文件的操作。
+}
+
+/// OLE 实际协商效果对应的收集箱收入方式，回执与落盘必须走同一个选择。
+pub(crate) fn collect_mode_for_effect(effect: DROPEFFECT) -> Option<&'static str>
+{
+    use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+    if effect == DROPEFFECT_COPY
+    {
+        Some("copy")
+    }
+    else if effect == DROPEFFECT_MOVE
+    {
+        Some("move")
+    }
+    else if effect == DROPEFFECT_LINK
+    {
+        Some("link")
+    }
+    else
+    {
+        None
+    }
+}
+
 /// 提取完整顶层来源身份，结果关联不使用目录变化通知或文件名猜测。
 pub(crate) fn filesystem_drop_items(data: &IDataObject) -> Option<Vec<String>> { shell_drop_items(data, true) }
 
@@ -327,6 +283,12 @@ pub(crate) fn collect_shell_paths(data: &IDataObject) -> Option<Vec<String>> { s
 
 /// 提取 Shell 文件系统路径，桌面目标保留完整选择校验。
 fn shell_drop_items(data: &IDataObject, strict: bool) -> Option<Vec<String>>
+{
+    shell_item_array_paths(data, strict).or_else(|| cf_hdrop_paths(data, strict))
+}
+
+/// 通过 Shell 项数组解析标准数据对象；自建收集数据对象没有该项表示，交给 CF_HDROP 回退。
+fn shell_item_array_paths(data: &IDataObject, strict: bool) -> Option<Vec<String>>
 {
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{IShellItemArray, SHCreateShellItemArrayFromDataObject, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH};
@@ -352,6 +314,31 @@ fn shell_drop_items(data: &IDataObject, strict: bool) -> Option<Vec<String>>
             value.ok()
         })
         .collect::<Option<Vec<_>>>()?;
+    validate_drop_references(references, strict)
+}
+
+/// 只读真实 CF_HDROP 的绝对路径作为回退：收集拖出用 SHCreateDataObject 只写文件列表与纯文本，
+/// 不提供 Shell 项数组；对普通文件系统项，其绝对路径与桌面解析名一致，可继续进入传输链路。
+fn cf_hdrop_paths(data: &IDataObject, strict: bool) -> Option<Vec<String>>
+{
+    use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+    let format = FORMATETC { cfFormat: 15, dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32, ..Default::default() }; // CF_HDROP。
+    // 先确认存在文件列表，避免 collect_file_paths 在无该格式时回到本函数形成递归。
+    if unsafe { data.QueryGetData(&format) } != windows::Win32::Foundation::S_OK
+    {
+        return None;
+    }
+    let references = super::drop_content::collect_file_paths(data).ok()?; // 有界读取并校验绝对路径。
+    if strict && references.iter().any(|path| std::fs::metadata(path).is_err())
+    {
+        return None;
+    }
+    validate_drop_references(references, strict)
+}
+
+/// 拒绝重复根或父子重叠，避免同一内容执行两次。
+fn validate_drop_references(references: Vec<String>, strict: bool) -> Option<Vec<String>>
+{
     let paths = references.iter().map(|reference| reference.trim_end_matches(['\\', '/']).to_lowercase()).collect::<Vec<_>>(); // 拒绝重复根或父子重叠，避免同一内容执行两次。
     if strict && paths.iter().enumerate().any(|(index, path)| paths.iter().enumerate().any(|(other, parent)| index != other && (path == parent || path.starts_with(&format!("{parent}\\")))))
     {

@@ -653,11 +653,13 @@ impl WeatherState
     pub fn forecast(&self, source: Source, city: City) -> Result<serde_json::Value, String>
     {
         validate_city(&city)?;
-        let _guard = self.forecast_guard.lock().map_err(|_| "天气请求状态不可用")?; // 与调度器磁盘写入串行。
+        // 只读路径不拿 `forecast_guard`：调度器刷新网络时整段持有那把锁（最长 20 秒超时），
+        // 桌面渲染每次重读内容都会调这里，一拿锁就会被网络请求拖住，画面十几秒不更新。
+        // 缓存写入走 `save_json_atomic`（临时文件 + 替换），读者看到的永远是完整的旧版或新版。
         let _configuration = self.inner.lock().map_err(|_| "天气设置状态不可用")?;
         let credentials = credentials::load(source, &self.record(source))?; // 只使用本次请求来源的凭据。
         let key = credentials.as_ref().map(credentials::cache_identity).transpose()?;
-        let cached = self.read_cached_forecast(&city, key.as_deref())?;
+        let cached = self.read_cached_forecast_only(&city, key.as_deref())?;
         let mut value = display_forecast(cached.unwrap_or_else(|| serde_json::json!({"city": city})), chrono::Utc::now().timestamp_millis());
         // 同步读取与事件广播字段一致：带上本次来源标识，前端按 source+city 过滤才不会被丢弃（否则浮岛卡停在“正在获取”）。
         if let Some(object) = value.as_object_mut()
@@ -799,6 +801,28 @@ impl WeatherState
     fn read_cached_forecast(&self, city: &City, source_key: Option<&str>) -> Result<Option<serde_json::Value>, String>
     {
         Ok(self.cached_forecasts()?.entries.into_iter().rev().find(|value| value["cityId"].as_str() == Some(city.id.as_str()) && source_key.is_none_or(|key| value["sourceKey"].as_str() == Some(key))).map(|mut value| {
+            value.as_object_mut().expect("缓存条目具有城市标识").remove("cityId");
+            value["city"] = serde_json::to_value(city).expect("城市必须可序列化");
+            value
+        }))
+    }
+
+    /// 只读缓存快照：不清理过期条目、不写盘，供桌面渲染这类只读路径使用。
+    ///
+    /// 与 `read_cached_forecast` 的差别只有「不写」：`cached_forecasts` 会顺手清理并落盘，
+    /// 那属于读改写，必须持 `forecast_guard`；而调度器刷新网络时整段持有这把锁，
+    /// 只读路径一旦跟着等锁，画面就会被网络请求拖住十几秒。缓存写入走 `save_json_atomic`
+    /// （临时文件 + 原子替换），读者看到的永远是完整的一版，不会读到写了一半的文件。
+    /// 过期清理在内存副本上照做：不清理就等于断网七天后仍然上屏旧预报。
+    fn read_cached_forecast_only(&self, city: &City, source_key: Option<&str>) -> Result<Option<serde_json::Value>, String>
+    {
+        let mut cache = crate::backend::infrastructure::persistence::load_json::<ForecastCache>(&self.forecast_cache_path).map_err(|error| format!("天气缓存读取失败: {error}"))?.unwrap_or_default();
+        let now = chrono::Utc::now().timestamp_millis();
+        cache.entries.retain_mut(|value| {
+            prune_forecast(value, now);
+            ["current", "hourly", "daily"].iter().any(|module| value[*module].is_object())
+        });
+        Ok(cache.entries.into_iter().rev().find(|value| value["cityId"].as_str() == Some(city.id.as_str()) && source_key.is_none_or(|key| value["sourceKey"].as_str() == Some(key))).map(|mut value| {
             value.as_object_mut().expect("缓存条目具有城市标识").remove("cityId");
             value["city"] = serde_json::to_value(city).expect("城市必须可序列化");
             value

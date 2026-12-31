@@ -16,7 +16,7 @@ import { publishMessage } from "../../features/notifications/messageNotification
 import { activeThemeScript, activeThemeStylesheet, applyThemeStylesheet, readThemePluginId, startThemeRecovery } from "../../features/settings/appearance/themePlugin";
 import { activateThemeScript, stopThemeScript } from "../../features/settings/appearance/themeRuntime";
 import { registerThemeFonts } from "../../features/settings/appearance/themeFonts";
-import { applyAppearanceToDocument, resolveAppearance } from "./appearanceProjection";
+import { applyAppearanceToDocument, appearanceFingerprint, resolveAppearance } from "./appearanceProjection";
 
 /** 当前窗口内共享的偏好加载状态。 */
 interface PreferencesContextValue {
@@ -44,6 +44,8 @@ export const PreferencesProvider = ({ children }: { children: ReactNode }) => {
     const [runtimeSnapshot, setRuntimeSnapshot] = useState<ComponentRuntimeSnapshot>(); // 本窗口最近一次权威运行时快照。
     const recovery = useRef({ key: "" }); // 同一连续失效只保存一次。
     const animationsEnabled = resolveAnimationsEnabled(preferences, reducedMotion); // 跟随系统与手动动画偏好只由一个入口解析。
+    const appearanceKey = appearanceFingerprint(preferences); // 外观相关字段的指纹：无关开关保存不改变它。
+    const appliedAppearance = useRef<string | undefined>(undefined); // 最近一次写入文档根的外观指纹。
     useEffect(() => {
         const query = window.matchMedia("(prefers-reduced-motion: reduce)"); // 持续监听系统设置。
         const handleMotion = () => setReducedMotion(query.matches); // 系统改变后立即更新有效状态。
@@ -127,15 +129,24 @@ export const PreferencesProvider = ({ children }: { children: ReactNode }) => {
         const themeManifest = preferences?.themePluginId ? runtimeSnapshot?.manifests.find((manifest) => manifest.id === preferences.themePluginId && manifest.role === "theme") : undefined;
         const themeTokens = themeManifest?.themeUiTokens ?? null;
         const themeUi = themeManifest?.themeUi ?? null;
+        const manifestKey = themeManifest ? JSON.stringify([themeManifest.id, themeTokens, themeUi]) : ""; // 主题数据稳定时快照刷新不重写文档根。
+        const key = `${appearanceKey}\n${systemDark ? "dark" : "light"}\n${windowsAccentColor ?? ""}\n${manifestKey}`;
+        if (key === appliedAppearance.current) return; // 指纹相同不重写文档根变量，避免整页样式重算。
+        appliedAppearance.current = key;
         const projection = resolveAppearance(preferences, systemDark, windowsAccentColor, themeTokens, themeUi); // 主题与文档变量只在这里解析。
         applyAppearanceToDocument(document, projection);
+    }, [appearanceKey, systemDark, windowsAccentColor, runtimeSnapshot]);
+
+    const appearanceSyncKey = `${appearanceKey}\n${animationsEnabled ? "on" : "off"}\n${systemDark ? "dark" : "light"}`; // 原生消息外观同步指纹：含有效动画与系统深浅。
+    useEffect(() => {
         if (!preferences) return;
+        const projection = resolveAppearance(preferences, systemDark, windowsAccentColor); // 原生消息只消费程序已经解析的界面外观，不另行监听系统颜色。
         void invokeRuntime("sync_message_appearance", {
             preferences,
             dark: projection.theme === "dark",
             animationsEnabled,
-        }).catch((error: unknown) => setFailure(settingsErrorMessage(error))); // 原生消息只消费程序已经解析的界面外观，不另行监听系统颜色。
-    }, [preferences, animationsEnabled, systemDark, windowsAccentColor, runtimeSnapshot]);
+        }).catch((error: unknown) => setFailure(settingsErrorMessage(error)));
+    }, [appearanceSyncKey]);
 
     useEffect(() => {
         let active = true; // 卸载后不接收迟到快照。
@@ -167,12 +178,12 @@ export const PreferencesProvider = ({ children }: { children: ReactNode }) => {
         applyThemeStylesheet(activeThemeStylesheet(runtimeSnapshot, preferences), (message) =>
             publishMessage({ type: "error", content: message, source: "settings-preferences" }),
         );
-    }, [preferences, runtimeSnapshot]);
+    }, [Boolean(preferences), preferences?.themePluginId, preferences?.disabledPlugins, runtimeSnapshot]);
 
     // 主题入口脚本按当前主题激活一次；主题切换、停用和窗口销毁时执行清理函数。
     useEffect(() => {
         void activateThemeScript(activeThemeScript(runtimeSnapshot, preferences));
-    }, [preferences, runtimeSnapshot]);
+    }, [Boolean(preferences), preferences?.themePluginId, preferences?.disabledPlugins, runtimeSnapshot]);
     useEffect(() => () => stopThemeScript(), []);
 
     const recoveryLifetime = useRef(0); // 独立于偏好广播的挂载代次，禁止销毁后更新。

@@ -165,16 +165,15 @@ pub struct ThemeFenceTokens
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FenceTokens
 {
-    pub border: Option<String>,           // `--fence-border`
-    pub surface: Option<String>,          // `--fence-surface`
-    pub text: Option<String>,             // `--fence-text`
-    pub active: Option<String>,           // `--fence-active`
-    pub warning: Option<String>,          // `--fence-warning`
-    pub error: Option<String>,            // `--fence-error`
-    pub muted: Option<String>,            // `--fence-muted`
+    pub border: Option<String>,                        // `--fence-border`
+    pub surface: Option<String>,                       // `--fence-surface`
+    pub text: Option<String>,                          // `--fence-text`
+    pub active: Option<String>,                        // `--fence-active`
+    pub warning: Option<String>,                       // `--fence-warning`
+    pub error: Option<String>,                         // `--fence-error`
+    pub muted: Option<String>,                         // `--fence-muted`
     pub item_text_shadow: Option<FenceItemTextShadow>, // `--fence-item-text-shadow` 的开关形态。
 }
-
 
 /// 主题声明的自绘菜单令牌覆盖（浅/深各一套）；缺省字段沿用内置值。
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -211,6 +210,10 @@ pub struct ThemeDecoration
     pub motion: Option<DecorationMotion>,         // 动效：过渡时长与曲线。
     pub typography: Option<DecorationTypography>, // 排版：标题字重、字距、等宽数字。
     pub overlay: Option<DecorationOverlay>,       // 覆盖层：全屏装饰叠加。
+    pub focus: Option<DecorationFocus>,           // 焦点条：行顶 2px 焦点条与展开时长。
+    pub ticks: Option<DecorationTicks>,           // 四角刻线：1px 中性发丝。
+    pub selection: Option<DecorationSelection>,   // 选中/悬停行底：中性提亮或强调色描边。
+    pub material: Option<DecorationMaterial>,     // 材质：顶部内高光 + 底部内暗边 + 深浅两套投影。
 }
 
 /// 表面装饰：覆盖围栏/格子表面的填充与边框色，`titleRule` 画标题下细线。
@@ -307,6 +310,40 @@ pub struct DecorationOverlay
     pub kind: Option<String>,
     pub color: Option<String>,
     pub opacity: Option<u8>,
+}
+
+/// 焦点条装饰：`style` 为 `top`（行顶 2px 焦点条，缺省 500ms 从左展开、前 60% 时长渐显）或 `none`；
+/// `durationMs` 0–1000 控制展开时长，缺省 500。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecorationFocus
+{
+    pub style: Option<String>,
+    pub duration_ms: Option<u16>,
+}
+
+/// 四角刻线装饰：`style` 为 `corners`（四角各两条 1 DIP 中性发丝，内缩 6、长 18）或 `none`。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecorationTicks
+{
+    pub style: Option<String>,
+}
+
+/// 选中/悬停行底装饰：`style` 为 `wash`（正文色 8/12/16% 中性底 + 发丝边）或 `outline`（强调色描边）。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecorationSelection
+{
+    pub style: Option<String>,
+}
+
+/// 材质装饰：`style` 为 `plate`（顶部内高光 + 底部内暗边 + 深浅两套投影）或 `none`。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecorationMaterial
+{
+    pub style: Option<String>,
 }
 
 /// 桌面项目名称阴影：`none` 或内置默认阴影（不能自定义阴影参数）。
@@ -526,6 +563,9 @@ pub struct ComponentManifest
     /// 插件作者。空字符串表示未写。
     #[serde(default)]
     pub author: String,
+    /// 插件版本日期（YYYY-MM-DD）。空字符串表示未声明。
+    #[serde(default)]
+    pub updated_at: String,
     /// 组件持久状态 Schema 版本。
     pub persistence_version: u32,
 }

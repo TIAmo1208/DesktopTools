@@ -5,7 +5,10 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 
 export interface CollectItem {
     name: string;
-    kind: "text" | "image" | "file";
+    /** 内容类型：媒体按扩展名识别音频/视频。 */
+    kind: "text" | "image" | "media" | "file";
+    /** 保存方式：Markdown 正文、collect 根目录副本或源路径映射。 */
+    storage: "markdown" | "rootFile" | "mapping";
     displayName: string;
     path: string | null;
     content: string;

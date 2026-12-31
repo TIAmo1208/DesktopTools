@@ -6,10 +6,12 @@
 
 ```bash
 node scripts/提示产物路径.mjs
+npm run native:candidate -- status
 netstat -ano | grep ':1420'
 tasklist /FI "IMAGENAME eq desktop-tools.exe" /NH
 ```
 
+- `native:candidate -- status` 报告构建哈希、实际运行 PID/路径/哈希与暂存副本是否一致；看到旧哈希 `hash mismatch` 时不要当作新候选的验收结果。正式候选一律用 `npm run native:candidate -- launch`，不要直接启动带 Low 标签的构建目录 exe；细节见 `docs/agents/构建运行.md` 与 `docs/agents/环境前提.md`。
 - 1420 有监听：确认是本仓库的 `npm run dev`，不是其他服务。
 - `desktop-tools.exe` 在运行：先正常退出，否则开发版会因互斥体静默退出。
 - 产物路径缺失：按下面的顺序补。
@@ -45,7 +47,7 @@ cargo check --manifest-path src-tauri/Cargo.toml
 - 断言页依赖 `127.0.0.1:1420`；运行器会核对首页含 `Desktop Tools`，被其他进程占用时打印 PID 并以退出码 2 结束。
 - 断言与 Rust/前端构建串行执行；并发会互相等锁，制造 CDP 超时。
 - 收尾确认 1420 无监听；无可见 Edge 窗口时清理本轮无头残留。
-- 后台任务句柄不跨回合：长任务同回合分块，或把结果增量写入 JSONL/日志。
+- 长时间、执行完成会自动回复的任务启动后不要阻塞等待：可结束本轮等完成通知在下一轮续接，也可继续做其他不争用同一构建目录或该任务结果的工作；严禁延时等待（`sleep`/`Start-Sleep`）、`job_output wait` 或反复轮询；需要中间状态时写入 JSONL/日志。
 
 ## 命令无输出（0xC0000142）
 

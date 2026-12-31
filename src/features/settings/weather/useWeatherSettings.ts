@@ -4,6 +4,7 @@ import {
     addWeatherCity,
     createWeatherTile,
     getWeatherCities,
+    listenWeatherConfiguration,
     removeWeatherCity,
     searchWeatherCities,
     validateWeatherCity,
@@ -486,6 +487,14 @@ export const useWeatherSettings = ({ leaveGuard, onStatus, onBusy, openAddKey }:
         }; // 所有离开入口读取同一份最新状态。
         leaveGuard.current = guard;
         let active = true; // 处理异步监听注册晚于卸载的情况。
+        // 桌面层改天气（右键添加城市等）后重建同一份列表，不停在打开设置窗时的快照。
+        const stopConfiguration = listenWeatherConfiguration(() => {
+            void weatherSettings({ type: "status" })
+                .then((snapshot) => {
+                    if (active) setSources(snapshot.sources);
+                })
+                .catch(() => undefined); // 事件刷新失败保持当前列表，不打断正在编辑的草稿。
+        });
         void weatherSettings({ type: "status" })
             .then((snapshot) => {
                 if (active) setSources(snapshot.sources);
@@ -525,6 +534,7 @@ export const useWeatherSettings = ({ leaveGuard, onStatus, onBusy, openAddKey }:
             gate.invalidate(); // 卸载时释放后端草稿。
             if (leaveGuard.current === guard) leaveGuard.current = undefined;
             void stop.then((unlisten) => unlisten()).catch(() => undefined);
+            void stopConfiguration.then((unlisten) => unlisten()).catch(() => undefined);
         };
     }, [leaveGuard]);
     /** 切换供应商：重置草稿与会话，不沿用上一个来源的验证结果。 */

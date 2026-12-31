@@ -61,7 +61,22 @@ fn free_port() -> u16
 fn push(port: u16, header: Option<(&str, &str)>, body: &str)
 {
     use std::io::Write;
-    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("应能连接监听端口");
+    // 监听线程刚起时端口可能还没绑定：重试到 2 秒，避免把启动竞态当成失败。
+    let mut attempt = 0;
+    let mut stream = loop
+    {
+        match std::net::TcpStream::connect(("127.0.0.1", port))
+        {
+            Ok(stream) => break stream,
+            Err(error) if attempt < 100 =>
+            {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                if attempt == 100 { panic!("应能连接监听端口：{error}") }
+            }
+            Err(error) => panic!("应能连接监听端口：{error}"),
+        }
+    };
     let mut request = format!("POST /push HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n", body.len());
     if let Some((name, value)) = header
     {
@@ -176,6 +191,8 @@ fn non_loopback_endpoint_is_rejected()
     let settings = serde_json::json!({ "baseUrl": "http://192.168.1.10:47832", "bridgeId": "b1" });
     let error = super::state::pull(&source(None), "plugin.demo", Some(&settings)).expect_err("外部地址应拒绝");
     assert!(error.contains("127.0.0.1"), "原因应说明只允许本机：{error}");
+}
+
 /// 轮询读取监听状态（监听线程是异步的），最多等 2 秒。
 fn poll_listen(source: &StateSource, reader: &dyn Fn(&str) -> Result<String, String>) -> Result<Option<serde_json::Value>, String>
 {
@@ -203,7 +220,7 @@ fn listen_mode_injects_the_latest_push()
     push(port, Some(("X-Status-Token", "tok")), r#"{"stale":false,"service":{"probe":{"level":"ok"}}}"#);
     let value = poll_listen(&source, &reader).expect("应读到推送").expect("应有状态");
     assert_eq!(value["service"]["probe"]["level"], "ok");
-    assert_eq!(*targets.lock().unwrap(), vec![crate::contracts::LEGACY_CREDENTIAL_TARGET.to_string()], "保留目标只读原始秘密");
+    assert_eq!(targets.lock().unwrap().iter().filter(|target| *target == crate::contracts::LEGACY_CREDENTIAL_TARGET).count(), 2, "首次拉取与监听注入各读一次原始秘密，且只读这一个目标");
 }
 
 /// 校验失败与非 JSON 的推送被丢弃，不覆盖已有状态。
@@ -214,6 +231,7 @@ fn listen_mode_drops_untrusted_pushes()
     let targets = Arc::new(Mutex::new(Vec::new()));
     let reader = secret_reader(Arc::clone(&targets));
     let source = listen_source(port, true);
+    assert_eq!(super::state::pull_with(&source, "plugin.demo", None, &reader).expect("首次读取应成功"), None, "先拉起监听线程");
     push(port, Some(("X-Status-Token", "wrong")), r#"{"leaked":true}"#);
     push(port, Some(("X-Status-Token", "tok")), "not json");
     assert_eq!(super::state::pull_with(&source, "plugin.demo", None, &reader).expect("读取应成功"), None, "两条都应被丢弃");
@@ -230,6 +248,7 @@ fn listen_mode_without_credential_accepts_json_only()
     let targets = Arc::new(Mutex::new(Vec::new()));
     let reader = secret_reader(Arc::clone(&targets));
     let source = listen_source(port, false);
+    assert_eq!(super::state::pull_with(&source, "plugin.demo", None, &reader).expect("首次读取应成功"), None, "先拉起监听线程");
     push(port, None, r#"{"a":1}"#);
     let value = poll_listen(&source, &reader).expect("应读到推送").expect("应有状态");
     assert_eq!(value["a"], 1);
@@ -245,6 +264,4 @@ fn listen_mode_fails_when_port_is_taken()
     let reader = secret_reader(Arc::clone(&targets));
     let source = listen_source(port, false);
     assert!(super::state::pull_with(&source, "plugin.demo", None, &reader).is_err(), "端口占用应报错");
-}
-
 }

@@ -60,6 +60,38 @@ impl Default for DesktopAppearance
     fn default() -> Self { Self { theme: ApplicationTheme::System, accent_color: "#2563eb".to_string(), use_windows_accent_color: false } }
 }
 
+/// 三组外观的控制方式：联动以顶层界面字段为准，分开时三组各自保存。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AppearanceMode
+{
+    #[default]
+    Separate,
+    Linked,
+}
+
+impl AppearanceMode
+{
+    /// 默认值不落盘：旧配置继续保持没有该字段，直到用户切到联动。
+    pub fn is_separate(&self) -> bool { matches!(self, Self::Separate) }
+}
+
+/// 浮岛独立保存的主题与强调色；缺失时读取桌面外观，兼容旧配置。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IslandAppearance
+{
+    pub theme: ApplicationTheme,        // 浮岛深浅模式。
+    pub accent_color: String,           // 浮岛自定义强调色。
+    pub use_windows_accent_color: bool, // 浮岛是否使用 Windows 强调色。
+}
+
+impl Default for IslandAppearance
+{
+    /// 与桌面默认外观一致，避免新建岛外观时出现空颜色。
+    fn default() -> Self { Self { theme: ApplicationTheme::System, accent_color: "#2563eb".to_string(), use_windows_accent_color: false } }
+}
+
 /// 选择主题前保存的用户外观值，系统强调色开关不参与覆盖。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -85,6 +117,10 @@ pub struct ApplicationPreferences
     pub theme_plugin_id: Option<String>,       // 当前主题插件，缺省使用内置主题。
     pub theme_baseline: Option<ThemeBaseline>, // 主题覆盖前的用户外观原值。
     pub desktop_appearance: DesktopAppearance, // 桌面独立主题，缺失时使用默认值。
+    #[serde(default, skip_serializing_if = "AppearanceMode::is_separate")]
+    pub appearance_mode: AppearanceMode, // 三组外观联动或分开；默认分开，默认值不落盘。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub island_appearance: Option<IslandAppearance>, // 浮岛独立外观；None 表示旧配置，读取时回落桌面且不写回。
     pub double_click_to_open: bool,            // 是否要求双击打开桌面项目。
     pub accent_color: String,                  // 应用界面与自绘菜单的十六进制主题色。
     pub use_windows_accent_color: bool,        // 使用 Windows 强调色，保留自定义颜色。
@@ -98,7 +134,8 @@ pub struct ApplicationPreferences
     pub music_enabled: bool,                   // 音乐控制显隐，默认关闭且保留布局。
     pub collect_enabled: bool,                 // 收集箱格子显隐。
     pub collect_auto_save_on_exit: bool,       // 编辑窗退出时自动保存。
-    pub collect_image_import_mode: String,     // 图片收入方式：copy、move 或 link。
+    pub collect_file_import_mode: String,      // 文件收入方式：copy、move 或 link，作用于所有普通文件与文档插图。
+    pub collect_file_copy_move_limit_bytes: u64, // 收集箱文件复制/移动大小限制（字节）；超限改为只保存链接，0 表示不限制。
     pub collect_image_preview_width: u16,      // 列表图片宽度，单位 DIP。
     pub music_show_source: bool,               // 音乐控制显示媒体来源。
     pub music_lyrics_enabled: bool,            // 音乐控制显示歌词，默认开启。
@@ -174,6 +211,8 @@ impl Default for ApplicationPreferences
             theme_plugin_id: None,
             theme_baseline: None,
             desktop_appearance: DesktopAppearance::default(),
+            appearance_mode: AppearanceMode::Separate,
+            island_appearance: None,
             config_directory: r"%APPDATA%\TIAmo\DesktopTools".to_string(),
             plugin_directory: String::new(),
             double_click_to_open: true,
@@ -189,7 +228,8 @@ impl Default for ApplicationPreferences
             music_enabled: false,
             collect_enabled: true,
             collect_auto_save_on_exit: false,
-            collect_image_import_mode: "copy".to_string(),
+            collect_file_import_mode: "copy".to_string(),
+            collect_file_copy_move_limit_bytes: 32 * 1024 * 1024,
             collect_image_preview_width: 78,
             music_show_source: true,
             music_lyrics_enabled: true,
@@ -453,15 +493,22 @@ pub fn island_plugin_anchor_visible(preferences: &ApplicationPreferences, compon
 /// 字体族名只做字形名边界校验：内置系统字体和插件自带字体共用这条规则。
 pub fn is_font_family_name(value: &str) -> bool { !value.is_empty() && value.len() <= 64 && value.trim() == value && !value.chars().any(|character| character.is_control() || matches!(character, ';' | '{' | '}' | '(' | ')' | '\'' | '"' | '\\')) }
 
+/// 单个主题色的统一边界；当前外观与基线共用。
+fn validate_accent(color: &str) -> Result<(), String>
+{
+    if color.len() != 7 || !color.starts_with('#') || !color.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
+    {
+        return Err("主题色必须为 #RRGGBB 格式".to_string());
+    }
+    Ok(())
+}
+
 /// 当前外观与基线使用相同的颜色、字体和尺寸边界。
 fn validate_appearance(accent: &str, desktop_accent: &str, radius: u8, island_radius: u8, font: &str, size: u8) -> Result<(), String>
 {
     for color in [accent, desktop_accent]
     {
-        if color.len() != 7 || !color.starts_with('#') || !color.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
-        {
-            return Err("主题色必须为 #RRGGBB 格式".to_string());
-        }
+        validate_accent(color)?;
     }
     if radius > 12
     {
@@ -485,6 +532,40 @@ fn validate_appearance(accent: &str, desktop_accent: &str, radius: u8, island_ra
 /// 校验配置文件和命令输入共用的外观边界。
 impl ApplicationPreferences
 {
+    /// 当前生效的桌面外观：联动时以顶层界面字段为准，分开时用桌面组。
+    pub fn resolved_desktop_appearance(&self) -> DesktopAppearance
+    {
+        match self.appearance_mode
+        {
+            AppearanceMode::Linked => DesktopAppearance { theme: self.theme, accent_color: self.accent_color.clone(), use_windows_accent_color: self.use_windows_accent_color },
+            AppearanceMode::Separate => self.desktop_appearance.clone(),
+        }
+    }
+
+    /// 当前生效的浮岛外观：联动取顶层；分开时缺失的旧配置回落桌面组。
+    pub fn resolved_island_appearance(&self) -> IslandAppearance
+    {
+        match self.appearance_mode
+        {
+            AppearanceMode::Linked => IslandAppearance { theme: self.theme, accent_color: self.accent_color.clone(), use_windows_accent_color: self.use_windows_accent_color },
+            AppearanceMode::Separate => self.island_appearance.clone().unwrap_or_else(|| {
+                let desktop = &self.desktop_appearance;
+                IslandAppearance { theme: desktop.theme, accent_color: desktop.accent_color.clone(), use_windows_accent_color: desktop.use_windows_accent_color }
+            }),
+        }
+    }
+
+    /// 联动时把顶层界面外观写回桌面与浮岛；分开时保留三组原值。先归一化再校验/落盘。
+    pub fn normalize_appearance_mode(&mut self)
+    {
+        if self.appearance_mode != AppearanceMode::Linked
+        {
+            return;
+        }
+        self.desktop_appearance = DesktopAppearance { theme: self.theme, accent_color: self.accent_color.clone(), use_windows_accent_color: self.use_windows_accent_color };
+        self.island_appearance = Some(IslandAppearance { theme: self.theme, accent_color: self.accent_color.clone(), use_windows_accent_color: self.use_windows_accent_color });
+    }
+
     /// 拒绝无效颜色、越界数值及不能安全应用的字体。
     pub fn validate(&self) -> Result<(), String>
     {
@@ -508,17 +589,26 @@ impl ApplicationPreferences
                 return Err(format!("{label}不能为空，且不能包含未知变量或特殊字符"));
             }
         }
-        if !matches!(self.collect_image_import_mode.as_str(), "copy" | "move" | "link")
+        if !matches!(self.collect_file_import_mode.as_str(), "copy" | "move" | "link")
         {
-            return Err("图片收入方式无效".to_string());
+            return Err("文件收入方式无效".to_string());
         }
         self.desktop_grid.validate()?;
         if !(48..=156).contains(&self.collect_image_preview_width)
         {
             return Err("图片预览宽度必须为 48 到 156 DIP 的整数".into());
         }
+        // 与前端 settings.ts 的 1–10 同一条范围：后端过去接受 0 与 11 以上，前端解析随即抛错、设置页整页失败。
+        if !(1..=10).contains(&self.island_collect_collapsed_count)
+        {
+            return Err("收集箱收起条数必须为 1 到 10 之间的整数".to_string());
+        }
         self.fence_grid.validate()?;
         validate_appearance(&self.accent_color, &self.desktop_appearance.accent_color, self.corner_radius, self.island_radius, &self.font_family, self.font_size)?;
+        if let Some(island) = &self.island_appearance
+        {
+            validate_accent(&island.accent_color)?; // 分开时岛色独立校验；联动会被归一化覆盖。
+        }
         if self.theme_plugin_id.as_ref().is_some_and(|id| id.trim().is_empty())
         {
             return Err("主题插件标识无效".to_string());
@@ -846,6 +936,25 @@ mod music_tests
         }
     }
 
+    /// 收集箱收起条数与前端 1–10 同一范围：后端接受的值前端必定能解析。
+    #[test]
+    fn island_collect_collapsed_count_matches_frontend_range()
+    {
+        let defaults: ApplicationPreferences = serde_json::from_str("{}").unwrap(); // 当前默认偏好。
+        assert_eq!(defaults.island_collect_collapsed_count, 3);
+        for count in [1, 3, 10]
+        {
+            let preferences = ApplicationPreferences { island_collect_collapsed_count: count, ..defaults.clone() }; // 合法边界。
+            assert!(preferences.validate().is_ok());
+            let saved = serde_json::to_string(&preferences).unwrap(); // 实际存储表示。
+            assert_eq!(serde_json::from_str::<ApplicationPreferences>(&saved).unwrap().island_collect_collapsed_count, count);
+        }
+        for count in [0, 11, 15, u8::MAX]
+        {
+            assert!(ApplicationPreferences { island_collect_collapsed_count: count, ..defaults.clone() }.validate().is_err());
+        }
+    }
+
     /// 老配置默认关闭音乐、默认显示歌词，开关值必须完整通过实际序列化边界。
     #[test]
     fn music_preference_roundtrip()
@@ -899,5 +1008,95 @@ mod music_tests
         assert!(!restored.interface_animations);
         assert!(serde_json::from_str::<ApplicationPreferences>(r#"{"followSystemReducedMotion":"false"}"#).is_err());
         assert!(serde_json::from_str::<ApplicationPreferences>(r#"{"interfaceAnimations":"false"}"#).is_err());
+    }
+}
+
+#[cfg(test)]
+mod appearance_tests
+{
+    use super::*;
+
+    /// 新配置默认分开；旧配置没有岛外观时读取回落桌面，不产生迁移写回。
+    #[test]
+    fn appearance_defaults_separate_and_legacy_island_falls_back_to_desktop()
+    {
+        let defaults: ApplicationPreferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaults.appearance_mode, AppearanceMode::Separate);
+        assert!(defaults.island_appearance.is_none());
+        let legacy = ApplicationPreferences {
+            desktop_appearance: DesktopAppearance { theme: ApplicationTheme::Dark, accent_color: "#ffb03a".into(), use_windows_accent_color: true },
+            ..defaults
+        };
+        assert_eq!(legacy.resolved_island_appearance().theme, ApplicationTheme::Dark);
+        assert_eq!(legacy.resolved_island_appearance().accent_color, "#ffb03a");
+        assert!(legacy.resolved_island_appearance().use_windows_accent_color);
+        assert!(legacy.island_appearance.is_none(), "读取回退不写回字段");
+        let value = serde_json::to_value(&legacy).unwrap();
+        assert!(value.get("appearanceMode").is_none(), "默认 separate 不落盘");
+        assert!(value.get("islandAppearance").is_none(), "旧配置不写回岛字段");
+    }
+
+    /// 联动以顶层界面字段为 canonical，正规化写回桌面与浮岛；分开保留三组原值。
+    #[test]
+    fn linked_normalizes_all_groups_and_separate_keeps_them()
+    {
+        let mut linked = ApplicationPreferences { appearance_mode: AppearanceMode::Linked, theme: ApplicationTheme::Light, accent_color: "#112233".into(), use_windows_accent_color: true, ..Default::default() };
+        linked.desktop_appearance = DesktopAppearance { theme: ApplicationTheme::Dark, accent_color: "#445566".into(), use_windows_accent_color: false };
+        linked.island_appearance = Some(IslandAppearance { theme: ApplicationTheme::System, accent_color: "#778899".into(), use_windows_accent_color: false });
+        linked.normalize_appearance_mode();
+        assert_eq!(linked.resolved_desktop_appearance().theme, ApplicationTheme::Light);
+        assert_eq!(linked.desktop_appearance.accent_color, "#112233");
+        assert!(linked.desktop_appearance.use_windows_accent_color);
+        let island = linked.island_appearance.clone().expect("联动应写入岛外观");
+        assert_eq!((island.theme, island.accent_color.as_str(), island.use_windows_accent_color), (ApplicationTheme::Light, "#112233", true));
+        assert!(linked.validate().is_ok());
+        let restored: ApplicationPreferences = serde_json::from_value(serde_json::to_value(&linked).unwrap()).unwrap();
+        assert_eq!(restored.desktop_appearance.accent_color, "#112233");
+        assert_eq!(restored.resolved_island_appearance().accent_color, "#112233");
+
+        let mut separate = ApplicationPreferences { appearance_mode: AppearanceMode::Separate, theme: ApplicationTheme::Light, accent_color: "#112233".into(), ..Default::default() };
+        separate.desktop_appearance = DesktopAppearance { theme: ApplicationTheme::Dark, accent_color: "#445566".into(), use_windows_accent_color: false };
+        separate.island_appearance = Some(IslandAppearance { theme: ApplicationTheme::System, accent_color: "#778899".into(), use_windows_accent_color: true });
+        separate.normalize_appearance_mode();
+        assert_eq!(separate.desktop_appearance.accent_color, "#445566");
+        assert_eq!(separate.resolved_island_appearance().accent_color, "#778899");
+        assert!(separate.resolved_island_appearance().use_windows_accent_color);
+    }
+
+    /// 岛色独立校验；联动时先正规化，被覆盖的脏值不阻止保存。
+    #[test]
+    fn island_accent_validation_respects_mode()
+    {
+        let mut linked = ApplicationPreferences { appearance_mode: AppearanceMode::Linked, ..Default::default() };
+        linked.island_appearance = Some(IslandAppearance { accent_color: "red".into(), ..Default::default() });
+        linked.normalize_appearance_mode();
+        assert!(linked.validate().is_ok(), "联动先覆盖岛色");
+        let separate = ApplicationPreferences { appearance_mode: AppearanceMode::Separate, island_appearance: Some(IslandAppearance { accent_color: "red".into(), ..Default::default() }), ..Default::default() };
+        assert!(separate.validate().is_err(), "分开时岛色必须合法");
+    }
+
+    /// 文件收入方式直接替换图片专用字段：camelCase 往返、默认 copy、非法值拒绝保存。
+    #[test]
+    fn collect_file_import_mode_roundtrip_and_validation()
+    {
+        let defaults: ApplicationPreferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaults.collect_file_import_mode, "copy");
+        let value = serde_json::to_value(&defaults).unwrap();
+        assert_eq!(value["collectFileImportMode"], "copy");
+        assert!(value.get("collectImageImportMode").is_none(), "旧字段不再序列化");
+        for mode in ["copy", "move", "link"]
+        {
+            let preferences = ApplicationPreferences { collect_file_import_mode: mode.into(), ..defaults.clone() };
+            assert!(preferences.validate().is_ok(), "{mode}");
+            assert_eq!(serde_json::to_value(&preferences).unwrap()["collectFileImportMode"], mode);
+        }
+        for invalid in ["", "delete", "Copy", "link "]
+        {
+            let preferences = ApplicationPreferences { collect_file_import_mode: invalid.into(), ..defaults.clone() };
+            assert_eq!(preferences.validate().unwrap_err(), "文件收入方式无效");
+        }
+        // 旧键不被读取：缺失新字段回退当前默认值。
+        let legacy: ApplicationPreferences = serde_json::from_str(r#"{"collectImageImportMode":"link"}"#).unwrap();
+        assert_eq!(legacy.collect_file_import_mode, "copy");
     }
 }

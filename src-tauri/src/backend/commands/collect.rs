@@ -120,7 +120,8 @@ pub(crate) fn with_collect_editor_state<T>(app: &AppHandle, root: &Path, name: O
 {
     let mut editors = EDITORS.lock().map_err(|_| "编辑窗状态不可用")?; // 与窗口创建、重命名串行。
     editors.labels.retain(|_, label| app.get_webview_window(label).is_some());
-    let editing = name.filter(|name| name.ends_with(".md")).map(|name| editor_path(root, name).map(|path| editors.labels.contains_key(&path))).transpose()?.unwrap_or(false); // 非文本目标不查询文本窗口。
+    let is_text = name.is_some_and(|name| collect::get_item(root.parent().unwrap_or(root), name).is_ok_and(|item| item.kind == collect::CollectKind::Text)); // 目标类型以清单为准，非文本文件名恰好以 .md 结尾也不查编辑窗。
+    let editing = name.filter(|_| is_text).map(|name| editor_path(root, name).map(|path| editors.labels.contains_key(&path))).transpose()?.unwrap_or(false); // 非文本目标不查询文本窗口。
     let result = receive(editing); // 写入完成前保持注册锁。
     drop(editors);
     result
@@ -243,9 +244,19 @@ pub fn save_collect_item(app: AppHandle, settings: State<'_, SettingsState>, nam
     Ok(())
 }
 #[tauri::command]
-pub fn import_collect_resource(settings: State<'_, SettingsState>, name: String, source: String, mode: String) -> Result<String, String> { collect::import_resource(Path::new(&config(&settings)?), &name, Path::new(&source), &mode).map_err(|e| format!("收入图片失败：{e}")) }
+pub fn import_collect_resource(settings: State<'_, SettingsState>, name: String, source: String, mode: String) -> Result<String, String>
+{
+    let preferences = settings.preferences()?;
+    let config = crate::preferences::resolve_config_directory(&preferences.config_directory)?;
+    collect::import_resource_with_limit(Path::new(&config), &name, Path::new(&source), &mode, preferences.collect_file_copy_move_limit_bytes).map_err(|e| format!("收入图片失败：{e}"))
+}
 #[tauri::command]
-pub fn import_collect_rendered_resource(settings: State<'_, SettingsState>, name: String, reference: String, mode: String) -> Result<String, String> { collect::import_rendered_resource(Path::new(&config(&settings)?), &name, &reference, &mode).map_err(|e| format!("收入图片失败：{e}")) }
+pub fn import_collect_rendered_resource(settings: State<'_, SettingsState>, name: String, reference: String, mode: String) -> Result<String, String>
+{
+    let preferences = settings.preferences()?;
+    let config = crate::preferences::resolve_config_directory(&preferences.config_directory)?;
+    collect::import_rendered_resource_with_limit(Path::new(&config), &name, &reference, &mode, preferences.collect_file_copy_move_limit_bytes).map_err(|e| format!("收入图片失败：{e}"))
+}
 #[tauri::command]
 pub fn write_collect_resource(settings: State<'_, SettingsState>, name: String, file_name: String, bytes: Vec<u8>) -> Result<String, String> { collect::write_resource_bytes(Path::new(&config(&settings)?), &name, &file_name, &bytes).map_err(|e| format!("写入图片资源失败：{e}")) }
 #[tauri::command]
@@ -283,6 +294,15 @@ pub fn delete_collect_item(app: AppHandle, settings: State<'_, SettingsState>, n
     let _ = app.emit("collect-items-changed", serde_json::json!({ "deletedName": name })); // 主动删除清理所有格子的会话缓存。
     Ok(())
 }
+/// 批量清理可能已部分成功，即使后续记录失败也通知列表重读。
+pub(crate) fn clean_unavailable_mappings(app: &AppHandle) -> Result<usize, String>
+{
+    let config = config(&app.state::<SettingsState>())?;
+    let result = collect::clean_unavailable_mappings(&config);
+    changed(app);
+    result.map_err(|e| format!("清理不可用文件映射失败：{e}"))
+}
+
 #[tauri::command]
 pub fn restore_collect_item(app: AppHandle, settings: State<'_, SettingsState>) -> Result<Option<CollectItem>, String>
 {
@@ -295,6 +315,32 @@ pub fn restore_collect_item(app: AppHandle, settings: State<'_, SettingsState>) 
 mod tests
 {
     use super::*;
+
+    /// 编辑窗协议必须能读到主题样式表：此前 `/plugins/` 在这里固定 404，页面随即回退内置主题。
+    #[test]
+    #[ignore = "需要本机构建的前端与 Tauri 运行环境"]
+    fn editor_protocol_serves_plugin_theme_stylesheet()
+    {
+        use crate::backend::platform::windows::frontend_asset_response;
+        let root = std::env::temp_dir().join(format!("desktop-tools-editor-route-{}", std::process::id()));
+        let theme = root.join("plugin/验证主题");
+        std::fs::create_dir_all(&theme).unwrap();
+        std::fs::write(theme.join("theme.css"), ":root{--fence-surface:#123456}").unwrap();
+        std::fs::write(root.join("plugin/outside.css"), "outside").unwrap();
+        let mut context = tauri::generate_context!();
+        context.config_mut().identifier = "io.desktoptools.validation.route".into();
+        let app = tauri::Builder::default().any_thread()
+            .manage(crate::backend::features::component_runtime::ComponentRuntimeState::new(&root.join("plugin")))
+            .register_uri_scheme_protocol(EDITOR_PROTOCOL, |ctx, request| frontend_asset_response(request.uri().path(), ctx.app_handle()))
+            .build(context).unwrap();
+        let stylesheet = frontend_asset_response("/plugins/%E9%AA%8C%E8%AF%81%E4%B8%BB%E9%A2%98/theme.css", app.handle());
+        assert_eq!(stylesheet.status().as_u16(), 200, "编辑窗必须读到主题样式表");
+        assert!(String::from_utf8_lossy(stylesheet.body()).contains("--fence-surface"));
+        assert_eq!(stylesheet.headers().get("cache-control").map(|value| value.to_str().unwrap_or_default()), Some("no-store"));
+        assert_eq!(frontend_asset_response("/index.html", app.handle()).status().as_u16(), 200, "内嵌前端资产不受影响");
+        assert_eq!(frontend_asset_response("/plugins/%2e%2e/outside.css", app.handle()).status().as_u16(), 404, "越界仍拒绝");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     /// 不允许 Markdown 链接执行脚本、本地程序或访问应用内部协议。
     #[test]
@@ -309,6 +355,7 @@ mod tests
     /// 真 WebView2 载入离线构建，检查编辑器正文而不是只看窗口句柄。仅在定向验收时运行。
     #[test]
     #[ignore = "需要本机构建的前端和 WebView2"]
+    #[allow(deprecated)] // 手动分步驱动 WebView2 轮询需要 run_iteration，不能换成阻塞到退出的 run_return。
     fn editor_offline_opens_fixture_in_webview()
     {
         let root = std::env::temp_dir().join(format!("desktop-tools-editor-offline-{}", std::process::id()));

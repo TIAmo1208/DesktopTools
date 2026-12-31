@@ -13,8 +13,24 @@ fn target_at(input: DropInput, snapshot: &WorkspaceSnapshot, dragged: &[String])
     let fence_id = drop_fence_at(&input.pointer, &input.regions, snapshot); // 共享围栏身份。
     let position = WorkspacePoint { left: input.pointer.left.max(0.0), top: input.pointer.top.max(0.0) }; // 保存位置不允许越过工作区原点。
     let region = input.regions.iter().filter(|region| position.left >= region.left && position.left < region.left + region.width && position.top >= region.top && position.top < region.top + region.height).max_by_key(|region| region.priority); // 最高语义接收者。
-    let portal = region.filter(|region| region.kind == "component").and_then(|region| snapshot.folder_portals.iter().find(|portal| portal.id == region.id));
-    let portal_path = region.and_then(|region| region.target_path.clone());
+    // 门户成员行也属于门户：点落在行上时最高优先级命中是 "desktop-item"，这里按同一层序补回门户本体，
+    // 否则拖到门户列表里会被当成无关区域而拒绝投放。层序沿用 priority，被上层格子盖住的门户不参与。
+    let layer = region.map_or(i32::MIN, |region| region.priority);
+    let portal_region = input
+        .regions
+        .iter()
+        .filter(|candidate| {
+            candidate.kind == "component"
+                && candidate.priority >= layer
+                && position.left >= candidate.left
+                && position.left < candidate.left + candidate.width
+                && position.top >= candidate.top
+                && position.top < candidate.top + candidate.height
+                && snapshot.folder_portals.iter().any(|portal| portal.id == candidate.id)
+        })
+        .max_by_key(|candidate| candidate.priority);
+    let portal = portal_region.and_then(|region| snapshot.folder_portals.iter().find(|portal| portal.id == region.id));
+    let portal_path = portal_region.and_then(|region| region.target_path.clone());
     if fence_id.is_none() && portal.is_none() && !region.is_some_and(|region| region.kind == "workspace-background" || (region.kind == "desktop-item" && snapshot.unclassified_items.iter().any(|item| item.stable_reference == region.id)))
     {
         return Ok(None);
@@ -54,10 +70,8 @@ pub(crate) fn apply_layout_drop(state:&WorkspaceState,snapshot:WorkspaceSnapshot
     let Some(mut target) = target_at(input, &snapshot, &item_ids)?
     else
     {
-        crate::log_info!("拖放：内部释放未提交，同围栏无插入意图或目标不可用，布局版本={}", snapshot.revision);
         return Ok(None);
     }; // 遮挡或失效目标拒绝投放。
-    crate::log_info!("拖放：内部释放目标，围栏={:?}，插入后继={:?}，桌面插入={:?}", target.fence_id, target.before_item_id, target.insertion);
     target.position = grabbed_position(target.position,pointer_offset);
     let placements = if target.fence_id.is_some()
     {
@@ -246,29 +260,9 @@ pub(crate) fn receive_content(app: &AppHandle, region: HitRegion, monitor_id: St
             return Err("音乐控制仅接收单个媒体文件".into());
         }
         app.state::<crate::backend::platform::shell::DesktopItemState>().open_media_drop(paths.remove(0))?;
-        return Ok(crate::backend::features::collect::ReceiveResult { processed: 1, skipped: 0, failures: Vec::new(), had_move: false });
+        return Ok(crate::backend::features::collect::ReceiveResult { processed: 1, skipped: 0, failures: Vec::new(), had_move: false, moved: 0 });
     }
-    let preferences = app.state::<crate::preferences::SettingsState>().preferences()?; // 当前配置目录。
-    let config = crate::preferences::resolve_config_directory(&preferences.config_directory)?; // 与编辑窗共用收集目录。
-    let result = crate::backend::commands::collect::with_collect_editor_state(app, &crate::backend::features::collect::directory(&config), target_name.as_deref(), |editing| {
-        if let Some(names) = collect_names
-        {
-            crate::backend::features::collect::receive_items(&config, target_name.as_deref(), &names, editing)
-        }
-        else
-        {
-            crate::backend::features::collect::receive(&config, target_name.as_deref(), content, &mode, editing)
-        }
-    }); // 查询与收入共用编辑窗锁，三种正文追加均保护草稿；内部来源使用业务身份。
-    let _ = app.emit("collect-items-changed", ()); // 部分收入或失败后同样重新读取磁盘事实。
-    if let Ok(received) = &result
-    {
-        if received.skipped > 0 || !received.failures.is_empty()
-        {
-            report_content_error(app, format!("收集收入：已处理 {} 项，跳过 {} 项，失败 {} 项。{}", received.processed, received.skipped, received.failures.len(), received.failures.iter().map(|failure| format!("{}：{}", failure.name, failure.error)).collect::<Vec<_>>().join("；")));
-        }
-    }
-    result
+    receive_collect(app, target_name.as_deref(), content, &mode, collect_names)
 }
 
 /// 浮岛收集箱卡是否已在设置中启用；只读岛卡顺序，不要求桌面格子存在。
@@ -285,23 +279,49 @@ pub(crate) fn receive_island_collect(app: &AppHandle, content: crate::backend::f
     {
         return Err("浮岛收集箱卡片未启用".into());
     }
-    let preferences = app.state::<crate::preferences::SettingsState>().preferences()?; // 当前配置目录。
+    receive_collect(app, None, content, &mode, collect_names)
+}
+
+/// 桌面与浮岛的同一次收入：分项结果来自磁盘操作，不依据 OLE 效果推断。
+fn receive_collect(app: &AppHandle, target: Option<&str>, content: crate::backend::features::collect::IncomingContent, mode: &str, names: Option<Vec<String>>) -> Result<crate::backend::features::collect::ReceiveResult, String> {
+    use crate::backend::features::{collect, notifications::{ToastManager, ToastRequest}};
+    let preferences = app.state::<crate::preferences::SettingsState>().preferences()?;
     let config = crate::preferences::resolve_config_directory(&preferences.config_directory)?;
-    let result = crate::backend::commands::collect::with_collect_editor_state(app, &crate::backend::features::collect::directory(&config), None, |editing| {
-        if let Some(names) = collect_names
-        {
-            crate::backend::features::collect::receive_items(&config, None, &names, editing)
-        }
-        else
-        {
-            crate::backend::features::collect::receive(&config, None, content, &mode, editing)
-        }
-    }); // 与桌面收集箱共用编辑窗锁和收入规则。
+    let external = names.is_none(); // 收集项内部复制不受偏好与大小限制影响；外部拖入按当前文件收入方式与大小限制执行。
+    let effective_mode = if external {
+        // 原生拖入传入本次实际协商的收入方式（默认设置或拖动修饰键）；无效标记才退回权威默认值。
+        if matches!(mode, "copy" | "move" | "link") { mode.to_string() } else { preferences.collect_file_import_mode.clone() }
+    } else { mode.to_string() };
+    let limit_bytes = if external { preferences.collect_file_copy_move_limit_bytes } else { 0 };
+    // 外部文件用真实路径数，内部收集项复制和纯文本保留原反馈策略。
+    let total = match &content { collect::IncomingContent::Files(paths) if external && (1..=512).contains(&paths.len()) => paths.len(), _ => 0 };
+    let key = (total > 0).then(|| format!("collect-drop:{}", crate::backend::infrastructure::tools::time::next_timeline_timestamp()));
+    let publish = |kind: &str, text: String, progress: Option<f64>| {
+        let request = ToastRequest { r#type: kind.into(), content: text, source: "收集箱".into(), dedupe_key: key.clone(), loading: Some(progress.is_some()), duration_ms: if progress.is_some() { 120_000 } else { 4000 }, progress };
+        if let Err(error) = app.state::<std::sync::Arc<ToastManager>>().publish(app, request) { crate::log_warn!("收集箱：收入进度通知失败：{error}"); }
+    };
+    if total > 0 { publish("info", format!("正在收入 {total} 个文件…"), Some(0.)); }
+    let mut last = (std::time::Instant::now(), 0u8);
+    let result = crate::backend::commands::collect::with_collect_editor_state(app, &collect::directory(&config), target, |editing| {
+        if let Some(names) = names { return collect::receive_items(&config, target, &names, editing); }
+        collect::receive_with_progress(&config, target, content, &effective_mode, limit_bytes, editing, |done| {
+            if total == 0 { return; }
+            let percent = (done * 100 / total) as u8;
+            if crate::preferences::install_progress_due(false, last.0.elapsed().as_millis(), percent.saturating_sub(last.1)) {
+                publish("info", format!("正在收入：已处理 {done}/{total} 项"), Some(done as f64 / total as f64));
+                last = (std::time::Instant::now(), percent);
+            }
+        })
+    });
     let _ = app.emit("collect-items-changed", ());
-    if let Ok(received) = &result
-        && (received.skipped > 0 || !received.failures.is_empty())
-    {
-        report_content_error(app, format!("浮岛收集：已处理 {} 项，跳过 {} 项，失败 {} 项。{}", received.processed, received.skipped, received.failures.len(), received.failures.iter().map(|failure| format!("{}：{}", failure.name, failure.error)).collect::<Vec<_>>().join("；")));
+    match &result {
+        Ok(r) if r.skipped > 0 || !r.failures.is_empty() => {
+            let detail = format!("已收入 {} 项，跳过 {} 项，失败 {} 项。{}", r.processed, r.skipped, r.failures.len(), r.failures.iter().map(|f| format!("{}：{}", f.name, f.error)).collect::<Vec<_>>().join("；"));
+            if total > 0 { publish(if r.processed > 0 { "warning" } else { "error" }, detail, None); } else { report_content_error(app, detail); }
+        }
+        Ok(r) if total > 0 => publish("success", format!("已收入 {} 项", r.processed), None),
+        Err(error) if total > 0 => publish("error", format!("收入失败：{error}"), None),
+        _ => (),
     }
     result
 }
@@ -333,66 +353,38 @@ fn drop_fence_at(point: &WorkspacePoint, regions: &[HitRegion], snapshot: &crate
     }
 }
 
-/// 桌面项目按当前主导轴和中心死区规则确定四向插入。
+/// 桌面项目按当前主导轴确定四向插入；只有指针真正压在未归类项目的网格命中单元内才触发。
+///
+/// 空白桌面（含图标之间的间隙与项目外侧）不猜相邻项目：不返回插入意图，由网格吸附落到指针附近最近空格，
+/// 避免明明有空位却把文件插到相邻项目右侧。拖动的项目自身不参与目标判定。
 fn drop_grid_insertion_at(point: &WorkspacePoint, regions: &[HitRegion], dragged: &[String]) -> Option<(String, String)>
 {
     let x = point.left; // 已确认的工作区 DIP 横坐标。
     let y = point.top; // 已确认的工作区 DIP 纵坐标。
-    let region = regions.iter().filter(|region| x >= region.left && x < region.left + region.width && y >= region.top && y < region.top + region.height).max_by_key(|region| region.priority)?;
-    if region.kind != "desktop-item" || dragged.contains(&region.id)
-    {
-        return None;
-    }
+    // 只把未拖动桌面项目的实际命中单元当目标：铺满的 `workspace-background` 优先级更低，不会被这里选中。
+    let region = regions
+        .iter()
+        .filter(|region| region.kind == "desktop-item" && !dragged.contains(&region.id) && x >= region.left && x < region.left + region.width && y >= region.top && y < region.top + region.height)
+        .max_by_key(|region| region.priority)?;
     let dx = x - region.left - region.width / 2.0;
     let dy = y - region.top - region.height / 2.0;
     let direction = if dx.abs() >= dy.abs()
     {
-        if dx.abs() <= region.width * 0.25
-        {
-            return None;
-        }
         if dx < 0.0 { "left" } else { "right" }
     }
     else
     {
-        if dy.abs() <= region.height * 0.25
-        {
-            return None;
-        }
         if dy < 0.0 { "up" } else { "down" }
     };
     Some((region.id.clone(), direction.into()))
 }
 
-/// 按围栏布局轴解析当前可见成员的前后插入点。
+/// 按围栏布局轴解析插入点：指针落在哪两个可见成员之间就插到后者之前，全部之后则末尾追加。
+///
+/// 与绘制预览共用 `fence_insertion`，画出来的位置就是提交会落的位置。
 fn drop_before_item_at(point: &WorkspacePoint, regions: &[HitRegion], fence: &crate::contracts::FenceSnapshot, dragged: &[String]) -> Option<Option<String>>
 {
-    if fence.sort_mode != crate::contracts::FenceSortMode::None
-    {
-        return None;
-    }
-    let x = point.left; // 已确认的工作区 DIP 横坐标。
-    let y = point.top; // 已确认的工作区 DIP 纵坐标。
-    let region = regions.iter().filter(|region| x >= region.left && x < region.left + region.width && y >= region.top && y < region.top + region.height).max_by_key(|region| region.priority)?; // 只使用实际顶层可见目标。
-    if region.kind != "desktop-item" || dragged.contains(&region.id)
-    {
-        return None;
-    }
-    let members = fence.members.iter().filter(|id| !dragged.contains(id)).collect::<Vec<_>>(); // 插入次序先移除完整拖动组。
-    let index = members.iter().position(|id| **id == region.id)?; // 目标必须仍属于当前围栏。
-    let (distance, span) = if fence.layout_mode == crate::contracts::FenceLayoutMode::List
-    {
-        (y - region.top - region.height / 2.0, region.height)
-    }
-    else
-    {
-        (x - region.left - region.width / 2.0, region.width)
-    }; // 列表使用纵轴，平铺使用横轴。
-    if distance.abs() <= span * 0.25
-    {
-        return None;
-    }
-    Some(members.get(index + usize::from(distance > 0.0)).map(|id| (*id).clone()))
+    crate::backend::drop_bridge::fence_insertion(fence, regions, (point.left, point.top), dragged).map(|(before, _)| before)
 }
 
 #[cfg(test)]
@@ -408,6 +400,7 @@ pub(crate) struct AppDesktopDrop
 impl crate::backend::drop_bridge::IslandDropPort for AppDesktopDrop
 {
     fn collect_accepting(&self) -> bool { island_collect_accepting(&self.app).unwrap_or(false) }
+    fn collect_default_mode(&self) -> String { self.app.try_state::<crate::preferences::SettingsState>().and_then(|state| state.preferences().ok()).map(|preferences| preferences.collect_file_import_mode).unwrap_or_else(|| "copy".into()) }
 
     fn island_drop_fact(&self, fact: crate::backend::drop_bridge::IslandDropFact)
     {
@@ -435,8 +428,6 @@ impl crate::backend::drop_bridge::DesktopDropPort for AppDesktopDrop
     fn complete_external(&self, plan: ExternalDrop, completed: ShellOperationResult) -> (bool, bool, Option<ShellOperationResult>) { complete_external(&self.app, plan, completed) }
 
     fn receive_content(&self, region: HitRegion, monitor_id: String, target_name: Option<String>, content: crate::backend::features::collect::IncomingContent, mode: String, collect_names: Option<Vec<String>>) -> Result<crate::backend::features::collect::ReceiveResult, String> { receive_content(&self.app, region, monitor_id, target_name, content, mode, collect_names) }
-
-    fn report_content_error(&self, error: String) { report_content_error(&self.app, error) }
 }
 
 #[cfg(test)] #[path="native_drop_review_tests.rs"] mod native_drop_review_tests;

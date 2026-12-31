@@ -1,19 +1,19 @@
 //! 诊断首帧的只读内容。读取权威用例，不启动刷新调度，不持有条目正文或凭据。
+use crate::native_ui::render::focus_bar::RowBar;
 use super::{
     draw::{Color, DrawCommand, DrawList, Rect, TextAlign},
     host::{DemoReport, run_scene},
-    workspace_scene::{config_dir, draw_with_content, read_scene_from},
+    workspace_scene::{config_dir, draw_with_focus_content_thumbs_plugins_selected, read_scene_from},
 };
 use crate::{
     backend::features::collect,
-    contracts::{WorkspaceSnapshot, settings::ApplicationPreferences},
     backend::features::weather::{Source, WeatherState},
+    contracts::{WorkspaceSnapshot, settings::ApplicationPreferences},
 };
+use chrono::Datelike;
 use chrono::{Local, TimeZone, Timelike};
 use serde_json::Value;
-use chrono::Datelike;
 mod collect_box;
-mod header_commands;
 mod debug;
 pub(super) use debug::debug_notifications;
 mod weather;
@@ -22,11 +22,13 @@ mod fixtures;
 #[cfg(test)]
 mod tests;
 
-pub(super) use collect_box::{CollectMeta, CollectRow, CollectSort, CollectSource, CollectView, collect_bands, collect_scroll_from_pointer};
-pub(super) use weather::{Weather, WeatherDay, WeatherHour, WeatherMode, weather_bar_fraction, weather_bar_grab, weather_mode};
+#[cfg(test)]
+pub(in crate::native_ui::render) use collect_box::collect_bands;
+pub(super) use collect_box::{COLLECT_THUMB_PIXELS, collect_summary, collect_thumbnail, collect_thumbnail_lookup, collect_title};
+pub(super) use collect_box::{CollectFace, CollectMeta, CollectRow, CollectSort, CollectSource, CollectView, collect_scroll_from_pointer};
 pub(super) use fixtures::geometry_content;
-use collect_box::collect_row;
 use std::{collections::HashMap, path::Path, time::Duration};
+pub(super) use weather::{Weather, weather_bar_fraction, weather_bar_grab};
 
 /// 适配现有墙钟事件 Utc::now() 的本地文本展示；zh-CN 数字、AM/PM 和秒显示与 LocalClock 相同。
 fn clock_text<T: TimeZone>(ms: Option<i64>, zone: &T, hour12: bool, seconds: bool) -> String
@@ -61,9 +63,8 @@ pub(super) struct Content
     pub(super) music_song_key: String, // 随媒体事件更新，动画帧只借用，不逐帧拼接标题。
     /// 上次实际布局的模式，只属于这个实例，不在两屏之间传递滞回状态。
     music_modes: std::cell::RefCell<HashMap<String, (super::music_tile::MusicLayoutKind, super::music_tile::LyricsPlacement)>>,
-    pub(super) header_commands: header_commands::HeaderCommands, // 音乐与天气标题共用的透明度与退出态。
     pub(super) music_focus: Option<(String, usize)>, // Tab 到达的可用按钮，鼠标按下清除键盘环。
-    clock: std::cell::RefCell<String>, // 本地时间文本：输入原型按秒刷新（页面同样走定时器）。
+    clock: std::cell::RefCell<String>,               // 本地时间文本：输入原型按秒刷新（页面同样走定时器）。
     /// 测试格子的只读计数：（布局修订、桌面项目数、围栏数、组件数）；旧 `DebugTest` 里原生仍能给出的事实。
     debug: (u64, usize, usize, usize),
     weather: HashMap<String, Weather>,
@@ -71,18 +72,22 @@ pub(super) struct Content
     collect_meta: Vec<CollectMeta>, // 与 collect 同序：文件名、置顶与类型（排序、筛选、双击用）。
     /// 实例 → 收集箱视图（会话排序 + 持久排列/筛选）；视图只影响呈现，不改变共享集合。
     collect_views: HashMap<String, CollectView>,
+    /// 选择按格子隔离，仅保存稳定条目名，不持久化。
+    collect_selections: HashMap<String, super::input::Selection>,
     collect_note: Option<String>,
     /// 收集箱首次读取是否成功（旧界面 `toolbar.ready`）：新建按钮在此前不可用，刷新失败也不回退。
     collect_ready: bool,
     /// 收起态标题与摘要：页面按创建时间最新的一条算，摘要为空表示没有第二行。
     collect_peek: Option<(String, String)>,
     collect_peek_name: Option<String>, // 收起摘要的稳定身份，避免同名标题串改。
-    collect_image_width: f32, // 列表图片宽度（偏好 collectImagePreviewWidth，高 = 宽 × 2/3）。
-    scrolls: std::cell::RefCell<HashMap<String, f32>>, // 实例 → 收集箱滚动偏移（DIP，不持久化）。
-    weather_offsets: std::cell::RefCell<HashMap<String, f32>>, // 实例 → 小时条水平偏移 DIP（不持久化）。
-    hovers: std::cell::RefCell<HashMap<String, String>>, // 实例 → 悬停控件（不持久化）。
+    collect_image_width: f32,          // 列表图片宽度（偏好 collectImagePreviewWidth，高 = 宽 × 2/3）。
+    /// 收集箱角色字号与行盒快照：标准字号 + UiParams 差值，标题/列表/状态只读这一份。
+    collect_face: CollectFace,
+    scrolls: std::cell::RefCell<HashMap<String, f32>>,              // 实例 → 收集箱滚动偏移（DIP，不持久化）。
+    weather_offsets: std::cell::RefCell<HashMap<String, f32>>,      // 实例 → 小时条水平偏移 DIP（不持久化）。
+    hovers: std::cell::RefCell<HashMap<String, String>>,            // 实例 → 悬停控件（不持久化）。
     collect_hover_rows: std::cell::RefCell<HashMap<String, usize>>, // 实例 → 悬停的收集项行号（不持久化）。
-    presses: std::cell::RefCell<HashMap<String, String>>, // 实例 → 按下控件（不持久化）。
+    presses: std::cell::RefCell<HashMap<String, String>>,           // 实例 → 按下控件（不持久化）。
     /// 内容类别呈现代号：类别合并（含目录/预报重读）时自增，块缓存据此判断是否需要重建。
     epochs: std::cell::RefCell<HashMap<&'static str, u64>>,
     /// 实例交互代号的增量：悬停/按下/滚动/翻页后对应块必须重建，不每帧哈希全部条目。
@@ -101,13 +106,33 @@ impl Content
     }
 
     /// 仅高亮仍可执行且会话身份相同的已呈现按钮；布局动画中也使用已发布矩形。
-    pub(super) fn draw_music_feedback(&self,list:&mut DrawList,id:&str,buttons:[Rect;3],color:Color) {
-        let (hover,press)=self.hover_press(id);
-        if hover.is_none() && press.is_none(){return;}
-        for (i,rect) in buttons.into_iter().enumerate(){
-            let Some(control)=self.music_control(i) else{continue;};
-            let alpha=if press.as_ref()==Some(&control){0.20}else if hover.as_ref()==Some(&control){0.12}else{continue;};
-            list.push(DrawCommand::FillRoundRect{rect,radius:3.,color:color.with_alpha(alpha)});
+    pub(super) fn draw_music_feedback(&self, list: &mut DrawList, id: &str, buttons: [Rect; 3], color: Color)
+    {
+        let (hover, press) = self.hover_press(id);
+        if hover.is_none() && press.is_none()
+        {
+            return;
+        }
+        for (i, rect) in buttons.into_iter().enumerate()
+        {
+            let Some(control) = self.music_control(i)
+            else
+            {
+                continue;
+            };
+            let alpha = if press.as_ref() == Some(&control)
+            {
+                0.20
+            }
+            else if hover.as_ref() == Some(&control)
+            {
+                0.12
+            }
+            else
+            {
+                continue;
+            };
+            list.push(DrawCommand::FillRoundRect { rect, radius: 3., color: color.with_alpha(alpha) });
         }
     }
 
@@ -121,23 +146,6 @@ impl Content
         layout.artist_size = params.len("official.music-control.artist.fontSize", p.font_size as f32, 6., 32.);
         modes.insert(instance.to_string(), (layout.kind, layout.placement));
         layout
-    }
-
-    /// 周期性重读其它内容时不重置当前媒体、按钮会话或模式。
-    pub(super) fn keep_music_from(&mut self, old: &mut Self)
-    {
-        std::mem::swap(&mut self.music, &mut old.music);
-        std::mem::swap(&mut self.music_session, &mut old.music_session);
-        std::mem::swap(&mut self.music_song_key, &mut old.music_song_key);
-        std::mem::swap(&mut self.music_focus, &mut old.music_focus);
-        std::mem::swap(&mut self.music_modes, &mut old.music_modes);
-        std::mem::swap(&mut self.header_commands, &mut old.header_commands);
-    }
-
-    /// 继承上一份内容里的门户会话：绑定路径不变则保留当前目录与交互状态并重读目录。
-    pub(super) fn keep_portals_from(&mut self, old: &mut Self)
-    {
-        self.portals.adopt(&mut old.portals);
     }
 
     /// 某个门户实例的只读视图。
@@ -175,29 +183,38 @@ impl Content
     }
 
     /// 某实例的悬停/按下控件（绘制用）。
-    fn hover_press(&self, instance: &str) -> (Option<String>, Option<String>)
-    {
-        (self.hovers.borrow().get(instance).cloned(), self.presses.borrow().get(instance).cloned())
-    }
+    pub(super) fn hover_press(&self, instance: &str) -> (Option<String>, Option<String>) { (self.hovers.borrow().get(instance).cloned(), self.presses.borrow().get(instance).cloned()) }
 
     /// 纯呈现偏好只改投影，不重新枚举目录、读取天气或解码缩略图。
-    pub(super) fn apply_display_preferences(&mut self, p: &ApplicationPreferences) {
+    pub(super) fn apply_display_preferences(&mut self, p: &ApplicationPreferences)
+    {
         self.collect_image_width = f32::from(p.collect_image_preview_width);
-        for weather in self.weather.values_mut() { weather.font = f32::from(p.font_size); }
+        // 字号角色跟当前标准字号与 UiParams 差值刷新；collect_key 会随之变化使收集块重建。
+        self.collect_face = CollectFace::resolve(p, &crate::native_ui::render::ui_params::UiParams::load(p));
+        for weather in self.weather.values_mut()
+        {
+            weather.font = f32::from(p.font_size);
+        }
         self.update_clock(p);
     }
 
     /// 内容读取的类别位：通知只重读它自己那一类，别的功能块保留上一次结果。
-    pub(super) fn read(dir: &Path, s: &WorkspaceSnapshot, p: &ApplicationPreferences) -> Self { Self::read_kinds(dir, s, p, RELOAD_ALL) }
+    pub(super) fn read(dir: &Path, s: &WorkspaceSnapshot, p: &ApplicationPreferences) -> Self { Self::read_with_images(dir, s, p, None) }
+
+    /// 生产读取入口：传入 Shell 图像服务时缩略图只取就绪缓存或后台排队，读取线程不等待长提取。
+    pub(crate) fn read_with_images(dir: &Path, s: &WorkspaceSnapshot, p: &ApplicationPreferences, images: Option<&crate::backend::platform::shell::ImageRuntime>) -> Self { Self::read_kinds_with_images(dir, s, p, RELOAD_ALL, &[], images) }
 
     /// 按类别重读内容：未请求的类别留空，由 [`Self::merge_kinds`] 合并回原内容。
-    pub(super) fn read_kinds(dir: &Path, s: &WorkspaceSnapshot, p: &ApplicationPreferences, kinds: u8) -> Self { Self::read_kinds_with_portals(dir, s, p, kinds, &[]) }
+    pub(super) fn read_kinds(dir: &Path, s: &WorkspaceSnapshot, p: &ApplicationPreferences, kinds: u8) -> Self { Self::read_kinds_with_images(dir, s, p, kinds, &[], None) }
 
     /// 同 [`Self::read_kinds`]，但门户按给定导航目标读取（实例、根、当前目录），
     /// 目录内容事件后仍读用户所在深目录，而不是回到根列表。
-    pub(super) fn read_kinds_with_portals(dir: &Path, s: &WorkspaceSnapshot, p: &ApplicationPreferences, kinds: u8, portal_targets: &[(String, String, String)]) -> Self
+    pub(super) fn read_kinds_with_portals(dir: &Path, s: &WorkspaceSnapshot, p: &ApplicationPreferences, kinds: u8, portal_targets: &[(String, String, String)]) -> Self { Self::read_kinds_with_images(dir, s, p, kinds, portal_targets, None) }
+
+    pub(crate) fn read_kinds_with_images(dir: &Path, s: &WorkspaceSnapshot, p: &ApplicationPreferences, kinds: u8, portal_targets: &[(String, String, String)], images: Option<&crate::backend::platform::shell::ImageRuntime>) -> Self
     {
         let mut content = Self::default();
+        content.collect_face = CollectFace::resolve(p, &crate::native_ui::render::ui_params::UiParams::load(p));
         if kinds & RELOAD_SCENE != 0
         {
             content.clock = std::cell::RefCell::new(clock_text(Some(crate::backend::infrastructure::tools::time::host_unix_millis()), &Local, p.clock_hour12, p.clock_show_seconds));
@@ -218,9 +235,9 @@ impl Content
             {
                 Ok(items) =>
                 {
-                    content.collect_peek_name = items.iter().max_by_key(|item|item.created_unix_ms).map(|item|item.name.clone());
-                    let meta = items.iter().map(|item| CollectMeta { name: item.name.clone(), pinned: item.pinned, kind: item.kind }).collect();
-                    (items.iter().map(collect_row).collect(), meta, None, collect_box::latest_peek(&items), true)
+                    content.collect_peek_name = items.iter().max_by_key(|item| item.created_unix_ms).map(|item| item.name.clone());
+                    let meta = items.iter().map(|item| CollectMeta { name: item.name.clone(), available: item.available, pinned: item.pinned, kind: item.kind }).collect();
+                    (items.iter().map(|item| collect_box::collect_row_with_images(item, images)).collect(), meta, None, collect_box::latest_peek(&items), true)
                 }
                 Err(_) => (Vec::new(), Vec::new(), Some("收集项暂不可用".to_string()), None, false),
             };
@@ -255,27 +272,6 @@ impl Content
         hasher.finish()
     }
 
-    /// 音乐块的指纹：每帧都变（进度/歌词/频谱），音乐块因此每帧重建以保存按钮框并续播。
-    pub(super) fn music_key(&self) -> u64
-    {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        let music = &self.music;
-        music.title.hash(&mut hasher);
-        music.artist.hash(&mut hasher);
-        music.source.hash(&mut hasher);
-        music.playback.hash(&mut hasher);
-        music.current_lyric.hash(&mut hasher);
-        music.muted.hash(&mut hasher);
-        music.bands.hash(&mut hasher);
-        music.progress.map(f64::to_bits).hash(&mut hasher);
-        music.bins.len().hash(&mut hasher);
-        music.has_session.hash(&mut hasher);
-        for (line, _) in &music.lyrics { line.hash(&mut hasher); }
-        music.artwork.as_ref().map(|artwork| (artwork.width(), artwork.height())).hash(&mut hasher);
-        hasher.finish()
-    }
-
     /// 天气块指纹：天气类别代次 + 实例交互代次 + 档位/字号；不每帧哈希整包预报。
     pub(super) fn weather_key(&self, instance: &str) -> u64
     {
@@ -303,6 +299,17 @@ impl Content
         self.collect_hover(instance).hash(&mut hasher);
         self.collect_image_width.to_bits().hash(&mut hasher);
         self.collect_ready.hash(&mut hasher);
+        // 字号角色快照与字体代次：改标准字号/显式差值/字体源后不能沿用旧块。
+        self.collect_face.typography.standard().to_bits().hash(&mut hasher);
+        for size in [self.collect_face.header_title, self.collect_face.subtitle, self.collect_face.row_title, self.collect_face.row_detail, self.collect_face.status]
+        {
+            size.to_bits().hash(&mut hasher);
+        }
+        for offset in [self.collect_face.title_offset, self.collect_face.row_title_offset, self.collect_face.row_detail_offset]
+        {
+            offset.to_bits().hash(&mut hasher);
+        }
+        crate::native_ui::render::text_metrics::current_generation().raw().hash(&mut hasher);
         // 收起态摘要（peek）参与标题/副标题，变了必须重建。
         self.collect_peek.as_ref().hash(&mut hasher);
         // 视图（排列/筛选）变了才重建。
@@ -310,14 +317,15 @@ impl Content
         hasher.finish()
     }
 
-    /// 门户块指纹：门户类别代次 + 实例交互代次 + 会话内部代数（导航/滚动/选中/视图）。
+    /// 门户块指纹：实例交互、目录事实与图标就绪。
     pub(super) fn portal_key(&self, instance: &str) -> u64
     {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.epoch("portal").hash(&mut hasher);
         self.instance_epoch(instance).hash(&mut hasher);
-        self.portals.generation().hash(&mut hasher);
+        self.portals.generation(instance).hash(&mut hasher);
+        super::thumbs::icon_epoch().hash(&mut hasher);
+        self.portals.hovered_row(instance).hash(&mut hasher);
         hasher.finish()
     }
 
@@ -327,9 +335,15 @@ impl Content
     /// 把只重读过某些类别的新内容合并进来：目标类别替换，其余功能块（音乐、时钟、收集、门户…）原样保留。
     pub(super) fn merge_kinds(&mut self, partial: &mut Self, kinds: u8)
     {
-        if kinds & RELOAD_WEATHER != 0 { self.bump_kind("weather"); }
-        if kinds & RELOAD_COLLECT != 0 { self.bump_kind("collect"); }
-        if kinds & RELOAD_PORTAL != 0 { self.bump_kind("portal"); }
+        self.collect_face = partial.collect_face;
+        if kinds & RELOAD_WEATHER != 0
+        {
+            self.bump_kind("weather");
+        }
+        if kinds & RELOAD_COLLECT != 0
+        {
+            self.bump_kind("collect");
+        }
         if kinds & RELOAD_SCENE != 0
         {
             self.bump_kind("scene");
@@ -345,13 +359,17 @@ impl Content
         if kinds & RELOAD_COLLECT != 0
         {
             // 同一可见行若换成另一文件，不把旧 hover 错画到新记录；下次真实指针命中再高亮。
-            self.collect_hover_rows.get_mut().retain(|_,i|self.collect_meta.get(*i).zip(partial.collect_meta.get(*i)).is_some_and(|(old,new)|old.name==new.name));
+            self.collect_hover_rows.get_mut().retain(|_, i| self.collect_meta.get(*i).zip(partial.collect_meta.get(*i)).is_some_and(|(old, new)| old.name == new.name));
             self.collect = std::mem::take(&mut partial.collect);
             self.collect_meta = std::mem::take(&mut partial.collect_meta);
             self.collect_note = partial.collect_note.take();
             self.collect_ready = partial.collect_ready;
             self.collect_peek = partial.collect_peek.take();
             self.collect_peek_name = partial.collect_peek_name.take();
+        }
+        if kinds & (RELOAD_COLLECT | RELOAD_SCENE) != 0
+        {
+            self.prune_collect_selections();
         }
         if kinds & RELOAD_PORTAL != 0
         {
@@ -361,19 +379,6 @@ impl Content
         }
     }
 
-    /// 继承上一份内容里的收集箱就绪态与会话排序：首次成功之后即使某次刷新失败，新建按钮仍保持可用；
-    /// 排列/筛选每次从权威 state 重读，只把不持久化的排序带过来，实例之间互不影响。
-    pub(super) fn keep_collect_from(&mut self, old: &mut Self)
-    {
-        self.collect_ready |= old.collect_ready;
-        for (instance, view) in &old.collect_views
-        {
-            if let Some(next) = self.collect_views.get_mut(instance)
-            {
-                next.sort = view.sort;
-            }
-        }
-    }
     /// 按当前偏好重算本地时间；文本变化返回 true（输入原型在定时器里调用并重绘）。
     pub(super) fn update_clock(&self, p: &ApplicationPreferences) -> bool
     {
@@ -388,15 +393,20 @@ impl Content
     }
 
     /// 每条行框受格子内容内边距与剩余高度双重限制；收集箱按行模型绘制，超出内容盒的行不画（原生暂无滚动）。
-    pub(super) fn draw(&self, list: &mut DrawList, component: &str, id: &str, r: Rect, header: f32, color: Color)
-    {
-        self.draw_with_params(list, component, id, r, header, color, &crate::native_ui::render::ui_params::UiParams::baseline());
-    }
+    #[cfg(test)]
+    pub(super) fn draw(&self, list: &mut DrawList, component: &str, id: &str, r: Rect, header: f32, color: Color) { self.draw_with_params(list, component, id, r, header, color, &crate::native_ui::render::ui_params::UiParams::baseline(), &crate::native_ui::render::theme::RowStyle::default(), &mut None); }
 
-    /// 带场景参数快照的绘制：天气的文字尺寸按元素键取值。
-    pub(super) fn draw_with_params(&self, list: &mut DrawList, component: &str, id: &str, r: Rect, header: f32, color: Color, params: &crate::native_ui::render::ui_params::UiParams)
+    /// 带场景参数快照的绘制：天气的文字尺寸按元素键取值；`row` 是主题给列表行（收集箱）的中性选中与行顶焦点条样式。
+    pub(super) fn draw_with_params(&self, list: &mut DrawList, component: &str, id: &str, r: Rect, header: f32, color: Color, params: &crate::native_ui::render::ui_params::UiParams, row: &crate::native_ui::render::theme::RowStyle, row_bar: &mut Option<RowBar>)
     {
-        let area = if component == "official.weather" { super::workspace_scene::component_area(component,r,header) } else { Rect::new(r.x + 10., r.y + header + 6., (r.width - 20.).max(0.), (r.height - header - 12.).max(0.)) };
+        let area = if component == "official.weather"
+        {
+            super::workspace_scene::component_area(component, r, header)
+        }
+        else
+        {
+            Rect::new(r.x + 10., r.y + header + 6., (r.width - 20.).max(0.), (r.height - header - 12.).max(0.))
+        };
         if area.width <= 0. || area.height <= 0.
         {
             return;
@@ -425,14 +435,13 @@ impl Content
                     list.push(DrawCommand::TabularCaption { rect: Rect::new(area.x, area.y + y, area.width, h), text: clock, size, weight, color, align: TextAlign::Center });
                 }
             }
-            "official.collect-box" => self.draw_collect(list, area, id, color, params),
+            "official.collect-box" => self.draw_collect(list, area, id, color, params, row, row_bar),
             "official.weather" => self.draw_weather(list, area, id, color, params),
-            _ => {}
+            _ =>
+            {}
         }
         list.push(DrawCommand::PopClip);
     }
-
-
 }
 
 /// 真实快照仅在这个显式入口内启用时钟和展开收集箱；样例分支完全不读取真实数据。
@@ -440,16 +449,20 @@ pub fn run_content(example: bool) -> windows::core::Result<DemoReport>
 {
     if example
     {
-        return run_scene(Duration::from_secs(8), |_, _, _, _| {
-            let mut l = DrawList::new();
-            let r = Rect::new(36., 36., 164., 90.);
-            l.push(DrawCommand::FillRoundRect { rect: r, radius: 4., color: Color(0x202628ff) });
-            for (y, label) in [(6., "截断样例 · 非真实天气"), (34., "示例市超长中文地点 · District 123456789 · 城市名称超长截断验证")]
-            {
-                l.push(DrawCommand::Caption { rect: Rect::new(r.x + 10., r.y + y, r.width - 20., 24.), text: label.into(), size: 13., weight: 400, color: Color(0xe8eff0ff), align: TextAlign::Start });
-            }
-            l
-        }, None);
+        return run_scene(
+            Duration::from_secs(8),
+            |_, _, _, _| {
+                let mut l = DrawList::new();
+                let r = Rect::new(36., 36., 164., 90.);
+                l.push(DrawCommand::FillRoundRect { rect: r, radius: 4., color: Color(0x202628ff) });
+                for (y, label) in [(6., "截断样例 · 非真实天气"), (34., "示例市超长中文地点 · District 123456789 · 城市名称超长截断验证")]
+                {
+                    l.push(DrawCommand::Caption { rect: Rect::new(r.x + 10., r.y + y, r.width - 20., 24.), text: label.into(), size: 13., weight: 400, color: Color(0xe8eff0ff), align: TextAlign::Start });
+                }
+                l
+            },
+            None,
+        );
     }
     let dir = config_dir()?;
     let (mut scene, mut preferences) = read_scene_from(&dir)?;
@@ -471,10 +484,14 @@ pub fn run_content(example: bool) -> windows::core::Result<DemoReport>
     {
         eprintln!("内容诊断：已重映射 {old} → {new}，仅内存显示，不更改布局");
     }
-    run_scene(Duration::from_secs(8), |g, m, _, _| {
-        let id = remap.as_ref().filter(|(_, new)| new == &m.id).map_or(m.id.as_str(), |(old, _)| old.as_str());
-        draw_with_content(&scene, &preferences, id, g, Some(&content), None)
-    }, None)
+    run_scene(
+        Duration::from_secs(8),
+        |g, m, _, _| {
+            let id = remap.as_ref().filter(|(_, new)| new == &m.id).map_or(m.id.as_str(), |(old, _)| old.as_str());
+            draw_with_focus_content_thumbs_plugins_selected(&scene, &preferences, id, g, None, Some(&content), None, None, &[], None, &mut Default::default(), std::time::Instant::now())
+        },
+        None,
+    )
 }
 
 /// 不推断更换显示器的原因；只有三个目标均存在、同属一个旧屏并且边界可原样绘制时才接受别名。

@@ -4,8 +4,10 @@
 //! `prefers-color-scheme` 就是它）和 `SystemUsesLightTheme`（任务栏/开始菜单等系统界面）。
 //! 桌面网格与浮岛属于应用内容，跟随前者；只有前者缺失时才退回后者，再不行按浅色。
 //! 读取结果进程内缓存，`WM_SETTINGCHANGE`（ImmersiveColorSet）后由宿主调用 `refresh`。
+//! 系统强调色由 `WindowsAccentMonitor` 在安装和 `ColorValuesChanged` 时写入本模块的缓存，
+//! 原生桌面与浮岛从同一缓存取有效强调色，不另建订阅。
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_SUBKEY_WOW6464KEY, RegGetValueW};
 use windows::core::HSTRING;
@@ -20,6 +22,36 @@ const DARK: u8 = 2;
 
 /// 进程内缓存的系统应用深浅模式。
 static SYSTEM_DARK: AtomicU8 = AtomicU8::new(UNKNOWN);
+/// 进程内缓存的系统强调色（0xRRGGBB）；`u32::MAX` 表示尚未读到。
+static SYSTEM_ACCENT: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// 系统强调色缓存：返回是否真的变化。未知状态第一次写入也算变化，由调用方决定是否广播。
+pub(crate) fn set_system_accent(rgb: [u8; 3]) -> bool
+{
+    let next = u32::from(rgb[0]) << 16 | u32::from(rgb[1]) << 8 | u32::from(rgb[2]);
+    SYSTEM_ACCENT.swap(next, Ordering::AcqRel) != next
+}
+
+/// 当前系统强调色；尚未读到或读取失败时返回 None，由调用方回退自定义颜色。
+pub(crate) fn system_accent() -> Option<[u8; 3]>
+{
+    let value = SYSTEM_ACCENT.load(Ordering::Acquire);
+    (value != u32::MAX).then_some([(value >> 16) as u8, (value >> 8) as u8, value as u8])
+}
+
+#[cfg(test)]
+static ACCENT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 单测内临时注入系统强调色并串行化读写，结束后恢复原值，避免并行用例互相污染。
+#[cfg(test)]
+pub(crate) fn with_system_accent<R>(rgb: [u8; 3], run: impl FnOnce() -> R) -> R
+{
+    let _guard = ACCENT_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let previous = SYSTEM_ACCENT.swap(u32::from(rgb[0]) << 16 | u32::from(rgb[1]) << 8 | u32::from(rgb[2]), Ordering::AcqRel);
+    let result = run();
+    SYSTEM_ACCENT.store(previous, Ordering::Release);
+    result
+}
 
 /// 读一个 DWORD 开关；返回 true 表示值非 0（对两个主题值即浅色）。缺失或格式不对返回 None，不猜值。
 fn read_switch(name: &str) -> Option<bool>
@@ -87,6 +119,18 @@ mod tests
         assert!(dark_from_light(Some(false), Some(true)), "应用模式优先于系统界面模式：应用深色即深色");
         assert!(!dark_from_light(None, Some(true)), "应用模式缺失时退回系统界面模式");
         assert!(!dark_from_light(None, None), "都读不到按浅色，不默认深色");
+    }
+
+    /// 强调色缓存按 0xRRGGBB 打包；同一颜色只报告一次变化，恢复后不残留。
+    #[test]
+    fn accent_cache_packs_and_reports_only_changes()
+    {
+        with_system_accent([0x12, 0x34, 0x56], || {
+            assert_eq!(system_accent(), Some([0x12, 0x34, 0x56]));
+            assert!(!set_system_accent([0x12, 0x34, 0x56]), "同色不重复通知");
+            assert!(set_system_accent([0x65, 0x43, 0x21]), "换色才通知");
+            assert_eq!(system_accent(), Some([0x65, 0x43, 0x21]));
+        });
     }
 
     /// 未知状态只初始化不报变化；之后只有值真的翻转才算变化。

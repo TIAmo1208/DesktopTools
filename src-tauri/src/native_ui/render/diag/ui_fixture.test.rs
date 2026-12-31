@@ -13,7 +13,7 @@ fn fence_hover_is_a_real_fixture_with_visible_commands()
     input[0] = "--ui-fixture=fence".into();
     input[1] = "--size=480x360".into();
     input[2] = "--state=悬停".into();
-    let mut fixture = Fixture::parse(input).expect("围栏悬停态应有真实绘制来源");
+    let fixture = Fixture::parse(input).expect("围栏悬停态应有真实绘制来源");
     let list = fixture.draw().expect("悬停态应通过不变量与契约检查");
     let commands = commands_rect(list.commands());
     assert!(commands.is_some(), "悬停态应画命令组");

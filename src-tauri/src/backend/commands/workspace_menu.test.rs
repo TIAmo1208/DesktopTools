@@ -157,7 +157,7 @@ fn menu_selection_preserves_target_and_rejects_disabled_actions()
     );
     let moved = choose_workspace_menu(&snapshot, &monitor, WorkspaceContextMenuTarget::Items { item_ids: vec!["item".into()] }, 0.0, 0.0, |target, _, _, commands| {
         assert!(matches!(target, NativeMenuTarget::Items(ref ids) if ids == &["item"]));
-        Ok(Some(commands[0].id))
+        Ok(commands.iter().find(|command| command.id == MOVE_TO_FENCE_FIRST && command.enabled).map(|command| command.id))
     })
     .unwrap(); // 动态编号必须解析回稳定围栏身份。
     assert!(matches!(moved, WorkspaceMenuAction::Layout(WorkspaceCommand::CommitItemDrag { target_fence_id: Some(ref id), .. }) if id == "f"));
@@ -167,4 +167,25 @@ fn menu_selection_preserves_target_and_rejects_disabled_actions()
     })
     .unwrap();
     assert!(matches!(fence_commands, WorkspaceMenuAction::Layout(WorkspaceCommand::SetFenceCollapsed { collapsed: true, .. })), "折叠命令解释成折叠事务");
+}
+
+/// 桌面项目产品菜单不再放「重命名」；系统 Shell 菜单自带的 rename 动词才是唯一入口。
+#[test]
+fn item_product_menu_has_no_rename_entry()
+{
+    let monitor = DesktopHostMonitor { id: "A".into(), name: "主屏".into(), primary: true, x: 0, y: 0, width: 1920, height: 1080, work_x: 0, work_y: 0, work_width: 1920, work_height: 1080, scale_factor: 1.0, dpi: 96 };
+    let snapshot = WorkspaceSnapshot::default();
+    for ids in [vec!["item".to_string()], vec!["one".to_string(), "two".to_string()]]
+    {
+        let choice = choose_workspace_menu(&snapshot, &monitor, WorkspaceContextMenuTarget::Items { item_ids: ids }, 0.0, 0.0, |target, _, _, commands| {
+            assert!(matches!(target, NativeMenuTarget::Items(_)));
+            assert!(!commands.iter().any(|command| command.label == "重命名"), "Desktop Tools 产品菜单不能再冒充系统重命名入口");
+            assert!(!commands.iter().any(|command| command.id == 0x7812), "旧 RENAME_ITEM 编号必须移除");
+            assert!(commands.iter().any(|command| command.id == REMOVE_FROM_FENCE), "原有移出围栏产品项仍在");
+            assert!(commands.iter().any(|command| command.id == CREATE_FENCE_WITH_ITEMS), "原有新建围栏产品项仍在");
+            Ok(None)
+        })
+        .unwrap();
+        assert!(matches!(choice, WorkspaceMenuAction::None), "项目菜单只展示产品项，不解释成产品重命名动作");
+    }
 }

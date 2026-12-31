@@ -48,8 +48,8 @@ reqwest = { version = "0.13", default-features = false, features = ["blocking", 
 zeroize = "1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 png = "0.17"
-# 原生预览的多格式图像解码（BMP/GIF/JPEG/PNG/WebP）；只启用解码所需特性。
-image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
+# 原生预览的多格式静态图像解码（BMP/GIF/ICO/JPEG/PNG/WebP）；只启用解码所需特性。
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 # 布局引擎：只做 flex/grid 盒模型，绘制仍走既有 DrawList。
 taffy = "=0.16.1"
@@ -124,3 +124,40 @@ debug = 1
 
 [profile.test]
 debug = 1
+
+# 开发与测试构建也给图像编解码依赖开发布级优化：悬停预览直接调用这些解码器，
+# 未优化时 43–67 MB 的插画 JPEG 整帧解码需要 25–34 秒，预览会长期停在加载态。
+# 正式构建本来就优化；这里只给热路径上的小依赖开优化，不拖慢整棵依赖树。
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+[profile.dev.package.zune-core]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+[profile.dev.package.gif]
+opt-level = 3
+[profile.dev.package.weezl]
+opt-level = 3
+[profile.dev.package.image-webp]
+opt-level = 3
+
+[profile.test.package.image]
+opt-level = 3
+[profile.test.package.zune-jpeg]
+opt-level = 3
+[profile.test.package.zune-core]
+opt-level = 3
+[profile.test.package.png]
+opt-level = 3
+[profile.test.package.fdeflate]
+opt-level = 3
+[profile.test.package.gif]
+opt-level = 3
+[profile.test.package.weezl]
+opt-level = 3
+[profile.test.package.image-webp]
+opt-level = 3

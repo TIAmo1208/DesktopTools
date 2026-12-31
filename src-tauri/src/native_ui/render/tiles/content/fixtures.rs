@@ -76,7 +76,7 @@ pub(in crate::native_ui::render) fn geometry_content(screen: &str, state: &str, 
                 _ =>
                 {
                     collect = geometry_collect_rows();
-                    // 与旧 UI 夹具同场景：最新一条是内容为空的不可用条目，折叠标题没有摘要（页面不渲染空 `<p>`）。
+                    // 最新一条是内容为空的不可用条目，折叠标题没有摘要。
                     collect_peek = Some(("不可用条目".to_string(), String::new()));
                 }
             }
@@ -84,7 +84,7 @@ pub(in crate::native_ui::render) fn geometry_content(screen: &str, state: &str, 
         "music" => {} // 导出器注入与常驻相同的音乐视图，不访问系统会话。
         "portal" =>
         {
-            // 与旧 UI 夹具同形：18 条（目录与文件混合）、空目录、加载中、不可访问四种状态。
+            // 门户样本：18 条（目录与文件混合）、空目录、加载中、不可访问四种状态。
             let (items, state, error) = match state
             {
                 "有内容" =>

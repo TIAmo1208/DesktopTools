@@ -41,6 +41,7 @@ use windows::{
 use super::draw::{Color, DrawCommand, DrawList, Rect};
 use super::geometry::{DpiScale, HostGeometry, PixelRect, pixel_rect_to_dip};
 use super::painter::Painter;
+use crate::native_ui::render::layer_trace;
 
 #[path = "stable_layers.rs"]
 mod stable_layers;
@@ -330,6 +331,75 @@ impl SurfaceHost
         Ok(Self { hwnd, geometry, target, visual, layers: None, current: None, back: None, surface_size: None })
     }
 
+    /// 记录一次真正成功的 surface commit 帧；关闭轨迹时不读取窗口事实或序列化。
+    fn trace_commit(&self, mode: &str, outcome: &PaintOutcome)
+    {
+        if !layer_trace::enabled()
+        {
+            return;
+        }
+        layer_trace::record(
+            "surface_commit",
+            serde_json::json!({
+                "hwnd": format!("0x{:X}", self.hwnd.0 as usize),
+                "host": layer_trace::window_info(self.hwnd),
+                "mode": mode,
+                "commits": outcome.commits,
+                "full": outcome.full,
+                "rasters": outcome.rasters,
+                "raster_pixels": outcome.raster_pixels,
+                "update": [outcome.update.left, outcome.update.top, outcome.update.right, outcome.update.bottom],
+            }),
+        );
+    }
+
+    /// 记录一次失败的合成提交；只增加诊断事件，不改变原有回滚/保留旧帧路径。
+    fn trace_commit_failed(&self, mode: &str, error: &Error)
+    {
+        if !layer_trace::enabled()
+        {
+            return;
+        }
+        layer_trace::record("surface_commit_failed", serde_json::json!({ "hwnd": format!("0x{:X}", self.hwnd.0 as usize), "host": layer_trace::window_info(self.hwnd), "mode": mode, "error": error.to_string() }));
+    }
+
+    /// OLE 模态循环内直接更新两个临时子层，不重画桌面，不创建窗口或消息泵。
+    pub(super) fn fence_feedback(&self, devices: &Devices, dpi: DpiScale, accent: Color) -> impl Fn(Option<(crate::contracts::WorkspaceRect,Option<crate::contracts::WorkspaceRect>)>) -> Result<bool> + use<> {
+        let root = self.visual.clone();
+        let devices = Devices { context: devices.context.clone(), composition: devices.composition.clone() };
+        let layers = std::cell::RefCell::new([None::<(crate::contracts::WorkspaceRect, IDCompositionVisual)> ,None]);
+        let painter = std::cell::RefCell::new(None::<Painter>);
+        move |frame| {
+                let mut layers = layers.borrow_mut();
+                let mut changed = false;
+                for (i, rect) in [frame.map(|f| f.0),frame.and_then(|f| f.1)].into_iter().enumerate() {
+                    if layers[i].as_ref().map(|v|v.0) == rect { continue; }
+                    let pad = if i==1 {1.} else {0.}; // 插入线外留 1 DIP 深色边。
+                    if let (Some(r), Some((old, visual))) = (rect, layers[i].as_mut()) && old.width == r.width && old.height == r.height {
+                        unsafe { visual.SetOffsetX2((r.left as f32-pad)*dpi.scale())?; visual.SetOffsetY2((r.top as f32-pad)*dpi.scale())?; }
+                        *old = r; changed = true; continue;
+                    }
+                    let Some(r) = rect else {
+                        if let Some((_,old)) = &layers[i] { unsafe { root.RemoveVisual(old)? }; layers[i]=None; changed=true; }
+                        continue;
+                    };
+                    let (w,h) = (r.width as f32+2.*pad,r.height as f32+2.*pad);
+                    let bounds = PixelRect::from_xywh(0,0,(w*dpi.scale()).ceil().max(1.) as i32,(h*dpi.scale()).ceil().max(1.) as i32);
+                    let surface = unsafe {devices.composition.CreateSurface(bounds.width() as u32,bounds.height() as u32,DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_ALPHA_MODE_PREMULTIPLIED)?};
+                    let mut list = DrawList::new();
+                    if i==0 { list.push(DrawCommand::StrokeRoundRect { rect: Rect::new(1.,1.,(w-2.).max(0.),(h-2.).max(0.)), radius:6.,width:2.,color:accent }); }
+                    else { list.push(DrawCommand::FillRoundRect { rect:Rect::new(0.,0.,w,h),radius:3.,color:Color::rgba(18,55,66,209) });list.push(DrawCommand::FillRoundRect { rect:Rect::new(1.,1.,r.width as f32,r.height as f32),radius:2.,color:accent }); }
+                    let mut p = painter.borrow_mut(); if p.is_none() { *p=Some(Painter::without_text()?); }
+                    paint_update(&surface,bounds,bounds,dpi,p.as_mut().unwrap(),&devices,&list)?;
+                    let visual = unsafe {devices.composition.CreateVisual()?};
+                    unsafe {visual.SetContent(&surface)?; visual.SetOffsetX2((r.left as f32-pad)*dpi.scale())?;visual.SetOffsetY2((r.top as f32-pad)*dpi.scale())?;root.AddVisual(&visual,true,None)?;}
+                    if let Some((_,old)) = &layers[i] { unsafe { root.RemoveVisual(old)? }; }
+                    layers[i]=Some((r,visual));changed=true;
+                }
+                if changed {measured_commit(&devices)?;} Ok(changed)
+        }
+    }
+
     /// 单帧提交 seam：画到备用表面 → 成功后 `SetContent` + `Commit` 并交换前后台 → 失败保留上一帧。
     /// 调用方只给绘制列表，不再接触原始合成表面；失败帧一律不提交（硬规则）。
     pub(super) fn submit(&mut self, geometry: HostGeometry, painter: &mut Painter, devices: &Devices, list: &DrawList, dirty: Option<super::draw::Rect>) -> FrameResult<PaintOutcome>
@@ -345,7 +415,14 @@ impl SurfaceHost
         if self.geometry!=geometry || self.current.is_none() {return self.submit(geometry,painter,devices,list,None);}
         let front=self.current.as_ref().unwrap(); let mut out=PaintOutcome::default();
         for &r in regions { if let Some(update)=patch_pixels(geometry,bounds,r) { let patch=paint_update(front,bounds,update,geometry.dpi,painter,devices,list)?; out.raster_pixels+=patch.raster_pixels; out.rasters+=patch.rasters; } }
-        if out.rasters>0 { measured_commit(devices)?; out.commits=1; }
+        if out.rasters>0 {
+            if let Err(error) = measured_commit(devices) {
+                self.trace_commit_failed("regions", &error);
+                return Err(error.into());
+            }
+            out.commits=1;
+            self.trace_commit("regions", &out);
+        }
         Ok(out)
     }
 
@@ -361,11 +438,17 @@ impl SurfaceHost
             && let Some(update) = dirty.and_then(|rect| patch_pixels(geometry, bounds, rect))
             && update != bounds
         {
-            let outcome = paint_update(&front, bounds, update, geometry.dpi, painter, devices, list)?;
+            let mut outcome = paint_update(&front, bounds, update, geometry.dpi, painter, devices, list)?;
             before_publish()?;
-            measured_commit(devices)?;
+            if let Err(error) = measured_commit(devices)
+            {
+                self.trace_commit_failed("incremental", &error);
+                return Err(error.into());
+            }
             self.geometry = geometry;
-            return Ok(PaintOutcome { commits: 1, ..outcome });
+            outcome.commits = 1;
+            self.trace_commit("incremental", &outcome);
+            return Ok(outcome);
         }
         // 尺寸变化或首次提交才建表面：之后前后台各一张，反复复用。
         let make_surface = || stage("CreateSurface", unsafe { devices.composition.CreateSurface(size.0, size.1, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED) });
@@ -378,9 +461,10 @@ impl SurfaceHost
             // 首次只分配一张。局部更新可一直原位提交，第二次全幅重画才需要备用表面。
             (make_surface()?, None)
         };
-        let outcome = paint_update(&back, bounds, bounds, geometry.dpi, painter, devices, list)?;
+        let mut outcome = paint_update(&back, bounds, bounds, geometry.dpi, painter, devices, list)?;
         before_publish()?;
         // 只发布完整绘制过的候选表面；提交失败回滚视觉内容，保留上一帧。
+        let publish_mode = if self.layers.is_some() { "full_layers" } else { "full" };
         if self.layers.is_some()
         {
             let visual = stage("CreateVisual(flat)", unsafe { devices.composition.CreateVisual() })?;
@@ -393,6 +477,7 @@ impl SurfaceHost
             stage("SetContent", unsafe { self.visual.SetContent(&back) })?;
             if let Err(error) = measured_commit(devices)
             {
+                self.trace_commit_failed("full", &error);
                 let restore = stage("恢复旧 SetContent", unsafe {
                     match &self.current { Some(previous) => self.visual.SetContent(previous), None => self.visual.SetContent(None) }
                 });
@@ -403,7 +488,9 @@ impl SurfaceHost
         self.back = spare;
         self.surface_size = Some(size);
         self.geometry = geometry;
-        Ok(PaintOutcome { commits: 1, ..outcome })
+        outcome.commits = 1;
+        self.trace_commit(publish_mode, &outcome);
+        Ok(outcome)
     }
 }
 
@@ -649,7 +736,7 @@ pub(crate) fn run_protected_desktop() -> std::result::Result<(), String>
         windows.hwnds.push(hwnd);
         shell.attach_hidden(hwnd, monitor)?;
         let mut host = SurfaceHost::attach(hwnd, geometry, &devices.composition).map_err(|e| e.to_string())?;
-        let list = super::workspace_scene::draw_snapshot(&scene, &settings, &monitor.id, geometry);
+        let list = super::workspace_scene::draw_with_focus_content_thumbs_plugins_selected(&scene, &settings, &monitor.id, geometry, None, None, None, None, &[], None, &mut Default::default(), std::time::Instant::now());
         host.submit(geometry, &mut painter, &devices, &list, None).map_err(|e| Error::from(e).to_string())?;
         crate::log_info!("原生宿主：已附着未显示，显示器={}，HWND={:?}，Explorer父窗=0x{:X}，布局修订={}，指令数={}", monitor.id, hwnd, shell.explorer_host, scene.revision, list.len());
         hosts.push(host);
@@ -975,6 +1062,21 @@ mod host_tests
             assert_eq!(attempts, 1);
         }
     }
+    /// 只创建不可见的测试宿主；Over 重复、移到中心、Leave 各有独立提交边界。
+    #[test]
+    fn fence_feedback_commits_only_changed_layers() -> Result<()> {
+        let _apt=ComApartment::enter()?; let devices=Devices::with_driver(windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP)?;
+        let geometry=HostGeometry::for_work_area(PixelRect::from_xywh(-12000,-12000,300,240),DpiScale::new(144));
+        let hwnd=create_host_window(HINSTANCE(unsafe{GetModuleHandleW(None)}?.0),geometry,"FenceDropTest")?;
+        let _owned=DemoWindows{hwnds:vec![hwnd]}; let host=SurfaceHost::attach(hwnd,geometry,&devices.composition)?;
+        let show=host.fence_feedback(&devices,geometry.dpi,Color(0x2563ebff));
+        let fence=crate::contracts::WorkspaceRect{left:10.,top:10.,width:120.,height:100.};
+        let mark=crate::contracts::WorkspaceRect{left:22.,top:45.,width:3.,height:20.};
+        assert!(show(Some((fence,Some(mark))))?); assert!(!show(Some((fence,Some(mark))))?);
+        assert!(show(Some((fence,None)))?); assert!(show(None)?); assert!(!show(None)?);
+        Ok(())
+    }
+
     /// 隔离硬件绘制：桌面静态标签 + 变化的频谱带；同时核对惰性表面、局部像素和真实排版次数。
     #[test]
     fn music_patch_does_not_replay_static_desktop() -> Result<()> {

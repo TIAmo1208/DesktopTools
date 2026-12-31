@@ -2,6 +2,20 @@ use super::*;
 use windows::Win32::Foundation::POINT;
 use std::time::Duration;
 
+/// 系统通知的 AUMID 随只读投影进入内存消息条目；原生 Toast 条目保持 None，不从正文猜。
+#[test]
+fn external_aumid_is_carried_into_the_island_message()
+{
+    let entry = ExternalEntry { key: "Microsoft.X!App#42".into(), source: "计算器".into(), content: "正文".into(), received_at_ms: 10, icon_url: None };
+    let messages = project_island_messages(std::iter::empty(), &[ExternalItem { id: EXTERNAL_ID_BASE + 1, entry }]);
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].app_user_model_id.as_deref(), Some("Microsoft.X!App"));
+    assert!(messages[0].external, "系统通知条目保持只读身份");
+    let mut queue = ToastState::default();
+    queue.enqueue(message("正文"), 64.0, std::time::Instant::now(), true);
+    assert_eq!(project_island_messages(queue.items.iter(), &[])[0].app_user_model_id, None, "原生消息没有 AUMID");
+}
+
 /// 构造正式协议消息，不绕过真实队列路径。
 fn message(content: &str) -> ToastRequest { ToastRequest { r#type: "info".into(), content: content.into(), source: "test".into(), dedupe_key: None, loading: None, duration_ms: 4000, progress: None } }
 
@@ -72,6 +86,20 @@ fn hover_and_disabled_animation_have_no_idle_frames()
     queue.hover(false, now + Duration::from_secs(10), false);
     assert_eq!(queue.tick(now + Duration::from_secs(10), false), Some(3000));
     assert_eq!(queue.items.back().unwrap().motion.sample(now, false, false).alpha, 1.0);
+}
+
+#[test]
+fn determinate_progress_updates_one_message_until_finished() {
+    let now = Instant::now();
+    let mut queue = ToastState::default();
+    let start = ToastRequest { dedupe_key: Some("批次1".into()), loading: Some(true), progress: Some(0.), ..message("开始") };
+    assert!(queue.enqueue(start.clone(), 64., now, false));
+    let id = queue.items[0].id;
+    assert!(queue.enqueue(ToastRequest { progress: Some(0.5), content: "1/2".into(), ..start.clone() }, 64., now, false));
+    let done = ToastRequest { loading: Some(false), progress: None, content: "已收入两项".into(), ..start };
+    assert!(queue.enqueue(done.clone(), 64., now, false));
+    assert!(!queue.enqueue(done.clone(), 64., now, false));
+    assert_eq!((queue.items.len(), queue.items[0].id, &queue.items[0].request), (1, id, &done));
 }
 
 /// 长旧消息折叠后只露出顶部，展开后恢复自己的测量高度。

@@ -1,0 +1,122 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="920" viewBox="0 0 1280 920" role="img" aria-labelledby="diagram-title diagram-desc" font-family="'Microsoft YaHei UI','Microsoft YaHei','PingFang SC','Noto Sans CJK SC','Segoe UI',sans-serif">
+  <title id="diagram-title">Desktop Tools 原生渲染职责架构图</title>
+  <desc id="diagram-desc">Desktop Tools 从业务状态生成绘制列表，交给 DirectWrite 排字、Direct2D 画到表面，再由 DirectComposition 提交合成到 Windows 桌面。</desc>
+  <defs>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#64748B"/>
+    </marker>
+    <marker id="arrow-indigo" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#6366F1"/>
+    </marker>
+  </defs>
+
+  <rect width="1280" height="920" fill="#F6F8FC"/>
+
+  <!-- 标题区 -->
+  <text x="56" y="54" font-size="32" font-weight="700" fill="#0F172A">Desktop Tools · 原生渲染职责图</text>
+  <text x="56" y="86" font-size="16" fill="#475569">一份桌面状态，三种 Windows 原生职责，最后叠到真实屏幕上。</text>
+  <rect x="998" y="36" width="236" height="34" rx="17" fill="#E0E7FF"/>
+  <text x="1116" y="58" text-anchor="middle" font-size="14" font-weight="600" fill="#3730A3">Windows 原生绘制 · 非网页桌面</text>
+
+  <!-- 第一层：Desktop Tools 状态与场景 -->
+  <rect x="44" y="122" width="1192" height="202" rx="20" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5"/>
+  <text x="68" y="155" font-size="14" font-weight="700" fill="#334155" letter-spacing="0.5">DESKTOP TOOLS · 先想清楚要画什么</text>
+
+  <rect x="68" y="170" width="340" height="126" rx="14" fill="#FFF8EE" stroke="#FCD9B6" stroke-width="1.5"/>
+  <text x="86" y="197" font-size="13" font-weight="700" fill="#9A4A0B">01 · 业务状态</text>
+  <text x="86" y="225" font-size="18" font-weight="700" fill="#1F2937">工作区 · 收集箱 · 天气 · 音乐</text>
+  <text x="86" y="251" font-size="14" fill="#6B7280">同一份权威事实，不做第二份布局</text>
+  <text x="86" y="277" font-size="13" fill="#9A4A0B">文件事实仍由 Windows Shell 维护</text>
+
+  <line x1="416" y1="233" x2="454" y2="233" stroke="#64748B" stroke-width="2.5" marker-end="url(#arrow-slate)"/>
+
+  <rect x="468" y="170" width="340" height="126" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+  <text x="486" y="197" font-size="13" font-weight="700" fill="#475569">02 · 场景装配</text>
+  <text x="486" y="225" font-size="18" font-weight="700" fill="#1F2937">排位置、排样式、量文字</text>
+  <text x="486" y="251" font-size="13.5" fill="#475569">workspace_scene · tiles · widgets</text>
+  <text x="486" y="277" font-size="13.5" fill="#6B7280">读取主题、尺寸、状态与字体度量</text>
+
+  <line x1="816" y1="233" x2="854" y2="233" stroke="#64748B" stroke-width="2.5" marker-end="url(#arrow-slate)"/>
+
+  <rect x="868" y="170" width="344" height="126" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+  <text x="886" y="197" font-size="13" font-weight="700" fill="#475569">03 · 画面指令</text>
+  <text x="886" y="225" font-size="18" font-weight="700" fill="#1F2937">DrawList · 一张绘制列表</text>
+  <text x="886" y="251" font-size="14" fill="#475569">圆角框 · 文字 · 图片 · 裁剪 · 透明度</text>
+  <text x="886" y="277" font-size="13.5" fill="#6B7280">坐标为 DIP 逻辑像素，只描述“画什么”</text>
+
+  <line x1="1040" y1="296" x2="1040" y2="343" stroke="#64748B" stroke-width="2.5" marker-end="url(#arrow-slate)"/>
+  <text x="1024" y="327" text-anchor="end" font-size="13" font-weight="600" fill="#475569">交给 Painter 画成像素</text>
+
+  <!-- 第二层：Windows 图形职责 -->
+  <rect x="44" y="352" width="1192" height="322" rx="20" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.5"/>
+  <text x="68" y="383" font-size="14" font-weight="700" fill="#3730A3" letter-spacing="0.5">WINDOWS 原生图形层 · 同进程调用，不经过浏览器页面</text>
+  <text x="1212" y="383" text-anchor="end" font-size="13" fill="#64748B">同一个应用进程 · 共用一套同源图形设备</text>
+
+  <!-- DirectWrite -->
+  <rect x="68" y="402" width="318" height="200" rx="16" fill="#ECFDF5" stroke="#5EEAD4" stroke-width="1.5"/>
+  <circle cx="98" cy="438" r="14" fill="#0F766E"/>
+  <text x="98" y="444" text-anchor="middle" font-size="15" font-weight="700" fill="#FFFFFF">1</text>
+  <text x="124" y="445" font-size="21" font-weight="700" fill="#115E59">DirectWrite · 排字</text>
+  <circle cx="91" cy="482" r="3" fill="#0F766E"/>
+  <text x="104" y="487" font-size="14" fill="#334155">字体、字重、字号与中文回退</text>
+  <circle cx="91" cy="514" r="3" fill="#0F766E"/>
+  <text x="104" y="519" font-size="14" fill="#334155">换行、行高、省略与排版度量</text>
+  <circle cx="91" cy="546" r="3" fill="#0F766E"/>
+  <text x="104" y="551" font-size="14" fill="#334155">交出字形位置，不决定卡片配色</text>
+  <text x="88" y="584" font-size="12.5" font-weight="600" fill="#0F766E">IDWriteTextFormat / IDWriteTextLayout</text>
+
+  <line x1="392" y1="500" x2="439" y2="500" stroke="#64748B" stroke-width="2.5" marker-end="url(#arrow-slate)"/>
+  <text x="416" y="484" text-anchor="middle" font-size="12.5" fill="#64748B">文字</text>
+
+  <!-- Direct2D -->
+  <rect x="450" y="402" width="360" height="200" rx="16" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.5"/>
+  <circle cx="480" cy="438" r="14" fill="#2563EB"/>
+  <text x="480" y="444" text-anchor="middle" font-size="15" font-weight="700" fill="#FFFFFF">2</text>
+  <text x="506" y="445" font-size="21" font-weight="700" fill="#1D4ED8">Direct2D · 画</text>
+  <circle cx="473" cy="482" r="3" fill="#2563EB"/>
+  <text x="486" y="487" font-size="14" fill="#334155">圆角、描边、渐变、图片、文字</text>
+  <circle cx="473" cy="514" r="3" fill="#2563EB"/>
+  <text x="486" y="519" font-size="14" fill="#334155">裁剪、透明度与屏幕 DPI 换算</text>
+  <circle cx="473" cy="546" r="3" fill="#2563EB"/>
+  <text x="486" y="551" font-size="14" fill="#334155">把清单画成一张带透明通道的表面</text>
+  <text x="470" y="584" font-size="12.5" font-weight="600" fill="#1D4ED8">ID2D1DeviceContext · ID2D1Bitmap 目标</text>
+
+  <line x1="817" y1="500" x2="862" y2="500" stroke="#64748B" stroke-width="2.5" marker-end="url(#arrow-slate)"/>
+  <text x="840" y="484" text-anchor="middle" font-size="12.5" fill="#64748B">表面</text>
+
+  <!-- DirectComposition -->
+  <rect x="874" y="402" width="338" height="200" rx="16" fill="#F5F3FF" stroke="#C4B5FD" stroke-width="1.5"/>
+  <circle cx="904" cy="438" r="14" fill="#7C3AED"/>
+  <text x="904" y="444" text-anchor="middle" font-size="15" font-weight="700" fill="#FFFFFF">3</text>
+  <text x="930" y="445" font-size="21" font-weight="700" fill="#6D28D9">DirectComposition · 合成</text>
+  <circle cx="897" cy="482" r="3" fill="#7C3AED"/>
+  <text x="910" y="487" font-size="14" fill="#334155">接收画完的表面，维护视觉树</text>
+  <circle cx="897" cy="514" r="3" fill="#7C3AED"/>
+  <text x="910" y="519" font-size="14" fill="#334155">Commit 让整组变化一起生效</text>
+  <circle cx="897" cy="546" r="3" fill="#7C3AED"/>
+  <text x="910" y="551" font-size="14" fill="#334155">透明处交给系统与底层壁纸合成</text>
+  <text x="896" y="584" font-size="12.5" font-weight="600" fill="#6D28D9">visual.SetContent(surface) → Commit()</text>
+
+  <!-- GPU 设备底座 -->
+  <rect x="450" y="622" width="762" height="36" rx="10" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1.5"/>
+  <text x="831" y="645" text-anchor="middle" font-size="13" fill="#475569">Direct3D 11 + DXGI 提供同一套 GPU 设备；Direct2D 与 DirectComposition 必须同源</text>
+
+  <line x1="1043" y1="674" x2="1043" y2="704" stroke="#6366F1" stroke-width="2.5" marker-end="url(#arrow-indigo)"/>
+
+  <!-- 最终画面 -->
+  <rect x="44" y="708" width="1192" height="92" rx="18" fill="#EEF2FF" stroke="#C7D2FE" stroke-width="1.5"/>
+  <text x="68" y="744" font-size="18" font-weight="700" fill="#312E81">最终画面：Desktop Tools 桌面层叠在 Windows 桌面上</text>
+  <text x="68" y="774" font-size="14.5" fill="#475569">有内容的地方显示 Desktop Tools；空着或透明的地方仍看到 Explorer 壁纸，最后经 DWM 合成到显示器。</text>
+  <rect x="1008" y="731" width="204" height="44" rx="22" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.5"/>
+  <text x="1110" y="758" text-anchor="middle" font-size="14" font-weight="700" fill="#4338CA">Windows 桌面 · 显示器</text>
+
+  <!-- 边界说明 -->
+  <rect x="44" y="824" width="580" height="72" rx="14" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5"/>
+  <text x="66" y="852" font-size="14" font-weight="700" fill="#334155">按需使用 WebView2 的窗口</text>
+  <text x="66" y="877" font-size="13.5" fill="#64748B">设置窗与收集项编辑窗打开才创建、关闭即销毁，不属于桌面本体绘制链路。</text>
+
+  <rect x="646" y="824" width="590" height="72" rx="14" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5"/>
+  <text x="668" y="852" font-size="14" font-weight="700" fill="#334155">其他原生窗口</text>
+  <text x="668" y="877" font-size="13.5" fill="#64748B">浮岛、原生菜单等各自持有窗口与表面；复用这套方法，不共用跨线程绘图上下文。</text>
+</svg>

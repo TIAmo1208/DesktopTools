@@ -1,5 +1,5 @@
 //! 展开态终态布局。窗口用屏幕 DIP，其余矩形、指针及滚动量均为窗口局部 DIP。
-use super::{CAPSULE_GAP, EXPANDED_COLUMN_WIDTH, IslandConfig, IslandEdge, IslandGeometry, IslandState, Rect, SCROLLBAR_GUTTER, TransparentMargin};
+use super::{CAPSULE_GAP, CompactAnchor, EXPANDED_COLUMN_WIDTH, IslandConfig, IslandEdge, IslandGeometry, IslandState, Rect, SCROLLBAR_GUTTER, TransparentMargin};
 
 /// 绘制用未裁剪卡盒与配置逐项对应；投放/可见性检查用 `visible_cards`。
 #[derive(Clone, Debug)]
@@ -55,12 +55,12 @@ pub(super) fn layout(config: &IslandConfig, work: Rect, scroll_top: f32, settled
     let spare = (work.height - height).max(0.);
     let max_scroll = (height - work.height).max(0.);
     let scroll_top = scroll_top.clamp(0., max_scroll);
-    // 左右边的列占满工作区高度，没有沿边偏移余量；短内容在列内安全居中。
+    // 上下侧沿用原规则；左右侧让可见列跟随当前 hover 位置，并在工作区内避让。
     let mut y = match config.edge
     {
         IslandEdge::Bottom => spare,
         IslandEdge::Top => 0.,
-        _ => spare / 2.,
+        _ => side_column_top(config, work, spare, height),
     } - scroll_top;
     let cards = config
         .cards
@@ -77,7 +77,74 @@ pub(super) fn layout(config: &IslandConfig, work: Rect, scroll_top: f32, settled
         let thumb = Rect::new(track.x + 3., track.y + (track.height - h) * (scroll_top / max_scroll), 6., h);
         Scrollbar { track, thumb }
     });
-    Ok(Expanded { geometry: IslandGeometry { state: IslandState::Expanded, window: work, cards, radius: config.radius, overhang: 0. }, column, gutter, scroll_top, max_scroll, scrollbar })
+    Ok(Expanded { geometry: IslandGeometry { state: IslandState::Expanded, window: work, cards, radius: config.radius, overhang: 0., compact_anchor: CompactAnchor::Top }, column, gutter, scroll_top, max_scroll, scrollbar })
+}
+
+/// 左右侧展开列跟随的 hover 屏幕高度：向下生长取卡片顶边；向上生长取稳定在底部的锚点行顶边。
+fn side_hover_follow_y(config: &IslandConfig, work: Rect) -> Option<f32>
+{
+    let geometry = super::geometry(config, IslandState::Compact, work).ok()?;
+    let card = *geometry.cards.first()?;
+    let local = match geometry.compact_anchor
+    {
+        CompactAnchor::Top => geometry.window.y + card.y,
+        CompactAnchor::Bottom => geometry.window.y + card.y + card.height - 12. - 28.,
+    };
+    Some(local - work.y)
+}
+
+/// 左右侧展开列的首选起始位置：跟随当前 hover 的稳定锚点边；不足时夹在工作区内。
+fn side_column_top(config: &IslandConfig, work: Rect, spare: f32, stack: f32) -> f32
+{
+    let followed = side_hover_follow_y(config, work);
+    let followed = followed.unwrap_or(spare / 2.);
+    if stack > work.height
+    {
+        // 溢出时布局随后统一减 scroll_top；滚动量由 initial_scroll 按当前 hover 高度选卡。
+        0.
+    }
+    else
+    {
+        followed.clamp(0., spare.max(0.))
+    }
+}
+
+/// 左右侧首次展开的滚动量：内容不溢出时从跟随位置开始；溢出时选一张卡停在当前 hover 的高度。
+/// 上下侧保持从顶部开始，返回 0。
+pub(super) fn initial_scroll(config: &IslandConfig, work: Rect) -> f32
+{
+    if !config.edge.horizontal() || config.cards.is_empty()
+    {
+        return 0.;
+    }
+    let stack = config.cards.iter().map(|card| card.height).sum::<f32>() + 8. * (config.cards.len() - 1) as f32;
+    let max_scroll = (stack - work.height).max(0.);
+    if max_scroll <= 0.
+    {
+        return 0.;
+    }
+    let followed = side_hover_follow_y(config, work).unwrap_or(work.height / 2.);
+    let mut offset = 0.;
+    let mut best_error = f32::INFINITY;
+    let mut best = 0.;
+    for card in &config.cards
+    {
+        let wanted = followed.clamp(0., (work.height - card.height).max(0.));
+        let scroll = (offset - wanted).clamp(0., max_scroll);
+        let error = ((offset - scroll) - wanted).abs();
+        if error < best_error
+        {
+            best_error = error;
+            best = scroll;
+        }
+        offset += card.height + 8.;
+    }
+    best
+}
+/// 按“首次跟随”滚动量定一个展开布局；纯几何与运行入口共用。
+pub(super) fn layout_follow(config: &IslandConfig, work: Rect) -> Result<Expanded, String>
+{
+    layout(config, work, initial_scroll(config, work), true)
 }
 
 impl Expanded
@@ -209,7 +276,8 @@ mod tests
     fn four_edges_keep_work_window_and_order()
     {
         let work = Rect::new(-800., 37., 800., 300.);
-        for (edge, card_x, y, gutter_x) in [(IslandEdge::Top, 250., 0., 650.), (IslandEdge::Bottom, 250., 126., 650.), (IslandEdge::Left, 6., 66., 406.), (IslandEdge::Right, 394., 66., 378.)]
+        // 左右侧短内容从当前 hover 的固定顶边跟随（Music 夹具的跟随位置压到 spare=132 上限），不再垂直居中到 66。
+        for (edge, card_x, y, gutter_x) in [(IslandEdge::Top, 250., 0., 650.), (IslandEdge::Bottom, 250., 126., 650.), (IslandEdge::Left, 6., 132., 406.), (IslandEdge::Right, 394., 132., 378.)]
         {
             let mut cfg = config(edge);
             cfg.cards.reverse();

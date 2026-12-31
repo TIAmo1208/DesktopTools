@@ -5,8 +5,7 @@
 //!   `scripts/几何元素清单.json`，内容数据全部由本模块与 [`super::content`] 的自包含夹具造出；
 //! - 几何只从**绘制处**读取：绘制代码用 [`DrawList::push_tagged`] / [`DrawList::note_box`] /
 //!   [`DrawList::begin_group`] 就地打上清单键，导出侧汇总，不在导出侧复制布局公式；
-//! - `rect` 一律是 DIP、原点为格子外框左上角；DPI 只改光栅：同一 `尺寸/主题/状态` 只算一次几何，
-//!   `dpi=1` 与 `dpi=1.25` 的 capture 共享同一份元素数组。
+//! - `rect` 一律是 DIP、原点为格子外框左上角。每档 DPI 单独求解原生布局。
 
 use std::path::PathBuf;
 
@@ -32,7 +31,7 @@ use crate::contracts::{
     ComponentInstanceSnapshot, FenceLayoutMode, FenceSnapshot, FenceSortMode, FolderPortalInstance, TileAppearance, WorkspaceGrid, WorkspaceInteractionSnapshot, WorkspaceRect, WorkspaceSnapshot,
 };
 
-/// 共享几何元素清单（与旧 WebView 基准夹具同一份键集合与矩阵）。
+/// 原生几何元素与场景清单。
 const CONTRACT: &str = include_str!("../../../../../scripts/几何元素清单.json");
 
 /// 输出格式标识。
@@ -59,11 +58,11 @@ pub(super) mod keys
     pub const FRAME_HEADER_COMMANDS: &str = "frame.header.commands";
     /// 标题折叠按钮。
     pub const FRAME_HEADER_COLLAPSE: &str = "frame.header.collapse";
-    /// 围栏标题排序按钮（旧 UI 契约未单列，仅用于命中与绘制标注）。
+    /// 围栏标题排序按钮（仅用于命中与绘制标注）。
     pub const FRAME_HEADER_SORT: &str = "frame.header.sort";
-    /// 围栏标题平铺/列表切换按钮（旧 UI 契约未单列，仅用于命中与绘制标注）。
+    /// 围栏标题平铺/列表切换按钮（仅用于命中与绘制标注）。
     pub const FRAME_HEADER_LAYOUT: &str = "frame.header.layout";
-    /// 收集箱标题「新建收集项」按钮（旧 UI 契约未单列，仅用于命中与绘制标注）。
+    /// 收集箱标题「新建收集项」按钮（仅用于命中与绘制标注）。
     pub const FRAME_HEADER_NEW: &str = "frame.header.new";
 
     /// 音乐内容盒。
@@ -340,7 +339,7 @@ impl GeometryElement
                     element.color = Some(hex(*color));
                 }
             }
-            DrawCommand::Text { rect, size, weight, color, .. } | DrawCommand::Caption { rect, size, weight, color, .. } | DrawCommand::TabularCaption { rect, size, weight, color, .. } =>
+            DrawCommand::Text { rect, size, weight, color, .. } | DrawCommand::Caption { rect, size, weight, color, .. } | DrawCommand::CenteredCaption { rect, size, weight, color, .. } | DrawCommand::TabularCaption { rect, size, weight, color, .. } =>
             {
                 element.rect = Some(geometry_rect(*rect));
                 if text
@@ -526,8 +525,8 @@ fn draw_fixture_screen(screen: &str, state: &str, width: u32, height: u32, prefe
 {
     let bounds = WorkspaceRect { left: 0., top: 0., width: width.into(), height: height.into() };
     let snapshot = fixture_snapshot(screen, state, bounds);
-    let content = fixture_content(screen, state)?;
-    let block = super::workspace_scene::scene_blocks(&snapshot, preferences, MONITOR, geometry, content.as_ref(), None, None, None).pop().ok_or("正式夹具没有产生绘制块")?;
+    let (content, titles) = fixture_content(screen, state)?;
+    let block = super::workspace_scene::scene_blocks(&snapshot, preferences, MONITOR, geometry, content.as_ref(), titles.as_ref(), None, None, None, &crate::native_ui::render::ui_params::UiParams::load(preferences)).pop().ok_or("正式夹具没有产生绘制块")?;
     let hits = fixture_hits::targets(screen, &block, content.as_ref(), preferences, &snapshot, geometry);
     let list = if (screen, state) == ("fence", "选中") { draw_selected_fixture(&snapshot, preferences, geometry) } else { block.list };
     Ok((list, hits))
@@ -537,15 +536,15 @@ fn draw_fixture_screen(screen: &str, state: &str, width: u32, height: u32, prefe
 fn draw_selected_fixture(snapshot: &WorkspaceSnapshot, preferences: &ApplicationPreferences, geometry: HostGeometry) -> DrawList
 {
     let selected = &snapshot.fences[0].members[..2]; // 契约指定前两个成员。
-    super::workspace_scene::draw_with_focus_content_thumbs_plugins_selected(snapshot, preferences, MONITOR, geometry, None, None, None, None, selected, None)
+    super::workspace_scene::draw_with_focus_content_thumbs_plugins_selected(snapshot, preferences, MONITOR, geometry, None, None, None, None, selected, None, &mut Default::default(), std::time::Instant::now())
 }
 
 /// 天气格 / 收集箱 / 围栏 / 门户：真实工作区场景（自包含快照 + 内容夹具）。
 fn draw_scene(screen: &str, state: &str, bounds: WorkspaceRect, preferences: &ApplicationPreferences, geometry: HostGeometry) -> Result<(DrawList, Rect), String>
 {
     let snapshot = fixture_snapshot(screen, state, bounds);
-    let content = fixture_content(screen, state)?;
-    let blocks = super::workspace_scene::scene_blocks(&snapshot, preferences, MONITOR, geometry, content.as_ref(), None, None, None);
+    let (content, titles) = fixture_content(screen, state)?;
+    let blocks = super::workspace_scene::scene_blocks(&snapshot, preferences, MONITOR, geometry, content.as_ref(), titles.as_ref(), None, None, None, &crate::native_ui::render::ui_params::UiParams::load(preferences));
     let mut list = DrawList::new();
     let mut tile = Rect::new(0.0, 0.0, bounds.width as f32, bounds.height as f32);
     for block in &blocks
@@ -557,22 +556,28 @@ fn draw_scene(screen: &str, state: &str, bounds: WorkspaceRect, preferences: &Ap
 }
 
 /// 单一合成内容来源；预览和几何导出不各造一套媒体会话。
-fn fixture_content(screen: &str, state: &str) -> Result<Option<super::content::Content>, String>
+fn fixture_content(screen: &str, state: &str) -> Result<(Option<super::content::Content>, Option<crate::native_ui::render::headers::HeaderCommands>), String>
 {
     if screen == "fence"
     {
-        // 悬停态的语义是「工具列可见」：把同一份 HeaderCommands 推进到稳定悬停，
+        // 悬停态的语义是「工具列可见」：把独立于内容的外壳 HeaderCommands 推进到稳定悬停，
         // 不伪造指针坐标，也不改变选中集合。
-        let mut content = super::content::Content::default();
-        if state == "悬停"
+        let content = super::content::Content::default();
+        let titles = if state == "悬停"
         {
-            content.header_commands.pin_hover(0, instance_id("fence"));
+            let titles = crate::native_ui::render::headers::HeaderCommands::default();
+            titles.pin_hover(0, instance_id("fence"));
+            Some(titles)
         }
-        return Ok(Some(content));
+        else
+        {
+            None
+        };
+        return Ok((Some(content), titles));
     }
     let mut content = super::content::geometry_content(screen, state, instance_id(screen))?;
     if screen == "music" { content.music = music_view(state); }
-    Ok(Some(content))
+    Ok((Some(content), None))
 }
 
 /// 组件实例标识（夹具内部固定值）。
@@ -688,12 +693,12 @@ fn host_geometry(scale: f64) -> HostGeometry
 fn music_view(state: &str) -> MusicView
 {
     if state == "无会话" { return MusicView::default(); }
-    // 与冻结的旧 UI 输入相同：有会话与能力位，但没有封面、时间轴、歌词或音频样本。
+    // 音乐样本：有会话与能力位，但没有封面、时间轴、歌词或音频样本。
     MusicView { has_session: true, title: "晴天".into(), artist: "周杰伦".into(), source: "Fixture 播放器".into(), playback: if state == "暂停" { "paused" } else { "playing" }.into(), enabled: [true; 3], ..Default::default() }
 }
 
 /// 门户夹具视图占位已移除：门户走真实场景，四种状态的内容夹具在 `content::geometry_content`。
-/// 同名多项的上限：与旧 UI 夹具同口径（每个多项键最多 8 条），避免两侧条目数不一致。
+/// 同名多项的导出上限。
 const MULTI_LIMIT: usize = 8;
 
 /// 画面上命中的一条实例：要么是一条带标签的指令，要么是一个布局盒。

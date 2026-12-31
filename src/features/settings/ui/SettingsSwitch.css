@@ -48,6 +48,14 @@
     content: "";
 }
 
+/* 轨道与滑块的状态过渡：界面动效开启时 180ms，关闭动效或减少动态效果时直接落位。 */
+.settings-switch__track,
+.settings-switch__track::after {
+    transition-property: border-color, background-color, inset-inline-start, filter;
+    transition-duration: var(--switch-transition-duration, 0ms);
+    transition-timing-function: ease-out;
+}
+
 /* 已选轨道使用界面强调色。 */
 .settings-switch input:checked + .settings-switch__track {
     border-color: var(--color-focus);
@@ -86,6 +94,11 @@
 
 /* 高对比度模式保留系统选中与边框辨识。 */
 @media (forced-colors: active) {
+    /* 高对比度下开关不做过渡，直接落位。 */
+    .settings-switch__track,
+    .settings-switch__track::after {
+        transition: none;
+    }
     /* 原生开关自绘轨道跟随系统可访问色。 */
     .settings-switch__track {
         forced-color-adjust: none;
@@ -93,8 +106,7 @@
         background: Canvas;
     }
     /* 高对比度开启轨道。 */
-    .settings-switch input:checked + .settings-switch__track,
-    .settings-switch input:focus-visible + .settings-switch__track {
+    .settings-switch input:checked + .settings-switch__track {
         border-color: Highlight;
         background: Canvas;
     }
@@ -103,10 +115,14 @@
         background: ButtonText;
     }
     /* 高对比度开启滑块。 */
-    .settings-switch input:checked + .settings-switch__track::after,
-    .settings-switch input:focus-visible + .settings-switch__track::after {
+    .settings-switch input:checked + .settings-switch__track::after {
         background: Highlight;
         filter: none;
+    }
+    /* 高对比度键盘焦点只画焦点框，不改变开关颜色与几何。 */
+    .settings-switch input:focus-visible + .settings-switch__track {
+        outline: 2px solid Highlight;
+        outline-offset: 2px;
     }
     /* 高对比度禁用轨道和滑块跟随系统禁用色。 */
     .settings-switch input:disabled + .settings-switch__track {

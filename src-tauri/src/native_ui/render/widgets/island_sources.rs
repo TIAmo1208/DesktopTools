@@ -14,6 +14,7 @@ use crate::{
     backend::features::notifications::{IslandMessage, ToastManager},
     native_ui::render::{draw::ImageRef, music_tile::MusicView},
 };
+use super::island::{NoticeGlyph, notice_glyph};
 
 /// 会改变浮岛只读输入的既有事件。调用方只订阅这些事件，不另开定时轮询。
 pub(crate) const SOURCE_EVENTS: &[&str] = &[
@@ -55,27 +56,73 @@ pub(crate) fn source_event(name: &str, payload: &str) -> Option<SourceEvent>
 }
 
 /// 原生 Toast 与插件本地条目的统一锚点输入；展开消息卡仍只读取 `IslandProjection.messages`。
-pub(crate) fn message_input(native: &[IslandMessage], plugin: &[super::island_messages::PluginNotice], now_ms: u64, reading: bool) -> crate::native_ui::render::island_content::MessageInput
+///
+/// 正文与图形取同一份“最新条目”比较，调用方不必再排一次序。
+pub(crate) struct MessageAnchor
+{
+    /// 内容单元：计数与仍可显示的正文。
+    pub input: crate::native_ui::render::island_content::MessageInput,
+    /// 最新条目的三档图形：应用 Logo → 类型图形 → 铃铛。
+    pub glyph: NoticeGlyph,
+}
+
+impl Default for MessageAnchor
+{
+    fn default() -> Self { Self { input: Default::default(), glyph: NoticeGlyph::Bell } }
+}
+
+/// 最新条目：正文与图形都从它取，避免两处各写一套排序。
+#[derive(Clone, Copy)]
+enum Latest<'a>
+{
+    Native(&'a IslandMessage),
+    Plugin(&'a super::island_messages::PluginNotice),
+}
+
+pub(crate) fn message_anchor(native: &[IslandMessage], plugin: &[super::island_messages::PluginNotice], now_ms: u64, reading: bool) -> MessageAnchor
 {
     let native = native
         .iter()
         .filter(|message| reading || native_notice_alive(message, now_ms))
         .collect::<Vec<_>>();
-    let latest_native = native
-        .iter()
-        .max_by_key(|message| (message.received_at_ms, message.id))
-        .map(|message| (message.received_at_ms, if now_ms < message.received_at_ms.saturating_add(super::island_messages::CONTENT_MS) { message.content.as_str() } else { "" }));
-    let latest_plugin = plugin.first().map(|message| (message.received_at_ms, message.content_visible.then_some(message.text.as_str()).unwrap_or("")));
-    let text = match (latest_native, latest_plugin)
+    let latest_native = native.iter().max_by_key(|message| (message.received_at_ms, message.id)).copied();
+    let latest_plugin = plugin.first();
+    let latest = match (latest_native, latest_plugin)
     {
-        (Some(native), Some(plugin)) => Some(if plugin.0 >= native.0 { plugin.1 } else { native.1 }),
-        (Some(native), None) => Some(native.1),
-        (None, Some(plugin)) => Some(plugin.1),
+        (Some(native), Some(plugin)) if plugin.received_at_ms >= native.received_at_ms => Some(Latest::Plugin(plugin)),
+        (Some(native), _) => Some(Latest::Native(native)),
+        (None, Some(plugin)) => Some(Latest::Plugin(plugin)),
         (None, None) => None,
+    };
+    let text = latest
+        .and_then(|latest| match latest
+        {
+            Latest::Native(message) => (now_ms < message.received_at_ms.saturating_add(super::island_messages::CONTENT_MS)).then_some(message.content.as_str()),
+            Latest::Plugin(notice) => notice.content_visible.then_some(notice.text.as_str()),
+        })
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
+    // 胶囊锚点保留分档（Logo → 加载 → 类型 → 铃铛）；hover 面板里的锚点由绘制侧固定成铃铛。
+    let glyph = match latest
+    {
+        Some(Latest::Native(message)) => notice_glyph(&message.r#type, message.icon_url.as_deref(), message.loading),
+        Some(Latest::Plugin(notice)) => notice_glyph(notice_type(notice.tone), None, false),
+        None => NoticeGlyph::Bell,
+    };
+    MessageAnchor { input: crate::native_ui::render::island_content::MessageInput { count: native.len().saturating_add(plugin.len()).min(u32::MAX as usize) as u32, text }, glyph }
+}
+
+/// 插件语气对应的消息类型；锚点图形与展开消息行共用，不各写一套映射。
+pub(crate) fn notice_type(tone: super::island_messages::NoticeTone) -> &'static str
+{
+    use super::island_messages::NoticeTone;
+    match tone
+    {
+        NoticeTone::Done => "success",
+        NoticeTone::Error => "error",
+        NoticeTone::Waiting => "warning",
+        NoticeTone::Info => "info",
     }
-    .filter(|text| !text.is_empty())
-    .map(str::to_string);
-    crate::native_ui::render::island_content::MessageInput { count: native.len().saturating_add(plugin.len()).min(u32::MAX as usize) as u32, text }
 }
 
 fn native_notice_alive(message: &IslandMessage, now_ms: u64) -> bool
@@ -142,15 +189,15 @@ pub(crate) struct PluginAnchor
     pub uri: Option<String>,
 }
 
-/// 摘要所有者优先于实例快照兼容字段；从未发布时回落清单名称。
-pub(crate) fn plugin_anchors(projection: &IslandProjection, summaries: &super::island_messages::IslandMessages) -> Vec<PluginAnchor>
+/// 摘要取组件实例自己的声明（各板块内部实现）；从未声明时回落清单名称。
+pub(crate) fn plugin_anchors(projection: &IslandProjection) -> Vec<PluginAnchor>
 {
     projection
         .cards
         .iter()
         .filter_map(|card| {
             let CardBody::Plugin(plugin) = &card.body else { return None };
-            match summaries.summary_for(&plugin.component_id).or(plugin.declared_summary.as_ref())
+            match plugin.declared_summary.as_ref()
             {
                 Some(super::island_messages::PluginSummaryState::Hidden) => None,
                 Some(super::island_messages::PluginSummaryState::Visible { text, status, uri }) => Some(PluginAnchor { component_id: plugin.component_id.clone(), text: text.clone(), status: status.clone(), uri: uri.clone() }),
@@ -174,6 +221,8 @@ pub(crate) struct MusicProjection
     pub can_seek: bool,
     pub seek_min_ms: Option<u64>,
     pub seek_max_ms: Option<u64>,
+    /// 锚点圆专用的圆形封面；方形封面临时不可直接圆裁，所以按 URL 单独烘一份带蒙版的位图。
+    pub anchor_artwork: Option<crate::native_ui::render::draw::ImageRef>,
 }
 
 /// 浮岛回传的动作端口。执行前仍由既有业务模块按当前事实复核身份与能力。
@@ -288,6 +337,48 @@ pub(crate) fn open_notice(app: &AppHandle, local: &super::island_messages::Islan
     Ok(true)
 }
 
+/// 按稳定消息 id 取系统通知的 AUMID 并启动来源应用；条目消失、没有 AUMID 都明确失败。
+///
+/// 失败只记录来源显示名与原因，不写正文、AUMID 或猜测的 URI；原生内部消息没有 AUMID，永远不进入这里。
+pub(crate) fn activate_notice(app: &AppHandle, id: u64) -> Result<(), String>
+{
+    let manager = app.try_state::<Arc<ToastManager>>().ok_or("消息状态尚未初始化")?;
+    let messages = manager.inner().island_messages();
+    let result = activate_notice_with(&messages, id, &crate::backend::features::notifications::activation::activate);
+    if let Err(error) = &result
+    {
+        let source = messages.iter().find(|message| message.id == id).map_or("未知来源".to_string(), |message| message.source.clone());
+        crate::log_warn!("系统通知：启动来源应用失败，来源={source}，错误={error}"); // 不写正文或 AUMID。
+        // 第三方只能把应用拉起来，没有接口定位到具体会话；失败时必须告诉用户，不能点了没反应。
+        if let Some(state) = app.try_state::<Arc<ToastManager>>()
+        {
+            let text = if messages.iter().any(|message| message.id == id && message.app_user_model_id.is_none())
+            {
+                format!("{source} 没有注册可激活的应用身份，无法打开")
+            }
+            else
+            {
+                format!("无法打开 {source}：可能未安装、未注册或被系统拒绝")
+            };
+            let _ = state.inner().publish(app, crate::backend::features::notifications::ToastRequest { r#type: "warning".into(), content: text, source: "desktop-island".into(), dedupe_key: None, loading: None, duration_ms: 5_000, progress: None });
+        }
+    }
+    else
+    {
+        // 点过就等于看过：只移除被触发的这一条，其余消息保持原样。
+        let _ = manager.inner().dismiss(app, id);
+    }
+    result
+}
+
+/// 纯选择逻辑：按稳定 id 找系统通知条目，用它的 AUMID 调用注入的激活入口；单测不真的启动应用。
+fn activate_notice_with(messages: &[IslandMessage], id: u64, activate: &dyn Fn(&str) -> Result<(), String>) -> Result<(), String>
+{
+    let message = messages.iter().find(|message| message.id == id && message.external).ok_or("系统通知条目已不在当前投影")?;
+    let aumid = message.app_user_model_id.as_deref().ok_or("该通知没有可激活的来源应用 AUMID")?;
+    activate(aumid)
+}
+
 /// 动作只转交既有业务入口；不会乐观修改投影或建立第二份队列。
 pub(crate) fn execute(app: &AppHandle, action: IslandAction) -> Result<(), String>
 {
@@ -328,10 +419,9 @@ pub(super) fn project_music() -> MusicProjection
 {
     let snapshot = crate::backend::platform::windows::music::snapshot().unwrap_or_default();
     let media = &snapshot["media"];
-    let field = |key: &str| media[key].as_str().unwrap_or_default().to_string();
-    let session_id = field("sessionId");
+    let (session_id, view) = crate::native_ui::render::music_tile::view_from_snapshot(media);
     let mut result = MusicProjection {
-        view: MusicView { has_session: !session_id.is_empty(), title: field("title"), artist: field("artist"), source: field("source"), playback: field("playback"), enabled: ["canPrevious", "canPlayPause", "canNext"].map(|key| media[key].as_bool().unwrap_or(false)), bins: crate::backend::platform::windows::audio::spectrum_snapshot(), ..Default::default() },
+        view: MusicView { bins: crate::backend::platform::windows::audio::spectrum_snapshot(), ..view },
         session_id,
         can_seek: media["canSeek"].as_bool().unwrap_or(false),
         seek_min_ms: finite_ms(&media["seekMinMs"]),
@@ -340,7 +430,7 @@ pub(super) fn project_music() -> MusicProjection
     };
     let details = crate::backend::platform::windows::music::details::snapshot();
     let timeline = &details["timeline"];
-    let same_track = result.view.has_session && ["sessionId", "title", "artist"].iter().all(|key| timeline[*key] == media[*key]);
+    let same_track = result.view.has_session && crate::native_ui::render::music_tile::timeline_matches_track(media, timeline);
     if same_track
     {
         result.position_ms = finite_ms(&timeline["positionMs"]);
@@ -362,7 +452,41 @@ pub(super) fn project_music() -> MusicProjection
             }
         }
     }
+    result.view.artwork = cover_art(media["artworkUrl"].as_str().unwrap_or_default());
+    result.anchor_artwork = anchor_art(media["artworkUrl"].as_str().unwrap_or_default());
     result
+}
+
+/// 封面按 URL 缓存：同一张只解码一次，切歌才重新解码；解码入口与桌面音乐格子共用。
+///
+/// 此前投影从不给 `artwork` 赋值，浮岛音乐卡因此永远走占位块，而桌面格子有封面。
+fn cover_art(url: &str) -> Option<crate::native_ui::render::draw::ImageRef>
+{
+    static CACHE: std::sync::Mutex<Option<(String, Option<crate::native_ui::render::draw::ImageRef>)>> = std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((cached, image)) = cache.as_ref()
+        && cached == url
+    {
+        return image.clone();
+    }
+    let image = (!url.is_empty()).then(|| crate::native_ui::render::music_tile::decode_artwork(url)).flatten();
+    *cache = Some((url.to_string(), image.clone()));
+    image
+}
+
+/// 锚点圆用的圆形封面：按 URL 缓存，切歌才重新做一次蒙版。
+fn anchor_art(url: &str) -> Option<crate::native_ui::render::draw::ImageRef>
+{
+    static CACHE: std::sync::Mutex<Option<(String, Option<crate::native_ui::render::draw::ImageRef>)>> = std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((cached, image)) = cache.as_ref()
+        && cached == url
+    {
+        return image.clone();
+    }
+    let image = (!url.is_empty()).then(|| crate::native_ui::render::music_tile::decode_artwork_circle(url)).flatten();
+    *cache = Some((url.to_string(), image.clone()));
+    image
 }
 
 fn finite_ms(value: &Value) -> Option<u64>
@@ -403,17 +527,14 @@ pub(super) fn project_collect(app: &AppHandle, collapsed_count: usize) -> Result
     items.truncate(50);
     let images = app.state::<crate::backend::platform::shell::DesktopItemState>();
     let deadline = Instant::now() + Duration::from_secs(2); // 首屏全部缩略图共用一条有界等待，不按条目叠加超时。
-    let projected = items
+    // 先为全部图片排队（同一底层加载表的去重后台任务），再在后台读取线程等待；
+    // 一张慢图只消耗自己的等待，不阻止后续图片的本地回退任务先完成并被缓存。
+    let mut projected: Vec<(CollectItem, Option<ImageRef>)> = items
         .into_iter()
         .map(|item| {
-            let thumbnail = if item.kind == CollectKind::Image
+            let thumbnail = if item.kind == CollectKind::Image && item.available
             {
-                item.path.as_deref().and_then(|path| {
-                    images.images.cached(path).or_else(|| {
-                        let receiver = images.images.request(path.to_string(), 96).ok()?;
-                        receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok().flatten()
-                    })
-                }).map(ImageRef::new)
+                item.path.as_deref().and_then(|path| super::content::collect_thumbnail_lookup(&images.images, path, super::content::COLLECT_THUMB_PIXELS))
             }
             else
             {
@@ -422,6 +543,14 @@ pub(super) fn project_collect(app: &AppHandle, collapsed_count: usize) -> Result
             (item, thumbnail)
         })
         .collect();
+    for (item, thumbnail) in &mut projected
+    {
+        if item.kind == CollectKind::Image && item.available && thumbnail.is_none()
+            && let Some(path) = item.path.as_deref()
+        {
+            *thumbnail = super::content::collect_thumbnail(&images.images, path, deadline);
+        }
+    }
     Ok((projected, collapsed_count.clamp(1, 10)))
 }
 
@@ -515,34 +644,71 @@ mod tests
     fn unified_message_input_counts_both_sources_and_hides_expired_plugin_text()
     {
         use super::super::island_messages::{NoticeTone, PluginNotice};
-        let native = IslandMessage { id: 1, r#type: "info".into(), content: "原生".into(), source: "app".into(), loading: false, received_at_ms: 100, progress: None, icon_url: None, external: false };
-        let plugin = PluginNotice { key: "plugin:plugin.demo:k".into(), component_id: "plugin.demo".into(), text: "插件".into(), received_at_ms: 200, tone: NoticeTone::Info, uri: None, content_visible: true };
-        let input = message_input(&[native.clone()], std::slice::from_ref(&plugin), 201, false);
-        assert_eq!(input.count, 2);
-        assert_eq!(input.text.as_deref(), Some("插件"));
-        let input = message_input(&[native], &[PluginNotice { content_visible: false, ..plugin }], 201, false);
-        assert_eq!(input.text, None, "最新条目正文期结束后只留统一锚点，不让更旧正文重新抢占胶囊");
+        let native = IslandMessage { id: 1, r#type: "info".into(), content: "原生".into(), source: "app".into(), loading: false, received_at_ms: 100, progress: None, icon_url: None, app_user_model_id: None, external: false };
+        let plugin = PluginNotice { key: "plugin:plugin.demo:k".into(), action_id: 1, component_id: "plugin.demo".into(), text: "插件".into(), received_at_ms: 200, tone: NoticeTone::Info, uri: None, content_visible: true };
+        let anchor = message_anchor(&[native.clone()], std::slice::from_ref(&plugin), 201, false);
+        assert_eq!(anchor.input.count, 2);
+        assert_eq!(anchor.input.text.as_deref(), Some("插件"));
+        assert_eq!(anchor.glyph, NoticeGlyph::Bell, "插件信息条目没有应用 Logo，按类型回落铃铛");
+        let anchor = message_anchor(&[native], &[PluginNotice { content_visible: false, ..plugin.clone() }], 201, false);
+        assert_eq!(anchor.input.text, None, "最新条目正文期结束后只留统一锚点，不让更旧正文重新抢占胶囊");
+        let done = PluginNotice { tone: NoticeTone::Done, ..plugin.clone() };
+        assert_eq!(notice_type(NoticeTone::Done), "success");
+        assert!(matches!(message_anchor(&[], std::slice::from_ref(&done), 201, false).glyph, NoticeGlyph::Type(_)), "插件完成条目在胶囊锚点用类型图形");
         let old = IslandMessage { received_at_ms: 1, ..native_message("旧", 2) };
-        assert_eq!(message_input(std::slice::from_ref(&old), &[], 1 + super::super::island_messages::ANCHOR_MS + 1, false).count, 0);
-        assert_eq!(message_input(&[old], &[], 1 + super::super::island_messages::ANCHOR_MS + 1, true).count, 1, "阅读期保留");
+        assert_eq!(message_anchor(std::slice::from_ref(&old), &[], 1 + super::super::island_messages::ANCHOR_MS + 1, false).input.count, 0);
+        assert_eq!(message_anchor(&[old], &[], 1 + super::super::island_messages::ANCHOR_MS + 1, true).input.count, 1, "阅读期保留");
+        let system = IslandMessage { icon_url: Some(logo_url()), ..native_message("系统通知", 3) };
+        assert!(matches!(message_anchor(&[system], &[], 201, false).glyph, NoticeGlyph::Logo(_)), "系统通知条目在胶囊锚点用来源应用 Logo");
+    }
+
+    /// 一像素真实 PNG 数据 URL：与系统通知 Logo 走同一条解码路径。
+    fn logo_url() -> String
+    {
+        use base64::Engine;
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]))).write_to(&mut encoded, image::ImageFormat::Png).unwrap();
+        format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(encoded.into_inner()))
     }
 
     fn native_message(content: &str, id: u64) -> IslandMessage
     {
-        IslandMessage { id, r#type: "info".into(), content: content.into(), source: "app".into(), loading: false, received_at_ms: 100, progress: None, icon_url: None, external: false }
+        IslandMessage { id, r#type: "info".into(), content: content.into(), source: "app".into(), loading: false, received_at_ms: 100, progress: None, icon_url: None, app_user_model_id: None, external: false }
+    }
+
+    /// 只有系统通知条目带着采集到的 AUMID 才会请求启动；原生消息与已消失的 id 绝不猜来源。
+    #[test]
+    fn system_notice_activates_only_its_captured_aumid()
+    {
+        let mut system = native_message("系统通知", 9);
+        system.external = true;
+        system.app_user_model_id = Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into());
+        let called = std::cell::RefCell::new(Vec::new());
+        let activate = |aumid: &str| {
+            called.borrow_mut().push(aumid.to_string());
+            Ok(())
+        };
+        assert!(activate_notice_with(std::slice::from_ref(&system), 9, &activate).is_ok());
+        assert_eq!(called.into_inner(), ["Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"], "按该条通知的 AUMID 启动");
+        let native = native_message("正文里有 https://example.invalid", 10);
+        let fail = |_: &str| -> Result<(), String> { panic!("没有 AUMID 不应调用激活") };
+        assert!(activate_notice_with(std::slice::from_ref(&native), 10, &fail).is_err(), "原生消息没有 AUMID，保持只读");
+        assert!(activate_notice_with(std::slice::from_ref(&system), 11, &fail).is_err(), "id 刷新后找不到时不能启动别条");
     }
 
     #[test]
-    fn plugin_anchor_summary_distinguishes_fallback_visible_and_hidden()
+    fn plugin_anchor_summary_uses_declared_state_and_falls_back_to_catalog_name()
     {
-        let plugin = PluginSummary { component_id: "plugin.demo".into(), instance_id: "island.plugin.demo".into(), name: "演示".into(), summary: "兼容摘要".into(), declared_summary: None, ready: true };
-        let projection = IslandProjection { preferences: Default::default(), cards: vec![CardProjection { id: "plugin.demo".into(), title: "演示".into(), collapsed: false, body: CardBody::Plugin(plugin) }], music: Default::default(), messages: vec![] };
-        let mut summaries = super::super::island_messages::IslandMessages::new(|| {});
-        assert_eq!(plugin_anchors(&projection, &summaries)[0].text, "兼容摘要");
-        summaries.summary("plugin.demo", Some("正式摘要"), Some("pending"), None).unwrap();
-        assert_eq!(plugin_anchors(&projection, &summaries)[0].text, "正式摘要");
-        summaries.summary("plugin.demo", None, None, None).unwrap();
-        assert!(plugin_anchors(&projection, &summaries).is_empty());
+        use super::super::island_messages::PluginSummaryState;
+        // 摘要只取组件实例自己的声明，浮岛不另存一份。
+        let anchor_text = |declared: Option<PluginSummaryState>| {
+            let plugin = PluginSummary { component_id: "plugin.demo".into(), instance_id: "island.plugin.demo".into(), name: "演示".into(), summary: "兼容摘要".into(), declared_summary: declared, ready: true };
+            let projection = IslandProjection { preferences: Default::default(), cards: vec![CardProjection { id: "plugin.demo".into(), title: "演示".into(), collapsed: false, body: CardBody::Plugin(plugin) }], music: Default::default(), messages: vec![] };
+            plugin_anchors(&projection)
+        };
+        assert_eq!(anchor_text(None)[0].text, "兼容摘要", "从未声明时回落清单名");
+        assert_eq!(anchor_text(Some(PluginSummaryState::Visible { text: "正式摘要".into(), status: Some("pending".into()), uri: None }))[0].text, "正式摘要");
+        assert!(anchor_text(Some(PluginSummaryState::Hidden)).is_empty(), "显式隐藏的插件不出现在锚点表");
     }
 
     #[test]
@@ -558,6 +724,21 @@ mod tests
         assert!(!card_collapsed(&preferences, "plugin.demo"));
         preferences.island_card_default_collapsed.insert("plugin.demo".into(), true);
         assert!(card_collapsed(&preferences, "plugin.demo"));
+    }
+
+    /// 真机当前配置：五张卡记忆全关，只有天气设了默认收起，其余按各自内置默认。
+    #[test]
+    fn memory_off_profile_follows_defaults_not_last_saved_state()
+    {
+        let flag = |value: bool| -> std::collections::BTreeMap<String, bool> { [("official.weather".to_string(), value)].into_iter().collect() };
+        let memory_off: std::collections::BTreeMap<String, bool> = ["official.collect-box", "official.island-messages", "official.music-control", "official.weather", "plugin.dsh-status"].into_iter().map(|id| (id.to_string(), false)).collect(); // 设置里逐卡关掉记忆。
+        let saved: std::collections::BTreeMap<String, bool> = [("official.island-messages", true), ("official.weather", true), ("plugin.dsh-status", false)].into_iter().map(|(id, value)| (id.to_string(), value)).collect(); // 记忆开启时留下的旧值。
+        let preferences = ApplicationPreferences { island_card_collapse_memory: memory_off, island_card_default_collapsed: flag(true), island_card_collapsed: saved, island_collect_collapsed_default: true, ..Default::default() };
+        assert!(card_collapsed(&preferences, "official.weather"), "天气设了默认收起");
+        assert!(card_collapsed(&preferences, "official.collect-box"), "收集箱按内置默认收起");
+        assert!(card_collapsed(&preferences, "official.island-messages"), "消息卡按内置默认收起");
+        assert!(!card_collapsed(&preferences, "official.music-control"), "音乐卡没有默认收起，仍展开");
+        assert!(!card_collapsed(&preferences, "plugin.dsh-status"), "插件卡没有默认收起，仍展开");
     }
 
     #[test]

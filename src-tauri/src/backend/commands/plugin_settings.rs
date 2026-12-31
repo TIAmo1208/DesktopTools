@@ -3,13 +3,27 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::backend::features::component_runtime::ComponentRuntimeState;
 use crate::contracts::ComponentManifest;
 use crate::preferences::SettingsState;
+use std::os::windows::fs::MetadataExt;
+
+/// 插件说明文档只读根目录 README.md，最大 512 KiB。
+const PLUGIN_README_LIMIT: u64 = 512 * 1024;
+/// 插件说明文档内嵌图片最大 4 MiB，仅支持常见栅格格式。
+const PLUGIN_README_IMAGE_LIMIT: u64 = 4 * 1024 * 1024;
 
 /// 读取一个插件的设置；没有文件或内容损坏时返回空，不改写磁盘。清单缺失不猜键。
+///
+/// 两种 transport 共用这一处：作者取自当前清单，配置目录由调用方按各自入口解析。
+pub(crate) fn execute_get_plugin_settings(app: &AppHandle, directory: &std::path::Path, plugin_id: &str) -> Result<Option<serde_json::Value>, String>
+{
+    let author = plugin_author(app, plugin_id)?; // 键里的作者来自当前清单。
+    crate::preferences::read_plugin_settings(directory, &author, plugin_id)
+}
+
+/// Tauri transport 入口：只解析状态与参数，业务由 [`execute_get_plugin_settings`] 表达。
 #[tauri::command]
 pub fn get_plugin_settings(app: AppHandle, state: State<'_, SettingsState>, plugin_id: String) -> Result<Option<serde_json::Value>, String>
 {
-    let author = plugin_author(&app, &plugin_id)?; // 键里的作者来自当前清单。
-    crate::preferences::read_plugin_settings(&state.directory()?, &author, &plugin_id)
+    execute_get_plugin_settings(&app, &state.directory()?, &plugin_id)
 }
 
 fn plugin_author(app: &AppHandle, plugin_id: &str) -> Result<String, String>
@@ -85,16 +99,13 @@ pub fn create_plugin_component(app: AppHandle, plugin_id: String, tile_type: Opt
     }; // 隐式单类型不写 state。
     let workspace = app.state::<crate::backend::features::workspace::WorkspaceState>(); // 统一布局事务。
     super::enforce_tile_limit(&workspace, &plugin_id, &state)?; // 按类型分别计数。
-    let runtime = super::host_runtime(&app)?; // 用来取主显示器（原生路径下报可读错误）。
-    let monitor_id = super::primary_monitor_id(&runtime)?; // 与收集箱创建入口同一台主显示器。
     // 类型级默认尺寸优先；未声明时沿用公共默认尺寸，且不低于该类型的有效下限。
     let default_size = crate::backend::features::component_runtime::tile_default_size(&manifest.tile_types, &state);
     let minimum_size = crate::backend::features::component_runtime::tile_minimum_size(&manifest.tile_types, &state);
     let width = default_size.map_or(super::DEFAULT_TILE_WIDTH, |size| f64::from(size.width)).max(minimum_size.map_or(0.0, |size| f64::from(size.width)));
     let height = default_size.map_or(super::DEFAULT_TILE_HEIGHT, |size| f64::from(size.height)).max(minimum_size.map_or(0.0, |size| f64::from(size.height)));
-    let bounds = workspace.next_component_bounds(&monitor_id, width, height).map_err(|error| error.message)?; // 现有避让算法算出的位置。
-    super::workspace::execute_apply_workspace_command(&app, &workspace, &app.state::<crate::backend::platform::shell::DesktopItemState>(), &runtime, monitor_id.clone(), crate::contracts::WorkspaceCommand::CreateComponent { component_id: plugin_id.clone(), bounds, state }).map_err(|error| error.message)?;
-    crate::log_info!("插件已创建格子，插件={plugin_id}，类型={}，显示器={monitor_id}", tile_type.as_deref().unwrap_or("default"));
+    let created = super::create_tile(&app, super::CreateTile { component_id: &plugin_id, state, monitor_id: None, size: Some((width, height)), label: "插件" })?; // 未指定显示器时落在主显示器。
+    crate::log_info!("插件已创建格子，插件={plugin_id}，类型={}，显示器={}", tile_type.as_deref().unwrap_or("default"), created.monitor_id);
     Ok(())
 }
 
@@ -187,6 +198,120 @@ pub fn open_plugin_directory(app: AppHandle, plugin_id: String) -> Result<(), St
 {
     let manifest = crate::preferences::plugin_manifest_file(app.state::<ComponentRuntimeState>().plugin_directory(), &plugin_id)?; // 已确认位于插件根内的普通文件。
     reveal_plugin_manifest(&manifest)
+}
+
+/// 读取插件根目录的 README.md；缺失、空文件或只有空白时返回空，文档不存在时不显示概述页。
+#[tauri::command]
+pub fn read_plugin_readme(app: AppHandle, plugin_id: String) -> Result<Option<String>, String>
+{
+    let directory = app.state::<ComponentRuntimeState>().plugin_directory().to_path_buf(); // 本次启动冻结的插件根。
+    read_plugin_readme_at(&directory, &plugin_id)
+}
+
+/// 只认插件根目录里文件名严格为 README.md 的普通 UTF-8 文件，不跟随链接或重解析点。
+pub(crate) fn read_plugin_readme_at(directory: &std::path::Path, plugin_id: &str) -> Result<Option<String>, String>
+{
+    let manifest = crate::preferences::plugin_manifest_file(directory, plugin_id)?; // 清单已在插件根内的普通文件夹中。
+    let folder = manifest.parent().ok_or_else(|| "插件文件夹不存在".to_string())?;
+    let mut readme = None;
+    for entry in std::fs::read_dir(folder).map_err(|error| format!("读取插件目录失败：{error}"))?
+    {
+        let entry = entry.map_err(|error| format!("读取插件目录失败：{error}"))?;
+        if entry.file_name().to_str() == Some("README.md")
+        {
+            readme = Some(entry.path());
+            break;
+        }
+    }
+    let Some(readme) = readme
+    else
+    {
+        return Ok(None);
+    };
+    let metadata = std::fs::symlink_metadata(&readme).map_err(|error| format!("读取插件说明文档失败：{error}"))?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.file_attributes() & 0x400 != 0
+    {
+        return Err("插件说明文档必须是插件目录内的普通文件".to_string());
+    }
+    if metadata.len() > PLUGIN_README_LIMIT
+    {
+        return Err(format!("插件说明文档超过 {} KiB 上限", PLUGIN_README_LIMIT / 1024));
+    }
+    let bytes = std::fs::read(&readme).map_err(|error| format!("读取插件说明文档失败：{error}"))?;
+    if bytes.len() as u64 > PLUGIN_README_LIMIT
+    {
+        return Err(format!("插件说明文档超过 {} KiB 上限", PLUGIN_README_LIMIT / 1024));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| "插件说明文档不是 UTF-8 文本".to_string())?;
+    let text = text.trim_start_matches('\u{feff}');
+    if text.trim().is_empty()
+    {
+        return Ok(None);
+    }
+    Ok(Some(text.to_string()))
+}
+
+/// 读取 README 引用的插件内图片并返回 data URL；只接受相对路径和 PNG/JPEG/WebP/GIF 普通文件。
+#[tauri::command]
+pub fn read_plugin_readme_image(app: AppHandle, plugin_id: String, reference: String) -> Result<Option<String>, String>
+{
+    let directory = app.state::<ComponentRuntimeState>().plugin_directory().to_path_buf();
+    read_plugin_readme_image_at(&directory, &plugin_id, &reference)
+}
+
+/// 解析 README 中的相对图片：限定在插件根内，不跟随链接或重解析点，超限直接报错。
+pub(crate) fn read_plugin_readme_image_at(directory: &std::path::Path, plugin_id: &str, reference: &str) -> Result<Option<String>, String>
+{
+    let manifest = crate::preferences::plugin_manifest_file(directory, plugin_id)?;
+    let folder = manifest.parent().ok_or_else(|| "插件文件夹不存在".to_string())?;
+    let raw = reference.trim();
+    let raw = raw.strip_prefix("./").unwrap_or(raw); // Markdown 的相对引用常带 ./。
+    if raw.is_empty() || raw.contains(['?', '#'])
+    {
+        return Err("插件说明图片路径无效".to_string());
+    }
+    let decoded = crate::backend::platform::windows::decode_plugin_relative(raw).ok_or_else(|| "插件说明图片路径无效".to_string())?; // 拒绝绝对路径、父级目录、链接段与非法百分号编码。
+    let relative = std::path::Path::new(&decoded);
+    let content_type = match relative.extension().and_then(|extension| extension.to_str()).map(str::to_ascii_lowercase).as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        _ => return Err("插件说明图片格式不受支持".to_string()),
+    };
+    let candidate = folder.join(relative);
+    for ancestor in candidate.ancestors().take_while(|ancestor| ancestor.starts_with(folder))
+    {
+        let metadata = match std::fs::symlink_metadata(ancestor)
+        {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("读取插件说明图片失败：{error}")),
+        };
+        if metadata.file_type().is_symlink() || metadata.file_attributes() & 0x400 != 0
+        {
+            return Err("插件说明图片不能是链接或重解析点".to_string());
+        }
+    }
+    let root = std::fs::canonicalize(folder).map_err(|error| format!("读取插件文件夹失败：{error}"))?;
+    let path = std::fs::canonicalize(&candidate).map_err(|error| format!("读取插件说明图片失败：{error}"))?;
+    if !path.starts_with(&root) || !std::fs::metadata(&path).map(|metadata| metadata.is_file()).unwrap_or(false)
+    {
+        return Err("插件说明图片必须是插件目录内的普通文件".to_string());
+    }
+    let size = std::fs::metadata(&path).map_err(|error| format!("读取插件说明图片失败：{error}"))?.len();
+    if size > PLUGIN_README_IMAGE_LIMIT
+    {
+        return Err(format!("插件说明图片超过 {} MiB 上限", PLUGIN_README_IMAGE_LIMIT / 1024 / 1024));
+    }
+    let bytes = std::fs::read(&path).map_err(|error| format!("读取插件说明图片失败：{error}"))?;
+    if bytes.len() as u64 > PLUGIN_README_IMAGE_LIMIT
+    {
+        return Err(format!("插件说明图片超过 {} MiB 上限", PLUGIN_README_IMAGE_LIMIT / 1024 / 1024));
+    }
+    use base64::Engine;
+    Ok(Some(format!("data:{content_type};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))))
 }
 
 /// 还没落盘的安装计划。取消标记和来源一起放着。

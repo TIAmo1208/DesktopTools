@@ -5,11 +5,12 @@ use super::{
     host::{DemoReport, run_scene},
     thumbs::Thumbs,
 };
+use crate::native_ui::render::typography::{Role, Typography};
 use crate::native_ui::render_tree::tile::PluginTiles;
 use crate::{
     contracts::{
         FenceLayoutMode, FenceSortMode, TileAppearance, TileTitleMode, WorkspaceRect, WorkspaceSnapshot,
-        settings::{ApplicationPreferences, ApplicationTheme},
+        settings::ApplicationPreferences,
     },
     backend::infrastructure::persistence::load_json,
     backend::features::workspace::WorkspaceState,
@@ -35,17 +36,25 @@ pub(in crate::native_ui::render) fn card_radius_base(scope: &str, p: &Applicatio
     if scope == "official.weather" { 3. } else { p.corner_radius.min(8) as f32 }
 }
 
-/// 卡片标题字号默认值：天气格与收集箱定为比正文小 3 DIP，其它标题用正文字号（全局键 `official.title.fontSize` 可统一覆盖）。
+/// 卡片标题字号默认值：按 Typography 角色默认差值解析（围栏/普通卡片 Δ0，天气/收集箱 Δ−3）。
+/// 显式 `fontOffset` 由 [`title_size_typography`] 解析；这里只给未迁移的组件/天气/几何检查沿用旧调用处。
 pub(in crate::native_ui::render) fn title_size_base(scope: &str, p: &ApplicationPreferences) -> f32
 {
-    if matches!(scope, "official.weather" | "official.collect-box") { (p.font_size as f32 - 3.).max(6.) } else { p.font_size as f32 }
+    let typography = Typography::from_preferences(p);
+    if matches!(scope, "official.weather" | "official.collect-box") { typography.size(Role::ReducedCardTitle) } else if scope == "fence" { typography.size(Role::FenceTitle) } else { typography.size(Role::CardTitle) }
+}
+
+/// 卡片标题 Typography 接入入口：组件键 `title.fontOffset` 优先、缺失回退 `official.title.fontOffset`，
+/// 返回角色最终字号；显式覆盖只取代默认 Δ，不叠加。
+pub(in crate::native_ui::render) fn title_size_typography(scope: &str, role: crate::native_ui::render::typography::Role, p: &ApplicationPreferences, params: &crate::native_ui::render::ui_params::UiParams) -> f32
+{
+    let typography = Typography::from_preferences(p);
+    typography.size_at_offset(role, params.font_offset_scoped(scope, "title.fontOffset", role))
 }
 /// 平铺图像外框（规范：「未归类桌面项目和围栏平铺使用 48×48px 图像外框」）。
 const ITEM_TILE_ICON: f32 = 48.;
 /// 围栏列表图像外框（规范：「围栏列表使用 36×36px」）。
 const ITEM_LIST_ICON: f32 = 36.;
-/// 名称字号（规范：「桌面项目名称使用 12px、最多两行」）。
-const ITEM_NAME_FONT: f32 = 12.;
 /// 名称最多行数（规范：最多两行）。
 const ITEM_NAME_LINES: u16 = 2;
 /// 图标与名称的间距（自定：规范未规定，取 4 DIP）。
@@ -58,6 +67,122 @@ const ITEM_LIST_PAD: f32 = 4.;
 const ITEM_LIST_GAP: f32 = 8.;
 /// 占位圆角（自定：与门户缩略图一致的 4 DIP）。
 const ITEM_RADIUS: f32 = 4.;
+
+/// 名称行盒基线：12px 基线校准为 14.5 DIP，两整行恰好等于旧名称区 29 DIP（13 基线绘制盒/裁切逐像素不变）；
+/// 字号变化按实测比例伸缩。
+const ITEM_NAME_BASELINE_LINE: f32 = 14.5;
+
+/// 围栏标题基线行盒与轨道：13px → 19 DIP 行盒、28 DIP 轨道；差值即基线内距 9 DIP。
+pub(in crate::native_ui::render) const FENCE_TITLE_MIN_TRACK: f32 = 28.;
+const FENCE_TITLE_BASELINE_LINE: f32 = 19.;
+const FENCE_TITLE_TRACK_PAD: f32 = FENCE_TITLE_MIN_TRACK - FENCE_TITLE_BASELINE_LINE;
+
+/// 单行真实行盒：用 TextMeasure 量角色字号下的行高，并按 13px 基线常量校准，保证 13 基线逐像素不变。
+fn calibrated_line_height(size: f32, baseline_size: f32, baseline_height: f32) -> f32
+{
+    let sample = "字";
+    let generation = crate::native_ui::render::text_metrics::current_generation();
+    let measure = |at: f32| {
+        crate::native_ui::render::text_metrics::measure_style_height(sample, &crate::native_ui::render::typography::TextStyle::caption(at, 400), 100., generation)
+            .ok()
+            .filter(|height| *height > 0.)
+    };
+    let height = match (measure(size), measure(baseline_size))
+    {
+        (Some(current), Some(baseline)) => current * (baseline_height / baseline),
+        _ => baseline_height * size.max(0.) / baseline_size,
+    };
+    (height * 100.).round() / 100.
+}
+
+/// 名称角色排版快照：最终字号（成员名/未归类项默认标准−1）与实测校准行盒。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::native_ui::render) struct ItemNameFace
+{
+    pub size: f32,
+    pub line: f32,
+}
+
+impl ItemNameFace
+{
+    /// 按角色最终字号解析；没有显式覆盖键，默认差值统一来自 `Typography` 角色表。
+    pub(in crate::native_ui::render) fn resolve(p: &ApplicationPreferences, role: Role) -> Self
+    {
+        let size = Typography::from_preferences(p).size(role);
+        Self { size, line: calibrated_line_height(size, role.baseline(), ITEM_NAME_BASELINE_LINE) }
+    }
+}
+
+/// 围栏标题角色排版快照：最终字号（`fence.title.fontOffset` 回退 `official.title.fontOffset`）、
+/// 单行行盒与标题轨道；轨道 = `max(28, 行盒 + 基线内距 9)`，13 基线仍 19/28。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::native_ui::render) struct FenceTitleFace
+{
+    pub size: f32,
+    pub line: f32,
+    pub track: f32,
+}
+
+impl FenceTitleFace
+{
+    pub(in crate::native_ui::render) fn resolve(p: &ApplicationPreferences, params: &crate::native_ui::render::ui_params::UiParams) -> Self
+    {
+        let size = title_size_typography("fence", Role::FenceTitle, p, params);
+        let line = calibrated_line_height(size, Role::FenceTitle.baseline(), FENCE_TITLE_BASELINE_LINE);
+        let track = (line + FENCE_TITLE_TRACK_PAD).max(FENCE_TITLE_MIN_TRACK);
+        Self { size, line, track }
+    }
+
+    /// 围栏收起态高度：13 基线 32（轨道 28 + 外壳内距 4）。
+    pub(in crate::native_ui::render) fn closed_height(&self) -> f32 { self.track + 4. }
+}
+
+/// 图标外框：与名称盒共用同一份布局输入（平铺在上、列表在左）。
+fn item_icon_rect(cell: Rect, list_mode: bool) -> Rect
+{
+    if list_mode
+    {
+        Rect::new(cell.x + ITEM_LIST_PAD, cell.y + (cell.height - ITEM_LIST_ICON).max(0.) / 2., ITEM_LIST_ICON, ITEM_LIST_ICON.min(cell.height))
+    }
+    else
+    {
+        Rect::new(cell.x + (cell.width - ITEM_TILE_ICON).max(0.) / 2., cell.y + ITEM_ICON_TOP, ITEM_TILE_ICON.min(cell.width), ITEM_TILE_ICON)
+    }
+}
+
+/// 名称盒与可用行数（绘制、内联编辑窗与测试共用）：只取格子在图标之后剩余的高度，
+/// 不把格子撑大；最多两行，行数按行盒整行取整，剩余容不下的整行省略。
+pub(in crate::native_ui::render) fn item_name_layout(cell: Rect, list_mode: bool, face: &ItemNameFace) -> (Rect, u16)
+{
+    let icon = item_icon_rect(cell, list_mode);
+    let (rect, available) = if list_mode
+    {
+        let width = (cell.right() - icon.right() - ITEM_LIST_GAP).max(0.);
+        (Rect::new(icon.right() + ITEM_LIST_GAP, cell.y, width, 0.), cell.height.max(0.))
+    }
+    else
+    {
+        let top = icon.bottom() + ITEM_NAME_GAP;
+        (Rect::new(cell.x + 4., top, (cell.width - 8.).max(0.), 0.), (cell.bottom() - top).max(0.))
+    };
+    let fit = if face.line > 0. { ((available + 0.001) / face.line).floor() as u16 } else { 0 };
+    let lines = fit.clamp(1, ITEM_NAME_LINES);
+    let height = (face.line * f32::from(lines)).min(available);
+    (Rect::new(rect.x, rect.y, rect.width, height), lines)
+}
+
+/// 桌面项目名称文本盒（工作区局部 DIP）：内联重命名编辑窗与绘制共用同一份几何。
+pub(in crate::native_ui::render) fn item_name_rect(cell: Rect, list_mode: bool, face: &ItemNameFace) -> Rect
+{
+    item_name_layout(cell, list_mode, face).0
+}
+
+/// 围栏标题行盒：绘制与重命名共用同一份字号与实测行盒。
+pub(in crate::native_ui::render) fn fence_title_line(face: &FenceTitleFace, track: f32) -> f32
+{
+    face.line.min(track.max(0.))
+}
+
 fn fail(e: impl std::fmt::Display) -> Error { Error::new(E_FAIL, e.to_string()) }
 /// 名称文本：引用路径末段。
 ///
@@ -71,23 +196,15 @@ fn item_label(reference: &str) -> String
 ///
 /// 取图不阻塞：命中缓存画真实图像（等比完整显示，不拉伸），未就绪或没有缩略图时先画通用占位，
 /// 结果落定后由宿主重绘。`shadow` 只给壁纸上的未归类项目用（规范要求文字阴影保证可读性）。
-pub(super) fn draw_item(list: &mut DrawList, reference: &str, cell: Rect, list_mode: bool, text: Color, shadow: bool, thumbs: Option<&Thumbs>)
+pub(super) fn draw_item(list: &mut DrawList, reference: &str, cell: Rect, list_mode: bool, text: Color, shadow: bool, thumbs: Option<&Thumbs>, face: &ItemNameFace)
 {
-    draw_item_keyed(list, reference, cell, list_mode, text, shadow, thumbs, None);
+    draw_item_keyed(list, reference, cell, list_mode, text, shadow, thumbs, None, face);
 }
 
 /// 同 [`draw_item`]，但把图标框与名称文字标上清单键（围栏成员用；键只进诊断注解，不影响绘制）。
-pub(super) fn draw_item_keyed(list: &mut DrawList, reference: &str, cell: Rect, list_mode: bool, text: Color, shadow: bool, thumbs: Option<&Thumbs>, keys: Option<(&str, &str)>)
+pub(super) fn draw_item_keyed(list: &mut DrawList, reference: &str, cell: Rect, list_mode: bool, text: Color, shadow: bool, thumbs: Option<&Thumbs>, keys: Option<(&str, &str)>, face: &ItemNameFace)
 {
-    let frame = if list_mode { ITEM_LIST_ICON } else { ITEM_TILE_ICON };
-    let icon = if list_mode
-    {
-        Rect::new(cell.x + ITEM_LIST_PAD, cell.y + (cell.height - frame).max(0.) / 2., frame, frame.min(cell.height))
-    }
-    else
-    {
-        Rect::new(cell.x + (cell.width - frame).max(0.) / 2., cell.y + ITEM_ICON_TOP, frame.min(cell.width), frame)
-    };
+    let icon = item_icon_rect(cell, list_mode);
     // 图标外框：有缩略图画拟合矩形，没有就画占位方块——两种情况都是同一个元素框。
     if let Some((image_key, _)) = keys
     {
@@ -110,16 +227,7 @@ pub(super) fn draw_item_keyed(list: &mut DrawList, reference: &str, cell: Rect, 
         }
     }
     let name = thumbs.and_then(|thumbs| thumbs.label(reference)).map(str::to_string).unwrap_or_else(|| item_label(reference));
-    let name_rect = if list_mode
-    {
-        Rect::new(icon.right() + ITEM_LIST_GAP, cell.y, (cell.right() - icon.right() - ITEM_LIST_GAP).max(0.), cell.height)
-    }
-    else
-    {
-        let top = icon.bottom() + ITEM_NAME_GAP;
-        // 名称左右各留 4 DIP 内边距（页面 .desktop-item 的 4px 横内边距）。
-        Rect::new(cell.x + 4., top, (cell.width - 8.).max(0.), (ITEM_NAME_FONT * 1.25 * f32::from(ITEM_NAME_LINES)).min((cell.bottom() - top).max(0.)))
-    };
+    let (name_rect, name_lines) = item_name_layout(cell, list_mode, face);
     if name_rect.width <= 0.0 || name_rect.height <= 0.0
     {
         return;
@@ -127,10 +235,10 @@ pub(super) fn draw_item_keyed(list: &mut DrawList, reference: &str, cell: Rect, 
     let align = if list_mode { TextAlign::Start } else { TextAlign::Center };
     if shadow
     {
-        list.push(DrawCommand::Text { rect: Rect::new(name_rect.x + 0.5, name_rect.y + 1., name_rect.width, name_rect.height), text: name.clone(), size: ITEM_NAME_FONT, weight: 400, color: Color::rgba(0x00, 0x00, 0x00, 0x99), align, max_lines: ITEM_NAME_LINES });
+        list.push(DrawCommand::Text { rect: Rect::new(name_rect.x + 0.5, name_rect.y + 1., name_rect.width, name_rect.height), text: name.clone(), size: face.size, weight: 400, color: Color::rgba(0x00, 0x00, 0x00, 0x99), align, max_lines: name_lines });
     }
     // 名称文字：围栏成员带清单键，未归类桌面项不带。
-    let name_command = DrawCommand::Text { rect: name_rect, text: name, size: ITEM_NAME_FONT, weight: 400, color: text, align, max_lines: ITEM_NAME_LINES };
+    let name_command = DrawCommand::Text { rect: name_rect, text: name, size: face.size, weight: 400, color: text, align, max_lines: name_lines };
     match keys
     {
         Some((_, name_key)) => list.push_tagged(name_key, name_command),
@@ -190,7 +298,7 @@ impl PluginStage
     /// 解析插件根、打开会话、拉一轮状态，并为本轮布局装配好各屏插件帧。
     pub(super) fn load(s: &WorkspaceSnapshot, p: &ApplicationPreferences, explicit: Option<&std::path::Path>) -> Self
     {
-        use crate::native_ui::render_tree::{PluginManifest, PluginSession, TokenPalette};
+        use crate::native_ui::render_tree::{PluginManifest, PluginSession};
         let mut stage = Self { sessions: Vec::new(), palette: super::theme::resolve(p).palette, snapshots: std::collections::HashMap::new(), frames: std::collections::HashMap::new(), slots: std::collections::HashMap::new() };
         let Ok(dir) = config_dir()
         else
@@ -337,9 +445,9 @@ impl PluginStage
     pub(super) fn frames(&self) -> std::collections::HashMap<String, crate::native_ui::render_tree::PluginTiles> { self.frames.clone() }
 
     /// 只采样该屏已编译好的轨道，不重新执行插件入口或布局。
-    pub(super) fn advance_animations(&mut self, monitor_id: &str, delta_ms: f64) -> bool
+    pub(super) fn sample_animations(&mut self, monitor_id: &str, now: std::time::Instant, animate: bool) -> bool
     {
-        self.frames.get_mut(monitor_id).is_some_and(|tiles| tiles.advance_animations(delta_ms))
+        self.frames.get_mut(monitor_id).is_some_and(|tiles| tiles.sample_animations(now, animate))
     }
 
     /// 某屏的插件帧。
@@ -420,7 +528,7 @@ pub fn run_workspace(plugin_dir: Option<&std::path::Path>) -> Result<DemoReport>
     let plugin_instances: usize = frames.values().map(|tiles| tiles.len()).sum();
     let report = run_scene(
         Duration::from_secs(8),
-        |geometry, monitor, _, _| draw_snapshot_with_plugins(&scene, &settings, &monitor.id, geometry, Some(&thumbs), frames.get(&monitor.id)),
+        |geometry, monitor, _, _| draw_with_focus_content_thumbs_plugins_selected(&scene, &settings, &monitor.id, geometry, None, None, Some(&thumbs), frames.get(&monitor.id), &[], None, &mut Default::default(), std::time::Instant::now()),
         Some(&thumbs),
     );
     eprintln!("原生工作区插件帧：屏数={} 实例数={plugin_instances}", frames.len());
@@ -447,7 +555,7 @@ pub fn run_actions(plugin_dir: Option<&std::path::Path>) -> Result<serde_json::V
     {
         let geometry = monitor_geometry(monitor);
         let frames = stage.frames_for(&monitor.id);
-        let hits = super::input::HitScene::new(scene_hits(&scene, &settings, &monitor.id, geometry, None, frames), None);
+        let hits = super::input::HitScene::new(scene_hits(&scene, &settings, &monitor.id, geometry, None, frames, &super::ui_params::UiParams::load(&settings)), None);
         let Some(tiles) = frames
         else
         {
@@ -536,9 +644,11 @@ mod assembly;
 #[path = "workspace_scene/hit.rs"]
 mod hit;
 use shell::{local_rect, component_bounds, portal_style, collapse_button, header_buttons, component_view, shell_rects, shell_with_commands, draw_component_header, draw_fence_header, FenceHeaderStyle};
-pub(super) use shell::{component_bounds_live, content_area, component_area, component_content_box, component_minimum, fence_minimum, weather_mode_size, portal_content_box, portal_collapse_button, fence_commands_rect, fence_header_buttons, fence_header_button_at, fence_title_rect, collect_header_layout, collect_sort_button, component_closed_height};
-pub(super) use assembly::{draw_snapshot, draw_snapshot_with_plugins, draw_snapshot_with, Block, scene_blocks, MusicPainter, draw_with_content, draw_with_content_with_plugins, draw_with_focus_and_plugins, draw_with_focus_content_and_plugins, draw_with_focus_content_thumbs_and_plugins, draw_with_focus, draw_with_focus_content_thumbs_plugins_selected, draw_with_focus_content_thumbs_plugins_selected_cached, focus_border_hex, BlockKeys, SceneCache, fence_grid, tile_frame};
-pub(super) use hit::{control_at, component_control_at, music_control_at, scene_hits, intersect};
+pub(super) use shell::{component_bounds_live, component_shell_rects, content_area, component_area, component_content_box, component_minimum, fence_minimum, weather_mode_size, portal_content_box, portal_header_command_at, HeaderCommand, fence_commands_rect, fence_header_buttons, fence_header_button_at, fence_title_rect, collect_header_layout, collect_sort_button, component_closed_height};
+pub(super) use assembly::{Block, scene_blocks, draw_with_focus_content_thumbs_plugins_selected, draw_with_focus_content_thumbs_plugins_selected_cached, focus_border_hex, BlockKeys, SceneCache, fence_viewport, fence_scrollbar, tile_frame};
+#[cfg(test)]
+pub(super) use assembly::fence_grid;
+pub(super) use hit::{control_at, component_control_at, component_hover_control_at, music_control_at, scene_hits, intersect};
 
 #[cfg(test)]
 #[path = "workspace_scene/tests.rs"]

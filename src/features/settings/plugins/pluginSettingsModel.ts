@@ -14,6 +14,7 @@ export interface PluginRow {
     description?: string; // 插件简介。没有就不展示。
     author?: string; // 作者。没有就不拼 @。
     repository?: string; // 有仓库才显示入口，不拿来拼地址。
+    updatedAt?: string; // 版本日期（YYYY-MM-DD）。没有就不展示这一行。
     script: string; // 插件根内的脚本相对路径。
     role?: ComponentManifest["role"]; // 主题只在带入口脚本时加载脚本。缺省按格子。
     island: boolean; // 清单是否允许上岛；设置条目的实例回落与能力上下文使用。
@@ -40,6 +41,7 @@ export const pluginRows = (manifests: readonly ComponentManifest[]): PluginRow[]
             description: manifest.description,
             author: manifest.author,
             repository: manifest.repository,
+            updatedAt: manifest.updatedAt,
             script: manifest.script,
             role: manifest.role,
             island: manifest.island === true,

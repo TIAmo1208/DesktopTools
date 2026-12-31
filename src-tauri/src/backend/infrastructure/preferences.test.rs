@@ -28,6 +28,24 @@ fn plugin_directory_defaults_resolves_and_persists()
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+/// 岛卡顺序在写入时归一：非法、重复与超出上限的标识既不进内存也不落盘。
+#[test]
+fn island_card_order_is_normalized_on_write()
+{
+    let directory = std::env::temp_dir().join(format!("desktop-tools-island-order-{}", std::process::id())); // 本测试独占配置。
+    let path = directory.join("settings.json"); // 普通偏好文件。
+    let state = SettingsState::load(path.clone()).unwrap();
+    let mut preferences = state.preferences().unwrap();
+    preferences.island_card_order = ["official.weather", "bad", "official.weather", "plugin.x"].into_iter().map(str::to_string).collect(); // 夹杂非法项与重复项。
+    let saved = state.save(preferences).unwrap();
+    let expected = ["official.weather", "plugin.x"].into_iter().map(str::to_string).collect::<Vec<_>>();
+    assert_eq!(saved.island_card_order, expected, "非法与重复项在写入时丢弃");
+    assert_eq!(SettingsState::load(path.clone()).unwrap().preferences().unwrap().island_card_order, expected, "落盘后读回同一份");
+    state.update(|next| { next.island_card_order = ["nope", "plugin.y"].into_iter().map(str::to_string).collect(); Ok(()) }).unwrap();
+    assert_eq!(SettingsState::load(path).unwrap().preferences().unwrap().island_card_order, ["plugin.y".to_string()], "补丁路径与整份保存共用归一");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 /// 天气显示偏好沿用真实保存入口，缺失字段默认关闭且不接受伪布尔值。
 #[test]
 fn weather_visibility_defaults_and_persists()
@@ -157,6 +175,73 @@ fn configuration_directory_moves_on_next_start_without_overwriting()
         assert!(resolve_config_directory(invalid).is_err());
     }
     assert_eq!(resolve_config_directory(r"%APPDATA%\TIAmo\DesktopTools").unwrap(), PathBuf::from(std::env::var_os("APPDATA").unwrap()).join("TIAmo/DesktopTools"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// 迁移同时改写 collect.json 与删除包快照里的受管旧前缀；外部链接、URL 与外部来源保持不变。
+#[test]
+fn configuration_directory_migration_rewrites_collect_manifest_and_backup_snapshots()
+{
+    let root = std::env::temp_dir().join(format!("desktop-tools-collect-migration-{}", crate::backend::infrastructure::tools::time::next_timeline_timestamp()));
+    let source = root.join("bootstrap");
+    let target = root.join("target");
+    let source_collect = source.join("collect");
+    let backup_package = source_collect.join("backup").join("2026-12-17-10-00-00");
+    std::fs::create_dir_all(&backup_package).unwrap();
+    std::fs::create_dir_all(&source_collect).unwrap();
+    let source_real = std::fs::canonicalize(&source).unwrap().to_string_lossy().strip_prefix(r"\\?\").unwrap_or_default().to_string();
+    let target_real = std::fs::canonicalize(&root).unwrap().join("target").to_string_lossy().into_owned(); // 目标尚未创建时只用于生成期望前缀。
+    let _ = target_real;
+    let old_collect = format!(r"{}\collect", source_real);
+    let external = root.join("外部.pdf").to_string_lossy().into_owned();
+    let text_path = format!(r"{}\note.md", old_collect);
+    let url_path = format!(r"{}\link.md", old_collect);
+    let image_path = format!(r"{}\image.png", old_collect);
+    let copy_path = format!(r"{}\original.pdf", old_collect);
+    let copy_origin = format!(r"{}\original-origin.pdf", old_collect); // 内部复制来源记录也位于旧 collect 前缀。
+    let deleted_path = format!(r"{}\deleted.pdf", old_collect);
+    let manifest = serde_json::json!({
+        "version": 1,
+        "items": [
+            { "name": "note.md", "type": "text", "path": text_path, "source": { "kind": "text", "origin": null }, "createdUnixMs": 10, "pinned": false },
+            { "name": "link.md", "type": "text", "path": url_path, "source": { "kind": "url", "origin": "https://example.com/page" }, "createdUnixMs": 20, "pinned": true },
+            { "name": "image.png", "type": "image", "path": image_path, "source": { "kind": "copy", "origin": root.join("外部.png").to_string_lossy() }, "createdUnixMs": 30, "pinned": false },
+            { "name": "original.pdf", "type": "file", "path": copy_path, "source": { "kind": "copy", "origin": copy_origin }, "createdUnixMs": 40, "pinned": false },
+            { "name": "外部.pdf", "type": "file", "path": external, "source": { "kind": "link", "origin": external }, "createdUnixMs": 50, "pinned": false }
+        ]
+    });
+    std::fs::write(source.join("collect.json"), serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+    std::fs::write(source_collect.join("note.md"), "正文").unwrap();
+    std::fs::write(source_collect.join("image.png"), b"image").unwrap();
+    let snapshot = serde_json::json!({ "name": "deleted.pdf", "type": "file", "path": deleted_path, "source": { "kind": "move", "origin": root.join("外部来源.pdf").to_string_lossy() }, "createdUnixMs": 60, "pinned": false });
+    std::fs::write(backup_package.join("entry.json"), serde_json::to_vec_pretty(&snapshot).unwrap()).unwrap();
+    let preferences = ApplicationPreferences { config_directory: target.to_string_lossy().into_owned(), ..Default::default() };
+    save_json_atomic(&source.join("settings.json"), &preferences).unwrap();
+    let migrated = std::fs::canonicalize(prepare_config_directory(&source).unwrap()).unwrap();
+    let target_canonical = std::fs::canonicalize(&target).unwrap();
+    assert_eq!(migrated, target_canonical);
+    let new_collect = format!(r"{}\collect", target_canonical.to_string_lossy().strip_prefix(r"\\?\").unwrap_or_default());
+    let migrated_manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(target.join("collect.json")).unwrap()).unwrap();
+    let items = migrated_manifest["items"].as_array().unwrap();
+    assert_eq!(items[0]["path"], format!(r"{}\note.md", new_collect));
+    assert_eq!(items[0]["source"]["kind"], "text");
+    assert_eq!(items[1]["path"], format!(r"{}\link.md", new_collect));
+    assert_eq!(items[1]["source"]["origin"], "https://example.com/page", "URL 来源不改写");
+    assert_eq!(items[2]["path"], format!(r"{}\image.png", new_collect));
+    assert_eq!(items[2]["source"]["origin"], root.join("外部.png").to_string_lossy().as_ref(), "外部 copy 来源说明不改写");
+    assert_eq!(items[3]["path"], format!(r"{}\original.pdf", new_collect));
+    assert_eq!(items[3]["source"]["origin"], format!(r"{}\original-origin.pdf", new_collect), "位于旧 collect 的内部复制 origin 也跟随新目录");
+    assert_eq!(items[4]["path"], external, "外部 link 路径不改写");
+    assert_eq!(items[4]["source"]["origin"], external, "外部 link 来源不改写");
+    assert!(target.join("collect").join("note.md").is_file());
+    let migrated_backup = target.join("collect").join("backup").join("2026-12-17-10-00-00").join("entry.json");
+    let snapshot: serde_json::Value = serde_json::from_slice(&std::fs::read(migrated_backup).unwrap()).unwrap();
+    assert_eq!(snapshot["path"], format!(r"{}\deleted.pdf", new_collect), "删除包快照中的受管旧前缀同步改写");
+    assert_eq!(snapshot["source"]["origin"], root.join("外部来源.pdf").to_string_lossy().as_ref());
+    assert_eq!(snapshot["createdUnixMs"], 60);
+    // 原目录数据保持迁移前原样，不因成功迁移被改写。
+    let original: serde_json::Value = serde_json::from_slice(&std::fs::read(source.join("collect.json")).unwrap()).unwrap();
+    assert_eq!(original["items"][0]["path"], text_path);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -590,6 +675,8 @@ fn missing_entry_script_can_still_be_prepared()
 fn island_landing_writes_through_port_and_skips_closed_island()
 {
     let directory = std::env::temp_dir().join(format!("desktop-tools-island-landing-{}", std::process::id())); // 本测试独占配置。
+    // 进程号会被系统复用：上一次同名目录里留着已保存的落点，断言「默认空边」就会假失败。
+    let _ = std::fs::remove_dir_all(&directory);
     let path = directory.join("settings.json");
     let state = SettingsState::load(path.clone()).unwrap();
     state.update(|preferences| { preferences.island_enabled = true; Ok(()) }).unwrap(); // 落点只在岛开启时写入。
@@ -625,5 +712,37 @@ fn install_plan_resolves_page_entry_from_entries_settings()
     let no_entry = write("NoEntry", "[plugin]\nid = plugin.noentry\nname = NoEntry\nversion = 1.0.0\n\n[entries]\ntile = tiles/main.js\n", "index.js");
     let error = inspect_plugin_folder(&no_entry, &plugin_root).expect_err("没有 entry 也没有 settings 时应拒绝");
     assert!(error.contains("settings"), "错误应指明缺什么：{error}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// 主题可以只有数据：安装检查允许没有 entry 的 theme 包，非主题仍要求 entry 或 [entries] settings。
+#[test]
+fn theme_package_may_omit_entry_when_installing()
+{
+    let root = std::env::temp_dir().join(format!("desktop-tools-plugin-theme-install-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let plugin_root = root.join("plugins");
+    std::fs::create_dir_all(&plugin_root).unwrap();
+    let source = root.join("source");
+    let blockade = source.join("Blockade");
+    std::fs::create_dir_all(&blockade).unwrap();
+    let theme_manifest = "[plugin]\nid = plugin.theme-blockade\nname = Blockade\nversion = 1.0.0\nrole = theme\nauthor = Desktop Tools Project\n";
+    std::fs::write(blockade.join("manifest.ini"), theme_manifest).unwrap();
+    let prepared = inspect_plugin_folder(&blockade, &plugin_root).expect("主题可无入口脚本");
+    assert_eq!(prepared.id, "plugin.theme-blockade");
+    let ordinary = source.join("Ordinary");
+    std::fs::create_dir_all(&ordinary).unwrap();
+    std::fs::write(ordinary.join("manifest.ini"), "[plugin]\nid = plugin.ordinary\nname = Ordinary\nversion = 1.0.0\n").unwrap();
+    let error = inspect_plugin_folder(&ordinary, &plugin_root).expect_err("非主题仍必须有入口");
+    assert!(error.contains("settings"), "错误应指明缺什么：{error}");
+    let archive = root.join("blockade.zip");
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file("Blockade/manifest.ini", options).unwrap();
+    zip.write_all(theme_manifest.as_bytes()).unwrap();
+    zip.finish().unwrap();
+    let from_zip = inspect_plugin_archive(&archive, &plugin_root).expect("主题压缩包也可无入口脚本");
+    assert_eq!(from_zip.id, "plugin.theme-blockade");
     std::fs::remove_dir_all(root).unwrap();
 }

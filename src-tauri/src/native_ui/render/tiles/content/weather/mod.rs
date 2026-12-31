@@ -1,5 +1,6 @@
 //! 天气快照、分页交互与绘制。
 use super::*;
+#[cfg(test)]
 use crate::native_ui::render::text_metrics::caption_width;
 
 mod weather_layout;
@@ -26,6 +27,8 @@ pub(in crate::native_ui::render) struct Weather
     days: Vec<WeatherDay>,
     /// 最近一次按内容区几何选出的档位：自动状态下菜单要反映看得见的档位。
     pub(super) last_mode: std::cell::Cell<WeatherMode>,
+    /// 最近生成的滚动命中盒，与绘制时的布局【不】分开重算。
+    presented: std::cell::Cell<Option<(Rect, weather_layout::Layout)>>,
     hourly_error: Option<String>, // `moduleErrors.hourly`：模块失败原因（页面在列表下方显示）。
     daily_error: Option<String>,  // `moduleErrors.daily`。
 }
@@ -207,23 +210,21 @@ pub(in crate::native_ui::render) enum WeatherMode
 }
 
 /// 门槛取视觉规范的「内容区进入门槛」，宽高必须同时满足；自动模式不用历史模式。
+#[cfg(test)]
 pub(in crate::native_ui::render) fn weather_mode(width: f32, height: f32) -> WeatherMode
 {
-    if width >= 430. && height >= 320.
-    {
-        WeatherMode::Full
-    }
-    else if width >= 200. && height >= 300.
-    {
-        WeatherMode::Daily
-    }
-    else if width >= 380. && height >= 120.
-    {
-        WeatherMode::Hourly
-    }
-    else
-    {
-        WeatherMode::Summary
+    [WeatherMode::Full, WeatherMode::Daily, WeatherMode::Hourly].into_iter().find(|mode| mode.fits(width, height)).unwrap_or(WeatherMode::Summary)
+}
+
+impl WeatherMode {
+    /// 保留视觉规范的基础门槛；实际布局还须容纳当前字号下的模块。
+    fn fits(self, width: f32, height: f32) -> bool {
+        match self {
+            Self::Full => width >= 430. && height >= 320.,
+            Self::Daily => width >= 200. && height >= 300.,
+            Self::Hourly => width >= 380. && height >= 120.,
+            Self::Summary => true,
+        }
     }
 }
 
@@ -241,7 +242,7 @@ fn local_date(time: &str, tz: chrono_tz::Tz) -> Option<chrono::NaiveDate>
 
 impl Weather
 {
-    fn empty(condition: &str) -> Self { Self { font: 13., source: Source::Qweather, fixed: None, title: None, detail: None, footer: None, failure: None, temperature: temperature_text(None), condition: condition.into(), code: None, today_range: None, hours: Vec::new(), days: Vec::new(), last_mode: std::cell::Cell::new(WeatherMode::Summary), hourly_error: None, daily_error: None } }
+    fn empty(condition: &str) -> Self { Self { font: 13., source: Source::Qweather, fixed: None, title: None, detail: None, footer: None, failure: None, temperature: temperature_text(None), condition: condition.into(), code: None, today_range: None, hours: Vec::new(), days: Vec::new(), last_mode: std::cell::Cell::new(WeatherMode::Summary), presented: Default::default(), hourly_error: None, daily_error: None } }
     pub(super) fn read(state: &WeatherState, config: &Value, font: u8) -> Self
     {
         let mut weather=Self::read_data(state, config); weather.set_display(config,font); weather
@@ -353,21 +354,20 @@ const HOUR_ROW_GAP_COMPACT: f32 = 3.;
 /// 紧凑档滚动条预留高度（DIP）：滚轮线画在行底，留 2 DIP 不压温度；完整档仍用 10。
 const COMPACT_BAR_RESERVE: f32 = 8.;
 
-/// 单个小时格的可读最小宽度：时间与温度按当前字号实测，图标按 1.8 倍边长；字号放大也不裁字。
-fn hour_cell(font: f32) -> f32
+/// 可见小时列等宽：按实测的最小可读列宽决定能展示多少列。
+fn hour_stride_for_cell(width: f32, hours: usize, cell: f32) -> f32
 {
-    let time = caption_width("00:00", (font - 2.).max(11.), 400);
-    let temperature = caption_width("-18°", font, 400);
-    time.max(temperature).max(HOUR_GLYPH) + 2. * HOUR_CELL_PAD
-}
-/// 可见小时列等宽：列宽由可读内容宽决定，可用宽度不足时按实测宽度等分并保留列间距。
-fn hour_stride(width: f32, hours: usize, font: f32) -> f32
-{
-    let slot = hour_cell(font) + HOUR_CELL_GAP;
+    let slot = cell + HOUR_CELL_GAP;
     let visible = (((width + HOUR_CELL_GAP) / slot).floor() as usize).clamp(1, HOUR_VISIBLE_MAX).min(hours.max(1));
     (width + HOUR_CELL_GAP) / visible as f32
 }
-fn hour_limit(width: f32, hours: usize, font: f32) -> f32 { (hour_stride(width, hours, font) * hours as f32 - HOUR_CELL_GAP - width).max(0.) }
+fn hour_limit(width: f32, hours: usize, cell: f32) -> f32 { (hour_stride_for_cell(width, hours, cell) * hours as f32 - HOUR_CELL_GAP - width).max(0.) }
+
+#[cfg(test)]
+fn hour_stride(width: f32, hours: usize, font: f32) -> f32 {
+    let cell = caption_width("00:00", (font - 2.).max(11.), 400).max(caption_width("-18°", font, 400)).max(HOUR_GLYPH) + 2. * HOUR_CELL_PAD;
+    hour_stride_for_cell(width, hours, cell)
+}
 
 /// 小时条按下：指针相对滑块的抓取偏移。按在滑块上保持手指位置；按在轨道空白处让滑块中心对齐指针。
 /// 按在小时列上（轨道以外的整条小时模块）也要能继续拖动：抓取偏移取「指针 - 滑块起点」，
@@ -385,7 +385,7 @@ pub(in crate::native_ui::render) fn weather_bar_fraction(track: Rect, thumb: Rec
 
 impl weather_layout::Layout {
     fn bar(&self, hours:usize, offset:f32)->Option<(Rect,Rect)> {
-        let r=self.hourly?; let limit=hour_limit(r.width,hours,self.font);
+        let r=self.hourly?; let limit=self.scroll_limit(hours);
         if limit<0.01 || r.width<=0. { return None; }
         // 整条 24 DIP 可抓取，细线画在点击带底部，不占用额外文字行高。
         let track=Rect::new(r.x,r.bottom()-24.,r.width,24.);
@@ -405,7 +405,7 @@ impl Content
         for c in scene.components.iter().filter(|c|c.component_id=="official.weather" && c.state["weatherSource"].as_str()==Some(source.key()) && c.state["weatherCityId"].as_str()==Some(&city.id)) {
             let mut next=projection.get_or_insert_with(||Weather::project(source,&city,Ok(forecast))).clone();
             next.set_display(&c.state,font);
-            if let Some(old)=self.weather.get(&c.instance_id){next.last_mode.set(old.last_mode.get());if old==&next {continue;}}
+            if let Some(old)=self.weather.get(&c.instance_id){next.last_mode.set(old.last_mode.get());next.presented.set(old.presented.get());if old==&next {continue;}next.presented.set(None);}
             self.weather.insert(c.instance_id.clone(),next); self.bump_instance(&c.instance_id); changed=true;
         }
         changed
@@ -428,22 +428,28 @@ impl Content
         Some((fixed, mode_label(mode)))
     }
 
+    /// 优先借用本实例实际生成的布局；没画过或内容盒已变化时才使用诊断基线。
+    fn weather_input_layout(&self, instance: &str, area: Rect) -> Option<weather_layout::Layout> {
+        let w = self.weather.get(instance)?;
+        Some(w.presented.get().filter(|(old_area, _)| *old_area == area).map_or_else(|| weather_layout::Layout::new(area,w), |(_, layout)| layout))
+    }
+
     /// 小时模块的实际命中区与绘制共用同一个布局。
     pub(in crate::native_ui::render) fn weather_hourly_contains(&self, instance: &str, area: Rect, point: (f32, f32)) -> bool
     {
-        self.weather.get(instance).and_then(|w| weather_layout::Layout::new(area, w).hourly).is_some_and(|r| r.contains(point.0, point.1))
+        self.weather_input_layout(instance, area).and_then(|layout| layout.hourly).is_some_and(|r| r.contains(point.0, point.1))
     }
 
     /// 命中、拖动与绘制使用同一轨道和滑块。
     pub(in crate::native_ui::render) fn weather_scrollbar(&self, instance:&str, area:Rect)->Option<(Rect,Rect)> {
         let w=self.weather.get(instance)?;
-        weather_layout::Layout::new(area,w).bar(w.hours.len(),self.weather_offset(instance))
+        self.weather_input_layout(instance,area)?.bar(w.hours.len(),self.weather_offset(instance))
     }
     fn weather_offset(&self, instance:&str)->f32 { self.weather_offsets.borrow().get(instance).copied().unwrap_or(0.) }
     fn set_weather_offset(&self, instance:&str,area:Rect, value:impl FnOnce(f32,f32)->f32)->bool {
         let Some(w)=self.weather.get(instance) else {return false};
-        let Some(r)=weather_layout::Layout::new(area,w).hourly else {return false};
-        let limit=hour_limit(r.width,w.hours.len(),w.font); let old=self.weather_offset(instance).clamp(0.,limit);
+        let Some(layout)=self.weather_input_layout(instance,area) else {return false};
+        let limit=layout.scroll_limit(w.hours.len()); let old=self.weather_offset(instance).clamp(0.,limit);
         let next=value(old,limit).clamp(0.,limit); if old==next {return false;}
         self.weather_offsets.borrow_mut().insert(instance.into(),next); self.bump_instance(instance); true
     }
@@ -454,7 +460,9 @@ impl Content
     {
         if let Some(w) = self.weather.get(id)
         {
-            let layout = weather_layout::Layout::new(area,w);
+            let layout = weather_layout::Layout::with_params(area,w,params);
+            w.last_mode.set(layout.mode());
+            w.presented.set(Some((area, layout)));
             let offset = self.weather_offset(id);
             let (hover,press) = self.hover_press(id);
             layout.paint(list,w,color,offset,hover.as_deref(),press.as_deref(),params);
@@ -467,30 +475,6 @@ impl Weather
 {
     /// 只替换合成快照中的城市绑定，不改变天气是否就绪。
     pub(super) fn override_fixture_city(&mut self, sample: &str) { if let Some(city) = self.title.as_mut() { *city = sample.into(); } }
-
-    /// 天气块的内容指纹：只有这些事实变化时才重建该块的绘制列表。
-    pub(super) fn fingerprint(&self) -> u64
-    {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.font.to_bits().hash(&mut hasher);
-        self.source.hash(&mut hasher);
-        self.fixed.map(mode_label).hash(&mut hasher);
-        mode_label(self.last_mode.get()).hash(&mut hasher);
-        self.code.hash(&mut hasher);
-        self.temperature.hash(&mut hasher);
-        self.condition.hash(&mut hasher);
-        self.today_range.hash(&mut hasher);
-        self.title.hash(&mut hasher);
-        self.detail.hash(&mut hasher);
-        self.footer.hash(&mut hasher);
-        self.failure.hash(&mut hasher);
-        self.hourly_error.hash(&mut hasher);
-        self.daily_error.hash(&mut hasher);
-        for hour in &self.hours { (hour.time.as_str(), hour.code.as_deref(), hour.temperature.as_str()).hash(&mut hasher); }
-        for day in &self.days { (day.weekday.as_str(), day.description.as_str(), day.code.as_deref(), day.range.as_str(), day.is_today).hash(&mut hasher); }
-        hasher.finish()
-    }
 
 }
 

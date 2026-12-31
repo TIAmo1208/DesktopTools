@@ -1,4 +1,4 @@
-//! 仅在所属绘制线程、两次提交之间使用。把已经发布的指令重放到同设备的小位图，不采屏。
+//! 仅在所属绘制线程、两次提交之间使用。把内容自己的指令重放到同设备的小位图，不采屏。
 use super::*;
 impl Painter {
     pub(in crate::native_ui::render) fn read_bgra(&mut self,devices:&crate::native_ui::render::host::Devices,list:&DrawList,dpi:DpiScale,width:u32,height:u32)->Result<Vec<u8>> {

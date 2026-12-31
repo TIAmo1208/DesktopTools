@@ -184,7 +184,6 @@ pub(crate) fn action_for_choice(plan: &MenuPlan, selected: u32, snapshot: &Works
     {
         return Ok(WorkspaceMenuAction::Settings);
     }
-
     // 产品菜单动作提交后的单一布局事务。
     let command = if (MOVE_TO_FENCE_FIRST..REMOVE_FROM_FENCE).contains(&selected)
     {

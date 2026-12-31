@@ -309,6 +309,7 @@ pub(crate) fn outbound_request(base_url: &str, credential: Option<&ChannelCreden
 pub(crate) fn event_kind(channel_id: &str) -> String { format!("{EVENT_KIND_PREFIX}:{channel_id}") }
 
 /// 判断宿主事件种类是否是 loopback 数据通知；通道标识不能为空。
+#[cfg(test)]
 pub(crate) fn is_event_kind(kind: &str) -> bool { kind.strip_prefix(EVENT_KIND_PREFIX).is_some_and(|rest| rest.len() > 1 && rest.starts_with(':')) }
 
 /// 校验通道标识：与组件标识同一字符集，实例内唯一。

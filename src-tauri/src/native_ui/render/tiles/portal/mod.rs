@@ -1,8 +1,6 @@
 //! 文件夹门户内容：导航（上一级 / 根目录 / 折叠面包屑）、目录列表与滚动、加载·空·错误状态。
 //!
-//! 基准是旧 WebView 的 `FolderPortalSurface.tsx` / `FolderPortal.tsx` / `FolderPortal.css`，
-//! 逐项数值以 [`docs/design/原生还原契约.md`] 的 `portal.*` 键为准（宽 480×360 内容盒 476×328）：
-//! - 内容盒 = 格子内容视口（`.desktop-tile-viewport`：四周内缩 2、标题轨道下 2）；
+//! - 内容盒取格子内容视口，四周内缩 2、标题轨道下 2。
 //! - 门户内边距 1，导航轨道 28；上一级 / 根目录按钮 30×25、图标 16；
 //! - 面包屑基准字号 12、节点间距 4、分隔符左右各 4；超过三段的省略号与祖先段同为导航按钮，
 //!   点开的层级菜单只列被折叠段，选择后按该实例的导航动作切换；
@@ -10,7 +8,8 @@
 //!   图标槽 16、名称 13、图标与名称间距 8；
 //! - 状态行字号 13、左右外边距 8、上下外边距 28；错误态附「重试」行内动作。
 //!
-//! 规范未规定、由本实现自定的值标「自定」。图标是旧 CSS 的 folder/file 图形（不是 Shell 图像）。
+//! 规范未规定、由本实现自定的值标「自定」。条目图标按内容取系统事实：文件夹区分空/非空系统图标，
+//! 图片/音视频走 Shell 缩略图，其它文件取路径关联的系统图标；列表与平铺共用同一份缓存。
 
 use super::{
     draw::{Color, DrawCommand, DrawList, Rect, TextAlign},
@@ -22,8 +21,13 @@ mod geometry;
 mod paint;
 #[cfg(test)]
 mod tests;
-pub use geometry::{CrumbNode, RowLayout, PortalLayout, PortalHit, line_height, row_height, content_box, layout, layout_with, hit};
+pub use geometry::visible_name_rect;
+pub use geometry::{CrumbNode, PortalHit, PortalLayout, RowLayout, content_box, hit, layout, layout_with, line_height, row_height};
 pub use paint::draw;
+pub(in crate::native_ui::render) use paint::draw_with_folder_icon;
+
+/// 唤醒原生桌面常驻消息泵：门户命令线程只写静态队列，编辑窗与刷新仍由常驻线程处理。
+pub(crate) fn wake_desktop_pump() { super::resident::wake_pump(); }
 
 /// 导航轨道最低高（`文件夹门户.md`「导航轨道最低 28px」）。
 pub const NAV_HEIGHT: f32 = 28.0;
@@ -76,7 +80,7 @@ const MUTED_LIGHT: Color = Color::rgba(0x68, 0x74, 0x81, 0xFF);
 const ERROR_DARK: Color = Color::rgba(0xFD, 0xA2, 0x9B, 0xFF);
 const ERROR_LIGHT: Color = Color::rgba(0xB4, 0x23, 0x18, 0xFF);
 
-/// 一次门户读取的状态；错误与空目录必须可区分（旧 UI 的空态与错误态是两条分支）。
+/// 一次门户读取的状态；错误与空目录必须可区分。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PortalState
 {
@@ -103,6 +107,16 @@ impl PortalState
             Self::Ready | Self::Error => "",
         }
     }
+}
+
+/// 一个目录条目的图标事实：绝对路径与修改时间，供系统图标/预览缓存按文件身份取图。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PortalIconFact
+{
+    /// 条目绝对路径（当前目录 + 名称）。
+    pub path: String,
+    /// 文件修改时间（秒）；目录内容变化会更新它，作为图标缓存键的一部分。
+    pub modified_unix: Option<u64>,
 }
 
 /// 一个目录条目（名称 + 是否目录）；排序由目录读取侧保证（目录优先、名称升序）。
@@ -142,6 +156,8 @@ pub struct PortalView
     pub breadcrumb: Vec<Breadcrumb>,
     /// 当前目录条目（目录读取侧已排序）。
     pub items: Vec<PortalItem>,
+    /// 与 `items` 一一对应的图标事实；列表与平铺都从这里取路径与修改时间。
+    pub icon_facts: Vec<PortalIconFact>,
     pub state: PortalState,
     /// 错误正文（仅错误态）。
     pub error: Option<String>,
@@ -160,6 +176,8 @@ pub struct PortalStyle
     pub text: Color,
     pub accent: Color,
     pub dark: bool,
+    /// 列表行的中性选中/发丝边与行顶焦点条（主题 `decoration.*`；默认不启用）。
+    pub row: crate::native_ui::render::theme::RowStyle,
 }
 
 impl PortalStyle

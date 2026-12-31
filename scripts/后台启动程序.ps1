@@ -3,7 +3,6 @@
 param(
     [string]$Theme = "真机取证",
     [int]$TimeoutSeconds = 120,
-    [switch]$KeepRunning, # 兼容旧调用：默认即保留进程。
     [switch]$WaitForExit  # 需要脚本内等待退出时显式传入；非交互回合不要用。
 )
 

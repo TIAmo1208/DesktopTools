@@ -4,7 +4,7 @@ use std::sync::{Condvar, LazyLock, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -51,6 +51,8 @@ struct ComponentCatalog
     manifests: HashMap<String, ComponentManifest>,     // 已通过校验的清单。
     declarations: Vec<ComponentCapabilityDeclaration>, // 按身份排序的创建与移除能力。
     failures: Vec<ComponentRegistrationFailure>,       // 单个清单失败，不挡住其余。
+    // 仅保留当前选中字体的字节；包括失败结果。重扫清单时与整表一起失效。
+    font_cache: Option<(String, Option<std::sync::Arc<[u8]>>)>,
 }
 
 /// 提供官方插件注册、实例同步、能力调用和宿主事件。
@@ -81,6 +83,35 @@ impl ComponentRuntimeState
     }
 
     fn catalog(&self) -> std::sync::MutexGuard<'_, ComponentCatalog> { self.catalog.lock().unwrap_or_else(|error| error.into_inner()) }
+
+    /// 绘制线程按偏好取已注册的主题字族。Arc 身份即这一版资产的代次，同名重装不会复用旧字形。
+    pub(crate) fn active_font(&self, p: &crate::contracts::settings::ApplicationPreferences) -> Option<std::sync::Arc<[u8]>>
+    {
+        let mut catalog = self.catalog();
+        let path = p.theme_plugin_id.as_ref().filter(|id| !p.disabled_plugins.contains(id)).and_then(|id| catalog.manifests.get(id)).and_then(|m| m.theme_fonts.iter().find(|f| f.family == p.font_family)).map(|f| f.file.clone());
+        let Some(path) = path
+        else
+        {
+            catalog.font_cache = None;
+            return None;
+        };
+        if let Some((cached, bytes)) = &catalog.font_cache
+            && *cached == path
+        {
+            return bytes.clone();
+        }
+        let bytes = match read_font_bytes(&self.plugin_directory, &path)
+        {
+            Ok(bytes) => Some(std::sync::Arc::<[u8]>::from(bytes)),
+            Err(error) =>
+            {
+                crate::log_warn!("主题字体：无法读取 {path}，回退界面字体：{error}");
+                None
+            }
+        };
+        catalog.font_cache = Some((path, bytes.clone()));
+        bytes
+    }
 
     /// 实例的清单类型级下限（只读）：清单未声明 `[tiles]` 或所选类型没写最小尺寸时返回 `None`，
     /// 由调用方沿用公共底线。创建校验与手势期夹缩放必须走同一条解释，所以只读当前清单。
@@ -234,6 +265,7 @@ impl ComponentRuntimeState
     }
 
     /// 页面重载与宿主销毁清理该屏全部时间消费者。
+    #[cfg(test)]
     pub(crate) fn clear_time_monitor(monitor: &str)
     {
         TIME_CONSUMERS.0.lock().unwrap_or_else(|error| error.into_inner()).retain(|_, value| value != monitor);
@@ -241,15 +273,8 @@ impl ComponentRuntimeState
     }
 
     /// 原生桥只向仍有活动消费者的宿主交付时间事件。
+    #[cfg(test)]
     pub(crate) fn has_time_consumers(monitor: &str) -> bool { TIME_CONSUMERS.0.lock().unwrap_or_else(|error| error.into_inner()).values().any(|value| value == monitor) }
-
-    /// 暂停策略变化唤醒计时源重新判断活动消费者。
-    pub(crate) fn wake_time_source()
-    {
-        let consumers_guard = TIME_CONSUMERS.0.lock().unwrap_or_else(|error| error.into_inner()); // 与条件等待配对，防止丢失唤醒。
-        std::hint::black_box(&consumers_guard); // 锁必须保持到唤醒通知完成。
-        TIME_CONSUMERS.1.notify_one();
-    }
 
     /// 启动官方插件共享的低频宿主时间事件。
     pub fn start_host_events(app: AppHandle, read_preferences: crate::preferences::PreferencesReader)
@@ -338,7 +363,7 @@ impl ComponentRuntimeState
             crate::log_warn!("插件：清单注册失败，身份={}，原因={}", failure.component_id, failure.message); // 失败只留日志与消息，不占桌面。
         }
         let declarations = capability_declarations(&manifests); // 跟清单一起替换的能力声明。
-        Self { plugin_directory: plugin_directory.to_path_buf(), catalog: Mutex::new(ComponentCatalog { manifests, declarations, failures }), instances: Mutex::new(Vec::new()), revision: AtomicU64::new(1), next_event_sequence: AtomicU64::new(1), latest_host_event: Mutex::new(None), loopback: loopback::LoopbackRegistry::new() }
+        Self { plugin_directory: plugin_directory.to_path_buf(), catalog: Mutex::new(ComponentCatalog { manifests, declarations, failures, font_cache: None }), instances: Mutex::new(Vec::new()), revision: AtomicU64::new(1), next_event_sequence: AtomicU64::new(1), latest_host_event: Mutex::new(None), loopback: loopback::LoopbackRegistry::new() }
     }
 
     /// 将一个持久实例转换为成功或失败的隔离注册结果。
@@ -549,6 +574,7 @@ fn plugin_manifest_from_ini(folder_name: &str, folder: &std::path::Path, text: &
     let repository = plugin_repository(&id, values.get("repository").map(String::as_str)); // 非法地址视同未声明。
     let description = plugin_description(values.get("description").map(String::as_str)); // ini 按行切，换行写成 \n。
     let author = values.get("author").map(|value| value.trim().to_string()).unwrap_or_default(); // 缺省没有作者。
+    let updated_at = plugin_updated_at(values.get("updatedAt").map(String::as_str))?; // 可选版本日期；缺失不展示。
     let required_capabilities = plugin_capabilities(values.get("required_capabilities").map(String::as_str))?; // 缺省不声明任何能力。
     // 主题与格子共用入口脚本通道；只有入口文件真的不存在时才清空，免得现有无脚本主题收到一份假的加载失败。
     let script = if role == ComponentRole::Theme && !folder.join(&entry).is_file() { String::new() } else { script };
@@ -556,7 +582,7 @@ fn plugin_manifest_from_ini(folder_name: &str, folder: &std::path::Path, text: &
     let creatable = creatable && (role == ComponentRole::Tile || !script.is_empty());
     let max_tiles = if role == ComponentRole::Theme && !creatable { 0 } else { max_tiles }; // 不能创建的主题忽略格子上限。
     let icon_path = plugin_icon_path(folder, folder_name, &id, values.get("icon").map(String::as_str)); // 图标失败只清空该字段。
-    let manifest = ComponentManifest { id, name, version, entry: PLUGIN_SLOT_ENTRY.to_string(), script, role, stylesheet, stylesheet_cache_key, icon_path, theme_appearance, theme_ui_tokens, theme_ui, theme_notification, theme_boot, theme_fonts, required_capabilities, creatable, removable, island, persistence_version: 1, max_tiles, tile_types, repository, description, author };
+    let manifest = ComponentManifest { id, name, version, entry: PLUGIN_SLOT_ENTRY.to_string(), script, role, stylesheet, stylesheet_cache_key, icon_path, theme_appearance, theme_ui_tokens, theme_ui, theme_notification, theme_boot, theme_fonts, required_capabilities, creatable, removable, island, persistence_version: 1, max_tiles, tile_types, repository, description, author, updated_at };
     validate_manifest(&manifest).map_err(|error| error.message)?;
     Ok(manifest)
 }
@@ -689,6 +715,22 @@ fn plugin_flag(plugin_id: &str, key: &str, raw: Option<&str>, default: bool) -> 
 /// 现有 ini 不支持跨行，简介里的换行写成 \n，读的时候还原。
 fn plugin_description(raw: Option<&str>) -> String { raw.map(str::trim).filter(|value| !value.is_empty()).unwrap_or("").replace("\\n", "\n") }
 
+/// 可选版本日期，只接受零填充的 YYYY-MM-DD 真实公历日期；缺失返回空串。
+fn plugin_updated_at(raw: Option<&str>) -> Result<String, String>
+{
+    let value = raw.map(str::trim).filter(|value| !value.is_empty()).unwrap_or("");
+    if value.is_empty()
+    {
+        return Ok(String::new());
+    }
+    let padded = value.len() == 10 && value.bytes().enumerate().all(|(index, byte)| if index == 4 || index == 7 { byte == b'-' } else { byte.is_ascii_digit() });
+    if !padded || NaiveDate::parse_from_str(value, "%Y-%m-%d").is_err()
+    {
+        return Err("插件更新日期无效，应为 YYYY-MM-DD".to_string());
+    }
+    Ok(value.to_string())
+}
+
 /// 只保留 http 或 https。空值和非法值都视同未声明。
 pub(crate) fn plugin_repository(plugin_id: &str, raw: Option<&str>) -> String
 {
@@ -820,7 +862,7 @@ fn confirm_plugin_asset(folder: &std::path::Path, entry: &str, extension: &str, 
 const APPLICATION_FONTS: [&str; 6] = ["Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "SimSun", "Arial"];
 
 /// 单个主题字体文件的上限。
-const THEME_FONT_FILE_LIMIT: u64 = 16 * 1024 * 1024;
+const THEME_FONT_FILE_LIMIT: u64 = crate::backend::platform::windows::theme_font::MAX_FILE;
 /// 单个主题可声明的字体数量上限。
 const THEME_FONT_COUNT_LIMIT: usize = 4;
 /// 允许的主题字体扩展名。
@@ -999,9 +1041,9 @@ fn validate_fence_tokens(tokens: &crate::contracts::ThemeFenceTokens) -> Result<
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ThemeTokenData
 {
-    pub fence: crate::contracts::ThemeFenceTokens, // 桌面围栏令牌。
-    pub menu: crate::contracts::ThemeMenuTokens,   // 自绘菜单令牌。
-    pub decoration: Option<crate::contracts::ThemeDecoration>, // 原生装饰参数（十类），缺省不装饰。
+    pub fence: crate::contracts::ThemeFenceTokens,                 // 桌面围栏令牌。
+    pub menu: crate::contracts::ThemeMenuTokens,                   // 自绘菜单令牌。
+    pub decoration: Option<crate::contracts::ThemeDecoration>,     // 原生装饰参数（十类），缺省不装饰。
     pub ui: std::collections::BTreeMap<String, serde_json::Value>, // UI 参数（扁平键 → 原始值），类型与范围由渲染侧逐键校验。
 }
 
@@ -1029,8 +1071,7 @@ fn validate_menu_tokens(tokens: &crate::contracts::ThemeMenuTokens) -> Result<()
 /// 校验十类装饰参数：颜色 6/8 位十六进制、枚举有限、数值在区间内；任一非法让整份主题注册失败。
 fn validate_decoration(decoration: &crate::contracts::ThemeDecoration) -> Result<(), String>
 {
-    let color = |name: &str, value: &Option<String>| -> Result<(), String>
-    {
+    let color = |name: &str, value: &Option<String>| -> Result<(), String> {
         if let Some(value) = value.as_deref().filter(|value| !is_theme_rgba(value))
         {
             return Err(format!("主题装饰 {name} 颜色无效：{value}"));
@@ -1137,6 +1178,32 @@ fn validate_decoration(decoration: &crate::contracts::ThemeDecoration) -> Result
             return Err("主题装饰 overlay.opacity 超出范围".to_string());
         }
     }
+    if let Some(focus) = &decoration.focus
+    {
+        if focus.style.as_deref().is_some_and(|style| !matches!(style, "top" | "none"))
+        {
+            return Err("主题装饰 focus.style 无效".to_string());
+        }
+        if focus.duration_ms.is_some_and(|value| value > 1000)
+        {
+            return Err("主题装饰 focus.durationMs 超出范围".to_string());
+        }
+    }
+    if let Some(ticks) = &decoration.ticks
+        && ticks.style.as_deref().is_some_and(|style| !matches!(style, "corners" | "none"))
+    {
+        return Err("主题装饰 ticks.style 无效".to_string());
+    }
+    if let Some(selection) = &decoration.selection
+        && selection.style.as_deref().is_some_and(|style| !matches!(style, "wash" | "outline"))
+    {
+        return Err("主题装饰 selection.style 无效".to_string());
+    }
+    if let Some(material) = &decoration.material
+        && material.style.as_deref().is_some_and(|style| !matches!(style, "plate" | "none"))
+    {
+        return Err("主题装饰 material.style 无效".to_string());
+    }
     Ok(())
 }
 
@@ -1149,8 +1216,10 @@ fn validate_theme_ui_shape(value: &serde_json::Value) -> Result<(), String>
         let scalar = |value: &serde_json::Value| value.is_number() || value.is_string() || value.is_boolean();
         match value
         {
-            serde_json::Value::Number(_) | serde_json::Value::String(_) | serde_json::Value::Bool(_) => {}
-            serde_json::Value::Object(modes) if !modes.is_empty() && modes.keys().all(|mode| mode == "light" || mode == "dark") && modes.values().all(scalar) => {}
+            serde_json::Value::Number(_) | serde_json::Value::String(_) | serde_json::Value::Bool(_) =>
+            {}
+            serde_json::Value::Object(modes) if !modes.is_empty() && modes.keys().all(|mode| mode == "light" || mode == "dark") && modes.values().all(scalar) =>
+            {}
             _ => return Err(format!("主题 ui 键 {key} 只接受数值、字符串、布尔或浅/深对象")),
         }
     }
@@ -1174,16 +1243,7 @@ fn tokens_from_ui(ui: &serde_json::Map<String, serde_json::Value>) -> Result<(cr
     for mode in ["light", "dark"]
     {
         let mut set = serde_json::Map::new();
-        for (field, key) in [
-            ("border", "fence.color.border"),
-            ("surface", "fence.color.surface"),
-            ("text", "fence.color.text"),
-            ("active", "fence.color.active"),
-            ("warning", "fence.color.warning"),
-            ("error", "fence.color.error"),
-            ("muted", "fence.color.muted"),
-            ("itemTextShadow", "fence.itemTextShadow"),
-        ]
+        for (field, key) in [("border", "fence.color.border"), ("surface", "fence.color.surface"), ("text", "fence.color.text"), ("active", "fence.color.active"), ("warning", "fence.color.warning"), ("error", "fence.color.error"), ("muted", "fence.color.muted"), ("itemTextShadow", "fence.itemTextShadow")]
         {
             if let Some(value) = ui_mode(ui, key, mode)
             {
@@ -1245,6 +1305,11 @@ fn tokens_from_ui(ui: &serde_json::Map<String, serde_json::Value>) -> Result<(cr
         ("overlay.kind", "decoration.overlay.kind"),
         ("overlay.color", "decoration.overlay.color"),
         ("overlay.opacity", "decoration.overlay.opacity"),
+        ("focus.style", "decoration.focus.style"),
+        ("focus.durationMs", "decoration.focus.durationMs"),
+        ("ticks.style", "decoration.ticks.style"),
+        ("selection.style", "decoration.selection.style"),
+        ("material.style", "decoration.material.style"),
     ]
     {
         if let Some(value) = ui.get(key)
@@ -1297,6 +1362,30 @@ pub(crate) fn read_theme_tokens(folder: &std::path::Path) -> Result<ThemeTokenDa
     Ok(ThemeTokenData { fence, menu, decoration, ui: ui.into_iter().collect() })
 }
 
+/// 每次打开字体都复核插件路径边界；按实际读取量限制内存，文件并发增长也不能绕过上限。
+pub(crate) fn read_font_bytes(folder: &std::path::Path, file: &str) -> Result<Vec<u8>, String>
+{
+    use std::io::Read;
+    let extension = std::path::Path::new(file).extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    if !THEME_FONT_EXTENSIONS.contains(&extension)
+    {
+        return Err("主题字体文件类型不支持".into());
+    }
+    confirm_plugin_asset(folder, file, extension, false)?;
+    let source = std::fs::File::open(folder.join(file)).map_err(|e| format!("读取主题字体失败：{e}"))?;
+    if source.metadata().map_err(|e| e.to_string())?.len() > THEME_FONT_FILE_LIMIT
+    {
+        return Err("主题字体文件超过 16 MiB".into());
+    }
+    let mut bytes = Vec::new();
+    source.take(THEME_FONT_FILE_LIMIT + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > THEME_FONT_FILE_LIMIT
+    {
+        return Err("主题字体文件超过 16 MiB".into());
+    }
+    Ok(bytes)
+}
+
 /// 校验字体声明并转成插件根相对路径。文件必须存在，数量、体积和扩展名都有上限。
 fn read_theme_fonts(folder: &std::path::Path, folder_name: &str, declarations: Vec<ThemeFontDocument>) -> Result<Vec<ThemeFont>, String>
 {
@@ -1315,17 +1404,6 @@ fn read_theme_fonts(folder: &std::path::Path, folder_name: &str, declarations: V
         {
             return Err("主题字体族名重复".to_string());
         }
-        let extension = std::path::Path::new(&file).extension().and_then(|value| value.to_str()).unwrap_or_default(); // 声明里的扩展名按原样比较。
-        if !THEME_FONT_EXTENSIONS.contains(&extension)
-        {
-            return Err("主题字体文件类型不支持".to_string());
-        }
-        confirm_plugin_asset(folder, &file, extension, false)?;
-        let size = std::fs::metadata(folder.join(&file)).map_err(|error| format!("读取主题字体失败：{error}"))?.len();
-        if size > THEME_FONT_FILE_LIMIT
-        {
-            return Err("主题字体文件超过 16 MiB".to_string());
-        }
         if !(100..=900).contains(&weight)
         {
             return Err("主题字体字重超出范围".to_string());
@@ -1334,6 +1412,8 @@ fn read_theme_fonts(folder: &std::path::Path, folder_name: &str, declarations: V
         {
             return Err("主题字体字形无效".to_string());
         }
+        let bytes = read_font_bytes(folder, &file)?;
+        crate::backend::platform::windows::theme_font::validate(&bytes).map_err(|e| format!("主题字体不可用，字族={family}，文件={file}，错误={e}"))?;
         fonts.push(ThemeFont { family, file: format!("{folder_name}/{file}"), weight, style });
     }
     Ok(fonts)

@@ -223,14 +223,14 @@ export const WeatherSettings = ({ leaveGuard, onStatus, onBusy, openAddKey }: We
                         {form.adding && (
                             <div className="weather-settings__row">
                                 <span>供应商</span>
-                                <div className="weather-settings__segmented" role="tablist" aria-label="供应商">
+                                <div className="settings__segmented" role="tablist" aria-label="供应商">
                                     {(Object.keys(WEATHER_SOURCES) as WeatherSource[]).map((item) => (
                                         <button
                                             key={item}
                                             type="button"
                                             role="tab"
                                             aria-selected={item === form.source}
-                                            className={`weather-settings__segment${item === form.source ? " is-active" : ""}`}
+                                            className={`settings__segment${item === form.source ? " is-active" : ""}`}
                                             disabled={!!busy}
                                             onClick={() => switchSource(item)}
                                          data-button="primary">

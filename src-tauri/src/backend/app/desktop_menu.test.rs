@@ -14,6 +14,19 @@ fn weather_action_is_registered_with_its_icon_source()
     assert!(include_str!("../commands/workspace_menu.rs").contains("0x780C"), "两侧菜单必须共用同一个产品命令编号");
 }
 
+/// 同一次点击的重复转发在合并窗口内只执行首次；窗口过后与其它动词仍各自执行。
+#[test]
+fn repeated_forwards_of_one_click_run_once()
+{
+    let start = std::time::Instant::now();
+    assert!(super::accept_dispatch(0x780A, start), "首次转发必须执行");
+    assert!(!super::accept_dispatch(0x780A, start + std::time::Duration::from_millis(10)), "同次点击的后续辅助进程必须合并");
+    assert!(!super::accept_dispatch(0x780A, start + super::DISPATCH_MERGE_WINDOW - std::time::Duration::from_millis(1)), "窗口边界内仍属于同一次点击");
+    assert!(super::accept_dispatch(0x780C, start + std::time::Duration::from_millis(20)), "不同动词不互相合并");
+    assert!(super::accept_dispatch(0x780A, start + super::DISPATCH_MERGE_WINDOW), "窗口过后再次点击仍执行");
+    assert!(!super::accept_dispatch(0x780A, start + super::DISPATCH_MERGE_WINDOW + std::time::Duration::from_millis(5)), "新一次点击的重复转发同样合并");
+}
+
 /// 动作插入导致序号变化后重复注册，旧子键必须消失且全部当前动作保留。
 #[test]
 fn registration_replaces_stale_actions()

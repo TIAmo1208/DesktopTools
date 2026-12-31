@@ -8,7 +8,7 @@ use super::{
     content::{CollectSource, Content, weather_bar_fraction, weather_bar_grab},
     preview_hover::{HoverAction, HoverPreview},
     preview_window::{PreviewContent, PreviewState},
-    workspace_scene::{draw_with_focus_content_and_plugins, intersect, layout_fingerprint, read_scene, scene_hits, PluginStage},
+    workspace_scene::{draw_with_focus_content_thumbs_plugins_selected, intersect, layout_fingerprint, read_scene, scene_hits, PluginStage},
 };
 use crate::contracts::{WorkspaceSnapshot, settings::ApplicationPreferences};
 use serde_json::{Value, json};
@@ -98,7 +98,7 @@ impl Scene
     fn hits(&self, f: Option<&str>) -> HitScene
     {
         let plugins = self.plugins.borrow();
-        clipped(scene_hits(&self.s, &self.p, &self.id, self.desktop, f, plugins.frames_for(&self.id)), self.crop, f)
+        clipped(scene_hits(&self.s, &self.p, &self.id, self.desktop, f, plugins.frames_for(&self.id), &crate::native_ui::render::ui_params::UiParams::load(&self.p)), self.crop, f)
     }
     fn frame(&self, f: Option<&str>) -> DrawList
     {
@@ -107,7 +107,7 @@ impl Scene
         // 窗口有自己的底色，明确区别于透明桌面；工作区空白仍可命中。
         l.push(DrawCommand::FillRoundRect { rect: size, radius: 0., color: Color(0x283236ff) });
         let plugins = self.plugins.borrow();
-        let contents = draw_with_focus_content_and_plugins(&self.s, &self.p, &self.id, self.desktop, f, self.content.as_ref(), plugins.frames_for(&self.id)).translated(-self.crop.x, -self.crop.y);
+        let contents = draw_with_focus_content_thumbs_plugins_selected(&self.s, &self.p, &self.id, self.desktop, f, self.content.as_ref(), None, plugins.frames_for(&self.id), &[], None, &mut Default::default(), std::time::Instant::now()).translated(-self.crop.x, -self.crop.y);
         for c in contents.commands()
         {
             l.push(c.clone());
@@ -122,7 +122,7 @@ const TIMER_LEAVE: usize = 1;
 /// 指针落在哪个可交互控件上（共用实现见 `workspace_scene::control_at`）。
 fn control_at(scene: &Scene, content: &Content, point: (f32, f32)) -> Option<(String, String)>
 {
-    super::workspace_scene::control_at(&scene.s, &scene.p, &scene.id, scene.desktop, content, point)
+    super::workspace_scene::control_at(&scene.s, &scene.p, &scene.id, scene.desktop, content, None, point)
 }
 
 /// 仅显式验收用：在 HWND 所属 GUI 线程逐个定向投递，不走系统输入流，不调用焦点状态机。
@@ -247,7 +247,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
     let plugins = std::cell::RefCell::new(if fixture { PluginStage::empty() } else { PluginStage::load(&s, &p, None) });
     // 内置内容：自包含模式不读盘；持久模式读真实收集箱/天气，绘制与悬停预览共用。
     let content = if fixture { None } else { super::workspace_scene::config_dir().ok().map(|directory| Content::read(&directory, &s, &p)) };
-    let mut scene = Scene { s, p, id: if fixture { "fixture".into() } else { m.id.clone() }, desktop: if fixture { HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, w, h), dpi) } else { desktop }, crop, content, plugins };
+    let scene = Scene { s, p, id: if fixture { "fixture".into() } else { m.id.clone() }, desktop: if fixture { HostGeometry::for_work_area(PixelRect::from_xywh(0, 0, w, h), dpi) } else { desktop }, crop, content, plugins };
     let mut focus = FocusState::default();
     let work_dip = Rect::new(0., 0., dpi.px_to_dip(work.width()), dpi.px_to_dip(work.height())); // 全工作区 DIP，用于预览定位。
     // 收集箱内容：行布局与悬停预览都读这一份（不重复读盘）。
@@ -461,7 +461,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
                         }
                         if component.component_id == "official.collect-box"
                         {
-                            let area = super::content::collect_bands(area).0; // 只滚列表区。
+                            let area = content.collect_bands(area).0; // 只滚列表区。
                             let step = (msg.wParam.0 >> 16) as i16 as f32 / 120.0 * 48.0; // 每格 48 DIP。
                             let max = content.collect_scroll_max(area, &component.instance_id);
                             let next = (content.collect_scroll(&component.instance_id) - step).clamp(0., max);
@@ -607,7 +607,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
                             }
                             break;
                         }
-                        let area = super::content::collect_bands(area).0;
+                        let area = content.collect_bands(area).0;
                         let max = content.collect_scroll_max(area, instance);
                         content.set_collect_scroll(instance, super::content::collect_scroll_from_pointer(area, max, point[1], *grab));
                         paint(&mut painter, focus.focused_id(), probe && activated_at.is_none())?;
@@ -673,13 +673,13 @@ pub fn run_live(fixture: bool) -> Result<Value>
             {
                 if let Some(area) = super::workspace_scene::component_content_box(&scene.s, &scene.p, &scene.id, scene.desktop, &component.instance_id)
                 {
-                    let (list, _, _) = super::content::collect_bands(area); // 行只在列表区里。
+                    let (list, _, _) = content.collect_bands(area); // 行只在列表区里。
                     hover_row = content.collect_row_at(list, &component.instance_id, (point[0], point[1]));
                 }
                 hover_target = hover_row.map(|index| format!("collect:{index}"));
             }
         }
-        if let Some(state) = preview.as_mut() { state.finish_decode(&devices,&mut painter); }
+        if let Some(state) = preview.as_mut() { state.finish_decode(&devices,&mut painter,false); } // 诊断样本保持静态。
         if content.is_some()
         {
             let target = hover_target.as_deref();
@@ -698,7 +698,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
                             let card = match content.collect_preview(index)
                             {
                                 Some(CollectSource::Markdown(text)) => Some(PreviewContent::Markdown(text.clone())),
-                                Some(CollectSource::Image(path)) => Some(PreviewContent::Image(path.clone())),
+                                Some(CollectSource::Image(path) | CollectSource::NativeVector(path)) => Some(PreviewContent::Image(path.clone())),
                                 None => None,
                             };
                             if let Some(card) = card
@@ -796,7 +796,7 @@ pub fn run_live(fixture: bool) -> Result<Value>
                     {
                         continue;
                     }
-                    let area = super::content::collect_bands(area).0; // 滚动条只在列表区。
+                    let area = content.collect_bands(area).0; // 滚动条只在列表区。
                     if let Some((track, thumb)) = content.collect_scrollbar(area, &component.instance_id)
                     {
                         if thumb.contains(point[0], point[1])

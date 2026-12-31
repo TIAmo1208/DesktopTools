@@ -134,7 +134,7 @@ pub(super) fn validate(list: &DrawList) -> Result<(), String>
                 points(p)?;
                 scalar("width", *width, true)
             }
-            Text { rect, size, .. } | Caption { rect, size, .. } | TabularCaption { rect, size, .. } =>
+            Text { rect, size, .. } | Caption { rect, size, .. } | CenteredCaption { rect, size, .. } | TabularCaption { rect, size, .. } =>
             {
                 check_rect(*rect)?;
                 scalar("size", *size, true)?;

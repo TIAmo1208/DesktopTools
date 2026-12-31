@@ -1,36 +1,6 @@
 use super::*;
 use windows::Win32::System::Ole::DROPEFFECT_COPY;
 
-/// 验证未知、过期、跨屏及错误坐标的渲染确认不能授权投放。
-#[test]
-fn preview_requires_live_session_and_matching_view()
-{
-    let monitor = crate::contracts::DesktopHostMonitor { id: "preview-screen".into(), name: "preview-screen".into(), primary: false, x: -1000, y: 0, width: 1000, height: 800, work_x: -1000, work_y: 0, work_width: 1000, work_height: 800, scale_factor: 2.0, dpi: 192 }; // 负坐标与混合 DPI。
-    let point = POINTL { x: -970, y: 60 }; // 对应 DIP (15, 30)。
-    let preview = DropPreview { collect_items: Vec::new(), session: "preview-test".into(), sequence: 2, geometry_revision: 1, revision: 7, monitor_id: monitor.id.clone(), pointer: crate::contracts::WorkspacePoint { left: 15.0, top: 30.0 }, regions: vec![crate::contracts::HitRegion { id: "background".into(), kind: "workspace-background".into(), left: 0.0, top: 0.0, width: 500.0, height: 400.0, priority: 1, target_path: None }], fence_scrolls: Vec::new() }; // 已呈现的合法几何。
-    publish_preview(preview.clone()).unwrap();
-    assert!(confirmed_preview(&preview.session, 2, 7, &monitor, &point).is_none());
-    set_preview_session(&preview.session, true);
-    publish_preview(preview.clone()).unwrap();
-    assert!(confirmed_preview(&preview.session, 2, 7, &monitor, &point).is_some());
-    assert!(confirmed_preview(&preview.session, 1, 7, &monitor, &point).is_none());
-    assert!(confirmed_preview(&preview.session, 3, 7, &monitor, &point).is_some());
-    assert!(confirmed_preview(&preview.session, 2, 8, &monitor, &point).is_none());
-    assert!(confirmed_preview(&preview.session, 2, 7, &monitor, &POINTL { x: -968, y: 60 }).is_some());
-    PREVIEW_CHECKS.with(|checks| assert_eq!(checks.borrow().get(&preview.session).unwrap(), &[3, 0, 1, 1, 0, 0, 0])); // 旧序号与实时坐标均不再单独拒绝。
-    let mut older = preview.clone(); // 迟到帧不能覆盖已确认的新序号。
-    older.sequence = 1;
-    publish_preview(older).unwrap();
-    assert!(confirmed_preview(&preview.session, 2, 7, &monitor, &point).is_some());
-    let mut invalid = preview.clone(); // 有效序号也不能授权越界几何。
-    invalid.regions[0].left = -1.0;
-    publish_preview(invalid).unwrap();
-    assert!(confirmed_preview(&preview.session, 2, 7, &monitor, &point).is_none());
-    set_preview_session(&preview.session, false);
-    publish_preview(preview.clone()).unwrap();
-    assert!(confirmed_preview(&preview.session, 2, 7, &monitor, &point).is_none());
-}
-
 /// 真实 COM 回调验证无 Enter 的释放被拒绝，重复 Leave 不创建虚假会话。
 #[test]
 fn inactive_target_rejects_drop_and_ignores_leave()
@@ -99,7 +69,9 @@ fn failed_drop_cleans_active_session_once()
         let collect = SourceDragGuard::register(&data, &["source".to_string()], pointer_offset, false, Some(vec!["note.md".into()]), None).unwrap(); // 同一 COM 登记携带收集业务身份。
         assert_eq!(source_drag_session(&data).unwrap().collect_names.as_deref(), Some(["note.md".to_string()].as_slice()));
         assert!(!source_drag_session(&data).unwrap().portal_source);
+        assert!(collect_drag_origin(&data), "收集来源判据只认真实登记身份");
         drop(collect);
+        assert!(!collect_drag_origin(&data), "源会话结束后收集来源判据必须清除");
         let phases = Rc::new(RefCell::new(Vec::new())); // 验证每阶段只通知一次。
         let recorded = Rc::clone(&phases); // 回调共享的检查记录。
         let target = create_drop_target(
@@ -166,4 +138,29 @@ fn drag_start_gate_requires_single_flight_pressed_button_and_sources()
     assert_eq!(drag_start_gate(false, true, 0), Err(DragStartBlocker::NoSources), "没有来源不启动");
     // 顺序固定：在途优先于松手优先于空来源，日志与取消原因稳定。
     assert_eq!(drag_start_gate(true, false, 0), Err(DragStartBlocker::InFlight));
+}
+
+/// 收集箱收入的默认操作与 Ctrl/Shift 覆盖必须唯一决定 OLE 效果及实际 copy/move/link。
+#[test]
+fn collect_drop_choice_matches_default_and_explicit_modifiers()
+{
+    use super::{collect_drop_choice, collect_mode_for_effect};
+    use windows::Win32::System::Ole::{DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE, MK_ALT};
+    use windows::Win32::System::SystemServices::{MK_CONTROL, MK_RBUTTON, MK_SHIFT};
+    let all = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+    let keys = |bits: u32| MODIFIERKEYS_FLAGS(bits);
+    assert_eq!(collect_drop_choice("copy", all, keys(0)), Some((DROPEFFECT_COPY, "copy")));
+    assert_eq!(collect_drop_choice("move", all, keys(0)), Some((DROPEFFECT_MOVE, "move")));
+    assert_eq!(collect_drop_choice("link", all, keys(0)), Some((DROPEFFECT_LINK, "link")), "链接也可作为默认操作");
+    assert_eq!(collect_drop_choice("move", all, keys(MK_CONTROL.0)), Some((DROPEFFECT_COPY, "copy")), "Ctrl 临时改复制");
+    assert_eq!(collect_drop_choice("link", all, keys(MK_SHIFT.0)), Some((DROPEFFECT_MOVE, "move")), "Shift 临时改移动");
+    assert_eq!(collect_drop_choice("copy", all, keys(MK_CONTROL.0 | MK_SHIFT.0)), Some((DROPEFFECT_LINK, "link")), "Ctrl+Shift 只保存链接");
+    assert_eq!(collect_drop_choice("copy", all, keys(MK_ALT)), Some((DROPEFFECT_COPY, "copy")), "Alt 不改变收入操作");
+    assert_eq!(collect_drop_choice("copy", DROPEFFECT_COPY | DROPEFFECT_MOVE, keys(MK_CONTROL.0 | MK_SHIFT.0)), None, "显式链接源端不允许时拒绝，不静默改做移动");
+    assert_eq!(collect_drop_choice("copy", all, keys(MK_RBUTTON.0)), None, "右键拖放仍拒绝");
+    assert_eq!(collect_drop_choice("link", DROPEFFECT_COPY | DROPEFFECT_MOVE, keys(0)), None, "默认链接源端不支持时拒绝，不静默改成会移动文件的显式操作");
+    assert_eq!(collect_mode_for_effect(DROPEFFECT_COPY), Some("copy"));
+    assert_eq!(collect_mode_for_effect(DROPEFFECT_MOVE), Some("move"));
+    assert_eq!(collect_mode_for_effect(DROPEFFECT_LINK), Some("link"));
+    assert_eq!(collect_mode_for_effect(DROPEFFECT_NONE), None);
 }

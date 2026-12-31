@@ -151,7 +151,7 @@ fn migrate_config_directory(source: &std::path::Path, target: &std::path::Path, 
         return Err(io::Error::other("目录不能互相包含，且目标目录必须为空"));
     }
     // 整目录复制，不再按固定名单挑选；不跟随链接或重解析点，插件设置因此一起离开。
-    let mut pending = vec![(source_real.clone(), target_real)]; // 待复制的目录或文件，根目录本身已经存在。
+    let mut pending = vec![(source_real.clone(), target_real.clone())]; // 待复制的目录或文件，根目录本身已经存在。
     while let Some((from, to)) = pending.pop()
     {
         use std::os::windows::fs::MetadataExt;
@@ -185,7 +185,9 @@ fn migrate_config_directory(source: &std::path::Path, target: &std::path::Path, 
             output.sync_all()?;
         }
     }
-    // 复制完成后才切换指针；写调用方传入的目标绝对路径，避免 canonicalize 的 verbatim 形式进入指针。
+    // 复制完成后改写清单与删除包快照中的受管旧前缀，外部链接与 URL 保持不变。
+    crate::backend::features::collect::rewrite_for_migration(&source_real, &target_real)?;
+    // 改写完成后才切换指针；写调用方传入的目标绝对路径，避免 canonicalize 的 verbatim 形式进入指针。
     save_json_atomic(pointer, &target)
 }
 
@@ -223,7 +225,7 @@ impl SettingsState
     /// 保存成功后替换内存状态，失败时保留原值。
     pub fn save(&self, mut preferences: ApplicationPreferences) -> Result<ApplicationPreferences, String>
     {
-        preferences.disabled_plugins = crate::contracts::settings::normalize_disabled_plugins(std::mem::take(&mut preferences.disabled_plugins)); // 手写结构也走同一条丢弃规则。
+        Self::normalize_for_write(&mut preferences); // 手写结构也走同一条丢弃规则。
         validate_preferences(&preferences)?;
         let mut current = self.preferences.lock().map_err(|_| "设置状态不可用".to_string())?; // 当前串行提交锁。
         self.commit(&mut current, preferences)
@@ -235,9 +237,18 @@ impl SettingsState
         let mut current = self.preferences.lock().map_err(|_| "设置状态不可用".to_string())?; // 与整份保存共用串行锁。
         let mut next = current.clone(); // 修改候选副本，失败不泄漏部分字段。
         patch(&mut next)?;
-        next.disabled_plugins = crate::contracts::settings::normalize_disabled_plugins(std::mem::take(&mut next.disabled_plugins));
+        Self::normalize_for_write(&mut next); // 补丁路径与整份保存共用同一条写入归一。
         validate_preferences(&next)?;
         self.commit(&mut current, next)
+    }
+
+    /// 写入归一：任何保存入口都先把可丢弃的集合字段收敛到合法形态，再校验与落盘。
+    ///
+    /// 目前收口两处：停用名单与岛卡顺序；读取侧的反序列化另有同一套规则，用于手改文件。
+    fn normalize_for_write(preferences: &mut ApplicationPreferences)
+    {
+        preferences.disabled_plugins = crate::contracts::settings::normalize_disabled_plugins(std::mem::take(&mut preferences.disabled_plugins));
+        preferences.island_card_order = crate::contracts::settings::normalize_island_card_order(std::mem::take(&mut preferences.island_card_order));
     }
 
     /// 两种保存入口共用唯一的落盘与成功提交逻辑；调用方必须持有偏好锁。
@@ -567,7 +578,10 @@ pub(crate) fn inspect_plugin_folder(source: &Path, plugin_root: &Path) -> Result
     let package_dir = locate_plugin_folder(source)?; // 含 manifest.ini 的那一层。
     let values = read_plugin_ini(&package_dir.join("manifest.ini"))?;
     let prepared = validate_plugin_source(&values, plugin_root, source.file_name().and_then(|name| name.to_str()).unwrap_or("插件"))?;
-    confirm_entry_file(&package_dir, &values["entry"])?;
+    if let Some(entry) = values.get("entry").map(|value| value.trim()).filter(|value| !value.is_empty())
+    {
+        confirm_entry_file(&package_dir, entry)?;
+    }
     Ok(PreparedPlugin { package_dir, archive: None, ..prepared })
 }
 
@@ -581,10 +595,13 @@ pub(crate) fn inspect_plugin_archive(archive_path: &Path, plugin_root: &Path) ->
     let values = parse_plugin_ini(&manifest)?;
     let source_name = archive_path.file_name().and_then(|name| name.to_str()).unwrap_or("插件");
     let prepared = validate_plugin_source(&values, plugin_root, source_name)?;
-    let entry = prefix.clone() + &values["entry"].replace('\\', "/");
-    if !entries.iter().any(|item| item.name == entry && !item.directory)
+    if let Some(entry) = values.get("entry").map(|value| value.trim()).filter(|value| !value.is_empty())
     {
-        crate::log_warn!("插件安装：压缩包里没有入口脚本，仍继续安装，入口={}", values["entry"]);
+        let entry = prefix.clone() + &entry.replace('\\', "/");
+        if !entries.iter().any(|item| item.name == entry && !item.directory)
+        {
+            crate::log_warn!("插件安装：压缩包里没有入口脚本，仍继续安装，入口={}", values["entry"]);
+        }
     }
     Ok(PreparedPlugin { package_dir: PathBuf::new(), archive: Some((archive_path.to_path_buf(), prefix)), ..prepared })
 }
@@ -707,10 +724,17 @@ fn validate_plugin_source(values: &std::collections::HashMap<String, String>, pl
     }
     let version = values.get("version").map(|value| value.trim()).filter(|value| !value.is_empty()).ok_or_else(|| "插件清单缺少 version".to_string())?;
     let incoming = parse_version(version).ok_or_else(|| "插件版本无效".to_string())?;
-    let entry = values.get("entry").map(|value| value.trim()).filter(|value| !value.is_empty()).ok_or_else(|| "插件清单缺少 entry；没有 entry 时必须在 [entries] 声明 settings".to_string())?;
-    if Path::new(entry).is_absolute() || entry.contains('\\') || Path::new(entry).components().any(|part| !matches!(part, std::path::Component::Normal(_))) || !entry.to_ascii_lowercase().ends_with(".js")
+    let is_theme = values.get("role").is_some_and(|role| role.trim() == "theme");
+    if let Some(entry) = values.get("entry").map(|value| value.trim()).filter(|value| !value.is_empty())
     {
-        return Err(format!("插件入口脚本超出插件目录：{entry}"));
+        if Path::new(entry).is_absolute() || entry.contains('\\') || Path::new(entry).components().any(|part| !matches!(part, std::path::Component::Normal(_))) || !entry.to_ascii_lowercase().ends_with(".js")
+        {
+            return Err(format!("插件入口脚本超出插件目录：{entry}"));
+        }
+    }
+    else if !is_theme
+    {
+        return Err("插件清单缺少 entry；没有 entry 时必须在 [entries] 声明 settings".to_string());
     }
     let app_version = parse_version(env!("CARGO_PKG_VERSION")).ok_or_else(|| "程序版本无效".to_string())?;
     if let Some(minimum) = values.get("minAppVersion").map(|value| value.trim()).filter(|value| !value.is_empty())

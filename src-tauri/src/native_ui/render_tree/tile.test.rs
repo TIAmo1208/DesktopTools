@@ -108,6 +108,14 @@ fn disk_plugin_plays_two_distinct_opacity_segments_and_holds_endpoint()
     drop(session);
     let mut tiles = super::tile::PluginTiles::new();
     tiles.insert("fixture", frame);
+    let now = std::time::Instant::now();
+    let mut resumed = tiles.clone();
+    assert!(resumed.sample_animations(now, true));
+    assert!(!resumed.sample_animations(now + std::time::Duration::from_secs(2), true));
+    let mut disabled = tiles.clone();
+    assert!(!disabled.sample_animations(now, false));
+    assert_eq!(disabled, resumed);
+    assert_eq!(resumed.get("fixture").unwrap().draw.commands().first(), Some(&DrawCommand::PushOpacity { opacity: 0.5 }));
     for (delta, dirty, expected) in [(0., false, 0.25), (250., true, 0.625), (250., true, 1.), (250., false, 1.), (250., true, 0.5), (9000., false, 0.5)]
     {
         assert_eq!(tiles.advance_animations(delta), dirty);

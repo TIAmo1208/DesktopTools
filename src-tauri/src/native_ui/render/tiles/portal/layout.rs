@@ -352,3 +352,11 @@ impl PortalLayout
         (!targets.is_empty()).then_some(targets)
     }
 }
+
+/// 仍完整出现在滚动视口内的目标行名称盒：重命名编辑窗只贴合当前看得见的名称，不跟随滚出或裁切的行。
+pub fn visible_name_rect(layout: &PortalLayout, index: usize) -> Option<Rect>
+{
+    let name = layout.rows.iter().find(|row| row.index == index)?.name; // 布局只保留与滚动区相交的行。
+    let area = layout.scroll_area;
+    (name.width > 0.0 && name.height > 0.0 && name.x >= area.x && name.y >= area.y && name.right() <= area.right() && name.bottom() <= area.bottom()).then_some(name)
+}

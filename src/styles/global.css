@@ -28,12 +28,14 @@
 /* 装饰过渡仅在有效动画开关开启时生效，默认即时响应。 */
 :root[data-interface-animations="on"] {
     --interface-transition-duration: 120ms;
+    --switch-transition-duration: 180ms;
 }
 
 /* 选择跟随系统时，减少动态效果关闭过渡，不影响进度或实时拖动反馈。 */
 @media (prefers-reduced-motion: reduce) {
     :root[data-interface-animations] {
         --interface-transition-duration: 0ms;
+        --switch-transition-duration: 0ms;
     }
 }
 
@@ -55,20 +57,6 @@ body,
 body {
     min-height: 100vh;
     background: var(--color-background);
-}
-
-/* 正式透明宿主页面透出 Windows 壁纸。 */
-html[data-desktop-host="true"],
-html[data-desktop-host="true"] body,
-html[data-desktop-host="true"] #root {
-    overflow: hidden;
-    background: transparent;
-}
-
-/* 宿主根占满视口且脱离文档流：页内第三方注入（如 Vditor 图标精灵）不再推移桌面层。 */
-html[data-desktop-host="true"] #root {
-    position: absolute;
-    inset: 0;
 }
 
 /* 用户选择或系统主题解析后的深色变量。 */

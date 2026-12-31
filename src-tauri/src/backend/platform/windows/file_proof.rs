@@ -15,15 +15,6 @@ use crate::file_proof::FileEntry;
 /// 在所有退出路径释放 CNG 哈希对象。
 struct HashHandle(BCRYPT_HASH_HANDLE);
 
-/// 读取实际卷身份，默认拖放效果不能按盘符猜测重定向或目录连接。
-pub(crate) fn volume_id(path: &Path) -> Result<u64, String>
-{
-    let file = OpenOptions::new().access_mode(0x80).share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(path).map_err(|error| error.to_string())?; // FILE_READ_ATTRIBUTES，不读取文件内容。
-    let mut identity = FILE_ID_INFO::default();
-    unsafe { GetFileInformationByHandleEx(HANDLE(file.as_raw_handle()), FileIdInfo, (&mut identity as *mut FILE_ID_INFO).cast(), std::mem::size_of::<FILE_ID_INFO>() as u32) }.map_err(|error| error.to_string())?;
-    Ok(identity.VolumeSerialNumber)
-}
-
 impl Drop for HashHandle
 {
     fn drop(&mut self) { let _ = unsafe { BCryptDestroyHash(self.0) }; }

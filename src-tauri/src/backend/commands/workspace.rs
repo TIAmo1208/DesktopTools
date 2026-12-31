@@ -20,15 +20,26 @@ pub fn apply_workspace_command(app: AppHandle, state: State<'_, WorkspaceState>,
 /// 两种 transport 共用的命令执行与事件发布。
 pub(crate) fn execute_apply_workspace_command(app: &AppHandle, state: &WorkspaceState, desktop_items: &DesktopItemState, runtime: &DesktopHostRuntime, monitor_id: String, command: WorkspaceCommand) -> Result<WorkspaceSnapshot, WorkspaceError>
 {
+    // 仅测量待定位的两种格子，不记录城市、路径或组件状态。
+    let timing = match &command {
+        WorkspaceCommand::CreateComponent { component_id, .. } if component_id == super::COLLECT_COMPONENT_ID || component_id == super::WEATHER_COMPONENT_ID => Some((component_id.clone(), std::time::Instant::now())),
+        _ => None,
+    };
     let before_revision = state.snapshot()?.revision; // 判断布局命令是否真正创建新统一时间线分支的修订号。
     let history_command = matches!(&command, WorkspaceCommand::SetFolderPortalAppearance { .. } | WorkspaceCommand::UndoLayout | WorkspaceCommand::RedoLayout | WorkspaceCommand::SetTileAppearance { .. } | WorkspaceCommand::RenameFence { .. } | WorkspaceCommand::SetFenceAutoExpand { .. } | WorkspaceCommand::SetFenceCollapsed { .. }); // 外观和历史命令不创建新的 Shell 重做分支。
     // 已原子持久化的下一工作区快照。
     let snapshot = apply_workspace_state_command(state, runtime, &monitor_id, command)?;
+    let committed = timing.as_ref().map(|_| std::time::Instant::now());
     if !history_command && snapshot.revision != before_revision
     {
         desktop_items.clear_redo_history().map_err(|error| WorkspaceError::history_failed(&error.message))?;
     }
-    publish_workspace_snapshot(app, &snapshot)?;
+    let publishing = timing.as_ref().map(|_| std::time::Instant::now());
+    let published = publish_workspace_snapshot(app, &snapshot);
+    if let (Some((kind, start)), Some(commit), Some(publish)) = (timing, committed, publishing) {
+        crate::log_info!("创建格子：组件={kind}，修订={}，布局事务={}ms，清理重做={}ms，事件发布={}ms，发布成功={}", snapshot.revision, (commit-start).as_millis(), (publish-commit).as_millis(), publish.elapsed().as_millis(), published.is_ok());
+    }
+    published?;
     Ok(snapshot)
 }
 
@@ -204,7 +215,7 @@ pub(crate) fn reconcile_workspace_environment(state: &WorkspaceState, runtime: &
         WorkspaceError::state_unavailable()
     })?;
     let monitors = host_snapshot.hosts.into_iter().map(|host| host.monitor).collect::<Vec<_>>(); // 当前逐屏宿主的显示器物理状态。
-    let positions = if read_assignments
+    let positions = if read_assignments && state.needs_shell_positions(&desktop_items.items)?
     {
         desktop_item_monitor_assignments(
             &desktop_items.items,

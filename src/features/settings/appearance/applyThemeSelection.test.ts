@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createServer } from "vite";
 import { parsePreferences } from "../../../contracts/settings.ts";
 import type { ComponentManifest, ThemeAppearance } from "../../../contracts/component.ts";
 import { applyThemeSelection, clearTheme, selectTheme } from "./applyThemeSelection.ts";
@@ -130,4 +133,54 @@ test("保存失败不修改原偏好，不允许选择停用或非主题清单",
     assert.deepEqual(original, snapshot);
     assert.throws(() => selectTheme({ ...original, disabledPlugins: ["plugin.first"] }, theme("plugin.first", {})));
     assert.throws(() => selectTheme(original, { ...theme("plugin.first", {}), role: "tile" }));
+});
+
+test("appearance settings expose linked and separate scopes with unique accessible names", async () => {
+    const server = await createServer({ server: { middlewareMode: true }, appType: "custom" });
+    try {
+        const { AppearanceSettings } = await server.ssrLoadModule("/src/features/settings/appearance/AppearanceSettings.tsx");
+        const render = (preferences: ReturnType<typeof parsePreferences>) =>
+            renderToStaticMarkup(createElement(AppearanceSettings, { preferences, disabled: false, onPreferences: () => {}, onThemeSelection: () => {} }));
+        const base = parsePreferences({ theme: "system", doubleClickToOpen: true });
+
+        const separate = render(base);
+        for (const id of ["desktop-appearance-title", "island-appearance-title", "interface-appearance-title"]) assert.match(separate, new RegExp(`id="${id}"`));
+        for (const id of ["desktop-theme", "island-theme", "interface-theme"]) assert.match(separate, new RegExp(`id="${id}"`));
+        assert.match(separate, /浮岛：深浅模式/);
+        assert.match(separate, /界面菜单：深浅模式/);
+        // 外观控制用同款分段切换，联动说明收进标签旁的 SettingsInfo，不再占行下段落。
+        assert.match(separate, /<div class="settings__segmented" role="tablist" aria-label="外观控制">/);
+        assert.match(separate, /<button type="button" role="tab" aria-selected="true" class="settings__segment is-active" data-button="primary">分开<\/button>/);
+        assert.match(separate, /<button type="button" role="tab" aria-selected="false" class="settings__segment" data-button="primary">联动<\/button>/);
+        assert.match(separate, /class="settings-info" type="button" aria-label="关于外观控制"/);
+        assert.doesNotMatch(separate, /appearance-settings__hint|分开设置桌面、浮岛与界面菜单外观/);
+
+        const linked = render(parsePreferences({ ...base, appearanceMode: "linked" }));
+        assert.match(linked, /aria-selected="false" class="settings__segment" data-button="primary">分开<\/button>/);
+        assert.match(linked, /aria-selected="true" class="settings__segment is-active" data-button="primary">联动<\/button>/);
+        assert.match(linked, /id="common-appearance-title"/);
+        assert.match(linked, /id="common-theme"/);
+        assert.doesNotMatch(linked, /id="desktop-theme"/);
+        assert.doesNotMatch(linked, /id="island-theme"/);
+        assert.doesNotMatch(linked, /id="interface-theme"/);
+        assert.match(linked, /通用外观/);
+
+        for (const markup of [separate, linked]) {
+            const ids = [...markup.matchAll(/id="([^"]+)"/g)].map((match) => match[1]);
+            assert.equal(new Set(ids).size, ids.length, "同屏不得出现重复 id");
+            for (const target of [...markup.matchAll(/aria-labelledby="([^"]+)"/g)].map((match) => match[1])) assert.ok(ids.includes(target), `aria-labelledby 必须指向存在节点: ${target}`);
+        }
+
+        const windows = render(
+            parsePreferences({
+                ...base,
+                appearanceMode: "linked",
+                useWindowsAccentColor: true,
+            }),
+        );
+        assert.match(windows, /<input class="appearance-settings__color"[^>]*disabled=""[^>]*aria-label="通用外观：自定义强调色"/);
+        assert.match(windows, /<button class="appearance-settings__swatch"[^>]*disabled=""[^>]*aria-label="通用外观：强调色 蓝"/);
+    } finally {
+        await server.close();
+    }
 });

@@ -120,6 +120,11 @@ pub enum DrawCommand
     {
         rect: Rect, text: String, size: f32, weight: u16, color: Color, align: TextAlign
     },
+    /// 单行省略正文，按真实字体行框在给定矩形内垂直居中；收起胶囊的所有文字共用该指令。
+    CenteredCaption
+    {
+        rect: Rect, text: String, size: f32, weight: u16, color: Color, align: TextAlign
+    },
     /// 单行等宽数字文本（时钟）：启用表格数字特性，走秒时字宽不跳。
     TabularCaption
     {
@@ -181,7 +186,7 @@ pub struct ImageRef(std::sync::Arc<crate::backend::platform::windows::shell_imag
 impl ImageRef
 {
     /// 包装一份 Shell 图像（像素只复制一次，之后共享同一个 `Arc`）。
-    pub fn new(image: std::sync::Arc<crate::backend::platform::windows::shell_image::ShellImage>) -> Self { Self(image) }
+    pub(crate) fn new(image: std::sync::Arc<crate::backend::platform::windows::shell_image::ShellImage>) -> Self { Self(image) }
 
     /// 像素宽。
     pub fn width(&self) -> u32 { self.0.width.max(0) as u32 }
@@ -194,7 +199,7 @@ impl ImageRef
 
     /// 身份：同一份像素共享同一个值，判等与 painter 位图缓存都用它。
     pub(super) fn weak(&self) -> std::sync::Weak<crate::backend::platform::windows::shell_image::ShellImage> { std::sync::Arc::downgrade(&self.0) }
-    pub(crate) fn arc(&self)->std::sync::Arc<crate::backend::platform::windows::shell_image::ShellImage> {self.0.clone()}
+    pub(crate) fn arc(&self) -> std::sync::Arc<crate::backend::platform::windows::shell_image::ShellImage> { self.0.clone() }
     pub fn identity(&self) -> usize { std::sync::Arc::as_ptr(&self.0) as usize }
 }
 
@@ -202,6 +207,9 @@ impl PartialEq for ImageRef
 {
     fn eq(&self, other: &Self) -> bool { self.identity() == other.identity() }
 }
+
+// 同一份像素的相等关系是自反、对称与传递的，因此可以参与需要 `Eq` 的内容结构比较。
+impl Eq for ImageRef {}
 
 impl std::fmt::Debug for ImageRef
 {
@@ -237,7 +245,7 @@ pub struct DrawList
     commands: Vec<DrawCommand>,
     /// 按稳定功能块分段的指令末尾；全屏装饰位于末块之后。
     #[serde(skip)]
-    blocks: Vec<(String,usize)>,
+    blocks: Vec<(String, usize)>,
     /// 语义标签（键来自共享几何元素清单）；`None` 表示该指令不属于任何清单元素。
     #[serde(skip)]
     tags: Vec<Option<String>>,
@@ -260,70 +268,154 @@ impl PartialEq for DrawList
 
 /// 两次可见绘制的差异区域。按相同前后缀对齐，列表插入/删除一行不会把后续所有格子算作变化。
 /// 栈身份也要匹配：同样的文字切到另一裁剪或透明组时，旧、新两处都必须重画。
-pub(super) fn dirty_regions(before:&DrawList, after:&DrawList, viewport:Rect) -> Vec<Rect> {
-    let mut damage=Vec::new();
-    if !before.blocks.is_empty() && before.blocks.len()==after.blocks.len() && before.blocks.iter().zip(&after.blocks).all(|(x,y)|x.0==y.0) {
-        let (mut a,mut b)=(0,0);
-        for ((_,ae),(_,be)) in before.blocks.iter().zip(&after.blocks) {
-            command_damage(&before.commands[a..*ae],&after.commands[b..*be],viewport,&mut damage);a=*ae;b=*be;
+pub(super) fn dirty_regions(before: &DrawList, after: &DrawList, viewport: Rect) -> Vec<Rect>
+{
+    let mut damage = Vec::new();
+    if !before.blocks.is_empty() && before.blocks.len() == after.blocks.len() && before.blocks.iter().zip(&after.blocks).all(|(x, y)| x.0 == y.0)
+    {
+        let (mut a, mut b) = (0, 0);
+        for ((_, ae), (_, be)) in before.blocks.iter().zip(&after.blocks)
+        {
+            command_damage(&before.commands[a..*ae], &after.commands[b..*be], viewport, &mut damage);
+            a = *ae;
+            b = *be;
         }
-        command_damage(&before.commands[a..],&after.commands[b..],viewport,&mut damage);
-    } else {command_damage(&before.commands,&after.commands,viewport,&mut damage);}
+        command_damage(&before.commands[a..], &after.commands[b..], viewport, &mut damage);
+    }
+    else
+    {
+        command_damage(&before.commands, &after.commands, viewport, &mut damage);
+    }
     damage
 }
-fn command_damage(a:&[DrawCommand],b:&[DrawCommand],viewport:Rect,damage:&mut Vec<Rect>) {
-    let prefix=a.iter().zip(b).take_while(|(x,y)|x==y).count();
-    if prefix==a.len() && prefix==b.len() { return; }
-    let suffix=a[prefix..].iter().rev().zip(b[prefix..].iter().rev()).take_while(|(x,y)|x==y).count();
-    let (ae,be)=(a.len()-suffix,b.len()-suffix);
-    let mut left=InkScope::new(viewport); let mut right=InkScope::new(viewport);
-    let mut visit=|old:Option<(usize,&DrawCommand)>,new:Option<(usize,&DrawCommand)>| {
-        let same=old.zip(new).is_some_and(|((_,x),(_,y))|x==y);
-        let changed=!same || left.stack!=right.stack;
-        let key=old.map_or(0,|(i,_)| i as isize+1);
-        if let Some((_,cmd))=old { left.step(cmd,key,changed,damage); }
-        if let Some((i,cmd))=new { right.step(cmd,if same {key} else {-(i as isize)-1},changed,damage); }
+fn command_damage(a: &[DrawCommand], b: &[DrawCommand], viewport: Rect, damage: &mut Vec<Rect>)
+{
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    if prefix == a.len() && prefix == b.len()
+    {
+        return;
+    }
+    let suffix = a[prefix..].iter().rev().zip(b[prefix..].iter().rev()).take_while(|(x, y)| x == y).count();
+    let (ae, be) = (a.len() - suffix, b.len() - suffix);
+    let mut left = InkScope::new(viewport);
+    let mut right = InkScope::new(viewport);
+    let mut visit = |old: Option<(usize, &DrawCommand)>, new: Option<(usize, &DrawCommand)>| {
+        let same = old.zip(new).is_some_and(|((_, x), (_, y))| x == y);
+        let changed = !same || left.stack != right.stack;
+        let key = old.map_or(0, |(i, _)| i as isize + 1);
+        if let Some((_, cmd)) = old
+        {
+            left.step(cmd, key, changed, damage);
+        }
+        if let Some((i, cmd)) = new
+        {
+            right.step(cmd, if same { key } else { -(i as isize) - 1 }, changed, damage);
+        }
     };
-    for i in 0..prefix { visit(Some((i,&a[i])),Some((i,&b[i]))); }
-    for n in 0..(ae-prefix).max(be-prefix) { let i=prefix+n; visit((i<ae).then(||(i,&a[i])),(i<be).then(||(i,&b[i]))); }
-    for n in 0..suffix { visit(Some((ae+n,&a[ae+n])),Some((be+n,&b[be+n]))); }
+    for i in 0..prefix
+    {
+        visit(Some((i, &a[i])), Some((i, &b[i])));
+    }
+    for n in 0..(ae - prefix).max(be - prefix)
+    {
+        let i = prefix + n;
+        visit((i < ae).then(|| (i, &a[i])), (i < be).then(|| (i, &b[i])));
+    }
+    for n in 0..suffix
+    {
+        visit(Some((ae + n, &a[ae + n])), Some((be + n, &b[be + n])));
+    }
 }
 
-struct InkScope { clip:Rect, stack: Vec<(isize,Rect)> }
-impl InkScope {
-    fn new(clip:Rect)->Self {Self {clip,stack:Vec::new()}}
-    fn step(&mut self, cmd:&DrawCommand, key:isize, changed:bool, damage:&mut Vec<Rect>) {
-        match cmd {
-            DrawCommand::PushClip {rect}=> {self.stack.push((key,self.clip));self.clip=intersection(self.clip,*rect);}
-            DrawCommand::PushOpacity {..}=>self.stack.push((key,self.clip)),
-            DrawCommand::PopClip|DrawCommand::PopOpacity=>if let Some((_,previous))=self.stack.pop(){self.clip=previous},
-            _ if changed=> if let Some(mut r)=command_rect(cmd) {
-                if let DrawCommand::StrokeRoundRect{width,..}|DrawCommand::StrokePolygon{width,..}=cmd { let m=*width/2.+1.; r=Rect::new(r.x-m,r.y-m,r.width+2.*m,r.height+2.*m); }
-                let mut r=intersection(r,self.clip); if r.width<=0. || r.height<=0. {return;}
-                // 邻接小块（如频谱柱）合并；远处钟面或另一个格子的更新不穿过中间静态内容。
-                let mut i=0; while i<damage.len() {let q=damage[i]; if r.x<=q.right()+4. && q.x<=r.right()+4. && r.y<=q.bottom()+4. && q.y<=r.bottom()+4. {r=union_rect(r,damage.swap_remove(i));i=0;}else{i+=1;}}
-                damage.push(r);
-            }, _=>()
+struct InkScope
+{
+    clip: Rect,
+    stack: Vec<(isize, Rect)>,
+}
+impl InkScope
+{
+    fn new(clip: Rect) -> Self { Self { clip, stack: Vec::new() } }
+    fn step(&mut self, cmd: &DrawCommand, key: isize, changed: bool, damage: &mut Vec<Rect>)
+    {
+        match cmd
+        {
+            DrawCommand::PushClip { rect } =>
+            {
+                self.stack.push((key, self.clip));
+                self.clip = intersection(self.clip, *rect);
+            }
+            DrawCommand::PushOpacity { .. } => self.stack.push((key, self.clip)),
+            DrawCommand::PopClip | DrawCommand::PopOpacity =>
+            {
+                if let Some((_, previous)) = self.stack.pop()
+                {
+                    self.clip = previous
+                }
+            }
+            _ if changed =>
+            {
+                if let Some(mut r) = command_rect(cmd)
+                {
+                    if let DrawCommand::StrokeRoundRect { width, .. } | DrawCommand::StrokePolygon { width, .. } = cmd
+                    {
+                        let m = *width / 2. + 1.;
+                        r = Rect::new(r.x - m, r.y - m, r.width + 2. * m, r.height + 2. * m);
+                    }
+                    let mut r = intersection(r, self.clip);
+                    if r.width <= 0. || r.height <= 0.
+                    {
+                        return;
+                    }
+                    // 工具列淡入淡出时，用一条窄带更新同排图标，省去逐图标的表面绘制事务。
+                    let icon_row = matches!(cmd, DrawCommand::Image { .. }) && self.clip.height <= 2. * r.height;
+                    let icon_gap = r.width.min(r.height).min(16.);
+                    let mut i = 0;
+                    while i < damage.len()
+                    {
+                        let q = damage[i];
+                        let same_row = icon_row && q.y == r.y && q.height == r.height && q.x >= self.clip.x && q.right() <= self.clip.right();
+                        let gap = if same_row { icon_gap.max(4.) } else { 4. };
+                        if r.x <= q.right() + gap && q.x <= r.right() + gap && r.y <= q.bottom() + 4. && q.y <= r.bottom() + 4.
+                        {
+                            r = union_rect(r, damage.swap_remove(i));
+                            i = 0;
+                        }
+                        else
+                        {
+                            i += 1;
+                        }
+                    }
+                    damage.push(r);
+                }
+            }
+            _ => (),
         }
     }
 }
-fn intersection(a:Rect,b:Rect)->Rect {let x=a.x.max(b.x);let y=a.y.max(b.y);Rect::new(x,y,(a.right().min(b.right())-x).max(0.),(a.bottom().min(b.bottom())-y).max(0.))}
-pub(super) fn union_rect(a:Rect,b:Rect)->Rect {let x=a.x.min(b.x);let y=a.y.min(b.y);Rect::new(x,y,a.right().max(b.right())-x,a.bottom().max(b.bottom())-y)}
-pub fn dirty_region(previous:&DrawList,next:&DrawList,viewport:Rect)->(bool,Option<Rect>){let region=dirty_regions(previous,next,viewport).into_iter().reduce(union_rect);(region.is_some(),region)}
+fn intersection(a: Rect, b: Rect) -> Rect
+{
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    Rect::new(x, y, (a.right().min(b.right()) - x).max(0.), (a.bottom().min(b.bottom()) - y).max(0.))
+}
+pub(super) fn union_rect(a: Rect, b: Rect) -> Rect
+{
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    Rect::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y)
+}
+pub fn dirty_region(previous: &DrawList, next: &DrawList, viewport: Rect) -> (bool, Option<Rect>)
+{
+    let region = dirty_regions(previous, next, viewport).into_iter().reduce(union_rect);
+    (region.is_some(), region)
+}
 
 /// 指令覆盖的矩形；栈类指令没有几何，返回 `None`。
 fn command_rect(command: &DrawCommand) -> Option<Rect>
 {
     match command
     {
-        DrawCommand::FillRoundRect { rect, .. }
-        | DrawCommand::FillLinearGradient { rect, .. }
-        | DrawCommand::StrokeRoundRect { rect, .. }
-        | DrawCommand::Text { rect, .. }
-        | DrawCommand::Caption { rect, .. }
-        | DrawCommand::TabularCaption { rect, .. }
-        | DrawCommand::Image { rect, .. }
-        | DrawCommand::ImageSlice { rect, .. } => Some(*rect),
+        DrawCommand::FillRoundRect { rect, .. } | DrawCommand::FillLinearGradient { rect, .. } | DrawCommand::StrokeRoundRect { rect, .. } | DrawCommand::Text { rect, .. } | DrawCommand::Caption { rect, .. } | DrawCommand::CenteredCaption { rect, .. } | DrawCommand::TabularCaption { rect, .. } | DrawCommand::Image { rect, .. } | DrawCommand::ImageSlice { rect, .. } => Some(*rect),
         DrawCommand::FillPolygon { points, .. } | DrawCommand::FillPolygonGradient { points, .. } | DrawCommand::StrokePolygon { points, .. } => points_rect(points),
         _ => None,
     }
@@ -356,6 +448,45 @@ impl DrawList
     /// 追加一条指令（不带语义标签）。
     pub fn push(&mut self, command: DrawCommand) { self.push_inner(None, command); }
 
+    /// 装配单个块时回填行条，保留原裁剪栈与指令标签的对应关系。
+    pub(super) fn insert_overlay(&mut self, at: usize, command: DrawCommand)
+    {
+        debug_assert!(self.blocks.is_empty());
+        self.tags.resize(self.commands.len(), None);
+        self.commands.insert(at, command);
+        self.tags.insert(at, None);
+    }
+
+    /// 标题命令组的透明层紧贴带语义标签的裁剪指令；只更新该层，不影响文字与内容层。
+    pub(super) fn set_header_opacity(&mut self, value: f32)
+    {
+        if let Some(index) = self.tags.iter().position(|tag| tag.as_deref() == Some(super::geometry_dump::keys::FRAME_HEADER_COMMANDS))
+            && let Some(DrawCommand::PushOpacity { opacity }) = self.commands.get_mut(index.saturating_sub(1))
+        {
+            *opacity = value;
+        }
+    }
+
+    /// 把一组底层背景指令插到列表最前面（选中/悬停行底必须先于图标与文字绘制）。
+    pub fn prepend_background(&mut self, commands: &[DrawCommand])
+    {
+        let count = commands.len();
+        if count == 0
+        {
+            return;
+        }
+        while self.tags.len() < self.commands.len()
+        {
+            self.tags.push(None);
+        }
+        for (_, end) in &mut self.blocks
+        {
+            *end += count;
+        }
+        self.commands.splice(0..0, commands.iter().cloned());
+        self.tags.splice(0..0, std::iter::repeat_n(None, count));
+    }
+
     /// 追加一条指令并打上清单键（诊断导出用；绘制结果与 `push` 完全相同）。
     pub fn push_tagged(&mut self, key: &str, command: DrawCommand) { self.push_inner(Some(key), command); }
 
@@ -370,18 +501,26 @@ impl DrawList
     pub fn note_rounded_box(&mut self, key: &str, rect: Rect, radius: f32) { self.boxes.push((key.to_string(), rect, radius)); }
 
     /// 追加另一个列表的全部指令与语义注解（诊断导出拼装用；绘制结果与逐条 `push` 相同）。
-    pub(super) fn has_block(&self,id:&str)->bool {self.blocks.iter().any(|(key,_)| key==id)}
+    pub(super) fn has_block(&self, id: &str) -> bool { self.blocks.iter().any(|(key, _)| key == id) }
     /// 原地更新一张已发布的卡，不为其余卡片复制绘制命令。只用于窗口几何及层级未变的内容更新。
-    pub(super) fn replace_block(&mut self,id:&str,mut next:DrawList,viewport:Rect)->Vec<Rect> {
-        let index=self.blocks.iter().position(|(key,_)|key==id).expect("已核对旧帧包含该卡");
-        let a=if index==0 {0}else{self.blocks[index-1].1}; let b=self.blocks[index].1;
-        let mut damage=Vec::new(); command_damage(&self.commands[a..b],&next.commands,viewport,&mut damage);
-        let len=next.commands.len(); self.commands.splice(a..b,next.commands.drain(..)); self.tags.splice(a..b,next.tags.drain(..));
-        for (_,end) in &mut self.blocks[index..] {*end=*end-(b-a)+len;}
+    pub(super) fn replace_block(&mut self, id: &str, mut next: DrawList, viewport: Rect) -> Vec<Rect>
+    {
+        let index = self.blocks.iter().position(|(key, _)| key == id).expect("已核对旧帧包含该卡");
+        let a = if index == 0 { 0 } else { self.blocks[index - 1].1 };
+        let b = self.blocks[index].1;
+        let mut damage = Vec::new();
+        command_damage(&self.commands[a..b], &next.commands, viewport, &mut damage);
+        let len = next.commands.len();
+        self.commands.splice(a..b, next.commands.drain(..));
+        self.tags.splice(a..b, next.tags.drain(..));
+        for (_, end) in &mut self.blocks[index..]
+        {
+            *end = *end - (b - a) + len;
+        }
         damage
     }
 
-    pub(super) fn finish_block(&mut self, id:&str) {self.blocks.push((id.to_owned(),self.commands.len()));}
+    pub(super) fn finish_block(&mut self, id: &str) { self.blocks.push((id.to_owned(), self.commands.len())); }
 
     /// 一个语义块的指令范围 `[起, 止)`；没有这个块返回 `None`。
     fn block_range(&self, id: &str) -> Option<(usize, usize)>
@@ -411,7 +550,11 @@ impl DrawList
     /// 去掉一个语义块，其余指令与块边界同步前移（拖动时隐藏源格子用）；返回是否真的删了。
     pub(super) fn without_block(&mut self, id: &str) -> bool
     {
-        let Some((start, end)) = self.block_range(id) else { return false; };
+        let Some((start, end)) = self.block_range(id)
+        else
+        {
+            return false;
+        };
         let removed = end - start;
         self.commands.drain(start..end);
         if start < self.tags.len()
@@ -452,7 +595,11 @@ impl DrawList
     /// 结束最近一个语义分组；组内没有任何带矩形的指令时不记盒。
     pub fn end_group(&mut self)
     {
-        let Some((key, union)) = self.groups.pop() else { return };
+        let Some((key, union)) = self.groups.pop()
+        else
+        {
+            return;
+        };
         if let Some(rect) = union
         {
             self.boxes.push((key, rect, 0.));
@@ -486,7 +633,9 @@ impl DrawList
     /// 只更新动画帧已经包好的最外层透明度，静态帧和相同采样值均不触发重绘。
     pub(crate) fn set_leading_opacity(&mut self, value: f32) -> bool
     {
-        if let Some(DrawCommand::PushOpacity { opacity }) = self.commands.first_mut() && *opacity != value {
+        if let Some(DrawCommand::PushOpacity { opacity }) = self.commands.first_mut()
+            && *opacity != value
+        {
             *opacity = value;
             return true;
         }
@@ -501,7 +650,7 @@ impl DrawList
 
     /// 标注实际布局容器的继承样式，不生成多余的文字绘制指令。
     pub fn note_text_style(&mut self, key: &str, size: f32, weight: u16, color: Color) { self.text_styles.push((key.into(), size, weight, color)); }
-    pub fn text_style(&self, key: &str) -> Option<(f32,u16,Color)> { self.text_styles.iter().find(|s| s.0 == key).map(|s| (s.1,s.2,s.3)) }
+    pub fn text_style(&self, key: &str) -> Option<(f32, u16, Color)> { self.text_styles.iter().find(|s| s.0 == key).map(|s| (s.1, s.2, s.3)) }
 
     /// 指令数量。
     pub fn len(&self) -> usize { self.commands.len() }
@@ -518,24 +667,65 @@ impl DrawList
     pub fn validate(&self) -> std::result::Result<(), StackError> { validate_stacks(self.commands.iter()) }
 
     /// 局部提交不重放远处图标与文字。保留裁剪/透明度栈，描边和抗锯齿外扩后再剔除。
-    pub(super) fn patch(&self, area: Rect) -> Self {
-        let mut list = Self::new(); let mut clip=area;
-        let mut stack:Vec<(&DrawCommand,Rect)>=Vec::new(); let mut emitted=0;
-        for cmd in &self.commands {
-            match cmd {
-                DrawCommand::PushClip{rect} => { stack.push((cmd,clip)); clip=intersection(clip,*rect); continue; }
-                DrawCommand::PushOpacity{..} => { stack.push((cmd,clip)); continue; }
-                DrawCommand::PopClip | DrawCommand::PopOpacity => { if emitted==stack.len() && emitted>0 { list.push(cmd.clone()); emitted-=1; } if let Some((_,parent))=stack.pop(){clip=parent;} continue; }
-                _ => ()
+    pub(super) fn patch(&self, area: Rect) -> Self
+    {
+        let mut list = Self::new();
+        let mut clip = area;
+        let mut stack: Vec<(&DrawCommand, Rect)> = Vec::new();
+        let mut emitted = 0;
+        for cmd in &self.commands
+        {
+            match cmd
+            {
+                DrawCommand::PushClip { rect } =>
+                {
+                    stack.push((cmd, clip));
+                    clip = intersection(clip, *rect);
+                    continue;
+                }
+                DrawCommand::PushOpacity { .. } =>
+                {
+                    stack.push((cmd, clip));
+                    continue;
+                }
+                DrawCommand::PopClip | DrawCommand::PopOpacity =>
+                {
+                    if emitted == stack.len() && emitted > 0
+                    {
+                        list.push(cmd.clone());
+                        emitted -= 1;
+                    }
+                    if let Some((_, parent)) = stack.pop()
+                    {
+                        clip = parent;
+                    }
+                    continue;
+                }
+                _ => (),
             }
-            if clip.width<=0. || clip.height<=0. {continue;}
-            if let Some(r) = command_rect(cmd) {
-                let margin = match cmd { DrawCommand::StrokeRoundRect { width, .. } | DrawCommand::StrokePolygon { width, .. } => width * 0.5 + 2., _ => 2. };
-                if r.right() + margin < clip.x || r.x - margin > clip.right() || r.bottom() + margin < clip.y || r.y - margin > clip.bottom() { continue; }
+            if clip.width <= 0. || clip.height <= 0.
+            {
+                continue;
+            }
+            if let Some(r) = command_rect(cmd)
+            {
+                let margin = match cmd
+                {
+                    DrawCommand::StrokeRoundRect { width, .. } | DrawCommand::StrokePolygon { width, .. } => width * 0.5 + 2.,
+                    _ => 2.,
+                };
+                if r.right() + margin < clip.x || r.x - margin > clip.right() || r.bottom() + margin < clip.y || r.y - margin > clip.bottom()
+                {
+                    continue;
+                }
             }
             // 遇到首条可见墨迹才创建其裁剪/透明组，空组不进入 D2D。
-            for (push,_) in &stack[emitted..] { list.push((*push).clone()); }
-            emitted=stack.len(); list.push(cmd.clone());
+            for (push, _) in &stack[emitted..]
+            {
+                list.push((*push).clone());
+            }
+            emitted = stack.len();
+            list.push(cmd.clone());
         }
         list
     }
@@ -561,6 +751,7 @@ impl DrawList
                 DrawCommand::StrokePolygon { points, width, color } => DrawCommand::StrokePolygon { points: points.iter().map(|(x, y)| (x + dx, y + dy)).collect(), width: *width, color: *color },
                 DrawCommand::Text { rect, text, size, weight, color, align, max_lines } => DrawCommand::Text { rect: shift(rect), text: text.clone(), size: *size, weight: *weight, color: *color, align: *align, max_lines: *max_lines },
                 DrawCommand::Caption { rect, text, size, weight, color, align } => DrawCommand::Caption { rect: shift(rect), text: text.clone(), size: *size, weight: *weight, color: *color, align: *align },
+                DrawCommand::CenteredCaption { rect, text, size, weight, color, align } => DrawCommand::CenteredCaption { rect: shift(rect), text: text.clone(), size: *size, weight: *weight, color: *color, align: *align },
                 DrawCommand::TabularCaption { rect, text, size, weight, color, align } => DrawCommand::TabularCaption { rect: shift(rect), text: text.clone(), size: *size, weight: *weight, color: *color, align: *align },
                 DrawCommand::PushClip { rect } => DrawCommand::PushClip { rect: shift(rect) },
                 DrawCommand::PopClip => DrawCommand::PopClip,
@@ -773,18 +964,56 @@ mod stack_tests
     }
 
     #[test]
-    fn disjoint_widgets_and_clipped_list_edits_stay_local() {
-        let viewport=Rect::new(0.,0.,800.,600.);
-        let rect=|x| Rect::new(x,10.,80.,40.);
-        let frame=|more:bool| {let mut l=DrawList::new();for (i,x) in [10.,300.,600.].into_iter().enumerate(){l.push(DrawCommand::PushClip{rect:rect(x)});l.push(DrawCommand::PushOpacity{opacity:if more&&i==2 {0.8}else{1.}});l.push(DrawCommand::FillRoundRect{rect:Rect::new(x,10.,150.,50.),radius:1.,color:Color(0xffffffff)});if more&&i==0 {l.push(DrawCommand::Caption{rect:rect(x),text:"新增".into(),size:13.,weight:400,color:Color(0xffffffff),align:TextAlign::Start});} l.push(DrawCommand::PopOpacity);l.push(DrawCommand::PopClip);}l};
+    fn disjoint_widgets_and_clipped_list_edits_stay_local()
+    {
+        let viewport = Rect::new(0., 0., 800., 600.);
+        let rect = |x| Rect::new(x, 10., 80., 40.);
+        let frame = |more: bool| {
+            let mut l = DrawList::new();
+            for (i, x) in [10., 300., 600.].into_iter().enumerate()
+            {
+                l.push(DrawCommand::PushClip { rect: rect(x) });
+                l.push(DrawCommand::PushOpacity { opacity: if more && i == 2 { 0.8 } else { 1. } });
+                l.push(DrawCommand::FillRoundRect { rect: Rect::new(x, 10., 150., 50.), radius: 1., color: Color(0xffffffff) });
+                if more && i == 0
+                {
+                    l.push(DrawCommand::Caption { rect: rect(x), text: "新增".into(), size: 13., weight: 400, color: Color(0xffffffff), align: TextAlign::Start });
+                }
+                l.push(DrawCommand::PopOpacity);
+                l.push(DrawCommand::PopClip);
+            }
+            l
+        };
         // 分开触发的局部变化均不应碰邻居。
-        let a=frame(false);let mut b=a.clone();b.commands.insert(3,DrawCommand::FillRoundRect{rect:rect(10.),radius:4.,color:Color(0xffff00ff)});
-        assert_eq!(dirty_regions(&a,&b,viewport),[rect(10.)]);
-        let mut c=a.clone();c.commands[1]=DrawCommand::PushOpacity{opacity:0.5};c.commands[11]=DrawCommand::PushOpacity{opacity:0.5};
-        let mut regions=dirty_regions(&a,&c,viewport);regions.sort_by(|a,b|a.x.total_cmp(&b.x));assert_eq!(regions,[rect(10.),rect(600.)]);
-        assert_eq!(dirty_regions(&b,&a,viewport),[rect(10.)]);
-        let widgets=|more:bool| {let mut list=DrawList::new(); for (id,x) in [("collect",10.),("portal",300.),("weather",600.)] {list.push(DrawCommand::PushClip{rect:rect(x)});list.push(DrawCommand::FillRoundRect{rect:rect(x),radius:2.,color:Color(0xffffffff)}); if more && id!="portal" {list.push(DrawCommand::Caption{rect:rect(x),text:id.into(),size:12.,weight:400,color:Color(0xffffffff),align:TextAlign::Start});} list.push(DrawCommand::PopClip);list.finish_block(id);}list};
-        let mut split=dirty_regions(&widgets(false),&widgets(true),viewport);split.sort_by(|a,b|a.x.total_cmp(&b.x));assert_eq!(split,[rect(10.),rect(600.)],"两张卡各增一行也不能连带重画中间门户");
+        let a = frame(false);
+        let mut b = a.clone();
+        b.commands.insert(3, DrawCommand::FillRoundRect { rect: rect(10.), radius: 4., color: Color(0xffff00ff) });
+        assert_eq!(dirty_regions(&a, &b, viewport), [rect(10.)]);
+        let mut c = a.clone();
+        c.commands[1] = DrawCommand::PushOpacity { opacity: 0.5 };
+        c.commands[11] = DrawCommand::PushOpacity { opacity: 0.5 };
+        let mut regions = dirty_regions(&a, &c, viewport);
+        regions.sort_by(|a, b| a.x.total_cmp(&b.x));
+        assert_eq!(regions, [rect(10.), rect(600.)]);
+        assert_eq!(dirty_regions(&b, &a, viewport), [rect(10.)]);
+        let widgets = |more: bool| {
+            let mut list = DrawList::new();
+            for (id, x) in [("collect", 10.), ("portal", 300.), ("weather", 600.)]
+            {
+                list.push(DrawCommand::PushClip { rect: rect(x) });
+                list.push(DrawCommand::FillRoundRect { rect: rect(x), radius: 2., color: Color(0xffffffff) });
+                if more && id != "portal"
+                {
+                    list.push(DrawCommand::Caption { rect: rect(x), text: id.into(), size: 12., weight: 400, color: Color(0xffffffff), align: TextAlign::Start });
+                }
+                list.push(DrawCommand::PopClip);
+                list.finish_block(id);
+            }
+            list
+        };
+        let mut split = dirty_regions(&widgets(false), &widgets(true), viewport);
+        split.sort_by(|a, b| a.x.total_cmp(&b.x));
+        assert_eq!(split, [rect(10.), rect(600.)], "两张卡各增一行也不能连带重画中间门户");
     }
 
     /// 裁剪组没有内容时，改变其大小不影响已显示像素。

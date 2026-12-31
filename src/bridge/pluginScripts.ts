@@ -25,7 +25,6 @@ export interface PluginShellContext extends PluginCapabilityContext {
     menu?: {
         register: (items: readonly PluginMenuEntry[]) => () => void; // 注册格子右键菜单项，返回只撤下本次注册的清理函数。
     }; // 只在 renderTile 期间使用。
-    setIslandSummary?: (text: string | null, status?: string, navigation?: { uri: string }) => void; // 浮岛卡摘要/状态/可选导航；null 显式隐藏锚点。
 }
 
 /** 一个插件自己的设置行。 */
@@ -304,3 +303,22 @@ export type { PluginInstallPlan, PluginInstallProgress };
 
 /** 在资源管理器中选中该插件的清单。 */
 export const openPluginDirectory = (pluginId: string) => invokeRuntime<void>("open_plugin_directory", { pluginId });
+
+/** 读取插件根目录的 README.md；缺失或空文档返回 null，页面据此隐藏概述页签。 */
+export const readPluginReadme = async (pluginId: string): Promise<string | null> => {
+    const result = await invokeRuntime<unknown>("read_plugin_readme", { pluginId }); // 后端只返回文档正文或缺省。
+    if (result === null) return null;
+    if (typeof result !== "string") throw new Error("插件说明文档响应无效");
+    return result;
+};
+
+/** 把只读说明文档里的外链交给系统默认程序，沿用收集域的 http/https/mailto 白名单。 */
+export const openReadmeLink = (url: string) => invokeRuntime<void>("open_collect_link", { url });
+
+/** 读取 README 引用的插件目录内图片；缺失返回 null，越界或超限由后端拒绝。 */
+export const readPluginReadmeImage = async (pluginId: string, reference: string): Promise<string | null> => {
+    const result = await invokeRuntime<unknown>("read_plugin_readme_image", { pluginId, reference }); // 只回传栅格图片的 data URL 或缺省。
+    if (result === null) return null;
+    if (typeof result !== "string" || !result.startsWith("data:image/")) throw new Error("插件说明图片响应无效");
+    return result;
+};

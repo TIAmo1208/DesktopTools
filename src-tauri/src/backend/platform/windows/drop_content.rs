@@ -9,14 +9,11 @@ pub(crate) const COLLECT: &str = "official.collect-box"; // 收集内容策略�
 pub(crate) const MEDIA: &str = "official.music-control"; // 默认关联打开策略身份。
 const IMAGE_LIMIT: usize = 32 * 1024 * 1024; // 外部图像原始字节上限。
 const PIXEL_LIMIT: usize = 64 * 1024 * 1024; // 解码像素上限。
-const TEXT_LIMIT: usize = 1024 * 1024; // UTF-16 原始正文上限。
 
 /// 进入时固定的格式摘要，移动期间不读取外部正文。
 #[derive(Clone, Default)]
 pub(crate) struct ContentOffer
 {
-    pub collect_source: bool,       // 可信内部收集来源只复制条目内容。
-    pub has_images: bool,           // 只有真实图片文件受图片移动偏好影响。
     pub files: bool,                // 完整集合包含文件表示，不能降级到文字绕过白名单。
     pub targets: Vec<&'static str>, // 可接收内容的业务类型。
     image: Option<u16>,             // PNG 优先，其次 DIB。
@@ -42,32 +39,6 @@ pub(crate) fn file_targets(paths: &[String]) -> Vec<&'static str>
         targets.push(MEDIA);
     }
     targets
-}
-
-/// 接收白名单与实际效果独立匹配，非文件动作只允许 COPY。
-pub(crate) fn content_effect(offer: &ContentOffer, target: &str, mode: &str, allowed: windows::Win32::System::Ole::DROPEFFECT, keys: windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS) -> windows::Win32::System::Ole::DROPEFFECT
-{
-    use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE};
-    if !offer.targets.contains(&target)
-    {
-        return DROPEFFECT_NONE;
-    }
-    let expected = if target == COLLECT && offer.has_images && !offer.collect_source && mode == "move"
-    {
-        DROPEFFECT_MOVE
-    }
-    else
-    {
-        DROPEFFECT_COPY
-    }; // 路径链接不等于 OLE LINK。
-    if super::drop_target::negotiated_effect(allowed, keys, expected, false) == expected
-    {
-        expected
-    }
-    else
-    {
-        DROPEFFECT_NONE
-    }
 }
 
 /// 构造只读取 HGLOBAL 内容表示的 COM 格式描述。
@@ -133,14 +104,13 @@ pub(crate) fn offer(data: &IDataObject, paths: &[String]) -> ContentOffer
     let files = !paths.is_empty() || supports(15) || supports(file_group) || supports(shell_items); // CF_HDROP 或完整解析的 Shell 文件集合。
     if files
     {
-        let collect_source = super::drop_target::source_drag_session(data).is_some_and(|session| session.collect_names.is_some()); // 只信任本进程真实 COM 身份。
-        let has_images = paths.iter().any(|path| Path::new(path).is_file() && Path::new(path).extension().and_then(|value| value.to_str()).is_some_and(|value| ["png", "jpg", "jpeg", "gif", "bmp", "webp", "ico"].contains(&value.to_ascii_lowercase().as_str()))); // 普通文件映射不请求源端移动。
         let mut targets = file_targets(paths); // 媒体保持整体白名单。
-        if collect_source && !targets.contains(&COLLECT)
+        // 收集项拖出只面向外部目标：即使导出的路径是真实文件，也不能再被任何收集箱当作可收入内容。
+        if super::drop_target::collect_drag_origin(data)
         {
-            targets.push(COLLECT);
+            targets.retain(|target| *target != COLLECT);
         }
-        return ContentOffer { files, targets, collect_source, has_images, ..Default::default() };
+        return ContentOffer { files, targets, ..Default::default() };
     }
     let png = unsafe { RegisterClipboardFormatW(w!("PNG")) } as u16; // 常见浏览器与图像编辑器的 PNG 格式。
     let url = unsafe { RegisterClipboardFormatW(w!("UniformResourceLocatorW")) } as u16; // 明确的 URL 表示。
@@ -150,8 +120,8 @@ pub(crate) fn offer(data: &IDataObject, paths: &[String]) -> ContentOffer
     ContentOffer { files, targets: if image.is_some() || link.is_some() || text { vec![COLLECT] } else { Vec::new() }, image, link, text, ..Default::default() }
 }
 
-/// 在 OLE 有效生命周期内复制外部内存，所有路径配对释放存储介质。
-fn read_bytes(data: &IDataObject, id: u16, limit: usize) -> Result<Vec<u8>, String>
+/// 在 OLE 有效生命周期内复制外部内存，所有路径配对释放存储介质；`limit` 仅用于仍有固定上限的图像表示。
+fn read_bytes(data: &IDataObject, id: u16, limit: Option<usize>) -> Result<Vec<u8>, String>
 {
     let mut medium = unsafe { data.GetData(&format(id)) }.map_err(|error| format!("读取拖入数据失败：{error}"))?; // GetData 交付的有界外部介质。
     let result = (|| {
@@ -161,7 +131,7 @@ fn read_bytes(data: &IDataObject, id: u16, limit: usize) -> Result<Vec<u8>, Stri
         }
         let memory = unsafe { medium.u.hGlobal }; // 仅在介质类型验证后访问联合体。
         let size = unsafe { GlobalSize(memory) }; // 在构造切片前验证长度。
-        if size == 0 || size > limit
+        if size == 0 || limit.is_some_and(|limit| size > limit)
         {
             return Err("拖入数据为空或超过大小限制".into());
         }
@@ -170,7 +140,9 @@ fn read_bytes(data: &IDataObject, id: u16, limit: usize) -> Result<Vec<u8>, Stri
         {
             return Err("无法读取拖入数据内存".into());
         }
-        let bytes = unsafe { std::slice::from_raw_parts(pointer, size) }.to_vec(); // 业务只接收自有数据。
+        let mut bytes = Vec::new(); // 业务只接收自有数据；先按声明大小预留，内存不足时返回错误而不是终止进程。
+        bytes.try_reserve_exact(size).map_err(|_| "拖入数据过大，内存不足".to_string())?;
+        bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(pointer, size) });
         let _ = unsafe { GlobalUnlock(memory) };
         Ok(bytes)
     })();
@@ -188,10 +160,10 @@ pub(crate) fn extract(data: &IDataObject, paths: Vec<String>, offer: &ContentOff
     }
     if let Some(id) = offer.image
     {
-        let bytes = read_bytes(data, id, IMAGE_LIMIT)?; // 在回调内取得字节，后台再验证、转换图像。
+        let bytes = read_bytes(data, id, Some(IMAGE_LIMIT))?; // 在回调内取得字节，后台再验证、转换图像。
         return Ok(IncomingContent::Image { bytes, dib: id == 8 || id == 17 });
     }
-    let bytes = read_bytes(data, offer.link.unwrap_or(13), TEXT_LIMIT)?; // URL 优先于普通文字。
+    let bytes = read_bytes(data, offer.link.unwrap_or(13), None)?; // 纯文本与链接不套用大小限制，URL 优先于普通文字。
     if !bytes.len().is_multiple_of(2)
     {
         return Err("拖入文本编码无效".into());
@@ -284,12 +256,10 @@ pub(crate) fn image_png(bytes: &[u8], dib: bool) -> Result<Vec<u8>, String>
 mod tests
 {
     use super::*;
-    use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE};
-    use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, MODIFIERKEYS_FLAGS};
 
-    /// 白名单整体判断，媒体仅单项；复制动作不得误报移动或链接。
+    /// 白名单整体判断，媒体仅单项。
     #[test]
-    fn content_policy_checks_whole_batch_and_effects()
+    fn content_policy_checks_whole_batch()
     {
         let root = std::env::temp_dir().join(format!("desktop-tools-drop-policy-{}", crate::backend::infrastructure::tools::time::next_timeline_timestamp())); // 独占测试目录。
         std::fs::create_dir_all(&root).unwrap();
@@ -304,18 +274,6 @@ mod tests
         assert_eq!(file_targets(&[image.clone(), media.clone()]), [COLLECT]);
         assert_eq!(file_targets(&[media.clone(), media]), [COLLECT]);
         assert!(file_targets(&[root.to_string_lossy().into_owned()]).is_empty());
-        let files = ContentOffer { files: true, has_images: true, targets: vec![COLLECT], ..Default::default() }; // 文件收入策略。
-        let text = ContentOffer { text: true, targets: vec![COLLECT], ..Default::default() }; // 文字不能让来源删除。
-        let allowed = DROPEFFECT_COPY | DROPEFFECT_MOVE; // 来源提供的可用效果。
-        assert_eq!(content_effect(&files, COLLECT, "move", allowed, MODIFIERKEYS_FLAGS(0)), DROPEFFECT_MOVE);
-        assert_eq!(content_effect(&files, COLLECT, "move", allowed, MK_CONTROL), DROPEFFECT_NONE);
-        assert_eq!(content_effect(&files, COLLECT, "link", allowed, MODIFIERKEYS_FLAGS(0)), DROPEFFECT_COPY);
-        assert_eq!(content_effect(&text, COLLECT, "move", allowed, MODIFIERKEYS_FLAGS(0)), DROPEFFECT_COPY);
-        assert_eq!(content_effect(&text, COLLECT, "copy", allowed, MK_SHIFT), DROPEFFECT_NONE);
-        assert_eq!(content_effect(&text, COLLECT, "copy", DROPEFFECT_MOVE, MODIFIERKEYS_FLAGS(0)), DROPEFFECT_NONE);
-        assert_eq!(content_effect(&files, "official.local-clock", "copy", allowed, MODIFIERKEYS_FLAGS(0)), DROPEFFECT_NONE);
-        let internal = ContentOffer { collect_source: true, ..files.clone() }; // 收集箱内部拖出始终复制，不受移动设置影响。
-        assert_eq!(content_effect(&internal, COLLECT, "move", allowed, MODIFIERKEYS_FLAGS(0)), DROPEFFECT_COPY);
         assert_eq!(file_targets(&[root.join("missing.png").to_string_lossy().into_owned(), image]), [COLLECT]); // 单项失效不让后续同类型项目失去资格。
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -404,7 +362,8 @@ mod tests
             let offered = offer(&source, &[]); // 只有文字时接收收集箱。
             assert_eq!(offered.targets, [COLLECT]);
             assert!(matches!(extract(&data, vec![], &offered).unwrap(), crate::backend::features::collect::IncomingContent::Text(text) if text == "中文与 emoji 📥"));
-            assert!(read_bytes(&data, 13, 2).is_err());
+            assert!(read_bytes(&data, 13, Some(2)).is_err());
+            assert!(read_bytes(&data, 13, None).is_ok(), "纯文本不套用固定大小限制");
             let url = unsafe { RegisterClipboardFormatW(w!("UniformResourceLocatorW")) } as u16; // 多表示链接。
             put(url, &"https://example.com/\0".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
             assert!(matches!(extract(&source, vec![], &offer(&source, &[])).unwrap(), crate::backend::features::collect::IncomingContent::Link(_)));
@@ -416,5 +375,32 @@ mod tests
             assert!(offered.files && offered.targets.is_empty());
         }
         unsafe { OleUninitialize() };
+    }
+
+    /// 回归：本进程收集项拖出的真实文件路径也不得再被收集箱视为可收入，外部文件仍照常可收。
+    #[test]
+    fn collect_origin_offer_has_no_collect_target()
+    {
+        use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+        let _serial = crate::backend::platform::windows::drag_test_lock();
+        unsafe { OleInitialize(None) }.unwrap();
+        let root = std::env::temp_dir().join(format!("desktop-tools-drop-origin-{}", crate::backend::infrastructure::tools::time::next_timeline_timestamp()));
+        std::fs::create_dir_all(&root).unwrap();
+        let note = root.join("note.md");
+        std::fs::write(&note, "# 正文").unwrap();
+        let paths = vec![note.to_string_lossy().into_owned()];
+        let data = crate::backend::platform::windows::collect_data_object(&paths, "正文").expect("收集数据对象应可创建");
+        // 未登记的同格式数据对象按外部文件处理，普通收集箱仍可收入。
+        assert!(offer(&data, &paths).targets.contains(&COLLECT), "外部真实文件仍可收入");
+        let guard = super::super::drop_target::SourceDragGuard::register(&data, &["note.md".into()], crate::contracts::WorkspacePoint { left: 0., top: 0. }, false, Some(vec!["note.md".into()]), None).unwrap();
+        assert!(super::super::drop_target::collect_drag_origin(&data), "来源登记判据应识别收集拖出");
+        let offered = offer(&data, &paths);
+        assert!(offered.files, "收集项拖出仍提供真实文件清单给外部目标");
+        assert!(!offered.targets.contains(&COLLECT), "收集来源不得自带收集箱目标：{:?}", offered.targets);
+        drop(guard);
+        drop(data);
+        unsafe { OleUninitialize() };
+        std::fs::remove_file(&note).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

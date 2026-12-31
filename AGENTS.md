@@ -9,6 +9,7 @@ Desktop Tools 是 Windows 桌面内容工作区（Tauri + React）：前端负�
 - 使用者文档：根 `README.md` 说明产品定位、当前功能、构建运行与功能边界，不链接内部事实文档。
 - 代码结构：`src/README.md`、`src-tauri/README.md` 说明实际目录、模块职责、入口与依赖方向。
 - 领域事实：`CONTEXT.md` 记录领域语言（按三级标题分节，按小节定位、不整读）与运行不变量；已确认决策见 `docs/adr/`；视觉规范见 `docs/design/视觉规范.md`（设置界面行级细则见 `docs/design/设置界面规范.md`）；验收方法见 `docs/validation/验收流程.md`，本机验收记录写在本机 `build/validation/记录/`（不入库）。
+- 定位或修改大文件先用 `npm run source:outline -- <路径> --query <符号>`，再按起止行有界读取；入口、选项与启发式边界见[源码导航](docs/agents/源码导航.md)。
 
 按触发条件读取，不整份套用：
 
@@ -24,8 +25,8 @@ Desktop Tools 是 Windows 桌面内容工作区（Tauri + React）：前端负�
 | 代码风格与注释             | `docs/agents/代码风格.md`          |
 | 前端实现与生命周期约定     | `docs/agents/前端约定.md`          |
 | 设计确认流程               | `docs/design/设计确认流程.md`      |
-| 新增或修改原生功能块、刷新事件、动效、图片或图形缓存 | [原生渲染制作规范](docs/agents/原生渲染制作规范.md) |
-| 桌面层还原方案与夹具       | `docs/design/原生还原方案.md`      |
+| 新增或修改原生绘制/渲染、功能块、刷新事件、动效、焦点条/标题动画、多屏或暂停调度、图片/图形缓存、渲染性能优化 | [原生渲染制作规范](docs/agents/原生渲染制作规范.md) |
+| 桌面层几何与绘制回归       | `docs/validation/原生渲染验收.md`      |
 | UX/UI 工具调用（Penpot）   | `docs/agents/UI工具调用.md`        |
 | CSS 归属约定               | `docs/design/CSS约定.md`           |
 | 设置界面视觉细则           | `docs/design/设置界面规范.md`      |
@@ -33,21 +34,34 @@ Desktop Tools 是 Windows 桌面内容工作区（Tauri + React）：前端负�
 | AstrBot 格子设计           | `docs/design/AstrBot状态格子.md`   |
 | 执行验收与取证             | `docs/agents/验收取证.md`          |
 | 抓图分级与截图纪律         | `docs/agents/取证工具.md`          |
+| 多 Agent 派单与范围        | `docs/agents/多Agent派单.md`       |
 
 - 前端分层：`src/app` 页面装配，`src/features` 工作区与各格子内容，`src/bridge` 原生命令、事件与订阅生命周期，`src/contracts` 跨边界类型，`src/styles` 主题与窗口基础样式。
 - 数据方向：`React feature -> bridge -> Tauri command/event -> src-tauri/src -> contracts + events -> React feature`。`src/features` 使用 `contracts/`、`bridge/` 和 `shared/`；`bridge/` 使用 `contracts/`；公共格子不导入业务内容目录。
 
 ## 构建与门禁
 
-- 改动按影响跑测试；类型检查、受影响单测、全量测试与提交前空白检查的命令见 `docs/agents/构建运行.md`「门禁命令」。
-- 运行前提：设置窗读 `build/frontend`（改前端先 `npm run build`）；改主题/插件后 `npm run sync:plugin`；跑开发版前退出已安装实例；Rust 命令走 npm script（已注入 TMP）。TMP、互斥体、1420、0xC0000142 与后台句柄见 `docs/agents/环境前提.md`。
-- 提交前守卫：`npm run check:commit`（暂存空白检查 + `npm run typecheck`）；CI（`.github/workflows/quality.yml`）跑 `typecheck`、`npm test` 与浏览器断言（浏览器断言为观察态，暂不阻断）。本机 git 执行 shell 钩子会被沙箱拒绝，因此不安装 git hook。
+- 测试分两层：功能测试是受影响范围的定向测试，修改时只执行受影响的功能测试；完成测试是全量 `npm test`，只在分支合并时的检查执行。类型检查、受影响功能测试、完成测试与提交前空白检查的命令见 `docs/agents/构建运行.md`「门禁命令」。
+- 运行前提：设置窗读 `build/frontend`（改前端先 `npm run build`）；改主题/插件后 `npm run sync:plugin`；跑开发版前退出已安装实例；Rust 命令走 npm script（已注入 TMP）。TMP、互斥体、1420、0xC0000142 与后台任务完成通知见 `docs/agents/环境前提.md`。
+- 提交前守卫：`npm run check:commit`（暂存空白检查 + `npm run typecheck`）；CI（`.github/workflows/quality.yml`）在 `Refactor/**` 推送运行 `typecheck`、`test:scripts`（含文档检查）快速门禁，在 PR、合入分支和手动完整派发运行 `typecheck`、`npm test` 与观察态浏览器断言（浏览器断言暂不阻断）。本机 git 执行 shell 钩子会被沙箱拒绝，因此不安装 git hook。
 
 ## 工具与环境事实
 
+- 长时间、执行完成会自动回复的任务（例如后台构建）启动后不要阻塞等待：可以结束本轮等完成通知在下一轮续接，也可以继续处理其他不争用同一构建目录或任务结果的工作；严禁用 `sleep`、`Start-Sleep`、`job_output wait` 或轮询延时等待。
 - 读文件用 `ops_read_files` / `ops_inspect_local_file`：官方 `read` 可能被 dsh-ops 替换；`.dsh` 下是 symlink，读取用其真实路径。
-- 进程与端口、`wmic` 挂起、后台句柄不跨回合等本机环境事实见 `docs/agents/环境前提.md`。
+- 进程与端口、`wmic` 挂起、后台任务完成通知等本机环境事实见 `docs/agents/环境前提.md`。
 - 修复默认 1 个实现 + 1 个不同模型审核；只有 ≥3 条独立只读流，或文件范围不重叠的并行模块，才开 AgentTeams。
+
+## 多 Agent 工作节奏
+
+- **共享编译单元串行**：多个代理共用同一工作区与同一个 Rust crate 时，修改公共签名、公共缓存/布局键、共享 `resident.rs`/`rename_edit.rs`/`workspace_scene*` 等文件的任务按阶段串行。文件列表不重叠不等于可并行；改动公共签名时必须同时更新其调用点、测试与探针，先恢复 `cargo check --lib` 与 `cargo test --lib --no-run` 可编译，再开下一阶段或让其他代理重跑测试。
+- **小步先落盘**：派单写明第一份“可编译的最小完整改动”及范围上限；代理先交最小切片，再做新增测试或扩大实现。禁止长时间只读代码、停在“正在确认方案/类型链路”而不产生文件修改、差异或测试产物。
+- **检查实际产物而非 running 状态**：派单时约定每个阶段 10–15 分钟的检查点；lead 在检查点、下一条代理消息或用户询问时核对源码 mtime、diff 与最新测试日志，不能只凭“代理还在运行”继续等。连续约 15 分钟没有可验证产物、或只回复在分析时，立即要求交当前结果，随后收窄范围、暂停或由 lead 接手。
+- **阶段回执必须可核验**：代理中途或结束时报告已改文件、执行过的检查/测试及 pass/fail 或退出码、最近日志、阻塞与未完成范围；遇阻塞立即说明，不静默等待。lead 只在看到证据后更新任务状态，不能把“已派单/正在跑”写成完成。
+- **编译中态止损**：共享工作树被某个代理改到不可编译时，该代理优先修复到测试目标恢复可编译；其他代理暂停 `cargo` 重试，只读检查自身 diff 或保存现有改动，不重复消耗编译。lead 明确谁负责修复、谁等待、谁接管，不把编译阻塞当成代理个人测试失败。
+- **并行只开真正独立的小任务**：优先按独立行为或互不共享文件的只读审核/诊断并行；多阶段改造一次只推进一个可交付阶段。审核默认针对冻结的小 diff，实现前把高风险边界写成验收清单（身份/竞态/错误态/重解析点等），发现项分级处理；不要用多轮“边实现边发现”替代前置设计。
+- **文档同步不阻塞交付**：文档任务一次只给定点文件、必须替换的失效条款与时间盒，先落盘核心不变量，再补设计/参考文档；不得长时间只读参考而不产出。代码验收与构建先按行为收口，事实文档同步与未同步项在任务回执单列，不能为扩大文档范围让其他代理保持 running 等待。
+- **超时先收口并如实通报**：一批工作超过约定时间或用户催问时，先通报准确的已完成 / 进行中 / 阻塞 / 未验收清点，不再新增范围；暂停或停止非必要探索，把可交付的小步结果与残余风险交回。用户看到的应是产物与证据，不是持续推进中的状态。
 
 ## 安全边界
 
@@ -66,6 +80,7 @@ Desktop Tools 是 Windows 桌面内容工作区（Tauri + React）：前端负�
 
 - `.scratch/` 是本地临时工作区（已 gitignore），只放待查问题与修复过程中的中间文件；不得建在 `src/`、`src-tauri/` 下。按问题分目录，问题记录固定叫 `问题.md`，其余按用途命名（`probe-*.py`、`log-*.txt`、`证据快照/`）。问题记录不得散落在 `.scratch/` 根。
 - 问题修复且事实已同步到 `CONTEXT.md` 或 ADR 后删除该目录；执行中、待决策、待验收的保留。
+- 清理 `.scratch` 前运行 `npm run scratch:check`：只读核对顶层目录是否被未闭环索引引用、本地链接是否存在、问题记录是否声明未闭环状态；它只报结构漂移，不判断语义上的完成，结果需人工复核。
 - 暂存按文件路径显式指定，不用目录级 `git add <目录>`：目录级暂存会把刚生成的临时文件一并收入索引。
 
 ## Git
@@ -99,6 +114,7 @@ Desktop Tools 是 Windows 桌面内容工作区（Tauri + React）：前端负�
 - 计划、功能扩展方式、轮询与事件驱动取舍、异步回调的 ref 与清理规则见 `docs/agents/前端约定.md`。
 - 新增或改变界面时按 `docs/design/设计确认流程.md` 走确认流程；视觉基线是 `docs/design/视觉规范.md`。
 - 样式写在哪、归谁维护见 `docs/design/CSS约定.md`；主题可覆盖的令牌见 `docs/design/主题变量契约.md`。
+- 改绘制、重绘调度、动效或缓存键前，先按[原生渲染制作规范](docs/agents/原生渲染制作规范.md)回答「变脏范围、状态归属、每帧成本、预算与验收、收尾」；涉及动画/多屏/暂停的改动必须附调度测试与 `[卡顿]` 日志前后对比。
 
 ## 版本与兼容
 

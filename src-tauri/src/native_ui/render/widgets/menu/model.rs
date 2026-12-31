@@ -1,4 +1,5 @@
 use super::*;
+use std::time::{Duration, Instant};
 
 /// 菜单样式：数值取自 `docs/design/视觉规范.md` 与旧基线 `DesktopTileMenu.css`
 /// （菜单宽 232、圆角 6、行高 28、内距 4、勾选/图标列 16、列后间距 8、正文 13）。
@@ -24,10 +25,7 @@ pub struct MenuStyle
 
 impl Default for MenuStyle
 {
-    fn default() -> Self
-    {
-        Self { width: 232.0, radius: 6.0, padding: 4.0, item_height: 28.0, font_size: 13.0, icon_size: 16.0, icon_inset: 9.0, icon_column: 25.0, icon_gap: 8.0, separator_height: 9.0, heading_height: 26.0 }
-    }
+    fn default() -> Self { Self { width: 232.0, radius: 6.0, padding: 4.0, item_height: 28.0, font_size: 13.0, icon_size: 16.0, icon_inset: 9.0, icon_column: 25.0, icon_gap: 8.0, separator_height: 9.0, heading_height: 26.0 } }
 }
 
 /// 一个菜单条目：项或分组分隔线。
@@ -55,37 +53,22 @@ pub enum MenuEntry
 impl MenuEntry
 {
     /// 便捷构造：可点击项。
-    pub fn item(id: &str, label: &str) -> Self
-    {
-        Self::Item { id: id.to_string(), label: label.to_string(), enabled: true, danger: false, checked: None, radio: false, children: None }
-    }
+    pub fn item(id: &str, label: &str) -> Self { Self::Item { id: id.to_string(), label: label.to_string(), enabled: true, danger: false, checked: None, radio: false, children: None } }
 
     /// 便捷构造：危险项（使用 `--color-error`）。
-    pub fn danger(id: &str, label: &str) -> Self
-    {
-        Self::Item { id: id.to_string(), label: label.to_string(), enabled: true, danger: true, checked: None, radio: false, children: None }
-    }
+    pub fn danger(id: &str, label: &str) -> Self { Self::Item { id: id.to_string(), label: label.to_string(), enabled: true, danger: true, checked: None, radio: false, children: None } }
 
     /// 便捷构造：带勾选状态的复选项（旧基线用同一列画 ✓）。
-    pub fn checked(id: &str, label: &str, checked: bool) -> Self
-    {
-        Self::Item { id: id.to_string(), label: label.to_string(), enabled: true, danger: false, checked: Some(checked), radio: false, children: None }
-    }
+    pub fn checked(id: &str, label: &str, checked: bool) -> Self { Self::Item { id: id.to_string(), label: label.to_string(), enabled: true, danger: false, checked: Some(checked), radio: false, children: None } }
 
     /// 便捷构造：带勾选状态的单选项（旧基线画 ●）。
-    pub fn radio(id: &str, label: &str, checked: bool) -> Self
-    {
-        Self::Item { id: id.to_string(), label: label.to_string(), enabled: true, danger: false, checked: Some(checked), radio: true, children: None }
-    }
+    pub fn radio(id: &str, label: &str, checked: bool) -> Self { Self::Item { id: id.to_string(), label: label.to_string(), enabled: true, danger: false, checked: Some(checked), radio: true, children: None } }
 
     /// 便捷构造：不可交互的分组标题。
     pub fn heading(label: &str) -> Self { Self::Heading(label.to_string()) }
 
     /// 便捷构造：展开二级菜单的父项（旧基线 `children`）。
-    pub fn submenu(id: &str, label: &str, children: Vec<MenuEntry>) -> Self
-    {
-        Self::Item { id: id.to_string(), label: label.to_string(), enabled: true, danger: false, checked: None, radio: false, children: Some(children) }
-    }
+    pub fn submenu(id: &str, label: &str, children: Vec<MenuEntry>) -> Self { Self::Item { id: id.to_string(), label: label.to_string(), enabled: true, danger: false, checked: None, radio: false, children: Some(children) } }
 
     /// 该条目的二级菜单内容；普通项与分隔线给 `None`。
     pub fn children(&self) -> Option<&[MenuEntry]>
@@ -236,6 +219,8 @@ pub struct MenuState
     pub entries: Vec<MenuEntry>,
     pub layout: MenuLayout,
     highlight: Option<usize>,
+    /// 当前高亮行行顶焦点条的起点：高亮出现/切换时重置，未高亮时为 `None`。
+    highlight_since: Option<Instant>,
     /// 当前展开二级菜单的父项下标；`None` 表示没有级联。
     expanded: Option<usize>,
 }
@@ -249,11 +234,11 @@ impl MenuState
     pub fn open(entries: Vec<MenuEntry>, anchor: (f32, f32), style: &MenuStyle, work: Rect) -> std::result::Result<Self, String>
     {
         let layout = layout(anchor, &entries, style, work)?;
-        Ok(Self { entries, layout, highlight: None, expanded: None })
+        Ok(Self { entries, layout, highlight: None, highlight_since: None, expanded: None })
     }
 
     /// 用已算好的布局打开菜单：二级菜单位置由 `child_layout` 决定，不重新贴锚点。
-    pub fn from_layout(entries: Vec<MenuEntry>, layout: MenuLayout) -> Self { Self { entries, layout, highlight: None, expanded: None } }
+    pub fn from_layout(entries: Vec<MenuEntry>, layout: MenuLayout) -> Self { Self { entries, layout, highlight: None, highlight_since: None, expanded: None } }
 
     /// 当前展开二级菜单的父项下标。
     pub fn expanded(&self) -> Option<usize> { self.expanded }
@@ -268,9 +253,30 @@ impl MenuState
     pub fn row_of(&self, index: usize) -> Option<MenuRow> { self.layout.rows.iter().find(|row| row.index == index).cloned() }
 
     /// 当前高亮项。
-    pub fn highlight(&self) -> Option<usize>
+    pub fn highlight(&self) -> Option<usize> { self.highlight }
+
+    /// 当前高亮行焦点条的起点；未高亮时为 `None`（单测用它注入时刻验证展开进度）。
+    pub fn highlight_since(&self) -> Option<Instant> { self.highlight_since }
+
+    /// 清除高亮并同步清掉焦点条起点，同一项再次高亮会重新展开。
+    pub fn clear_highlight(&mut self)
     {
-        self.highlight
+        self.highlight = None;
+        self.highlight_since = None;
+    }
+
+    /// 当前高亮行焦点条还没播完时的剩余时长（含 32ms 收尾余量）；无高亮、关闭动效或已播完返回 `None`。
+    ///
+    /// 常驻泵用它判断是否需要继续逐帧重画菜单弹层，并把空闲等待收紧到一帧。
+    pub fn focus_bar_wait(&self, now: Instant, animate: bool, duration_ms: f32) -> Option<Duration>
+    {
+        let since = self.highlight_since?;
+        if !animate || duration_ms <= 0.
+        {
+            return None;
+        }
+        let total = Duration::from_secs_f32(duration_ms.max(1.) / 1000.) + Duration::from_millis(32);
+        total.checked_sub(now.saturating_duration_since(since)).filter(|remaining| !remaining.is_zero())
     }
 
     /// 当前高亮项的 id。
@@ -287,12 +293,7 @@ impl MenuState
     fn focusable(&self) -> Vec<usize>
     {
         // 只含**实际绘制出来**的行：工作区装不下的行既不可见，也不能被键盘选中。
-        self.layout
-            .rows
-            .iter()
-            .map(|row| row.index)
-            .filter(|index| matches!(self.entries[*index], MenuEntry::Item { enabled: true, .. }))
-            .collect()
+        self.layout.rows.iter().map(|row| row.index).filter(|index| matches!(self.entries[*index], MenuEntry::Item { enabled: true, .. })).collect()
     }
 
     /// 方向键/确认/取消。返回产生的事件（`None` 表示状态没变）。
@@ -318,6 +319,10 @@ impl MenuState
                 };
                 let before = self.highlight;
                 self.highlight = Some(focusable[next]);
+                if before != self.highlight
+                {
+                    self.highlight_since = Some(Instant::now());
+                }
                 Some(MenuEvent::Highlight(before, focusable[next]))
             }
             0x0D =>
@@ -360,6 +365,7 @@ impl MenuState
         }
         let before = self.highlight;
         self.highlight = Some(index);
+        self.highlight_since = Some(Instant::now());
         Some(MenuEvent::Highlight(before, index))
     }
 
@@ -375,33 +381,29 @@ impl MenuState
     }
 
     /// 点命中哪一行（菜单局部 DIP）。
-    pub fn row_at(&self, x: f32, y: f32) -> Option<usize>
-    {
-        self.layout.rows.iter().find(|row| row.rect.contains(x, y)).map(|row| row.index)
-    }
+    pub fn row_at(&self, x: f32, y: f32) -> Option<usize> { self.layout.rows.iter().find(|row| row.rect.contains(x, y)).map(|row| row.index) }
 
     /// 菜单在工作区里的原点与尺寸（绘制列表是局部坐标，调用方按它平移与换算命中）。
     pub fn rect(&self) -> Rect { self.layout.rect }
 
     /// 菜单局部点是否在菜单内。
-    pub fn contains(&self, x: f32, y: f32) -> bool
-    {
-        x >= 0.0 && y >= 0.0 && x < self.layout.rect.width && y < self.layout.rect.height
-    }
+    pub fn contains(&self, x: f32, y: f32) -> bool { x >= 0.0 && y >= 0.0 && x < self.layout.rect.width && y < self.layout.rect.height }
 
     /// 生成绘制列表（菜单局部坐标）。
-    pub fn draw(&self, style: &MenuStyle, colors: &crate::native_ui::render::theme::MenuColors) -> DrawList
-    {
-        self.draw_with_params(style, colors, &crate::native_ui::render::ui_params::UiParams::baseline())
-    }
+    pub fn draw(&self, style: &MenuStyle, colors: &crate::native_ui::render::theme::MenuColors) -> DrawList { self.draw_with_params(style, colors, &crate::native_ui::render::ui_params::UiParams::baseline()) }
 
     /// 带场景参数快照的绘制：行字号与窗口圆角按键取值，行高与命中仍按菜单布局。
-    pub fn draw_with_params(&self, style: &MenuStyle, colors: &crate::native_ui::render::theme::MenuColors, params: &crate::native_ui::render::ui_params::UiParams) -> DrawList
+    pub fn draw_with_params(&self, style: &MenuStyle, colors: &crate::native_ui::render::theme::MenuColors, params: &crate::native_ui::render::ui_params::UiParams) -> DrawList { self.draw_with_params_at(style, colors, params, Instant::now()) }
+
+    /// 带注入时刻的绘制：行顶焦点条按高亮起点计算展开进度；单测用它验证进度，不依赖真实等待。
+    pub fn draw_with_params_at(&self, style: &MenuStyle, colors: &crate::native_ui::render::theme::MenuColors, params: &crate::native_ui::render::ui_params::UiParams, now: Instant) -> DrawList
     {
         let font_size = params.len("menu.row.fontSize", style.font_size, 6., 32.);
         let radius = params.len("menu.window.radius", style.radius, 0., 16.);
         let mut list = DrawList::new();
         let theme = colors;
+        // 高亮行的行顶焦点条进度：起点由 hover/方向键写入，展开由常驻泵逐帧重画推进；关闭动效直接整条。
+        let bar_progress = self.highlight.filter(|index| matches!(self.entries.get(*index), Some(MenuEntry::Item { enabled: true, .. }))).and_then(|_| self.highlight_since).map(|since| crate::native_ui::render::focus_bar::bar_progress_at(since, now, theme.animate, theme.focus_duration_ms));
         let surface = theme.surface;
         let border = theme.border;
         let text = theme.text;
@@ -412,6 +414,16 @@ impl MenuState
         let rect = Rect::new(0.0, 0.0, self.layout.rect.width, self.layout.rect.height);
         list.push(DrawCommand::FillRoundRect { rect, radius: radius, color: surface });
         list.push(DrawCommand::StrokeRoundRect { rect: Rect::new(0.5, 0.5, rect.width - 1.0, rect.height - 1.0), radius: (radius - 0.5).max(0.0), width: 1.0, color: border });
+        // 四角刻线（decoration.ticks=corners）：中性灰发丝，内缩 6、每角横竖各 18×1。
+        if theme.corner_ticks && rect.width > 14.0 && rect.height > 14.0
+        {
+            let (left, right, top, bottom) = (rect.x + 6.0, rect.right() - 6.0, rect.y + 6.0, rect.bottom() - 6.0);
+            let long = 18f32.min(right - left).min(bottom - top);
+            for tick in [Rect::new(left, top, long, 1.0), Rect::new(left, top, 1.0, long), Rect::new(right - long, top, long, 1.0), Rect::new(right - 1.0, top, 1.0, long), Rect::new(left, bottom - 1.0, long, 1.0), Rect::new(left, bottom - long, 1.0, long), Rect::new(right - long, bottom - 1.0, long, 1.0), Rect::new(right - 1.0, bottom - long, 1.0, long)]
+            {
+                list.push(DrawCommand::FillRoundRect { rect: tick, radius: 0.0, color: border });
+            }
+        }
         for row in &self.layout.rows
         {
             match &self.entries[row.index]
@@ -425,15 +437,7 @@ impl MenuState
                 MenuEntry::Heading(label) =>
                 {
                     // 分组标题：旧基线 `padding: 4px 9px; opacity: .7`，只作说明。
-                    list.push(DrawCommand::Text {
-                        rect: Rect::new(row.rect.x + style.icon_inset, row.rect.y + (row.rect.height - font_size * 1.5).max(0.0) / 2.0, (row.rect.width - style.icon_inset * 2.0).max(0.0), font_size * 1.5),
-                        text: label.clone(),
-                        size: font_size,
-                        weight: 400,
-                        color: text.with_alpha(0.7),
-                        align: TextAlign::Start,
-                        max_lines: 1,
-                    });
+                    list.push(DrawCommand::Text { rect: Rect::new(row.rect.x + style.icon_inset, row.rect.y + (row.rect.height - font_size * 1.5).max(0.0) / 2.0, (row.rect.width - style.icon_inset * 2.0).max(0.0), font_size * 1.5), text: label.clone(), size: font_size, weight: 400, color: text.with_alpha(0.7), align: TextAlign::Start, max_lines: 1 });
                 }
                 MenuEntry::Item { label, enabled, danger: is_danger, checked, radio, children, .. } =>
                 {
@@ -445,6 +449,14 @@ impl MenuState
                         let wash = hover.unwrap_or(accent.with_alpha(0.18));
                         // 行底色圆角 2 DIP：旧基线 `DesktopTileMenu.css` 的按钮圆角。
                         list.push(DrawCommand::FillRoundRect { rect: row.rect, radius: 2.0, color: wash });
+                        // 行顶 2px 焦点条（decoration.focus=top）：只有当前高亮行按进度从左展开，展开中的父项只保留底色。
+                        if theme.focus_top
+                            && self.highlight == Some(row.index)
+                            && let Some(progress) = bar_progress
+                            && let Some(bar) = crate::native_ui::render::focus_bar::bar_command(row.rect, theme.focus, progress)
+                        {
+                            list.push(bar);
+                        }
                     }
                     let color = match (*enabled, *is_danger)
                     {
@@ -455,41 +467,17 @@ impl MenuState
                     // 勾选/图标列：旧基线只在这里画 ●/✓（单选 ●、复选 ✓），没有勾选就不画图标（不画占位方框）。
                     if *checked == Some(true)
                     {
-                        list.push(DrawCommand::Text {
-                            rect: Rect::new(row.rect.x + style.icon_inset, row.rect.y + (style.item_height - style.icon_size) / 2.0, style.icon_size, style.icon_size),
-                            text: if *radio { "●".to_string() } else { "✓".to_string() },
-                            size: font_size,
-                            weight: 400,
-                            color,
-                            align: TextAlign::Center,
-                            max_lines: 1,
-                        });
+                        list.push(DrawCommand::Text { rect: Rect::new(row.rect.x + style.icon_inset, row.rect.y + (style.item_height - style.icon_size) / 2.0, style.icon_size, style.icon_size), text: if *radio { "●".to_string() } else { "✓".to_string() }, size: font_size, weight: 400, color, align: TextAlign::Center, max_lines: 1 });
                     }
                     // 文字起点 = 行左 + 勾选列 + 列后间距（旧基线 padding-left 33 = 9 + 16 + 8）；
                     // 有二级菜单时右侧留出箭头位（旧基线 padding-right 28）。
                     let label_x = row.rect.x + style.icon_column + style.icon_gap;
                     let right_pad = if children.is_some() { 28.0 } else { 8.0 };
-                    list.push(DrawCommand::Text {
-                        rect: Rect::new(label_x, row.rect.y + (style.item_height - font_size * 1.5).max(0.0) / 2.0, (row.rect.width - style.icon_column - style.icon_gap - right_pad).max(0.0), style.item_height),
-                        text: label.clone(),
-                        size: font_size,
-                        weight: 400,
-                        color,
-                        align: TextAlign::Start,
-                        max_lines: 1,
-                    });
+                    list.push(DrawCommand::Text { rect: Rect::new(label_x, row.rect.y + (style.item_height - font_size * 1.5).max(0.0) / 2.0, (row.rect.width - style.icon_column - style.icon_gap - right_pad).max(0.0), style.item_height), text: label.clone(), size: font_size, weight: 400, color, align: TextAlign::Start, max_lines: 1 });
                     if children.is_some()
                     {
                         // 二级菜单箭头：旧基线是 16 DIP chevron-right；这里用同一字形（天气/面包屑同款）近似。
-                        list.push(DrawCommand::Text {
-                            rect: Rect::new(row.rect.right() - style.icon_inset - style.icon_size, row.rect.y + (style.item_height - style.icon_size) / 2.0, style.icon_size, style.icon_size),
-                            text: "›".to_string(),
-                            size: font_size,
-                            weight: 400,
-                            color,
-                            align: TextAlign::Center,
-                            max_lines: 1,
-                        });
+                        list.push(DrawCommand::Text { rect: Rect::new(row.rect.right() - style.icon_inset - style.icon_size, row.rect.y + (style.item_height - style.icon_size) / 2.0, style.icon_size, style.icon_size), text: "›".to_string(), size: font_size, weight: 400, color, align: TextAlign::Center, max_lines: 1 });
                     }
                 }
             }
@@ -498,15 +486,8 @@ impl MenuState
     }
 }
 
-
 /// 菜单（屏幕坐标，物理像素）是否包含某个屏幕点：左闭右开，与命中矩形同一口径。
-pub fn menu_contains_screen_point(menu: RECT, x: i32, y: i32) -> bool
-{
-    x >= menu.left && x < menu.right && y >= menu.top && y < menu.bottom
-}
+pub fn menu_contains_screen_point(menu: RECT, x: i32, y: i32) -> bool { x >= menu.left && x < menu.right && y >= menu.top && y < menu.bottom }
 
 /// owner 客户区点 → 屏幕点（纯函数，便于用非零原点做回归）。
-pub fn client_to_screen_point(owner_origin: (i32, i32), client: (i32, i32)) -> (i32, i32)
-{
-    (owner_origin.0 + client.0, owner_origin.1 + client.1)
-}
+pub fn client_to_screen_point(owner_origin: (i32, i32), client: (i32, i32)) -> (i32, i32) { (owner_origin.0 + client.0, owner_origin.1 + client.1) }

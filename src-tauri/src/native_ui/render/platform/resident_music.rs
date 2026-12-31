@@ -1,10 +1,9 @@
 //! 常驻音乐适配：复用媒体缓存与频谱采集者，输入线程只消费已完成的结果。
-use super::super::{content::Content, draw::ImageRef, music_tile::MusicView, preview};
+use super::super::{content::Content, music_tile::{self, MusicView}};
 use crate::{
     contracts::{WorkspaceSnapshot, settings::ApplicationPreferences},
     backend::platform::windows::{audio, music},
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
 use std::{
     sync::{
@@ -50,11 +49,10 @@ struct Facts
 fn project(snapshot: &Value, details: &Value, lyrics: bool) -> Facts
 {
     let media = &snapshot["media"];
-    let field = |key: &str| media[key].as_str().unwrap_or_default().to_string();
-    let session = field("sessionId");
-    let mut facts = Facts { view: MusicView { has_session: !session.is_empty(), title: field("title"), artist: field("artist"), source: field("source"), playback: field("playback"), enabled: ["canPrevious", "canPlayPause", "canNext"].map(|key| media[key].as_bool().unwrap_or(false)), ..Default::default() }, session, ..Default::default() };
+    let (session, view) = music_tile::view_from_snapshot(media);
+    let mut facts = Facts { view, session, ..Default::default() };
     let timeline = &details["timeline"];
-    if !facts.view.has_session || !["sessionId", "title", "artist"].iter().all(|key| timeline[*key] == media[*key])
+    if !facts.view.has_session || !music_tile::timeline_matches_track(media, timeline)
     {
         return facts;
     }
@@ -73,19 +71,6 @@ fn project(snapshot: &Value, details: &Value, lyrics: bool) -> Facts
         }
     }
     facts
-}
-
-/// 只接受媒体模块已经限长的 data URL，不对 URI 发请求。解码与缩略图复用相同的限制。
-fn decode_art(url: &str) -> Option<ImageRef>
-{
-    let (_, data) = url.strip_prefix("data:image/")?.split_once(";base64,")?;
-    if data.len() > (2 * 1024 * 1024usize).div_ceil(3) * 4
-    {
-        return None;
-    }
-    let bytes = STANDARD.decode(data).ok()?;
-    let frame = preview::decode_reader(image::ImageReader::new(std::io::Cursor::new(bytes))).ok()?;
-    Some(ImageRef::new(Arc::new(crate::backend::platform::windows::shell_image::ShellImage { width: frame.width as i32, height: frame.height as i32, bgra: frame.bgra, data_url: String::new() })))
 }
 
 /// 只认当前会话、当前能力和与回读状态匹配的动作；不能用按下时的旧状态重放。
@@ -245,7 +230,7 @@ impl MusicRuntime
                 let url = snapshot["media"]["artworkUrl"].as_str().unwrap_or("");
                 if url != last_url
                 {
-                    art = decode_art(url);
+                    art = music_tile::decode_artwork(url);
                     last_url = url.to_string();
                 }
                 facts.view.artwork = art.clone();
@@ -313,6 +298,7 @@ impl MusicRuntime
                 self.busy = false;
             }
             let f = update.facts;
+            let previous_session = content.music_session.clone(); // 旧会话身份用于判断是否切歌与是否保留频谱。
             self.starts = f.starts;
             self.anchor = update.anchor;
             self.position = f.position;
@@ -324,17 +310,19 @@ impl MusicRuntime
                 view.enabled = [false; 3];
             }
             view.bands = Some(bands.into());
-            if content.music_session == f.session && view.playback == "playing"
+            if previous_session == f.session && view.playback == "playing"
             {
-                view.bins = std::mem::take(&mut content.music.bins);
+                view.bins = content.music.bins.clone(); // 同一会话播放中沿用上一份频谱；比较内容是否变化前不先取空。
             }
-            if content.music_session != f.session || content.music.title != view.title || content.music.artist != view.artist
+            view.current_lyric = content.music.current_lyric; // 歌词索引由下方时间轴重算；比较源事实时先保留旧值，避免静默复核误判变化。
+            if previous_session != f.session || content.music.title != view.title || content.music.artist != view.artist
             {
                 content.music_song_key = format!("{}\0{}\0{}", f.session, view.title, view.artist);
             }
+            let changed = previous_session != f.session || content.music != view; // 静默复核返回相同事实时不标脏，避免暂停时每秒重绘整屏。
             content.music_session = f.session;
             content.music = view;
-            dirty = true;
+            dirty |= changed;
         }
         if !self.config.present
         {
@@ -355,7 +343,15 @@ impl MusicRuntime
                 dirty = true;
             }
         }
-        if !self.starts.is_empty()
+        if self.starts.is_empty()
+        {
+            if content.music.current_lyric.is_some()
+            {
+                content.music.current_lyric = None; // 新曲目暂无歌词或歌词被清空时撤下旧高亮。
+                dirty = true;
+            }
+        }
+        else
         {
             let mut position = self.position + if self.advancing { self.anchor.elapsed().as_secs_f64() * 1000. } else { 0. };
             if self.duration > 0.
@@ -393,6 +389,7 @@ impl Drop for MusicRuntime
 #[cfg(test)]
 mod tests
 {
+    use base64::{Engine, engine::general_purpose::STANDARD};
     use super::*;
     /// 软件链：共享缓存回读 → 内容/能力 → 布局命中 → 动作解释；不连接或改变真实播放器。
     #[test]
@@ -413,7 +410,7 @@ mod tests
             content.music_session = facts.session;
         };
         let area = crate::native_ui::render::workspace_scene::component_content_box(&scene, &p, "A", g, "tile").unwrap();
-        let hit = |c: &Content, x: f32, y: f32| music_control_at(&scene, &p, g, "tile", c, (x, y), Some(c.music_layout("tile", area, &p, &crate::native_ui::render::ui_params::UiParams::baseline()).buttons));
+        let hit = |c: &Content, x: f32, y: f32| music_control_at(&scene, &p, g, "tile", c, None, (x, y), Some(c.music_layout("tile", area, &p, &crate::native_ui::render::ui_params::UiParams::baseline()).buttons));
         assert!(hit(&content, 260., 162.).is_none());
         apply(&mut content, "S1", "playing");
         assert_eq!(hit(&content, 175., 161.).as_deref(), Some("music:previous:S1"));
@@ -437,12 +434,12 @@ mod tests
         let rgba = image::RgbaImage::from_pixel(2, 1, image::Rgba([255, 0, 0, 128]));
         image::DynamicImage::ImageRgba8(rgba).write_to(&mut encoded, image::ImageFormat::Png).unwrap();
         let url = format!("data:image/png;base64,{}", STANDARD.encode(encoded.into_inner()));
-        let image = decode_art(&url).expect("受限解码的真实 PNG 数据");
+        let image = music_tile::decode_artwork(&url).expect("受限解码的真实 PNG 数据");
         assert_eq!((image.width(), image.height()), (2, 1));
         assert_eq!(image.pixels(), &[0, 0, 128, 128, 0, 0, 128, 128]);
-        assert!(decode_art("").is_none());
-        assert!(decode_art("data:image/png;base64,AAAA").is_none());
-        assert!(decode_art("https://example.invalid/cover.png").is_none());
+        assert!(music_tile::decode_artwork("").is_none());
+        assert!(music_tile::decode_artwork("data:image/png;base64,AAAA").is_none());
+        assert!(music_tile::decode_artwork("https://example.invalid/cover.png").is_none());
         let empty = project(&serde_json::json!({"media":null}), &serde_json::json!({"timeline":null,"lyrics":[]}), true);
         assert!(!empty.view.has_session);
         assert_eq!(empty.view.enabled, [false; 3]);

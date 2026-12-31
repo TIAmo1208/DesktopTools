@@ -1,4 +1,5 @@
-use super::{command_argument, created_weather_instance, weather_enabled_preferences, weather_tile_state};
+use super::tile_create::new_instance;
+use super::{command_argument, weather_enabled_preferences, weather_tile_state};
 use crate::contracts::{ComponentInstanceSnapshot, FrontendHostReadiness, WorkspaceRect};
 use serde_json::json;
 
@@ -30,17 +31,17 @@ fn weather_tile_state_contains_only_the_binding_identifiers()
     assert_eq!(serde_json::to_string(&unbound).unwrap().len(), 2, "空对象序列化字节数为 2");
 }
 
-/// 新实例选取创建前不存在的第一个天气实例，其他组件身份不参与匹配。
+/// 新实例选取创建前不存在的第一个同组件实例，其他组件身份不参与匹配。
 #[test]
-fn created_weather_instance_is_the_first_new_weather_component()
+fn created_tile_instance_is_the_first_new_component_of_the_same_identity()
 {
-    // 与工作区快照字段一致的最小天气实例工厂。
+    // 与工作区快照字段一致的最小实例工厂。
     let weather = |instance_id: &str| ComponentInstanceSnapshot { instance_id: instance_id.into(), component_id: "official.weather".into(), monitor_id: "DISPLAY1".into(), projection_monitor_id: None, projection_bounds: None, bounds: WorkspaceRect { left: 24.0, top: 24.0, width: 360.0, height: 280.0 }, state_version: 1, state: json!({}) };
-    assert_eq!(created_weather_instance(&[], &[weather("first")]), Some("first".into()), "existing 为空时取第一个天气实例");
-    assert_eq!(created_weather_instance(&["first".into()], &[weather("first"), weather("second")]), Some("second".into()), "跳过创建前已存在的实例");
-    assert_eq!(created_weather_instance(&["first".into(), "second".into()], &[weather("second"), weather("first")]), None, "全部已存在时没有新实例");
+    assert_eq!(new_instance("official.weather", &[], &[weather("first")]), Some("first".into()), "基线为空时取第一个同组件实例");
+    assert_eq!(new_instance("official.weather", &["first".into()], &[weather("first"), weather("second")]), Some("second".into()), "跳过创建前已存在的实例");
+    assert_eq!(new_instance("official.weather", &["first".into(), "second".into()], &[weather("second"), weather("first")]), None, "全部已存在时没有新实例");
     let collect = ComponentInstanceSnapshot { component_id: "official.collect-box".into(), ..weather("collect") }; // 其他组件的身份不参与匹配。
-    assert_eq!(created_weather_instance(&[], &[collect, weather("weather")]), Some("weather".into()), "只有 official.weather 身份参与匹配");
+    assert_eq!(new_instance("official.weather", &[], &[collect, weather("weather")]), Some("weather".into()), "只有传入的组件身份参与匹配");
 }
 
 /// 原生天气命令在进入业务前拒绝缺失、非法或类型错误的参数。
@@ -83,7 +84,9 @@ fn native_host_can_read_plugin_settings()
     let table = include_str!("router.rs"); // 逐屏命令分发表。
     assert!(table.contains(r#""get_plugin_settings" =>"#), "原生通道必须登记读取插件设置");
     assert!(table.contains(r#"command_argument(&arguments, "pluginId""#), "逐屏参数名是 pluginId");
-    assert!(table.contains("read_plugin_settings"), "必须走与设置窗口相同的读取");
+    // 两种 transport 共用一处读取：路由表只解码与转调，真正的读取留在领域函数里。
+    assert!(table.contains("plugin_settings::execute_get_plugin_settings"), "逐屏通道必须复用设置窗口同一份读取实现");
+    assert!(include_str!("plugin_settings.rs").contains("read_plugin_settings"), "读取实现只能有一处");
     assert!(!table.contains(r#""save_plugin_settings" =>"#), "桌面格子不写插件设置");
 }
 

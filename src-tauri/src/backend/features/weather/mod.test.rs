@@ -618,3 +618,19 @@ fn forecast_time_accepts_optional_seconds_from_supplier_examples()
     // 没有偏移的本地时间不能当成带时区的时间戳。
     assert!(forecast_time("2026-12-03 10:00").is_none());
 }
+
+#[test]
+fn read_only_forecast_does_not_wait_for_the_network_guard()
+{
+    let _credentials = serialize_credentials(); // 与其它涉凭据用例串行。
+    // 调度器刷新时会整段持有 `forecast_guard`（含最长 20 秒的 HTTP 超时），而桌面渲染每次重读
+    // 内容都会调只读的 `forecast()`。只读路径一旦也拿这把锁，画面就会被网络请求拖住十几秒。
+    let directory = test_directory("forecast-readonly");
+    let state = WeatherState::for_test(&directory, "DesktopTools/Test/Weather/readonly");
+    let guard = state.forecast_guard.lock().unwrap_or_else(|error| error.into_inner());
+    let started = std::time::Instant::now();
+    let _ = state.forecast(Source::Qweather, qweather_city("101010100"));
+    let elapsed = started.elapsed();
+    drop(guard);
+    assert!(elapsed < std::time::Duration::from_millis(500), "只读路径不应等待网络锁，实际 {elapsed:?}");
+}

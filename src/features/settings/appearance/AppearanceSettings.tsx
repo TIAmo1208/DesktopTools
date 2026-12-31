@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { type ApplicationPreferences, type ApplicationTheme, type DesktopAppearance } from "../../../contracts/settings";
+import { type ApplicationPreferences, type ApplicationTheme, resolvedIslandAppearance } from "../../../contracts/settings";
 import "./AppearanceSettings.css";
 import { SettingsSwitch } from "../ui";
 import { SettingsInfo } from "../ui";
@@ -61,10 +61,27 @@ export const AppearanceSettings = ({ preferences, disabled, onPreferences, onThe
     useEffect(() => {
         setRadius(String(preferences?.cornerRadius ?? 6));
         setFontSize(String(preferences?.fontSize ?? 13));
-    }, [preferences, disabled]);
+    }, [preferences?.cornerRadius, preferences?.fontSize, disabled]);
     const unavailable = disabled || !preferences; // 加载或保存期间阻止新提交。
     const themeActive = Boolean(preferences?.themePluginId); // 主题生效时这几项外观由主题写入。
     const fromTheme = themeActive ? <span className="appearance-settings__from-theme">由主题设置</span> : null; // 行标签上的来源提示。
+    const appearanceMode = preferences?.appearanceMode ?? "separate"; // 旧配置缺省按三组分开显示。
+    type AppearanceValues = Pick<ApplicationPreferences, "theme" | "accentColor" | "useWindowsAccentColor">;
+    const scopeGroups: { scope: "common" | "desktop" | "island" | "interface"; title: string; short: string; values?: AppearanceValues }[] =
+        appearanceMode === "linked"
+            ? [{ scope: "common", title: "通用外观", short: "通用外观", values: preferences }] // 联动只显示一套，以顶层界面字段为准。
+            : [
+                  { scope: "desktop", title: "桌面网格主题", short: "桌面网格", values: preferences?.desktopAppearance },
+                  { scope: "island", title: "浮岛主题", short: "浮岛", values: preferences ? resolvedIslandAppearance(preferences) : undefined },
+                  { scope: "interface", title: "界面与菜单主题", short: "界面菜单", values: preferences },
+              ]; // 分开时三组各自读取；旧配置的岛值由回落 helper 补桌面值，不改写持久化字段。
+    /** 只更新当前分组；联动写顶层 canonical，分开写对应组。 */
+    const handleScopeAppearance = (scope: "common" | "desktop" | "island" | "interface", patch: Partial<AppearanceValues>) => {
+        if (!preferences) return;
+        if (scope === "desktop") onPreferences({ desktopAppearance: { ...preferences.desktopAppearance, ...patch } });
+        else if (scope === "island") onPreferences({ islandAppearance: { ...resolvedIslandAppearance(preferences), ...patch } });
+        else onPreferences(patch as Partial<ApplicationPreferences>);
+    };
 
     return (
         <fieldset className="appearance-settings settings__groups" disabled={unavailable} aria-label="外观偏好">
@@ -76,7 +93,7 @@ export const AppearanceSettings = ({ preferences, disabled, onPreferences, onThe
                         <label htmlFor="interface-theme-plugin">外观主题包</label>
                         <SettingsInfo
                             label="外观主题包"
-                            description="主题包对整个应用生效：桌面网格、设置界面与自绘菜单；切回默认会还原原有外观。"
+                            description="主题包对整个应用生效：桌面网格、浮岛、设置界面与自绘菜单；切回默认会还原原有外观。"
                         />
                     </span>
                     <select
@@ -98,20 +115,40 @@ export const AppearanceSettings = ({ preferences, disabled, onPreferences, onThe
                         ))}
                     </select>
                 </div>
+                <div className="appearance-settings__row">
+                    <span className="appearance-settings__label appearance-settings__label--inline">
+                        <span>外观控制</span>
+                        <SettingsInfo
+                            label="外观控制"
+                            description="联动时三组共用一套“通用外观”，以界面与菜单的深浅、Windows 主题色和强调色为准；分开时各组独立保存。"
+                        />
+                    </span>
+                    <div className="settings__segmented" role="tablist" aria-label="外观控制">
+                        {(
+                            [
+                                ["separate", "分开"],
+                                ["linked", "联动"],
+                            ] as const
+                        ).map(([value, label]) => (
+                            <button
+                                key={value}
+                                type="button"
+                                role="tab"
+                                aria-selected={appearanceMode === value}
+                                className={`settings__segment${appearanceMode === value ? " is-active" : ""}`}
+                                disabled={unavailable}
+                                onClick={() => onPreferences({ appearanceMode: value })}
+                                data-button="primary"
+                            >
+                                {label}
+                            </button>
+                        ))}
+                    </div>
                 </div>
-            {(
-                [
-                    ["desktop", "桌面网格主题"],
-                    ["interface", "界面与菜单主题"],
-                ] as const
-            ).map(([scope, title]) => {
-                const appearance = scope === "desktop" ? preferences?.desktopAppearance : preferences; // 当前分组的已保存外观。
-                const short = scope === "desktop" ? "桌面网格" : "界面菜单"; // 行标签上的作用域前缀，滚动后仍能分辨。
-                /** 仅更新当前分组，保留另一组及已保存的自定义颜色。 */
-                const handleAppearance = (patch: Partial<DesktopAppearance>) => {
-                    if (!preferences) return;
-                    onPreferences(scope === "desktop" ? { desktopAppearance: { ...preferences.desktopAppearance, ...patch } } : patch);
-                };
+                </div>
+            {scopeGroups.map(({ scope, title, short, values }) => {
+                const appearance = values; // 链接模式读顶层；分开模式读对应组或旧配置回落值。
+                const prefix = scope === "common" ? "" : `${short}：`; // 联动只有一套控件，不再重复作用域前缀。
                 return (
                     <div className="settings__group" role="group" key={scope} aria-labelledby={`${scope}-appearance-title`}>
                         <h3 className="settings__subgroup-title appearance-settings__heading" id={`${scope}-appearance-title`}>
@@ -119,13 +156,13 @@ export const AppearanceSettings = ({ preferences, disabled, onPreferences, onThe
                         </h3>
                         <div className="appearance-settings__row">
                             <label className="appearance-settings__label" htmlFor={`${scope}-theme`}>
-                                {short}：深浅模式
+                                {prefix}深浅模式
                             </label>
                             <select
                                 id={`${scope}-theme`}
                                 className="appearance-settings__theme"
                                 value={appearance?.theme ?? "system"}
-                                onChange={(event) => handleAppearance({ theme: event.currentTarget.value as ApplicationTheme })}
+                                onChange={(event) => handleScopeAppearance(scope, { theme: event.currentTarget.value as ApplicationTheme })}
                             >
                                 <option value="system">跟随系统</option>
                                 <option value="light">浅色</option>
@@ -133,16 +170,16 @@ export const AppearanceSettings = ({ preferences, disabled, onPreferences, onThe
                             </select>
                         </div>
                         <div className="appearance-settings__row">
-                            <span className="appearance-settings__label">{short}：使用 Windows 主题色</span>
+                            <span className="appearance-settings__label">{prefix}使用 Windows 主题色</span>
                             <SettingsSwitch
                                 label={`${title}：使用 Windows 主题色`}
                                 checked={appearance?.useWindowsAccentColor ?? false}
                                 disabled={unavailable}
-                                onChange={(checked) => handleAppearance({ useWindowsAccentColor: checked })}
+                                onChange={(checked) => handleScopeAppearance(scope, { useWindowsAccentColor: checked })}
                             />
                         </div>
                         <div className="appearance-settings__row">
-                            <span className="appearance-settings__label">{short}：强调色</span>
+                            <span className="appearance-settings__label">{prefix}强调色</span>
                             <div className="appearance-settings__colors">
                                 {ACCENTS.map((color) => (
                                     <button
@@ -154,7 +191,7 @@ export const AppearanceSettings = ({ preferences, disabled, onPreferences, onThe
                                         title={ACCENT_NAMES[color] ?? color}
                                         aria-label={`${short}：强调色 ${ACCENT_NAMES[color] ?? color}`}
                                         aria-pressed={appearance?.accentColor.toLowerCase() === color}
-                                        onClick={() => handleAppearance({ accentColor: color })}
+                                        onClick={() => handleScopeAppearance(scope, { accentColor: color })}
                                         data-button="icon"
                                     />
                                 ))}
@@ -165,7 +202,7 @@ export const AppearanceSettings = ({ preferences, disabled, onPreferences, onThe
                                     aria-label={`${short}：自定义强调色`}
                                     title="自定义强调色"
                                     value={appearance?.accentColor ?? "#2563eb"}
-                                    onChange={(event) => handleAppearance({ accentColor: event.currentTarget.value })}
+                                    onChange={(event) => handleScopeAppearance(scope, { accentColor: event.currentTarget.value })}
                                 />
                             </div>
                         </div>

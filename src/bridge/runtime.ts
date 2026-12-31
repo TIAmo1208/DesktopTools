@@ -1,12 +1,20 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen, type UnlistenFn } from "@tauri-apps/api/event";
 
+/** 插件宿主事件：宿主用 `plugin-event` 通道广播，形状固定为 `{ type, at, payload }`。 */
+export interface PluginHostEvent {
+    type: string; // 事件名，如 app-started、toast-shown。
+    at: number; // 宿主时钟毫秒。
+    payload: unknown; // 事件自带数据。
+}
+
 /** 正式 Windowed WebView2 初始化脚本提供的最小运行时桥。 */
 interface DesktopToolsNativeBridge {
     isRefreshPaused?: () => boolean; // 当前宿主是否主动暂停非必要刷新。
     invoke: (command: string, payload?: Record<string, unknown>) => Promise<unknown>;
     listen: (eventName: string, handler: (payload: unknown) => void) => Promise<UnlistenFn>;
     dispatch?: (eventName: string, payload: unknown) => void; // 逐屏白名单事件的页面入口。
+    onPluginEvent?: (handler: (event: PluginHostEvent) => void) => () => void; // 插件事件订阅，返回退订函数。
 }
 
 declare global {
@@ -119,5 +127,27 @@ const listenWindow = async <T>(eventName: string, handler: (payload: T) => void)
         pending = undefined;
         resumeWindow.delete(resume);
         stop();
+    };
+};
+
+/**
+ * 设置窗补齐 `onPluginEvent`：插件脚本只在这里运行，宿主已不再注入这个入口。
+ * 插件事件按到达即交付，不参与锁屏暂缓——它们是应用事件，不是视觉刷新。
+ */
+export const installPluginEventBridge = (): void => {
+    const bridge = (globalThis.window.__DESKTOP_TOOLS_NATIVE__ ??= { invoke: invokeWindow, listen: listenWindow }); // 没有原生注入桥时复用同一套页面运行时。
+    if (bridge.onPluginEvent) return;
+    bridge.onPluginEvent = (handler) => {
+        let stop: UnlistenFn | undefined; // 已建立的监听。
+        let closed = false; // 监听建立完成前就退订。
+        // 走同一个运行时桥：原生注入时用它的 listen，纯页面环境回落到 Tauri 事件。
+        void listenRuntime<PluginHostEvent>("plugin-event", handler).then((unlisten) => {
+            if (closed) unlisten();
+            else stop = unlisten;
+        });
+        return () => {
+            closed = true;
+            stop?.();
+        };
     };
 };

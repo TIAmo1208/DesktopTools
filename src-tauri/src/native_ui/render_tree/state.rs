@@ -5,7 +5,6 @@
 //! 任一步失败都不注入（插件侧仍是 `undefined` 的等待态），原因交回调用方记日志。
 //! 传输规则复用 loopback 的同一份出站实现（禁代理、禁重定向、限超时与响应大小），不另写一套。
 
-use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};

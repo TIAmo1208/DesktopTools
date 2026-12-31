@@ -14,15 +14,15 @@ pub mod music;
 mod notifications;
 pub mod plugin_settings;
 pub mod settings;
-pub use plugin_settings::{apply_plugin_install, apply_plugin_installs, cancel_plugin_install, choose_plugin_directory, create_plugin_component, get_plugin_settings, open_plugin_directory, open_plugin_repository, prepare_plugin_install_from_archive, prepare_plugin_install_from_folder, resolved_plugin_directory, save_plugin_settings, uninstall_plugin};
+pub use plugin_settings::{apply_plugin_install, apply_plugin_installs, cancel_plugin_install, choose_plugin_directory, create_plugin_component, get_plugin_settings, open_plugin_directory, open_plugin_repository, prepare_plugin_install_from_archive, prepare_plugin_install_from_folder, read_plugin_readme, read_plugin_readme_image, resolved_plugin_directory, save_plugin_settings, uninstall_plugin};
 mod router;
+mod tile_create;
 pub mod weather;
 pub(crate) mod workspace;
 pub(crate) mod workspace_menu;
 pub use music::{execute_music_action, get_current_music_session, seek_music_position};
+pub(crate) use tile_create::{CreateTile, create_tile};
 
-/// 程序启动事件是否已外发：首批宿主就绪只发一次。
-static STARTED_EVENT_SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 新增格子共用的默认展开尺寸。
 const DEFAULT_TILE_WIDTH: f64 = 360.0;
@@ -47,12 +47,8 @@ const COLLECT_COMPONENT_ID: &str = "official.collect-box";
 /// 统一创建一个收集箱格子，设置页、桌面菜单和其他入口共用此逻辑。
 pub(crate) fn execute_create_collect_box(app: &tauri::AppHandle, monitor_id: String) -> Result<(), String>
 {
-    use tauri::Manager;
-    let runtime = host_runtime(app)?;
-    let workspace = app.state::<WorkspaceState>();
-    let items = app.state::<DesktopItemState>();
-    let bounds = workspace.next_component_bounds(&monitor_id, DEFAULT_TILE_WIDTH, DEFAULT_TILE_HEIGHT).map_err(|error| error.message)?;
-    workspace::execute_apply_workspace_command(app, &workspace, &items, &runtime, monitor_id.clone(), WorkspaceCommand::CreateComponent { component_id: COLLECT_COMPONENT_ID.to_string(), bounds, state: json!({}) }).map_err(|error| error.message)?;
+    crate::log_info!("创建格子：开始添加收集箱");
+    create_tile(app, CreateTile { component_id: COLLECT_COMPONENT_ID, state: json!({}), monitor_id: Some(monitor_id.clone()), size: None, label: "收集箱" })?;
     crate::log_info!("收集箱：已创建格子，显示器={monitor_id}");
     Ok(())
 }
@@ -68,7 +64,6 @@ pub(crate) fn primary_monitor_id(runtime: &DesktopHostRuntime) -> Result<String,
 #[tauri::command]
 pub fn create_collect_box(app: tauri::AppHandle) -> Result<(), String>
 {
-    use tauri::Manager;
     let runtime = host_runtime(&app)?;
     let monitor_id = primary_monitor_id(&runtime)?;
     execute_create_collect_box(&app, monitor_id)
@@ -79,8 +74,6 @@ pub fn create_collect_box(app: tauri::AppHandle) -> Result<(), String>
 #[tauri::command]
 pub fn create_tile_to_desktop(app: tauri::AppHandle, component_id: String) -> Result<Option<String>, String>
 {
-    use tauri::Manager;
-    let workspace = app.state::<WorkspaceState>();
     let runtime = host_runtime(&app)?;
     let monitor_id = primary_monitor_id(&runtime)?;
     match component_id.as_str()
@@ -93,14 +86,9 @@ pub fn create_tile_to_desktop(app: tauri::AppHandle, component_id: String) -> Re
         WEATHER_COMPONENT_ID => execute_create_weather_tile(&app, None, monitor_id).map(Some),
         _ =>
         {
-            let bounds = workspace.next_component_bounds(&monitor_id, DEFAULT_TILE_WIDTH, DEFAULT_TILE_HEIGHT).map_err(|error| error.message)?;
-            let runtime = host_runtime(&app)?;
-            let existing = workspace.snapshot().map_err(|error| error.message)?.components.into_iter().filter(|component| component.component_id == component_id).map(|component| component.instance_id).collect::<Vec<_>>(); // 创建前的实例身份。
-            let snapshot = workspace::execute_apply_workspace_command(&app, &workspace, &app.state::<DesktopItemState>(), &runtime, monitor_id.clone(), WorkspaceCommand::CreateComponent { component_id: component_id.clone(), bounds, state: json!({}) }).map_err(|error| error.message)?;
-            // 本次事务新提交的实例身份。
-            let instance_id = snapshot.components.iter().find(|component| component.component_id == component_id && !existing.contains(&component.instance_id)).map(|component| component.instance_id.clone());
-            crate::log_info!("设置：已创建格子，组件={component_id}，实例={instance_id:?}，显示器={monitor_id}");
-            Ok(instance_id)
+            let created = create_tile(&app, CreateTile { component_id: &component_id, state: json!({}), monitor_id: Some(monitor_id), size: None, label: "功能格子" })?;
+            crate::log_info!("设置：已创建格子，组件={component_id}，实例={:?}，显示器={}", Some(created.instance_id.as_str()), created.monitor_id);
+            Ok(Some(created.instance_id))
         }
     }
 }
@@ -131,12 +119,8 @@ pub fn enable_feature(app: tauri::AppHandle, component_id: String) -> Result<(),
         crate::log_info!("设置：功能已开启，桌面已有格子，组件={component_id}");
         return Ok(());
     }
-    let runtime = host_runtime(&app)?;
-    let monitor_id = primary_monitor_id(&runtime)?;
-    let bounds = workspace.next_component_bounds(&monitor_id, DEFAULT_TILE_WIDTH, DEFAULT_TILE_HEIGHT).map_err(|error| error.message)?;
-    let runtime = host_runtime(&app)?;
-    workspace::execute_apply_workspace_command(&app, &workspace, &app.state::<DesktopItemState>(), &runtime, monitor_id.clone(), WorkspaceCommand::CreateComponent { component_id: component_id.clone(), bounds, state: json!({}) }).map_err(|error| error.message)?;
-    crate::log_info!("设置：功能已开启并补齐默认格子，组件={component_id}，显示器={monitor_id}");
+    let created = create_tile(&app, CreateTile { component_id: &component_id, state: json!({}), monitor_id: None, size: None, label: "功能格子" })?;
+    crate::log_info!("设置：功能已开启并补齐默认格子，组件={component_id}，显示器={}", created.monitor_id);
     Ok(())
 }
 
@@ -187,6 +171,7 @@ pub(crate) fn add_weather_city(app: &tauri::AppHandle, source: crate::backend::f
     use tauri::Manager;
     let state = app.state::<crate::backend::features::weather::WeatherState>(); // 入列只按该来源规则校验候选对象，不要求城市已在列表中。
     state.save_city(source, city.clone())?;
+    notify_weather_cities_changed(app); // 与删除同一口径：桌面右键加城市后，设置页与浮岛设置立即重读。
     state.cities(source)
 }
 
@@ -219,13 +204,11 @@ pub(crate) fn weather_tile_state(binding: Option<(&crate::backend::features::wea
     }
 }
 
-/// 本次事务新增的天气实例身份；创建前已存在的身份之外的第一项即新实例。
-fn created_weather_instance(existing: &[String], components: &[crate::contracts::ComponentInstanceSnapshot]) -> Option<String> { components.iter().find(|component| component.component_id == WEATHER_COMPONENT_ID && !existing.contains(&component.instance_id)).map(|component| component.instance_id.clone()) }
-
 /// 创建天气格子的统一入口，桌面菜单、来源菜单与 Explorer 菜单共用；不绑定来源与城市时使用空初始状态。
 pub(crate) fn execute_create_weather_tile(app: &tauri::AppHandle, binding: Option<(crate::backend::features::weather::Source, String)>, monitor_id: String) -> Result<String, String>
 {
     use tauri::Manager;
+    crate::log_info!("创建格子：开始添加天气");
     if let Some((source, city_id)) = binding.as_ref()
     {
         app.state::<crate::backend::features::weather::WeatherState>().validated_city(*source, city_id)?; // 创建前确认城市仍在该来源列表中。
@@ -239,16 +222,9 @@ pub(crate) fn execute_create_weather_tile(app: &tauri::AppHandle, binding: Optio
     }
     // 新格子的初始状态只保存来源与城市两个标识，未绑定入口保持空状态。
     let state = weather_tile_state(binding.as_ref().map(|(source, city_id)| (source, city_id.as_str())));
-    let workspace = app.state::<WorkspaceState>();
-    let runtime = host_runtime(app)?;
-    // 创建前已存在的天气实例身份。
-    let existing = workspace.snapshot().map_err(|error| error.message)?.components.into_iter().filter(|component| component.component_id == WEATHER_COMPONENT_ID).map(|component| component.instance_id).collect::<Vec<_>>();
-    let bounds = workspace.next_component_bounds(&monitor_id, DEFAULT_TILE_WIDTH, DEFAULT_TILE_HEIGHT).map_err(|error| error.message)?; // 创建前计算的可用位置。
-    let snapshot = workspace::execute_apply_workspace_command(app, &workspace, &app.state::<DesktopItemState>(), &runtime, monitor_id.clone(), WorkspaceCommand::CreateComponent { component_id: WEATHER_COMPONENT_ID.to_string(), bounds, state }).map_err(|error| error.message)?;
-    // 本次事务新提交的天气实例身份由工作区分配，创建入口沿用它作为返回值。
-    let instance_id = created_weather_instance(&existing, &snapshot.components).ok_or("天气格子创建结果缺失")?;
-    crate::log_info!("天气：已创建格子，实例={instance_id}，显示器={monitor_id}");
-    Ok(instance_id)
+    let created = create_tile(app, CreateTile { component_id: WEATHER_COMPONENT_ID, state, monitor_id: Some(monitor_id), size: None, label: "天气" })?;
+    crate::log_info!("天气：已创建格子，实例={}，显示器={}", created.instance_id, created.monitor_id);
+    Ok(created.instance_id)
 }
 
 /// 选择目录并创建文件夹门户：注册表菜单、原生自绘菜单与设置页共用这一条入口。
@@ -346,8 +322,8 @@ use crate::backend::features::workspace::WorkspaceState;
 
 pub use application::{get_application_snapshot, set_application_status};
 pub use component::{get_component_runtime_snapshot, invoke_component_capability};
-pub use desktop_host::{begin_desktop_host_input_drag, end_desktop_host_input_drag, exit_desktop_tools, get_desktop_host_snapshot, publish_desktop_host_readiness, record_desktop_host_input_probe, record_desktop_host_renderer_heartbeat, update_desktop_host_hit_map};
-pub(crate) use desktop_item::refresh_desktop_item_snapshot;
+pub(crate) use desktop_host::exit_desktop_tools;
+pub use desktop_host::get_desktop_host_snapshot;
 pub use desktop_item::{delete_desktop_items, get_desktop_item_snapshot, open_desktop_items, paste_desktop_items, rename_desktop_item, set_desktop_item_clipboard, show_workspace_context_menu, start_desktop_item_change_monitor, start_desktop_item_drag};
 pub use notifications::{dismiss_island_message, get_island_messages, publish_message_notification, sync_message_appearance};
 

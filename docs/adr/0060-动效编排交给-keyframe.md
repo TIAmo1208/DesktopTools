@@ -2,24 +2,20 @@
 status: accepted
 ---
 
-# 动效编排交给 keyframe，曲线仍由规格表驱动
+# 动效编排交给 keyframe
 
 ## 背景
 
-标题悬浮、折叠展开这类动效此前是绘制函数里的手写 `Instant` 插值。规格表已经记录每个元素的 `transition` / `animation`（含 `cubic-bezier(...)`）。后续还要还原：歌词滚动、天气格换尺寸的布局切换、插件自定义动画、浮岛动画——这些需要多关键帧、每段独立曲线、类型泛化（矩形）与中途改目标，不是「一条曲线两个值」能覆盖的。
+标题悬浮、布局切换和插件动画需要关键帧、逐段曲线、延迟与中途改目标。手写的起止点插值会让各处重复处理时间和状态切换。
 
 ## 决策
 
-引入 `keyframe`（`=1.1.1`，MIT，纯 Rust）作为**编排层**，`render::motion` 作为规格表与它之间的适配：
+引入 `keyframe`（`=1.1.1`，MIT，纯 Rust）作为**编排层**，`render::motion` 提供原生动效入口：
 
-- `Curve` 实现 keyframe 的 `EasingFunction`：关键字曲线、`cubic-bezier(x1,y1,x2,y2)`、`steps(n)` 都由规格表的 `TimingFunction` 换算，未知曲线按线性兜底；
-- `Motion<T>` 包一层 `AnimationSequence<T>`，对外给：`tween(from, to, duration, curve)`、`keyframes(&[(进度, 值, 曲线)], 时长)`、`delayed(ms)`、`retarget(elapsed, to, duration, curve)`、`value_at(elapsed)`、`done_at(elapsed)`、`from_segment(规格表动效段, ...)`；
+- `Curve` 实现 keyframe 的 `EasingFunction`，调用方直接传入关键字曲线、`CubicBezier` 或阶梯曲线。
+- `Motion<T>` 包一层 `AnimationSequence<T>`，对外给：`tween(from, to, duration, curve)`、`keyframes(&[(进度, 值, 曲线)], 时长)`、`delayed(ms)`、`retarget(elapsed, to, duration, curve)`、`value_at(elapsed)`、`done_at(elapsed)`；
 - 值类型泛化：`f32`、`[f32; 4]`（矩形，供布局切换）等满足 `CanTween + Clone + Default` 的类型都能直接用；
 - 音乐与天气格子已有的 `frame.header.commands` 命令组按 200 ms `EaseOut` 淡入淡出。常驻循环按实例维护悬停目标、传入单调时间并触发所属屏重绘；反向时从当前采样值 `retarget`，结束后不再为该动效请求重绘。固定按钮直接取不透明终态。
-
-## 为什么现在换
-
-自写版本只覆盖「单值 + 起止两点 + 一段曲线」。按后续四类需求（歌词、天气布局切换、插件动画、浮岛）评估，自写要补：多关键帧、每段曲线、类型泛化、retarget、循环/反向/填充，预计 400 行以上且仍在增长；keyframe 已提供轨道与序列，我们只需写「规格表到轨道」的适配。判据（满足任意两条即换）在上一版 ADR 里已列出，这次由用户拍板直接采用。
 
 ## 边界
 

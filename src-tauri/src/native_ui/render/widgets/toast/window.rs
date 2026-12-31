@@ -1,7 +1,7 @@
 //! 原生消息表面：分层窗口、Direct2D 绘制与指针输入。消息队列与权威状态在 backend。
 
 use super::surface::Surface;
-use crate::backend::features::notifications::{Appearance, Frame, ToastManager};
+use crate::backend::features::notifications::{Frame, ToastManager};
 use std::{cell::RefCell, time::Instant};
 use windows::{
     Win32::{
@@ -26,12 +26,14 @@ thread_local! {
 }
 
 /// 当前窗口线程的绘制表面读数，供资源测量与验收读取。
+#[cfg(test)]
 pub(crate) fn surface_snapshot() -> Option<(i32, i32, f32)>
 {
     SURFACE.with(|surface| surface.borrow().as_ref().map(|surface| (surface.size.cx, surface.size.cy, surface.scale)))
 }
 
 /// 空队列或隐藏状态下绘图资源必须已释放。
+#[cfg(test)]
 pub(crate) fn surface_is_empty() -> bool
 {
     SURFACE.with(|surface| surface.borrow().is_none())
@@ -144,6 +146,7 @@ pub(crate) fn paint(manager: &ToastManager) -> Result<(), String>
                     id: item.id,
                     kind: item.request.r#type.clone(),
                     loading: item.request.loading.unwrap_or(false),
+                    progress: item.request.progress,
                     rect: D2D_RECT_F { left: (300.0 - width) / 2.0, right: (300.0 + width) / 2.0, top, bottom: top + visual.height * visual.scale },
                     visual,
                     closable: !item.closing && visual.content >= 0.999 && visual.alpha >= 0.999,

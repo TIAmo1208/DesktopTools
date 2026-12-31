@@ -4,7 +4,7 @@ import { mkdir, writeFile } from "node:fs/promises"; // 写出截图与结果。
 import { dirname, join, resolve } from "node:path"; // 路径拼接与绝对路径归一。
 import { pathToFileURL } from "node:url"; // 清单按文件路径动态导入。
 
-const 默认端口 = 9223; // 开发宿主远程调试端口，与「验收流程」L3 探针档一致。
+const 默认端口 = 9223; // 开发宿主远程调试端口，与「真机取证」L3 探针档一致。
 const 默认超时毫秒 = 10000; // 单次探测与单张截图的上限，超时即失败。
 const 截图质量 = 60; // 探针截图只服务回归判断，压缩到 60 足够辨识。
 

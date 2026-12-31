@@ -7,12 +7,30 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::contracts::{DESKTOP_ITEM_SNAPSHOT_CHANGED_EVENT, DesktopItemError, DesktopItemSnapshot, ShellOperationResult, WORKSPACE_SNAPSHOT_CHANGED_EVENT, WorkspaceContextMenuTarget, WorkspaceSnapshot};
 use crate::backend::app::host::DesktopHostRuntime;
-use crate::backend::platform::windows::NativeMenuTarget;
+use crate::backend::platform::windows::{NativeMenuOutcome, NativeMenuTarget};
 use crate::backend::platform::windows::ShellChangeEvent;
 use crate::backend::platform::shell::DesktopItemState;
 use crate::backend::features::workspace::WorkspaceState;
 
 use super::workspace::{reconcile_workspace_environment, reconcile_workspace_items};
+
+/// 异常路径仍发布当前工作区快照，让常驻场景保有一次重载兜底（正常路径由协调后的新快照触发）。
+fn publish_workspace_fallback(app: &AppHandle)
+{
+    emit_workspace_fallback(app.try_state::<WorkspaceState>().as_deref(), |snapshot| {
+        let _ = app.emit(WORKSPACE_SNAPSHOT_CHANGED_EVENT, snapshot);
+    });
+}
+
+/// 兜底发布的决策本体：工作区已安装且当前快照可读时只交出这一份快照；缺状态或读取失败时不发布。
+fn emit_workspace_fallback(workspace: Option<&WorkspaceState>, emit: impl FnOnce(&WorkspaceSnapshot))
+{
+    if let Some(workspace) = workspace
+        && let Ok(snapshot) = workspace.snapshot()
+    {
+        emit(&snapshot);
+    }
+}
 
 /// 异步读取可见项目图像，等待只发生在 transport 工作池。
 #[tauri::command]
@@ -32,7 +50,15 @@ pub(crate) fn execute_get_desktop_item_snapshot(app: &AppHandle, state: &Desktop
         DesktopItemError::event_publish_failed(&error)
     })?;
     // 已按正式宿主网格协调的工作区快照。
-    let workspace_snapshot = reconcile_workspace_items(workspace, runtime, &snapshot).map_err(|error| DesktopItemError::workspace_reconciliation_failed(&error))?;
+    let workspace_snapshot = match reconcile_workspace_items(workspace, runtime, &snapshot)
+    {
+        Ok(snapshot) => snapshot,
+        Err(error) =>
+        {
+            publish_workspace_fallback(app); // 协调失败时仍让常驻按现有工作区快照重载一次，避免只剩图标事实更新。
+            return Err(DesktopItemError::workspace_reconciliation_failed(&error));
+        }
+    };
     app.emit(WORKSPACE_SNAPSHOT_CHANGED_EVENT, &workspace_snapshot).map_err(|error| DesktopItemError::event_publish_failed(&error))?;
 
     Ok(snapshot)
@@ -116,12 +142,11 @@ pub(crate) fn start_cancellable_drag(app: &AppHandle, state: &DesktopItemState, 
     finish_started_drag(token, result)
 }
 
-/// 统一补时间线并记录交接结果；失败仍是明确错误。
-fn finish_started_drag(token: u64, result: Result<ShellOperationResult, String>) -> Result<ShellOperationResult, DesktopItemError>
+/// 统一补时间线；失败仍是明确错误。
+fn finish_started_drag(_token: u64, result: Result<ShellOperationResult, String>) -> Result<ShellOperationResult, DesktopItemError>
 {
     let mut result = result.map_err(|error| DesktopItemError::shell_operation_failed(&error))?;
     result.completed_at_unix_micros = crate::backend::infrastructure::tools::time::next_timeline_timestamp();
-    crate::log_info!("拖放：宿主 OLE 交接结束，凭据={token}，效果={}，取消={}", result.effect.as_deref().unwrap_or("无"), u8::from(result.aborted));
     Ok(result)
 }
 
@@ -129,24 +154,11 @@ fn finish_started_drag(token: u64, result: Result<ShellOperationResult, String>)
 #[tauri::command]
 pub async fn prepare_desktop_item_drag(state: State<'_, DesktopItemState>, item_ids: Vec<String>) -> Result<Option<crate::contracts::ShellDragPreparation>, DesktopItemError> { state.prepare_drag(&item_ids) }
 
-/// 为两个 transport 准备收集箱复制拖出，失败项只报告本地准备事实。
+/// 为两个 transport 准备收集箱系统拖出，失败项只报告本地准备事实。
 #[tauri::command]
 pub async fn prepare_collect_drag(app: AppHandle, names: Vec<String>) -> Result<crate::contracts::ShellDragPreparation, DesktopItemError> { tauri::async_runtime::spawn_blocking(move || execute_prepare_collect_drag(&app, names)).await.map_err(|error| DesktopItemError::shell_operation_failed(&error))? }
 
 /// 从磁盘读取权威收集项并把双表示交给现有 Shell STA。
-/// 收集拖出并带上"最后已提交行"的像素快照与物理抓取点；缺图时不要用本入口。
-pub(crate) fn execute_prepare_collect_drag_with_image(app: &AppHandle, names: Vec<String>, image: std::sync::Arc<crate::backend::platform::windows::shell_image::ShellImage>, grab: (i32, i32)) -> Result<crate::contracts::ShellDragPreparation, DesktopItemError>
-{
-    let preferences = app.state::<crate::preferences::SettingsState>().preferences().map_err(|error| DesktopItemError::shell_operation_failed(&error))?;
-    let config = crate::preferences::resolve_config_directory(&preferences.config_directory).map_err(|error| DesktopItemError::shell_operation_failed(&error))?;
-    let export = crate::backend::features::collect::prepare_export(&config, &names).map_err(|error| DesktopItemError::shell_operation_failed(&error))?;
-    if export.result.skipped > 0 || !export.result.failures.is_empty()
-    {
-        return Err(DesktopItemError::shell_operation_failed(&"收集拖出存在不可导入条目"));
-    }
-    app.state::<DesktopItemState>().prepare_collect_drag_with_image(export.paths, export.text, export.names, image, grab)
-}
-
 pub(crate) fn execute_prepare_collect_drag(app: &AppHandle, names: Vec<String>) -> Result<crate::contracts::ShellDragPreparation, DesktopItemError>
 {
     let preferences = app.state::<crate::preferences::SettingsState>().preferences().map_err(|error| DesktopItemError::shell_operation_failed(&error))?; // 当前共享配置目录。
@@ -178,6 +190,22 @@ pub(crate) fn execute_show_workspace_context_menu(app: &AppHandle, state: &Deskt
     Ok(snapshot)
 }
 
+/// 解释项目菜单的产品选择：只有 Shell 返回的 Desktop Tools 产品编号才交给产品动作解释。
+fn desktop_menu_product_command(outcome: Option<NativeMenuOutcome>) -> Option<u32>
+{
+    match outcome
+    {
+        Some(NativeMenuOutcome::Product(id)) => Some(id),
+        Some(NativeMenuOutcome::Rename) | None => None,
+    }
+}
+
+/// 系统 Shell 菜单自带的 rename 动词只对单选桌面项目生成编辑请求；取消、产品命令或多选不触发编辑。
+fn desktop_shell_rename_target(outcome: Option<NativeMenuOutcome>, item_ids: &[String]) -> Option<String>
+{
+    (outcome == Some(NativeMenuOutcome::Rename) && item_ids.len() == 1).then(|| item_ids[0].clone())
+}
+
 /// 为 Tauri 与本地 transport 共享原生菜单领域协调。
 pub(crate) fn show_workspace_context_menu_state(app: &AppHandle, state: &DesktopItemState, workspace: &WorkspaceState, runtime: &DesktopHostRuntime, monitor_id: &str, target: WorkspaceContextMenuTarget, client_x: f64, client_y: f64) -> Result<WorkspaceSnapshot, DesktopItemError>
 {
@@ -185,14 +213,33 @@ pub(crate) fn show_workspace_context_menu_state(app: &AppHandle, state: &Desktop
     let host_snapshot = runtime.snapshot().map_err(|error| DesktopItemError::shell_operation_failed(&error.message))?; // 当前宿主环境。
     let monitor = host_snapshot.hosts.iter().find(|host| host.monitor.id == monitor_id).map(|host| &host.monitor).ok_or_else(|| DesktopItemError::shell_operation_failed(&"当前显示器宿主不存在"))?; // 目标显示器。
     let snapshot = workspace.snapshot().map_err(|error| DesktopItemError::shell_operation_failed(&error))?; // 菜单打开前的事实。
+    // 系统菜单 rename 动词选中的单选桌面项目 id；菜单线程写，本线程在菜单关闭后取走。
+    let mut shell_rename_item: Option<String> = None;
     let action = super::workspace_menu::choose_workspace_menu(&snapshot, monitor, target, client_x, client_y, |target, x, y, commands| {
-        let target = match target
+        let (target, item_ids) = match target
         {
-            NativeMenuTarget::Items(ids) => NativeMenuTarget::Items(state.selection_references(&ids)?),
-            target => target,
+            NativeMenuTarget::Items(ids) => (NativeMenuTarget::Items(state.selection_references(&ids)?), ids),
+            target => (target, Vec::new()),
         }; // 进入 STA 前校验 Shell 引用。
-        state.show_menu(target, x, y, commands)
+        let outcome = state.show_menu(target, x, y, commands)?;
+        if outcome == Some(NativeMenuOutcome::Rename)
+        {
+            shell_rename_item = desktop_shell_rename_target(outcome, &item_ids);
+            if shell_rename_item.is_none()
+            {
+                crate::log_warn!("菜单：Shell rename 仅支持单选桌面项目");
+            }
+            return Ok(None); // 由常驻层的临时编辑窗承接，不直接调用 Shell 默认动词。
+        }
+        Ok(desktop_menu_product_command(outcome))
     })?; // 已解释的产品选择。
+    if let Some(item_id) = shell_rename_item.take()
+    {
+        // 系统菜单自带的「重命名」只转交常驻层的临时编辑窗；提交仍走既有 Shell 重命名，此处不改布局与名称。
+        crate::log_info!("菜单：系统 Shell rename 动词选中，交常驻层打开编辑窗，项目={item_id}");
+        crate::native_ui::render::request_desktop_item_rename(item_id);
+        return Ok(snapshot);
+    }
     let command = match action
     {
         super::workspace_menu::WorkspaceMenuAction::None => return Ok(snapshot),
@@ -240,11 +287,21 @@ pub(crate) fn read_desktop_item_snapshot(state: &DesktopItemState) -> Result<Des
 pub fn start_desktop_item_change_monitor(app: AppHandle, changes: Receiver<ShellChangeEvent>)
 {
     thread::spawn(move || {
-        while let Ok(first_change) = changes.recv()
+        let mut renames = Vec::new(); // 布局成功提交前保留精确重命名，包括失败期间收到的下一批。
+        let mut retry = None;
+        loop
         {
+            let first_change = match retry {
+                Some(delay) => match changes.recv_timeout(delay) {
+                    Ok(change) => change,
+                    Err(RecvTimeoutError::Timeout) => ShellChangeEvent::Invalidated,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                },
+                None => match changes.recv() { Ok(change) => change, Err(_) => return },
+            };
             app.state::<DesktopItemState>().images.invalidate(); // 立即拒绝旧图像结果，不等待通知合并完成。
             // 当前合并窗口内收集的精确重命名事实；来源关闭时协调线程直接结束。
-            let merged = merge_change_window(first_change, || match changes.recv_timeout(SHELL_CHANGE_MERGE_WINDOW)
+            let merged = merge_change_window(first_change, SHELL_CHANGE_MERGE_BUDGET, || match changes.recv_timeout(SHELL_CHANGE_MERGE_WINDOW)
             {
                 Ok(change) => ChangeWait::Received(change),
                 Err(RecvTimeoutError::Timeout) => ChangeWait::Quiet,
@@ -254,24 +311,9 @@ pub fn start_desktop_item_change_monitor(app: AppHandle, changes: Receiver<Shell
             {
                 return;
             }
-            let mut renames = merged.renames; // 继续收集拖动期间到达的精确重命名事实。
-            // 原生桌面路径没有 WebView 桌面宿主：缺少宿主状态时跳过依赖宿主的协调，不 panic。
-            let Some(host) = app.try_state::<Arc<DesktopHostRuntime>>()
-            else
-            {
-                crate::log_warn!("Shell：桌面宿主未启动，跳过本次变化协调");
-                continue;
-            };
-            // 拖动期间到达的变化等待布局事务完成或取消。
-            while host.is_input_drag_active()
-            {
-                thread::sleep(Duration::from_millis(25));
-                for change in changes.try_iter()
-                {
-                    collect_shell_change(change, &mut renames);
-                }
-            }
-
+            renames.extend(merged.renames);
+            // 无后续通知也能重试；持续失败时退避到 30 秒，断开事件源立即退出。
+            retry = Some(retry.map_or(Duration::from_secs(1), |delay| (delay * 2).min(Duration::from_secs(30))));
             // Shell 最终事实重新枚举后的桌面项目快照。
             app.state::<DesktopItemState>().images.invalidate(); // 合并窗口内的新变化也必须使缓存失效。
             let item_snapshot = match app.state::<DesktopItemState>().refresh()
@@ -283,10 +325,13 @@ pub fn start_desktop_item_change_monitor(app: AppHandle, changes: Receiver<Shell
                     continue;
                 }
             };
-            if let Err(error) = app.state::<DesktopItemState>().reconcile_operation_history(&item_snapshot, &renames)
-            {
-                crate::log_error!("Shell：操作历史对账失败，错误：{}", error.message);
+            if let Err(error) = app.emit(DESKTOP_ITEM_SNAPSHOT_CHANGED_EVENT, &item_snapshot) {
+                crate::log_warn!("Shell：桌面事实事件发布失败：{error}");
             }
+            let Some(host) = app.try_state::<Arc<DesktopHostRuntime>>() else {
+                publish_workspace_fallback(&app); // 宿主未就绪也保留已有工作区快照的重载兜底。
+                continue;
+            };
             // 精确重命名和最终枚举共同产生的权威工作区快照。
             let workspace_snapshot = match reconcile_workspace_environment(&app.state::<WorkspaceState>(), &host, &item_snapshot, true, &renames)
             {
@@ -294,12 +339,17 @@ pub fn start_desktop_item_change_monitor(app: AppHandle, changes: Receiver<Shell
                 Err(error) =>
                 {
                     crate::log_error!("Shell：变化协调更新工作区失败，错误：{}", error.message);
+                    publish_workspace_fallback(&app); // 协调失败不发新快照，但仍通知常驻按当前快照兜底重载。
                     continue;
                 }
             };
-            let _ = app.emit(DESKTOP_ITEM_SNAPSHOT_CHANGED_EVENT, &item_snapshot);
+            if let Err(error) = app.state::<DesktopItemState>().reconcile_operation_history(&item_snapshot, &renames) {
+                crate::log_error!("Shell：操作历史对账失败，错误：{}", error.message);
+            }
             let _ = app.emit(WORKSPACE_SNAPSHOT_CHANGED_EVENT, &workspace_snapshot);
             crate::log_debug!("Shell：桌面变化已协调，重命名={}，项目={}，布局修订={}", renames.len(), item_snapshot.items.len(), workspace_snapshot.revision);
+            renames.clear();
+            retry = None;
         }
     });
 }
@@ -325,6 +375,7 @@ fn collect_shell_change(change: ShellChangeEvent, renames: &mut Vec<(String, Str
 
 /// Shell 变化合并窗口：收到第一条后，继续吸收连续 250 ms 内到达的其余变化。
 const SHELL_CHANGE_MERGE_WINDOW: Duration = Duration::from_millis(250);
+const SHELL_CHANGE_MERGE_BUDGET: Duration = Duration::from_millis(1_000); // 连续变化风暴也必须每秒落地一次协调。
 
 /// 合并窗口内下一次等待的结果。
 enum ChangeWait
@@ -347,13 +398,19 @@ struct MergedChanges
 }
 
 /// 收到第一条变化后，把合并窗口内的其余变化归并成一次协调所需的精确重命名事实。
-fn merge_change_window(first: ShellChangeEvent, mut wait: impl FnMut() -> ChangeWait) -> MergedChanges
+fn merge_change_window(first: ShellChangeEvent, budget: Duration, mut wait: impl FnMut() -> ChangeWait) -> MergedChanges
 {
     // 当前合并窗口内收集到的精确重命名事实。
     let mut renames = Vec::new();
     collect_shell_change(first, &mut renames);
+    // 上限：桌面被连续变化刷屏（新建文件时 Explorer 会成片通知）时，不能无限等「安静」。
+    let deadline = std::time::Instant::now() + budget;
     loop
     {
+        if std::time::Instant::now() >= deadline
+        {
+            return MergedChanges { renames, closed: false };
+        }
         match wait()
         {
             ChangeWait::Received(change) => collect_shell_change(change, &mut renames),

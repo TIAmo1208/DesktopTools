@@ -12,22 +12,34 @@ fn contract_selects_first_two_members_without_changing_the_normal_frame()
     let (list, _) = draw_fixture_screen("fence", "选中", 480, 360, &prefs, host_geometry(1.25)).unwrap();
     let (normal, _) = draw_fixture_screen("fence", "展开", 480, 360, &prefs, host_geometry(1.25)).unwrap();
     assert!(list.commands().starts_with(normal.commands()));
-    assert_eq!(list.commands().len(), normal.commands().len() + 2);
-    for i in normal.commands().len()..list.commands().len() { assert_eq!(list.tag_at(i), Some(FENCE_ITEM_SELECTION)); }
+    let start = normal.commands().len();
+    let tail = &list.commands()[start..];
+    let [DrawCommand::PushClip { rect }, DrawCommand::StrokeRoundRect { .. }, DrawCommand::StrokeRoundRect { .. }, DrawCommand::PopClip] = tail else { panic!("两条描边应共享成对内容裁剪") };
+    let grid = list.boxes().iter().find(|(tag, _, _)| *tag == FENCE_ITEMS).unwrap().1;
+    assert_eq!(*rect, grid);
+    for i in start + 1..start + 3 { assert_eq!(list.tag_at(i), Some(FENCE_ITEM_SELECTION)); }
     check(&list).unwrap();
 }
 
 #[test]
-fn partially_visible_selected_member_exposes_unclipped_production_stroke()
+fn partially_visible_selected_member_uses_the_production_content_clip()
 {
     let prefs = fixture_preferences("dark");
     let mut snapshot = fixture_snapshot("fence", "展开", WorkspaceRect { left: 0., top: 0., width: 480., height: 360. });
     // 首行只露出一部分；选择第三项，与契约默认选中两项的场景隔离。
     snapshot.fences[0].scroll_top = 16.;
     let selected = &snapshot.fences[0].members[2..3];
-    let list = draw_with_focus_content_thumbs_plugins_selected(&snapshot, &prefs, MONITOR, host_geometry(1.), None, None, None, None, selected, None);
-    let error = check(&list).expect_err("当前正式路径在滚动裁剪出栈后绘制了完整选中框");
-    assert!(error.contains(FENCE_ITEM_SELECTION) && error.contains("线宽=2 DIP") && error.contains(FENCE_ITEMS), "{error}");
+    let list = draw_with_focus_content_thumbs_plugins_selected(&snapshot, &prefs, MONITOR, host_geometry(1.), None, None, None, None, selected, None, &mut Default::default(), std::time::Instant::now());
+    let grid = list.boxes().iter().find(|(tag, _, _)| *tag == FENCE_ITEMS).unwrap().1;
+    let index = (0..list.len()).find(|i| list.tag_at(*i) == Some(FENCE_ITEM_SELECTION)).unwrap();
+    assert!(matches!(list.commands()[index - 1], DrawCommand::PushClip { rect } if rect == grid));
+    assert!(matches!(list.commands()[index + 1], DrawCommand::PopClip));
+    check(&list).expect("正式描边必须共享内容裁剪");
+
+    let mut unclipped = DrawList::new();
+    unclipped.note_box(FENCE_ITEMS, grid);
+    unclipped.push_tagged(FENCE_ITEM_SELECTION, list.commands()[index].clone());
+    assert!(check(&unclipped).is_err(), "同一笔画失去内容裁剪时必须失败");
 }
 
 #[test]

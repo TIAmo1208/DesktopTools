@@ -1,6 +1,5 @@
-// 文档规则门禁：扫描仓库文档的结构、引用与措辞，只报相对基线的**新增**违规。
-// 存量违规登记在 文档规则基线.json；`--write-baseline` 用当前扫描结果重写基线。
-import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs"; // 文档枚举与基线读写。
+// 文档规则门禁：检查仓库文档的结构、引用、措辞与代码数值。
+import { existsSync, readFileSync, readdirSync } from "node:fs"; // 文档枚举与读取。
 import { dirname, join, relative, resolve } from "node:path"; // 路径解析。
 import { fileURLToPath } from "node:url"; // 当前模块路径。
 
@@ -62,9 +61,9 @@ function 提取链接(行) {
     return 结果;
 }
 
-// 一条违规的稳定键：不含行号，避免无关编辑让基线失效。
+// 记录可直接定位到原文的违规。
 function 记录违规(违规列表, 类别, 文件, 行号, 说明) {
-    违规列表.push({ 类别, 文件, 行号, 说明, 键: `${类别}|${文件}|${说明}` });
+    违规列表.push({ 类别, 文件, 行号, 说明 });
 }
 
 // 检查 ADR 文件名格式、编号唯一性，以及每份 ADR 是否已登记进索引。
@@ -247,8 +246,8 @@ function 检查数值(根, 违规列表) {
     }
 }
 
-// 收集全部违规；纯函数，便于测试与基线比对。
-export function collectViolations(根 = 仓库根) {
+// 汇总结构、引用和数值检查结果。
+function collectViolations(根) {
     const 违规列表 = [];
     const 文档 = 收集文档(根, resolve(根, "docs"), []);
     for (const 固定 of 固定文档) if (existsSync(resolve(根, 固定))) 文档.push(固定);
@@ -262,44 +261,11 @@ export function collectViolations(根 = 仓库根) {
     return 违规列表;
 }
 
-// 相对基线的新增违规，按类别分组；基线里的存量不阻塞。
-export function newViolations(违规列表, 基线) {
-    const 已登记 = new Set(Object.values(基线).flat());
-    const 新增 = {};
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+    const 违规列表 = collectViolations(仓库根); // 一次扫描报告全部问题。
     for (const 项 of 违规列表) {
-        if (已登记.has(项.键)) continue;
-        (新增[项.类别] ??= []).push(项);
+        console.error(`[文档规则] ${项.类别}：${项.文件}:${项.行号} ${项.说明}`);
     }
-    return 新增;
-}
-
-// 把当前扫描结果写成基线文件。
-function 写基线(违规列表) {
-    const 基线 = {};
-    for (const 项 of 违规列表) (基线[项.类别] ??= []).push(项.键);
-    for (const 类别 of Object.keys(基线)) 基线[类别].sort((左, 右) => 左.localeCompare(右, "zh"));
-    writeFileSync(resolve(仓库根, "scripts/文档规则基线.json"), `${JSON.stringify(基线, null, 4)}\n`, "utf8");
-    console.log(`[文档规则] 基线已写入：${违规列表.length} 条存量违规`);
-}
-
-const 是入口 = Boolean(process.argv[1]) && resolve(process.argv[1]) === fileURLToPath(import.meta.url); // 被测试 import 时不执行。
-if (是入口) {
-    const 违规列表 = collectViolations();
-    if (process.argv.includes("--write-baseline")) {
-        写基线(违规列表);
-    } else {
-        const 基线路径 = resolve(仓库根, "scripts/文档规则基线.json");
-        const 基线 = existsSync(基线路径) ? JSON.parse(readFileSync(基线路径, "utf8")) : {};
-        const 新增 = newViolations(违规列表, 基线);
-        const 类别集 = Object.keys(新增);
-        if (类别集.length === 0) {
-            console.log(`[文档规则] 通过：${违规列表.length} 条存量已登记，无新增`);
-        } else {
-            for (const 类别 of 类别集) {
-                console.log(`[文档规则] ${类别}：${新增[类别].length} 条新增`);
-                for (const 项 of 新增[类别]) console.log(`- ${项.文件}:${项.行号} ${项.说明}`);
-            }
-            process.exitCode = 1;
-        }
-    }
+    if (违规列表.length) process.exitCode = 1;
+    else console.log("[文档规则] 通过");
 }

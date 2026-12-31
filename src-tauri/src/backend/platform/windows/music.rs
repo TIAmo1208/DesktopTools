@@ -1,6 +1,6 @@
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::{LazyLock, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use windows::Media::Control::{GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as SessionManager, GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus};
 #[path = "music_details.rs"]
@@ -75,10 +75,27 @@ pub fn request_convergence()
     }
 }
 
+/// 有媒体会话时每秒复核一次：网易云不投递会话级属性/播放状态事件，停止依赖 30 秒兜底才能看到外部播放状态变化。
+fn monitor_idle(has_media: bool) -> Duration { Duration::from_secs(if has_media { 1 } else { 2 }) }
+
 // 保留 COM 会话对象并分配代次，避免同一应用的不同会话被视作同一目标。
 static CURRENT_SESSION: Mutex<(u64, Option<Session>)> = Mutex::new((0, None));
+/// 读取线程内缓存的当前会话属性：身份、属性版本、标题、艺人、封面。
+type CachedProperties = (String, u64, String, String, Option<String>);
+thread_local! { static PROPERTIES: std::cell::RefCell<Option<CachedProperties>> = const { std::cell::RefCell::new(None) }; }
+
+/// 丢弃会话与属性缓存。播放器退出后会话对象仍然存在，缓存分支会绕开那个已经失败的 RPC，
+/// 把旧曲目一直复活成「有会话」，所以读取失败时必须清掉。
+fn forget_session_cache()
+{
+    PROPERTIES.with(|cache| *cache.borrow_mut() = None);
+    CURRENT_SESSION.lock().unwrap_or_else(|error| error.into_inner()).1 = None;
+}
 static ACTION_BUSY: AtomicBool = AtomicBool::new(false); // 两个 transport 共用的单次命令门闩。
-static SESSION_MANAGER: OnceLock<SessionManager> = OnceLock::new(); // 会话身份仅在同一个管理器内稳定。
+static SESSION_MANAGER: Mutex<Option<SessionManager>> = Mutex::new(None); // 会话身份仅在同一个管理器内稳定；空态会换实例。
+static MANAGER_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); // 管理器实例代次，变化时监听线程重新订阅。
+static REFRESH_CLOCK: LazyLock<Instant> = LazyLock::new(Instant::now); // 管理器换代的限流时钟。
+static LAST_REFRESH_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); // 上次换代时刻（毫秒）。
 
 /// 动作线程退出或展开时释放门闩，超时调用方不能提前放行另一动作。
 struct ActionGuard;
@@ -111,13 +128,36 @@ macro_rules! wait_media {
 /// 读取与动作共用同一管理器，初始化失败允许后续重试。
 fn session_manager(deadline: Instant) -> windows::core::Result<SessionManager>
 {
-    if let Some(manager) = SESSION_MANAGER.get()
+    if let Some(manager) = SESSION_MANAGER.lock().unwrap_or_else(|error| error.into_inner()).as_ref()
     {
         return Ok(manager.clone());
     }
     let manager = wait_media!(SessionManager::RequestAsync(), deadline)?; // 首次初始化的管理器。
-    let _ = SESSION_MANAGER.set(manager);
-    Ok(SESSION_MANAGER.get().expect("媒体管理器已经初始化").clone())
+    let mut slot = SESSION_MANAGER.lock().unwrap_or_else(|error| error.into_inner());
+    if slot.is_none()
+    {
+        *slot = Some(manager);
+        MANAGER_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
+    Ok(slot.as_ref().expect("媒体管理器已经初始化").clone())
+}
+
+/// 换一个管理器实例：长驻实例看不到之后才启动的播放器（实测开两个播放器后列表仍然为空）。
+///
+/// 空态每 3 秒最多换一次，避免无媒体时常驻线程反复建管理器。
+fn refresh_session_manager(deadline: Instant) -> windows::core::Result<Option<SessionManager>>
+{
+    let now = REFRESH_CLOCK.elapsed().as_millis() as u64;
+    let last = LAST_REFRESH_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 3_000
+    {
+        return Ok(None);
+    }
+    LAST_REFRESH_MS.store(now, Ordering::Relaxed);
+    let manager = wait_media!(SessionManager::RequestAsync(), deadline)?;
+    *SESSION_MANAGER.lock().unwrap_or_else(|error| error.into_inner()) = Some(manager.clone());
+    MANAGER_EPOCH.fetch_add(1, Ordering::AcqRel);
+    Ok(Some(manager))
 }
 
 /// 当前系统媒体会话的可序列化事实，不包含播放器推测值。
@@ -188,7 +228,9 @@ pub fn start_monitor(app: tauri::AppHandle, read_preferences: crate::preferences
         }
         let (sender, receiver) = mpsc::sync_channel(8); // 保留少量事件类型，读取仍由单一工作线程串行执行。
         let _ = MONITOR_SIGNAL.set(sender.clone());
+        crate::log_info!("媒体：事件线程已启动（当前会话 + 会话集合 + 属性事件；无会话 2 秒、有会话 1 秒复核）");
         let mut manager_subscription: Option<(SessionManager, i64, i64)> = None; // 管理器与当前会话、会话集合令牌。
+        let mut manager_epoch: u64 = 0; // 当前订阅对应的管理器代次。
         let mut session_subscription: Option<(Session, i64, i64)> = None; // 当前会话的媒体与播放事件。
         let mut convergence: Option<Convergence> = None; // 只在明确触发后存在的有限检查过程。
         let mut wake = MonitorWake::Signal(MonitorSignal::CurrentSessionChanged); // 启动时立即订阅并读取一次。
@@ -196,15 +238,24 @@ pub fn start_monitor(app: tauri::AppHandle, read_preferences: crate::preferences
         {
             let subscribed = (|| -> windows::core::Result<()> {
                 let manager = session_manager(Instant::now() + Duration::from_secs(4))?; // 唯一系统媒体管理器。
-                if manager_subscription.is_none()
+                let epoch = MANAGER_EPOCH.load(Ordering::Acquire);
+                if manager_subscription.is_none() || manager_epoch != epoch
                 {
+                    // 换代后旧实例上的回调先摘掉，事件改由新实例投递。
+                    if let Some((previous, current, sessions)) = manager_subscription.take()
+                    {
+                        let _ = previous.RemoveCurrentSessionChanged(current);
+                        let _ = previous.RemoveSessionsChanged(sessions);
+                    }
                     let notify = sender.clone(); // 管理器回调只通知，不执行读取。
                     let current = manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+                        crate::log_debug!("媒体：收到 CurrentSessionChanged");
                         let _ = notify.try_send(MonitorSignal::CurrentSessionChanged);
                         Ok(())
                     }))?; // 会话更换通知。
                     let notify = sender.clone();
                     let sessions = match manager.SessionsChanged(&TypedEventHandler::new(move |_, _| {
+                        crate::log_debug!("媒体：收到 SessionsChanged（进程内有会话增删）");
                         let _ = notify.try_send(MonitorSignal::SessionsChanged);
                         Ok(())
                     }))
@@ -217,6 +268,7 @@ pub fn start_monitor(app: tauri::AppHandle, read_preferences: crate::preferences
                         }
                     }; // 两个管理器事件必须同时建立。
                     manager_subscription = Some((manager.clone(), current, sessions));
+                    manager_epoch = epoch;
                 }
                 let session = match manager.GetCurrentSession()
                 {
@@ -270,6 +322,11 @@ pub fn start_monitor(app: tauri::AppHandle, read_preferences: crate::preferences
             }
             .unwrap_or_else(|error| serde_json::json!({ "media": null, "error": error })); // 故障参与事件发布。
             let failed = current.get("error").is_some();
+            let has_media = !current["media"].is_null(); // 本轮是否已有会话：决定空闲等待的长短。
+            if let Some(error) = current.get("error").and_then(|value| value.as_str())
+            {
+                crate::log_warn!("媒体：本次读取失败：{error}");
+            }
             if current["media"].is_null()
             {
                 details::update(None, String::new());
@@ -319,8 +376,9 @@ pub fn start_monitor(app: tauri::AppHandle, read_preferences: crate::preferences
             }
             else
             {
-                // 事件驱动为主；30 秒兜底复核一次，覆盖播放器漏发属性事件导致媒体与歌词停在旧曲目的情况。
-                match receiver.recv_timeout(Duration::from_secs(30))
+                // 网易云等播放器不会投递会话级播放/属性事件；有会话就每秒完整复核，播放、暂停、切歌与时间轴都及时刷新。
+                let idle = monitor_idle(has_media);
+                match receiver.recv_timeout(idle)
                 {
                     Ok(signal) => MonitorWake::Signal(signal),
                     Err(mpsc::RecvTimeoutError::Timeout) => MonitorWake::Deadline,
@@ -338,6 +396,7 @@ pub fn start_monitor(app: tauri::AppHandle, read_preferences: crate::preferences
             let _ = manager.RemoveCurrentSessionChanged(current);
             let _ = manager.RemoveSessionsChanged(sessions);
         }
+        crate::log_info!("媒体：事件线程已结束");
         unsafe {
             RoUninitialize();
         }
@@ -376,18 +435,52 @@ fn project_timeline(playing: bool, position_ticks: i64, end_ticks: i64, updated_
 }
 
 /// 在已经初始化 WinRT 的工作线程读取当前媒体；无会话与 API 故障分别返回。
+///
+/// 失败时先丢缓存再上报：下一轮会重新走真实 RPC，不会从缓存里复活已经退出的会话。
 pub fn read_current_session(force_properties: bool) -> windows::core::Result<Option<MusicSnapshot>>
+{
+    let result = read_current_session_inner(force_properties);
+    if result.is_err()
+    {
+        forget_session_cache();
+    }
+    result
+}
+
+fn read_current_session_inner(force_properties: bool) -> windows::core::Result<Option<MusicSnapshot>>
 {
     let deadline = Instant::now() + Duration::from_secs(4); // 为外层五秒返回期限预留调度空间。
     let manager = session_manager(deadline)?; // 与动作共用同一个管理器。
-    let session = match manager.GetCurrentSession()
+    // 系统的「当前会话」是启发式判断：它可以为空，而会话列表里仍有播放器（实测开两个播放器后为空）。
+    let (session, from_list) = match manager.GetCurrentSession()
     {
-        Ok(session) => session,
-        Err(error) if is_absent_session(&error) =>
+        Ok(session) => (session, false),
+        Err(error) if is_absent_session(&error) => match list_sessions(&manager)
         {
-            CURRENT_SESSION.lock().unwrap_or_else(|error| error.into_inner()).1 = None;
-            return Ok(None);
-        }
+            Some((session, total)) =>
+            {
+                crate::log_debug!("媒体：系统当前会话为空，改从会话列表取（共 {total} 条）");
+                (session, true)
+            }
+            None =>
+            {
+                // 列表也为空：换一个管理器实例再问一次，这是「先开软件、后开播放器」的唯一出路。
+                match refresh_session_manager(deadline).ok().flatten().and_then(|fresh| list_sessions(&fresh))
+                {
+                    Some((session, total)) =>
+                    {
+                        crate::log_debug!("媒体：换管理器后取到会话（共 {total} 条）");
+                        (session, true)
+                    }
+                    None =>
+                    {
+                        crate::log_debug!("媒体：会话列表仍为空，保持无会话");
+                        CURRENT_SESSION.lock().unwrap_or_else(|error| error.into_inner()).1 = None;
+                        return Ok(None);
+                    }
+                }
+            }
+        },
         Err(error) => return Err(error),
     }; // windows-core 将成功调用返回的空接口映射为 Error::empty()，仅此情况代表无会话。
     let session_id = {
@@ -399,8 +492,6 @@ pub fn read_current_session(force_properties: bool) -> windows::core::Result<Opt
         }
         current.0.to_string()
     }; // 会话对象变化时更新代次，不使用来源名称识别实例。
-    type CachedProperties = (String, u64, String, String, Option<String>); // 当前会话身份、属性版本、标题、艺人与封面。
-    thread_local! { static PROPERTIES: std::cell::RefCell<Option<CachedProperties>> = const { std::cell::RefCell::new(None) }; } // 读取线程只缓存当前会话属性。
     let revision = MEDIA_REVISION.load(Ordering::Relaxed); // 读取开始前的属性版本。
     let previous = PROPERTIES.with(|cache| cache.borrow().clone()); // 强制核对后可复用相同曲目的封面。
     let cached = previous.clone().filter(|value| !force_properties && value.0 == session_id && value.1 == revision); // 播放状态变化复用封面。
@@ -427,7 +518,8 @@ pub fn read_current_session(force_properties: bool) -> windows::core::Result<Opt
         PlaybackStatus::Stopped => "stopped",
         _ => "unknown",
     }; // 未知状态不推测播放方向。
-    if manager.GetCurrentSession().ok().as_ref() != Some(&session)
+    // 会话来自列表兜底时「当前会话」本就为空，不能再拿它做一致性比较。
+    if !from_list && manager.GetCurrentSession().ok().as_ref() != Some(&session)
     {
         return Err(windows::core::Error::new(windows::core::HRESULT(0x80004004u32 as i32), "播放来源已变化，正在重新同步媒体"));
     }
@@ -478,6 +570,34 @@ pub fn read_current_session(force_properties: bool) -> windows::core::Result<Opt
 
 /// 仅识别 Windows 绑定对空接口的转换错误，不吞掉真实 HRESULT 故障。
 fn is_absent_session(error: &windows::core::Error) -> bool { error.code().0 == 0 }
+
+/// 会话列表兜底：优先正在播放的一条，其次第一条；列表为空或不可读时为 None。
+///
+/// 部分系统版本里 `GetCurrentSession` 长期返回空（与会话是否存在无关），只靠它会一直显示无媒体。
+fn list_sessions(manager: &SessionManager) -> Option<(Session, u32)>
+{
+    let list = manager.GetSessions().ok()?;
+    let total = list.Size().ok()?;
+    if total == 0
+    {
+        return None;
+    }
+    let mut first: Option<Session> = None;
+    for index in 0..total
+    {
+        let Ok(session) = list.GetAt(index) else { continue };
+        let playing = session.GetPlaybackInfo().and_then(|info| info.PlaybackStatus()).map(|status| status == PlaybackStatus::Playing).unwrap_or(false);
+        if playing
+        {
+            return Some((session, total));
+        }
+        if first.is_none()
+        {
+            first = Some(session);
+        }
+    }
+    first.map(|session| (session, total))
+}
 
 /// 将 GSMTC 封面转换为前端可使用的数据 URL。
 fn read_artwork(properties: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties, deadline: Instant) -> windows::core::Result<Option<String>>
@@ -549,7 +669,6 @@ pub fn execute_action(action: &str, expected_session: &str) -> Result<(), String
     {
         return Err("媒体动作或会话参数无效".to_string());
     }
-    let converge = matches!(action, "previous" | "next"); // 切歌后系统属性可能分阶段到达。
     let action = action.to_string(); // 发送到工作线程的明确动作。
     let expected_session = expected_session.to_string(); // 用户点击时的会话代次。
     if ACTION_BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err()
@@ -619,11 +738,12 @@ pub fn execute_action(action: &str, expected_session: &str) -> Result<(), String
         }
         let _ = reply.send(result);
     });
-    let result = response.recv_timeout(Duration::from_secs(5)).map_err(|_| "媒体动作结果未确认，正在重新同步媒体".to_string())?;
-    if converge && result.is_ok()
+    let result = match response.recv_timeout(Duration::from_secs(5))
     {
-        request_convergence();
-    }
+        Ok(outcome) => outcome, // 动作线程在期限内返回的实际结果。
+        Err(_) => Err("媒体动作结果未确认，正在重新同步媒体".to_string()),
+    };
+    request_convergence(); // 所有动作（含播放/暂停）成功、失败或结果未确认都回读：播放器状态可能已改变或变更稍后到达。
     result
 }
 
@@ -732,6 +852,14 @@ mod empty_session_tests
         assert_eq!(super::project_timeline(true, 999_000_000, 1_000_000_000, updated, 1_000_000).2, 100_000.0);
         // updated 为 0 但 end 有效：不猜测推进。
         assert!(!super::project_timeline(true, 0, 1_000_000_000, 0, 1_000_000).0);
+    }
+
+    /// 已有媒体会话时每秒复核，不因播放器停在暂停态退到长间隔。
+    #[test]
+    fn existing_media_session_rechecks_every_second()
+    {
+        assert_eq!(super::monitor_idle(true), std::time::Duration::from_secs(1), "暂停态播放器也必须有短复核周期");
+        assert_eq!(super::monitor_idle(false), std::time::Duration::from_secs(2), "无会话时继续等待播放器出现");
     }
 
     /// 有限收敛在连续相同快照时提前停止，变化持续时最多执行到 3 秒检查。

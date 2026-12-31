@@ -53,7 +53,7 @@ test("失效移除与天气删除使用 danger，分段控件仍为 primary", ()
     const weather = readFileSync(new URL("../weather/WeatherSettings.tsx", import.meta.url), "utf8"); // 天气确认与供应商分段。
     assert.match(plugin, /className="plugin-settings__remove"[\s\S]*?data-button="danger"/);
     assert.match(weather, /className="weather-settings__danger"[\s\S]*?data-button="danger"/);
-    assert.match(weather, /className=\{`weather-settings__segment[^}]+\}[\s\S]*?data-button="primary"/);
+    assert.match(weather, /className=\{`settings__segment[^}]+\}[\s\S]*?data-button="primary"/);
 });
 
 test("安装确认、目录草稿和任务历史", () => {

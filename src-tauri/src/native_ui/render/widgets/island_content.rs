@@ -80,6 +80,10 @@ pub struct MusicInput
     pub lyric: Option<String>,
     /// 歌名。
     pub title: Option<String>,
+    /// 当前曲目封面（已解码）；只用于锚点与 hover 的图标位，不参与内容与档位计算。
+    pub artwork: Option<crate::native_ui::render::draw::ImageRef>,
+    /// 锚点圆专用的圆形封面；没有它时锚点回落音符图标。
+    pub anchor_artwork: Option<crate::native_ui::render::draw::ImageRef>,
 }
 
 /// 消息输入：合并后只留最新正文与计数。
@@ -326,14 +330,14 @@ mod tests
     #[test]
     fn music_width_is_fixed_by_state_and_edge()
     {
-        let playing = CapsuleInput { music: MusicInput { session: true, playing: true, lyric: Some("歌词".into()), title: Some("歌名".into()) }, ..Default::default() };
+        let playing = CapsuleInput { music: MusicInput { session: true, playing: true, lyric: Some("歌词".into()), title: Some("歌名".into()), artwork: None, anchor_artwork: None }, ..Default::default() };
         assert_eq!(capsule(&playing, false).width, WidthRule::Fixed(240.0));
         assert_eq!(capsule(&playing, true).width, WidthRule::Fixed(176.0));
-        let paused = CapsuleInput { music: MusicInput { session: true, playing: false, lyric: None, title: Some("歌名".into()) }, ..Default::default() };
+        let paused = CapsuleInput { music: MusicInput { session: true, playing: false, lyric: None, title: Some("歌名".into()), artwork: None, anchor_artwork: None }, ..Default::default() };
         assert_eq!(capsule(&paused, false).width, WidthRule::Fixed(168.0));
         assert_eq!(capsule(&paused, true).width, WidthRule::Fixed(96.0));
         // 歌词超长不让宽度变化。
-        let long = CapsuleInput { music: MusicInput { session: true, playing: true, lyric: Some("很长的歌词".repeat(20)), title: None }, ..Default::default() };
+        let long = CapsuleInput { music: MusicInput { session: true, playing: true, lyric: Some("很长的歌词".repeat(20)), title: None, artwork: None, anchor_artwork: None }, ..Default::default() };
         assert_eq!(capsule(&long, false).width, WidthRule::Fixed(240.0));
     }
 
@@ -343,7 +347,7 @@ mod tests
     {
         let input = CapsuleInput {
             clock: "10:52".into(),
-            music: MusicInput { session: true, playing: true, lyric: Some("歌词行".into()), title: Some("歌名".into()) },
+            music: MusicInput { session: true, playing: true, lyric: Some("歌词行".into()), title: Some("歌名".into()), artwork: None, anchor_artwork: None },
             messages: MessageInput { count: 3, text: Some("新通知".into()) },
             ..Default::default()
         };

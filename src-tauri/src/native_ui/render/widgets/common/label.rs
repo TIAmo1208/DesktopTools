@@ -7,7 +7,7 @@ use super::{Tagged, WidgetOutput};
 /// 文本宽度测量：复用文本度量（DirectWrite，不可用时按字符估算）。
 pub fn caption_width(text: &str, size: f32, weight: u16) -> f32 { super::super::text_metrics::caption_width(text, size, weight) }
 
-/// 标签样式：字号与行高由规格表换算后传入。
+/// 标签样式：字号与行高由调用方传入。
 pub struct LabelStyle
 {
     /// 字号（PX）。

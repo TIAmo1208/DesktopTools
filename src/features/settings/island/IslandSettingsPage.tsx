@@ -225,14 +225,14 @@ export const IslandSettings = ({
                         <>
                             <div className="settings__row">
                                 <span className="settings__row-title">收起时显示条数</span>
-                                <div className="island-settings__segmented" role="tablist" aria-label="收起时显示条数">
+                                <div className="settings__segmented" role="tablist" aria-label="收起时显示条数">
                                     {[3, 5, 10].map((count) => (
                                         <button
                                             key={count}
                                             type="button"
                                             role="tab"
                                             aria-selected={(preferences?.islandCollectCollapsedCount ?? 3) === count}
-                                            className={`island-settings__segment${(preferences?.islandCollectCollapsedCount ?? 3) === count ? " is-active" : ""}`}
+                                            className={`settings__segment${(preferences?.islandCollectCollapsedCount ?? 3) === count ? " is-active" : ""}`}
                                             disabled={unavailable || !preferences}
                                             onClick={() => onPreferences({ islandCollectCollapsedCount: count })}
                                             data-button="primary"
@@ -272,7 +272,7 @@ export const IslandSettings = ({
                 </div>
                 <div className="settings__row">
                     <span className="settings__row-title">浮岛形态</span>
-                    <div className="island-settings__segmented" role="tablist" aria-label="浮岛形态">
+                    <div className="settings__segmented" role="tablist" aria-label="浮岛形态">
                         {(
                             [
                                 ["capsule", "胶囊"],
@@ -284,7 +284,7 @@ export const IslandSettings = ({
                                 type="button"
                                 role="tab"
                                 aria-selected={(preferences?.islandForm ?? "capsule") === value}
-                                className={`island-settings__segment${(preferences?.islandForm ?? "capsule") === value ? " is-active" : ""}`}
+                                className={`settings__segment${(preferences?.islandForm ?? "capsule") === value ? " is-active" : ""}`}
                                 disabled={unavailable}
                                 onClick={() => onPreferences({ islandForm: value })}
                                 data-button="primary"
@@ -296,7 +296,7 @@ export const IslandSettings = ({
                 </div>
                 <div className="settings__row">
                     <span className="settings__row-title">显示位置</span>
-                    <div className="island-settings__segmented" role="tablist" aria-label="显示位置">
+                    <div className="settings__segmented" role="tablist" aria-label="显示位置">
                         {(
                             [
                                 ["top", "上"],
@@ -310,7 +310,7 @@ export const IslandSettings = ({
                                 type="button"
                                 role="tab"
                                 aria-selected={(preferences?.islandEdge || "top") === value}
-                                className={`island-settings__segment${(preferences?.islandEdge || "top") === value ? " is-active" : ""}`}
+                                className={`settings__segment${(preferences?.islandEdge || "top") === value ? " is-active" : ""}`}
                                 disabled={unavailable}
                                 onClick={() => onPreferences({ islandEdge: value, islandOffset: 0 })}
                                 data-button="primary"
@@ -340,7 +340,7 @@ export const IslandSettings = ({
                     <SettingsSwitch id="island-hide-fullscreen" label="全屏时隐藏" checked={preferences?.islandHideOnFullscreen ?? true} disabled={unavailable} onChange={(checked) => onPreferences({ islandHideOnFullscreen: checked })} />
                 </div>
                 <div className="settings__row">
-                    <label className="settings__row-title" htmlFor="island-hide-screenshot">截图时隐藏（仅发布版）</label>
+                    <label className="settings__row-title" htmlFor="island-hide-screenshot">截图时隐藏</label>
                     <SettingsSwitch id="island-hide-screenshot" label="截图时隐藏" checked={preferences?.islandHideOnScreenshot ?? true} disabled={unavailable} onChange={(checked) => onPreferences({ islandHideOnScreenshot: checked })} />
                 </div>
                 <button id="island-anchor-entry" className="settings__row settings__row--link" type="button" onClick={() => { recordReturnFocus('#island-anchor-entry'); setAnchorPage(true); }} data-button="row-hit">

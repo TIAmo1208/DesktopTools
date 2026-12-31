@@ -3,6 +3,7 @@ use super::super::island_sources::{IslandAction, MusicProjection};
 use super::*;
 use card_music::Music;
 use cards::Body;
+use crate::native_ui::render::typography::TextStyle;
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Seek
 {
@@ -37,7 +38,8 @@ impl Seek
 }
 impl Music
 {
-    pub(crate) fn projected(p: &MusicProjection) -> Self
+    /// 歌词滚动宽用与绘制完全相同的当前歌词角色字号实测；量测失败交由调用方闭合，不退回旧估算。
+    pub(crate) fn projected(p: &MusicProjection, measure: &mut dyn cards::Measure, fonts: &cards::IslandFonts) -> Result<Self>
     {
         let range = if p.can_seek && !p.session_id.is_empty() && p.view.has_session
         {
@@ -47,7 +49,12 @@ impl Music
         {
             None
         };
-        Self { lyric_width: p.view.current_lyric.and_then(|i| p.view.lyrics.get(i)).map_or(0., |line| crate::native_ui::render::text_metrics::caption_width(&line.0,13.,400).ceil()), lyric_offset: 0., view: p.view.clone(), position_ms: p.position_ms, duration_ms: p.duration_ms, session: p.session_id.clone(), timeline_sample: p.timeline_sample, range }
+        let lyric_width = match p.view.current_lyric.and_then(|i| p.view.lyrics.get(i))
+        {
+            Some(line) => measure.width(&line.0, &TextStyle::caption(fonts.lyric_current, 400))?.ceil(),
+            None => 0.,
+        };
+        Ok(Self { lyric_width, lyric_offset: 0., view: p.view.clone(), position_ms: p.position_ms, duration_ms: p.duration_ms, session: p.session_id.clone(), timeline_sample: p.timeline_sample, range })
     }
     pub(super) fn transport(&self, i: usize) -> Option<RuntimeAction>
     {
@@ -65,7 +72,6 @@ impl Music
         };
         Some(RuntimeAction::Source(IslandAction::MusicTransport { action: op.into(), session_id: self.session.clone() }))
     }
-    pub(super) fn seek_box(b: Rect) -> Rect { Rect::new(b.x, b.y + 90., b.width, 16.) }
 }
 #[derive(Clone, Debug)]
 pub(super) enum Press
@@ -89,7 +95,9 @@ pub(super) fn hover_command(h: &Hover, hit: Hit) -> Option<RuntimeAction>
     match hit
     {
         Hit::Dismiss(i) => h.notice_ids.get(i).cloned().map(RuntimeAction::DismissNotice),
+        // 链接条目打开 URI；普通系统通知单击等同于点这条消息本身：启动来源应用（成功后由激活流程移除该条）。
         Hit::OpenNotice(i) if h.notice_links.get(i) == Some(&true) => h.notice_ids.get(i).cloned().map(RuntimeAction::OpenNotice),
+        Hit::OpenNotice(i) => h.notice_apps.get(i).copied().flatten().map(RuntimeAction::ActivateApp),
         Hit::TogglePlayback | Hit::Transport(_) =>
         {
             let i = if let Hit::Transport(i) = hit { i } else { 1 };
@@ -125,7 +133,7 @@ fn hit(rt: &IslandRuntime, x: f32, y: f32) -> Option<Press>
         {
             Body::Collect { items, limit } =>
             {
-                for ((item, _), cell) in items.iter().zip(cards::collect_rects(items, if c.folded { *limit } else { 50 }))
+                for ((item, _), cell) in items.iter().zip(cards::collect_rects(items, if c.folded { *limit } else { 50 }, &c.fonts))
                 {
                     if item.available && cell.contains(x - b.x, y - b.y)
                     {
@@ -135,14 +143,14 @@ fn hit(rt: &IslandRuntime, x: f32, y: f32) -> Option<Press>
             }
             Body::Music(m) =>
             {
-                let track = Music::seek_box(b);
+                let track = c.music_seek_box(b);
                 if !c.folded && track.contains(x, y)
                 {
                     let mut s = Seek::of(m, track)?;
                     s.update(x);
                     return Some(Press::Seek(s));
                 }
-                for (i, button) in Music::buttons(b).iter().enumerate()
+                for (i, button) in c.music_buttons(b).iter().enumerate()
                 {
                     if button.contains(x, y)
                     {
@@ -225,9 +233,9 @@ pub(super) fn input(rt: &mut IslandRuntime, hwnd: HWND, msg: u32, lp: LPARAM) ->
                     let moved = (x - *sx).hypot(y - *sy) > gestures::SLOP;
                     if moved && !up
                     {
-                        if available(rt,name) && let Some((image,grab))=super::drag_pixels::collect_snapshot(rt,name,(*sx,*sy)) {
-                            rt.actions.push(RuntimeAction::DragCollect(name.clone(),image,grab));
-                        } // 未提交或没有可见行时不启动外拖，不能用图标冒充冻结内容。
+                        if available(rt,name) {
+                            rt.actions.push(RuntimeAction::DragCollect(name.clone()));
+                        } // 条目已不可用时只交付身份，由运行时重新校验并拒绝拖出。
                         false
                     }
                     else if up
@@ -378,6 +386,21 @@ pub(super) fn finish_key(rt: &mut IslandRuntime, key: u16) -> bool
 mod tests
 {
     use super::*;
+    /// hover 行单击：链接条目打开 URI，普通系统通知按 id 启动来源应用，没有可激活应用的条目保持无动作。
+    #[test]
+    fn hover_row_click_opens_link_or_activates_source_app()
+    {
+        let mut h = Hover::new(CapsuleInput::default(), vec![("来源".into(), "正文".into(), "10:00".into())], vec![NoticeGlyph::Bell], String::new(), String::new());
+        h.notice_ids = vec!["native:7".into()];
+        h.notice_links = vec![false];
+        h.notice_apps = vec![Some(7)];
+        assert!(matches!(hover_command(&h, Hit::OpenNotice(0)), Some(RuntimeAction::ActivateApp(7))), "系统通知整行可点");
+        h.notice_links = vec![true];
+        assert!(matches!(hover_command(&h, Hit::OpenNotice(0)), Some(RuntimeAction::OpenNotice(ref key)) if key == "native:7"), "链接条目仍走打开");
+        h.notice_links = vec![false];
+        h.notice_apps = vec![None];
+        assert!(hover_command(&h, Hit::OpenNotice(0)).is_none(), "没有可激活来源时不产生动作");
+    }
     #[test]
     fn seek_only_current_authorized_track_clamps_and_rejects_stale_release()
     {
@@ -386,18 +409,20 @@ mod tests
         p.view.has_session = true;
         p.duration_ms = Some(10000);
         let rect = Rect::new(10., 0., 200., 16.);
-        assert!(Seek::of(&Music::projected(&p), rect).is_none());
+        let fonts = cards::IslandFonts::baseline();
+        let mut measure = cards::DirectMeasure;
+        assert!(Seek::of(&Music::projected(&p, &mut measure, &fonts).unwrap(), rect).is_none());
         p.can_seek = true;
         p.seek_min_ms = Some(2000);
         p.seek_max_ms = Some(8000);
-        let m = Music::projected(&p);
+        let m = Music::projected(&p, &mut measure, &fonts).unwrap();
         let mut s = Seek::of(&m, rect).unwrap();
         s.update(110.);
         assert_eq!(s.value, 5000);
         s.update(1000.);
         assert_eq!(s.value, 8000);
         p.session_id = "b".into();
-        assert!(s.clone().commit(&Music::projected(&p)).is_none());
+        assert!(s.clone().commit(&Music::projected(&p, &mut measure, &fonts).unwrap()).is_none());
         assert!(matches!(s.commit(&m),Some(RuntimeAction::Source(IslandAction::SeekMusic{session_id,position_ms:8000}))if session_id=="a"));
     }
 }

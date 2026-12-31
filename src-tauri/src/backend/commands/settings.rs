@@ -88,18 +88,42 @@ pub fn get_preferences(state: State<'_, SettingsState>) -> Result<ApplicationPre
 pub fn save_preferences(app: AppHandle, state: State<'_, SettingsState>, preferences: ApplicationPreferences) -> Result<ApplicationPreferences, String> { execute_apply_preferences(&app, &state, preferences) }
 
 /// 统一的偏好应用流程：保存、原生提示更新与事件广播只在这一处表达，设置页保存与创建入口共用。
-pub(crate) fn execute_apply_preferences(app: &AppHandle, state: &SettingsState, preferences: ApplicationPreferences) -> Result<ApplicationPreferences, String>
+///
+/// 顺序固定：归一 → 取目标显示器 → 取旧偏好 → 校验 → 落盘 → 原生热更新 → 广播。
+/// 落盘之前任一步失败一律中止并返回错误；落盘之后每一步失败只记日志，不回滚已生效的偏好。
+pub(crate) fn execute_apply_preferences(app: &AppHandle, state: &SettingsState, mut preferences: ApplicationPreferences) -> Result<ApplicationPreferences, String>
 {
-    // 原生宿主的当前工作区尺寸；原生呈现路径没有 WebView 宿主时回退到系统显示器枚举。
-    let monitors = match app.try_state::<std::sync::Arc<crate::backend::app::host::DesktopHostRuntime>>()
+    preferences.normalize_appearance_mode(); // 联动时先写回三组，后续校验、广播与浮岛热更新共用同一份结果。
+    let monitors = target_monitors(app)?; // 中止：拿不到显示器就不进入布局事务。
+    let previous = state.preferences()?; // 中止：旧偏好不可读时不写。
+    crate::preferences::validate_preferences(&preferences)?; // 中止：非法偏好不落盘。
+    let saved = save(app, state, preferences, &monitors)?; // 中止：落盘失败保留原值。
+    refresh_native(app, &previous, &saved); // 只告警：热更新失败不回滚已保存的偏好。
+    broadcast(app, &previous, &saved); // 只告警：事件发布失败不影响保存结果。
+    Ok(saved)
+}
+
+/// 本次偏好要落到哪些显示器上：原生宿主就绪时用它的逐屏清单，否则回退系统枚举。
+fn target_monitors(app: &AppHandle) -> Result<Vec<crate::contracts::DesktopHostMonitor>, String>
+{
+    match app.try_state::<std::sync::Arc<crate::backend::app::host::DesktopHostRuntime>>()
     {
-        Some(runtime) => runtime.snapshot().map_err(|error| error.message)?.hosts.into_iter().map(|host| host.monitor).collect::<Vec<_>>(),
-        None => crate::backend::platform::windows::enumerate_desktop_monitors().map_err(|error| error.to_string())?,
-    };
+        Some(runtime) => runtime.snapshot().map_err(|error| error.message).map(|snapshot| snapshot.hosts.into_iter().map(|host| host.monitor).collect()),
+        None => crate::backend::platform::windows::enumerate_desktop_monitors().map_err(|error| error.to_string()),
+    }
+}
+
+/// 原子保存并返回权威偏好；失败只记一次日志，由调用方决定中止。
+fn save(app: &AppHandle, state: &SettingsState, preferences: ApplicationPreferences, monitors: &[crate::contracts::DesktopHostMonitor]) -> Result<ApplicationPreferences, String>
+{
     let workspace = app.state::<crate::backend::features::workspace::WorkspaceState>(); // 全部布局共同使用的权威状态。
-    let previous = state.preferences()?; // 取词开关变化后需要重新请求第二事实。
-    crate::preferences::validate_preferences(&preferences)?; // 保存前先做完整校验，失败不进入布局事务。
-    let saved = workspace.save_preferences(state, preferences, &monitors).inspect_err(|error| crate::log_error!("设置：{error}"))?; // 原子保存后的权威偏好。
+    workspace.save_preferences(state, preferences, monitors).inspect_err(|error| crate::log_error!("设置：{error}"))
+}
+
+/// 把权威偏好送到各原生宿主；这里每一步失败都只记日志，已保存的偏好不回滚。
+fn refresh_native(app: &AppHandle, previous: &ApplicationPreferences, saved: &ApplicationPreferences)
+{
+    crate::backend::platform::windows::refresh_policy::set_pause_policy(saved.pause_on_fullscreen, saved.pause_on_focus); // 暂停刷新开关随权威偏好立即生效。
     if previous.music_lyrics_enabled != saved.music_lyrics_enabled
     {
         crate::backend::platform::windows::music::request_convergence(); // 唤醒媒体监听线程，关闭时清空歌词、开启时重新取词。
@@ -112,7 +136,7 @@ pub(crate) fn execute_apply_preferences(app: &AppHandle, state: &SettingsState, 
     {
         crate::log_warn!("设置：岛可见性变化后释放 loopback 通道失败，错误码={}", error.code); // 不阻断保存，下一次快照读取仍会裁剪。
     }
-    let palette = crate::backend::features::notifications::active_palette(app, &saved); // 与权威偏好同源解析，页面不再决定 Toast 配色。
+    let palette = crate::backend::features::notifications::active_palette(app, saved); // 与权威偏好同源解析，页面不再决定 Toast 配色。
     app.state::<std::sync::Arc<crate::backend::features::notifications::ToastManager>>().update_preferences(saved.clone(), palette); // 同锁更新偏好与 palette 并唤醒已入队消息。
     if let Some(window) = app.get_webview_window("main")
     {
@@ -127,16 +151,21 @@ pub(crate) fn execute_apply_preferences(app: &AppHandle, state: &SettingsState, 
             crate::log_warn!("设置：标题栏主题更新失败，错误：{error}");
         }
     }
-    if let Err(error) = app.emit("preferences-changed", &saved)
+}
+
+/// 广播权威偏好；网格变化时补发一次工作区快照，失败只记日志。
+fn broadcast(app: &AppHandle, previous: &ApplicationPreferences, saved: &ApplicationPreferences)
+{
+    if let Err(error) = app.emit("preferences-changed", saved)
     {
         crate::log_warn!("设置：偏好事件发布失败，错误：{error}");
     }
-    if previous.desktop_grid != saved.desktop_grid && let Ok(snapshot) = workspace.snapshot()
+    if previous.desktop_grid != saved.desktop_grid
+        && let Ok(snapshot) = app.state::<crate::backend::features::workspace::WorkspaceState>().snapshot()
         && let Err(error) = app.emit(crate::contracts::WORKSPACE_SNAPSHOT_CHANGED_EVENT, snapshot)
     {
         crate::log_warn!("设置：网格快照事件发布失败，错误：{error}");
     }
-    Ok(saved)
 }
 
 /// 更新并复核当前 Windows 用户的开机启动条目。

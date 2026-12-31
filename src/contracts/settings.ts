@@ -1,6 +1,16 @@
 /** 两组外观各自选择的深浅模式。 */
 export type ApplicationTheme = "system" | "light" | "dark";
 
+/** 三组外观的控制方式：联动以顶层界面字段为准，分开时三组独立。 */
+export type AppearanceMode = "linked" | "separate";
+
+/** 浮岛独立保存的主题与强调色；null 表示旧配置，读取时回落桌面。 */
+export interface IslandAppearance {
+    theme: ApplicationTheme; // 浮岛深浅模式。
+    accentColor: string; // 浮岛自定义强调色。
+    useWindowsAccentColor: boolean; // 浮岛是否使用 Windows 强调色。
+}
+
 /** 桌面网格独立保存的主题与强调色。 */
 export interface DesktopAppearance {
     theme: ApplicationTheme; // 桌面深浅模式。
@@ -18,6 +28,43 @@ export interface GridPreferences {
 
 export const DEFAULT_DESKTOP_GRID: GridPreferences = { width: 68, height: 90, columnGap: 10, rowGap: 8 }; // 桌面默认步进 78 × 98。
 export const DEFAULT_FENCE_GRID: GridPreferences = { width: 68, height: 90, columnGap: 6, rowGap: 8 }; // 围栏平铺默认值。
+
+/** 收集箱图片复制/移动大小限制的默认值（32 MiB），沿用旧图片上限并作为默认映射阈值。 */
+export const DEFAULT_COLLECT_COPY_MOVE_LIMIT_BYTES = 32 * 1024 * 1024;
+
+/** 解析「文件复制/移动大小限制」输入：支持 K/KB/KiB/M/MB/MiB/G/GB（1024 进制、大小写不敏感、容忍空格），留空或 0 表示不限制；非法输入返回 undefined。 */
+export const parseCollectCopyMoveLimit = (input: string): number | undefined => {
+    const text = input.trim();
+    if (!text) return 0;
+    const match = /^(\d+(?:\.\d+)?)\s*(kib|kb|k|mib|mb|m|gb|g)?$/i.exec(text);
+    if (!match) return undefined;
+    const unit = (match[2] ?? "").toUpperCase();
+    const factor =
+        unit === "K" || unit === "KB" || unit === "KIB"
+            ? 1024
+            : unit === "M" || unit === "MB" || unit === "MIB"
+              ? 1024 * 1024
+              : unit === "G" || unit === "GB"
+                ? 1024 * 1024 * 1024
+                : 1;
+    const bytes = Number(match[1]) * factor;
+    return Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : undefined;
+};
+
+/** 将字节数格式化为标准写法：尽可能用最大的整除单位（如 2 MB），0 显示为空表示不限制。 */
+export const formatCollectCopyMoveLimit = (bytes: number): string => {
+    if (bytes === 0) return "";
+    if (!Number.isSafeInteger(bytes) || bytes < 0) return "";
+    const units: readonly [number, string][] = [
+        [1024 * 1024 * 1024, "GB"],
+        [1024 * 1024, "MB"],
+        [1024, "KB"],
+    ];
+    for (const [factor, label] of units) {
+        if (bytes >= factor && bytes % factor === 0) return `${bytes / factor} ${label}`;
+    }
+    return `${bytes} B`;
+};
 
 /** 验证网格配置，不接受非有限值、小数或越界尺寸。 */
 export const parseGridPreferences = (value: unknown): GridPreferences => {
@@ -129,6 +176,8 @@ export interface ApplicationPreferences {
     themePluginId: string | null; // 当前主题插件，null 为内置主题。
     themeBaseline: ThemeBaseline | null; // 未应用主题覆盖时的用户原值。
     desktopAppearance: DesktopAppearance; // 独立于界面与菜单的桌面主题。
+    appearanceMode: AppearanceMode; // 三组外观联动或分开；缺省 separate。
+    islandAppearance: IslandAppearance | null; // 浮岛独立外观；null 表示旧配置，读取时回落桌面。
     doubleClickToOpen: boolean; // 是否通过双击打开桌面项目。
     accentColor: string; // 应用界面与自绘菜单的强调色。
     useWindowsAccentColor: boolean; // 跟随 Windows 强调色，保留自定义颜色。
@@ -142,7 +191,8 @@ export interface ApplicationPreferences {
     musicEnabled: boolean; // 音乐格子显隐。
     collectEnabled: boolean; // 收集箱格子显隐。
     collectAutoSaveOnExit: boolean; // 编辑窗退出时自动保存。
-    collectImageImportMode: "copy" | "move" | "link"; // 图片收入方式。
+    collectFileImportMode: "copy" | "move" | "link"; // 文件收入方式：图片、媒体、文档与其他文件共用。
+    collectFileCopyMoveLimitBytes: number; // 收集箱文件复制/移动大小限制（字节）；超限改为只保存链接，0 表示不限制。
     collectImagePreviewWidth: number; // 列表图片宽度，单位 DIP。
     musicShowSource: boolean; // 音乐格子显示媒体来源。
     musicLyricsEnabled: boolean; // 音乐格子显示歌词。
@@ -216,6 +266,18 @@ export const parsePreferences = (value: unknown): ApplicationPreferences => {
         throw new Error("桌面网格深浅模式无效");
     if (typeof desktopAppearance.accentColor !== "string" || !/^#[0-9a-f]{6}$/i.test(desktopAppearance.accentColor)) throw new Error("桌面网格主题色无效");
     if (typeof desktopAppearance.useWindowsAccentColor !== "boolean") throw new Error("桌面网格 Windows 主题色开关无效");
+    const appearanceMode = candidate.appearanceMode === undefined ? "separate" : candidate.appearanceMode; // 旧配置默认分开；缺失岛外观时读取回落桌面。
+    if (appearanceMode !== "linked" && appearanceMode !== "separate") throw new Error("外观控制模式无效");
+    const islandRaw = candidate.islandAppearance ?? null; // null/缺失表示旧配置，不写回也不迁移。
+    let islandAppearance: IslandAppearance | null = null;
+    if (islandRaw !== null) {
+        if (typeof islandRaw !== "object" || Array.isArray(islandRaw)) throw new Error("浮岛主题数据无效");
+        const island = islandRaw as Record<string, unknown>;
+        if (island.theme !== "system" && island.theme !== "light" && island.theme !== "dark") throw new Error("浮岛深浅模式无效");
+        if (typeof island.accentColor !== "string" || !/^#[0-9a-f]{6}$/i.test(island.accentColor)) throw new Error("浮岛主题色无效");
+        if (typeof island.useWindowsAccentColor !== "boolean") throw new Error("浮岛 Windows 主题色开关无效");
+        islandAppearance = { theme: island.theme, accentColor: island.accentColor, useWindowsAccentColor: island.useWindowsAccentColor };
+    }
     if (typeof cornerRadius !== "number" || !Number.isInteger(cornerRadius) || cornerRadius < 0 || cornerRadius > 12) throw new Error("圆角数据无效");
     if (typeof fontSize !== "number" || !Number.isInteger(fontSize) || fontSize < 12 || fontSize > 18) throw new Error("字号数据无效");
     if (typeof fontFamily !== "string" || !isFontFamilyName(fontFamily)) throw new Error("字体数据无效");
@@ -248,13 +310,23 @@ export const parsePreferences = (value: unknown): ApplicationPreferences => {
         features[key] = candidate[key];
     }
     if (
-        candidate.collectImageImportMode !== undefined &&
-        candidate.collectImageImportMode !== "copy" &&
-        candidate.collectImageImportMode !== "move" &&
-        candidate.collectImageImportMode !== "link"
+        candidate.collectFileImportMode !== undefined &&
+        candidate.collectFileImportMode !== "copy" &&
+        candidate.collectFileImportMode !== "move" &&
+        candidate.collectFileImportMode !== "link"
     )
-        throw new Error("图片收入方式无效");
-    const collectImageImportMode = (candidate.collectImageImportMode as "copy" | "move" | "link" | undefined) ?? "copy";
+        throw new Error("文件收入方式无效");
+    const collectFileImportMode = (candidate.collectFileImportMode as "copy" | "move" | "link" | undefined) ?? "copy";
+    const collectFileCopyMoveLimitBytes =
+        candidate.collectFileCopyMoveLimitBytes === undefined
+            ? DEFAULT_COLLECT_COPY_MOVE_LIMIT_BYTES
+            : candidate.collectFileCopyMoveLimitBytes; // 缺失配置沿用旧图片上限作为默认阈值。
+    if (
+        typeof collectFileCopyMoveLimitBytes !== "number" ||
+        !Number.isSafeInteger(collectFileCopyMoveLimitBytes) ||
+        collectFileCopyMoveLimitBytes < 0
+    )
+        throw new Error("文件复制/移动大小限制必须为非负安全整数（字节）");
     const collectImagePreviewWidth = candidate.collectImagePreviewWidth === undefined ? 78 : candidate.collectImagePreviewWidth; // 缺失配置使用当前默认值。
     if (
         typeof collectImagePreviewWidth !== "number" ||
@@ -318,6 +390,8 @@ export const parsePreferences = (value: unknown): ApplicationPreferences => {
             accentColor: desktopAppearance.accentColor,
             useWindowsAccentColor: desktopAppearance.useWindowsAccentColor,
         },
+        appearanceMode,
+        islandAppearance,
         configDirectory,
         pluginDirectory,
         doubleClickToOpen: candidate.doubleClickToOpen,
@@ -329,7 +403,8 @@ export const parsePreferences = (value: unknown): ApplicationPreferences => {
         desktopGrid: parseGridPreferences(candidate.desktopGrid === undefined ? DEFAULT_DESKTOP_GRID : candidate.desktopGrid),
         fenceGrid: parseGridPreferences(candidate.fenceGrid === undefined ? DEFAULT_FENCE_GRID : candidate.fenceGrid),
         ...features,
-        collectImageImportMode,
+        collectFileImportMode,
+        collectFileCopyMoveLimitBytes,
         collectImagePreviewWidth,
         musicSpectrumDevice,
         musicSpectrumBars,
@@ -354,6 +429,23 @@ export const parsePreferences = (value: unknown): ApplicationPreferences => {
         uiParams: parseUiParams(candidate.uiParams),
     };
 };
+
+/** 当前生效的浮岛外观：联动取顶层界面字段；分开时缺失的旧配置回落桌面。 */
+export const resolvedIslandAppearance = (preferences: ApplicationPreferences): IslandAppearance =>
+    preferences.appearanceMode === "linked"
+        ? { theme: preferences.theme, accentColor: preferences.accentColor, useWindowsAccentColor: preferences.useWindowsAccentColor }
+        : (preferences.islandAppearance ?? {
+              theme: preferences.desktopAppearance.theme,
+              accentColor: preferences.desktopAppearance.accentColor,
+              useWindowsAccentColor: preferences.desktopAppearance.useWindowsAccentColor,
+          });
+
+/** 当前生效的桌面外观：联动取顶层界面字段；分开时用桌面组。 */
+export const resolvedDesktopAppearance = (preferences: ApplicationPreferences): DesktopAppearance =>
+    preferences.appearanceMode === "linked"
+        ? { theme: preferences.theme, accentColor: preferences.accentColor, useWindowsAccentColor: preferences.useWindowsAccentColor }
+        : preferences.desktopAppearance;
+
 
 /** 设置层界面参数：键与数值校验同 Rust `normalize_ui_params`——字母/数字/点/连字符、有限数值、最多 128 条；非法条目丢弃。 */
 export const parseUiParams = (value: unknown): Record<string, number> => {

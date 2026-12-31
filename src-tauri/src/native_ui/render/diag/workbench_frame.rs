@@ -40,7 +40,7 @@ pub fn workbench_frame(component: &str, state: &str, width: u32, height: u32, th
     }
     let geometry = host_geometry(dpi);
     let mut snapshot = fixture_snapshot(component, state, WorkspaceRect { left: 0., top: 0., width: width.into(), height: height.into() });
-    let mut content = fixture_content(component, state)?;
+    let (mut content, titles) = fixture_content(component, state)?;
     if !title.is_empty()
     {
         if let Some(data) = content.as_mut() { data.override_fixture_sample(component, instance_id(component), title); }
@@ -60,7 +60,7 @@ pub fn workbench_frame(component: &str, state: &str, width: u32, height: u32, th
             snapshot.tile_appearances.entry(format!("component:{}", instance_id(component))).or_default().title = Some(title.into());
         }
     }
-    let block = workspace_scene::scene_blocks(&snapshot, &prefs, MONITOR, geometry, content.as_ref(), None, None, None).pop().ok_or("正式夹具没有产生绘制块")?;
+    let block = workspace_scene::scene_blocks(&snapshot, &prefs, MONITOR, geometry, content.as_ref(), titles.as_ref(), None, None, None, &crate::native_ui::render::ui_params::UiParams::load(&prefs)).pop().ok_or("正式夹具没有产生绘制块")?;
     let mut list = if (component, state) == ("fence", "选中")
     {
         draw_selected_fixture(&snapshot, &prefs, geometry)
@@ -162,7 +162,7 @@ fn line_boxes(out: &mut DrawList, painter: &mut Painter, cmd: &DrawCommand) -> w
     let (r, text, size, weight, align, limit, caption, tabular) = match cmd
     {
         DrawCommand::Text { rect, text, size, weight, align, max_lines, .. } => (rect, text, size, weight, align, *max_lines, false, false),
-        DrawCommand::Caption { rect, text, size, weight, align, .. } => (rect, text, size, weight, align, 1, true, false),
+        DrawCommand::Caption { rect, text, size, weight, align, .. } | DrawCommand::CenteredCaption { rect, text, size, weight, align, .. } => (rect, text, size, weight, align, 1, true, false),
         DrawCommand::TabularCaption { rect, text, size, weight, align, .. } => (rect, text, size, weight, align, 1, true, true),
         _ => return Ok(()),
     };
