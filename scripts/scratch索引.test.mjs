@@ -78,6 +78,16 @@ function 建有效夹具(t) {
     return 根;
 }
 
+test("仅将问题目录直属的问题.md 和 issue 子树中的文档视为问题记录", (t) => {
+    const 根 = 建有效夹具(t);
+    写文件(根, "插件事件/ISSUE/子目录/遗漏.MD", "# 未写状态");
+    写文件(根, "插件事件/参考/问题.md", "# 普通参考");
+    写文件(根, "插件事件/参考/issues/笔记.md", "# 普通笔记");
+    const 结果 = 检查scratch索引(根);
+    assert.equal(结果.summary.problemRecords, 3);
+    assert.deepEqual(结果.findings.map((项) => 项.path), ["插件事件/ISSUE/子目录/遗漏.MD"]);
+});
+
 test("有效索引、允许状态与受保护稿通过", (t) => {
     const 根 = 建有效夹具(t);
     const 结果 = 检查scratch索引(根);

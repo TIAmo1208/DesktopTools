@@ -7,7 +7,7 @@
 // - 问题记录的状态取自显式 Status/状态字段与含状态词的标题；其他方案稿与旧稿不要求状态，
 //   只拦截显式状态字段中的已闭环表述。正文语义是否真的完成不在检查判断范围。
 import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs"; // 只读文件系统探测。
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"; // 路径解析与范围判断。
+import { isAbsolute, join, relative, resolve, sep } from "node:path"; // 路径解析与范围判断。
 import { fileURLToPath } from "node:url"; // 判断脚本是否被直接运行。
 
 // 根索引固定文件名；其余根文件视为散落项。
@@ -140,32 +140,7 @@ function 提取状态声明(行集) {
     return 声明;
 }
 
-// 收集某个顶层目录下的问题记录：直接子项的 问题.md（忽略大小写）与 issues/issue 子目录内的 Markdown。
-function 收集问题记录(根, 顶层目录) {
-    const 结果 = [];
-    const 目录绝对 = join(根, 顶层目录);
-    const 递归收集 = (当前目录) => {
-        for (const 项 of readdirSync(当前目录, { withFileTypes: true })) {
-            const 绝对 = join(当前目录, 项.name);
-            if (是目录(绝对)) {
-                递归收集(绝对);
-            } else if (是文件(绝对) && 项.name.toLowerCase().endsWith(".md")) {
-                结果.push(绝对);
-            }
-        }
-    };
-    for (const 项 of readdirSync(目录绝对, { withFileTypes: true })) {
-        const 绝对 = join(目录绝对, 项.name);
-        if (是目录(绝对)) {
-            if (/^issues?$/i.test(项.name)) 递归收集(绝对);
-        } else if (项.name.toLowerCase() === "问题.md") {
-            结果.push(绝对);
-        }
-    }
-    return 结果;
-}
-
-// 递归收集目录下全部 Markdown，用于检查非问题记录是否残留显式已闭环状态。
+// 只遍历一次，各文档的检查规则由索引根目录下的相对路径决定。
 function 收集全部Markdown(当前目录, 结果) {
     for (const 项 of readdirSync(当前目录, { withFileTypes: true })) {
         const 绝对 = join(当前目录, 项.name);
@@ -204,7 +179,6 @@ export function 检查scratch索引(根 = 默认根) {
             message: `根目录只允许 ${索引文件名} 与顶层问题目录，发现多余项：${项.name}`,
         });
     }
-    顶层目录.sort((左, 右) => 左.localeCompare(右, "zh"));
     统计.directories = 顶层目录.length;
 
     const 索引路径 = join(实际根, 索引文件名);
@@ -305,10 +279,8 @@ export function 检查scratch索引(根 = 默认根) {
     }
 
     // 收集问题记录与全部 Markdown，分别执行严格状态检查与显式已闭环检查。
-    const 问题记录集 = new Set();
     const 全部文档 = [];
     for (const 目录名 of 顶层目录) {
-        for (const 记录 of 收集问题记录(实际根, 目录名)) 问题记录集.add(记录);
         收集全部Markdown(join(实际根, 目录名), 全部文档);
     }
     全部文档.sort((左, 右) => 展示相对路径(实际根, 左).localeCompare(展示相对路径(实际根, 右), "zh"));
@@ -317,7 +289,8 @@ export function 检查scratch索引(根 = 默认根) {
     for (const 文档 of 全部文档) {
         const 相对路径 = 展示相对路径(实际根, 文档);
         const 行集 = readFileSync(文档, "utf8").split(/\r?\n/);
-        if (问题记录集.has(文档)) {
+        // 顶层问题目录下的 问题.md，以及其 issue / issues 子树中的 Markdown。
+        if (/^[^/]+\/(?:问题\.md$|issues?\/)/i.test(相对路径)) {
             统计.problemRecords += 1;
             const 声明 = 提取状态声明(行集);
             if (声明.length === 0) {
