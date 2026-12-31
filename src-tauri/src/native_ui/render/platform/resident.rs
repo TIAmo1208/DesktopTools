@@ -9096,6 +9096,15 @@ mod hover_expand_tests
                 {
                     assert_ne!(previous.as_ref(), Some(&list), "{kind} {ms}ms 仍需画出过渡");
                 }
+                if !floating && matches!(ms, 600 | 800)
+                {
+                    // 行条已结束，固定标题淡出只刷新一排图标，包含图标间的空隙。
+                    let viewport = Rect::new(0., 0., 960., 840.);
+                    let dirty = super::super::draw::dirty_regions(previous.as_ref().unwrap(), &list, viewport);
+                    assert_eq!(dirty.len(), 1, "{kind} {ms}ms {dirty:?}");
+                    assert_eq!(dirty[0].height, 16.);
+                    assert_eq!(dirty[0].width, if kind == "collect-box" { 68. } else { 42. });
+                }
                 if kind != "weather" && ms == 0 { assert!(motion.next_due(now).is_some(), "{kind}"); }
                 previous = Some(list);
             }

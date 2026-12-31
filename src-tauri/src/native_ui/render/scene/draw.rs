@@ -366,12 +366,16 @@ impl InkScope
                     {
                         return;
                     }
-                    // 邻接小块（如频谱柱）合并；远处钟面或另一个格子的更新不穿过中间静态内容。
+                    // 工具列淡入淡出时，用一条窄带更新同排图标，省去逐图标的表面绘制事务。
+                    let icon_row = matches!(cmd, DrawCommand::Image { .. }) && self.clip.height <= 2. * r.height;
+                    let icon_gap = r.width.min(r.height).min(16.);
                     let mut i = 0;
                     while i < damage.len()
                     {
                         let q = damage[i];
-                        if r.x <= q.right() + 4. && q.x <= r.right() + 4. && r.y <= q.bottom() + 4. && q.y <= r.bottom() + 4.
+                        let same_row = icon_row && q.y == r.y && q.height == r.height && q.x >= self.clip.x && q.right() <= self.clip.right();
+                        let gap = if same_row { icon_gap.max(4.) } else { 4. };
+                        if r.x <= q.right() + gap && q.x <= r.right() + gap && r.y <= q.bottom() + 4. && q.y <= r.bottom() + 4.
                         {
                             r = union_rect(r, damage.swap_remove(i));
                             i = 0;
