@@ -4,7 +4,6 @@
 用法：python scripts/subset-theme-font.py <源字体> <输出.woff2>
 """
 
-import io
 import subprocess
 import sys
 
