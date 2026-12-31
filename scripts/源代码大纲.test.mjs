@@ -477,7 +477,8 @@ test("真实大文件：resident.rs 与浮岛 mod.rs 的行号与源文一致且
     const wake = 唯一(住宅数据.symbols, "wake_pump", "fn");
     assert.equal(wake.start, 行号(住宅源, "fn wake_pump()"));
     assert.ok(住宅行[wake.start - 1].includes("fn wake_pump"));
-    assert.equal(wake.end, 行号(住宅源, "fn wake_pump()") + 3);
+    // 用顶格右括号定位函数末行，避免把内部 if 或 unsafe 块的结尾当作函数结尾。
+    assert.equal(wake.end, 住宅行.indexOf("}", wake.start) + 1);
 
     const 测试模块 = 住宅数据.symbols.find((符号) => 符号.kind === "mod" && 符号.name === "tests");
     assert.ok(测试模块, "应识别 mod tests");
